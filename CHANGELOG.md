@@ -3,6 +3,28 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
+## v0.2.3 — 2026-12-20
+
+New crate `mod-inbox`, moved from the web shop `5e27c617` and made generic over the app's
+notification kinds, broadcast audiences and link prefix (contract:
+`docs/contracts/v0.2.x-media-inbox-notify.md`, rev 4). Migrations 0001–0003 are byte-identical
+to the source; 0004 drops `broadcasts_audience_check` and `broadcasts_link_check` and adds the
+500-character `broadcasts_link_length`. Additive for the platform; for the source app, its switch
+patch:
+
+- a `shop-inbox` crate takes the `NotificationKind` and `Audience` enums, the `Catalog`
+  (`InboxCatalog`, prefix `/panel/`), the planners, event constants, `link_for`, `render`,
+  `toman` and the kind texts (`shop_inbox::MESSAGES`, registered next to `mod_inbox::MESSAGES`);
+- `Inbox` → `Inbox<C>` (alias `shop_inbox::Inbox`), `routes()` → `routes::<S, C>()`,
+  `insert_plans(pool, plans)` → `insert_plans::<C>(pool, plans)`;
+- broadcast visibility is decided by the catalog's `AudienceFilter`s, bound as audience keys.
+
+`scripts/check`: when a consumer takes crates from an interim source (the web shop) that pin this
+repo at a released tag, that source is patched too and the stale lock entries are refreshed (no
+second copy of the platform crates); `FREE_PLATFORM_TARGETS=1` deletes this checkout's build
+output before the consumer builds; a consumer build left by a failure is deleted on exit unless
+`KEEP_CONSUMER_TARGETS=1`.
+
 ## v0.2.2 — 2026-12-20
 
 New crate `mod-media`, moved from the web shop `6cee7d64` and made generic over the app's

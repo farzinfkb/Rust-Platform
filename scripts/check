@@ -71,6 +71,14 @@ fi
 
 platform_crates() { for d in crates/*/; do basename "$d"; done; }
 
+# Disk: FREE_PLATFORM_TARGETS=1 deletes this checkout's build output (root and template) before the
+# consumer builds; it is rebuilt on the next run. A consumer build left by a failure is deleted on
+# exit unless KEEP_CONSUMER_TARGETS=1.
+if [[ "${FREE_PLATFORM_TARGETS:-}" == 1 ]]; then rm -rf "$ROOT/target" "$ROOT/template/target"; fi
+if [[ "${KEEP_CONSUMER_TARGETS:-}" != 1 ]]; then
+  trap 'rm -rf "$ROOT"/.dev/consumers/*/target' EXIT
+fi
+
 for entry in $CONSUMERS; do
   name=${entry%%=*}; src=${entry#*=}
   if ! git -C "$src" cat-file -e HEAD:Cargo.toml 2>/dev/null; then
@@ -114,8 +122,25 @@ for entry in $CONSUMERS; do
       for c in $(cd "$ROOT" && platform_crates); do echo "$c = { path = \"$ROOT/crates/$c\" }"; done
     } >> Cargo.toml
     rewired=1
+    # Crates from the interim source pin this repo at a released tag (it exists): patch that
+    # source too, or they bring a second copy of the platform crates.
+    if ! grep -qF "[patch.\"$REPO_URL\"]" Cargo.toml; then
+      {
+        echo; echo "[patch.\"$REPO_URL\"]"
+        for c in $(cd "$ROOT" && platform_crates); do echo "$c = { path = \"$ROOT/crates/$c\" }"; done
+      } >> Cargo.toml
+    fi
   done
   if [[ $rewired == 1 ]]; then
+    # The consumer's lock still pins platform crates from this repo's git source (pulled in by an
+    # interim source); a [patch] with a newer version is ignored until those entries are updated.
+    if [[ -f Cargo.lock ]]; then
+      for c in $(cd "$ROOT" && platform_crates); do
+        awk -v n="$c" '$0 == "name = \"" n "\"" {f=1; next} f && /^source = / {print; f=0} /^$/ {f=0}' Cargo.lock \
+          | sed -n 's/^source = "\(git+'"${REPO_URL//\//\\/}"'[^#]*\)#.*"$/\1/p' | sort -u \
+          | while IFS= read -r src; do cargo update -q -p "$src#$c" 2>/dev/null || true; done
+      done
+    fi
     echo "   mode: git dependencies on platform crates point at this checkout"
   else
     replaced=0
