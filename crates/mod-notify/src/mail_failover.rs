@@ -1,0 +1,786 @@
+//! Failover between the primary and the optional fallback SMTP transport (INT-06, decisions §111).
+//!
+//! The policy lives here, the sending in `smtp.rs`:
+//! - a transient failure of the primary (connect, timeout, TLS, 4xx, or a 5xx that is not about
+//!   the recipient) is retried on the fallback in the same attempt;
+//! - a recipient rejection (550..=553) is the address, not the provider: no failover, and the
+//!   provider counts as healthy;
+//! - after `threshold` consecutive primary failures the breaker opens and the fallback goes
+//!   first for `cooldown`; then one send probes the primary again.
+//!
+//! Nothing here sees an address, a code or a credential: only counters and error kinds.
+
+use std::{
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use crate::NotifyError;
+
+/// Consecutive primary failures that open the breaker.
+pub const DEFAULT_BREAKER_THRESHOLD: u32 = 3;
+/// How long the fallback is preferred once the breaker opened.
+pub const DEFAULT_BREAKER_COOLDOWN: Duration = Duration::from_secs(300);
+/// A probe that never reported back (dropped future) is replaced after this long.
+const PROBE_STALE: Duration = Duration::from_secs(30);
+
+/// Breaker tuning. The defaults are right for production; tests shorten the cooldown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FailoverPolicy {
+    pub threshold: u32,
+    pub cooldown: Duration,
+}
+
+impl Default for FailoverPolicy {
+    fn default() -> Self {
+        Self {
+            threshold: DEFAULT_BREAKER_THRESHOLD,
+            cooldown: DEFAULT_BREAKER_COOLDOWN,
+        }
+    }
+}
+
+/// The two transports, as they appear in logs and metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    Primary,
+    Fallback,
+}
+
+impl Lane {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Lane::Primary => "primary",
+            Lane::Fallback => "fallback",
+        }
+    }
+}
+
+/// Which transport a send tries first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Route {
+    /// Breaker closed: primary, fallback only on failure.
+    PrimaryFirst,
+    /// Cooldown over: this send is the single probe of the primary.
+    Probe,
+    /// Breaker open (or another probe is running): fallback first, primary as a last resort.
+    FallbackFirst,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum State {
+    Closed { failures: u32 },
+    Open { until: Instant },
+    Probing { since: Instant },
+}
+
+/// Pure state machine; the caller supplies the clock so tests need no sleeping.
+pub(crate) struct Breaker {
+    policy: FailoverPolicy,
+    state: Mutex<State>,
+}
+
+impl Breaker {
+    pub(crate) fn new(policy: FailoverPolicy) -> Self {
+        Self {
+            policy,
+            state: Mutex::new(State::Closed { failures: 0 }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn route(&self, now: Instant) -> Route {
+        let mut s = self.lock();
+        match *s {
+            State::Closed { .. } => Route::PrimaryFirst,
+            State::Open { until } if now < until => Route::FallbackFirst,
+            State::Open { .. } => {
+                *s = State::Probing { since: now };
+                Route::Probe
+            }
+            State::Probing { since } if now.saturating_duration_since(since) > PROBE_STALE => {
+                *s = State::Probing { since: now };
+                Route::Probe
+            }
+            State::Probing { .. } => Route::FallbackFirst,
+        }
+    }
+
+    /// The primary answered (a recipient rejection also counts: the provider is alive).
+    /// Returns true when this closed an open or probing breaker.
+    pub(crate) fn primary_ok(&self) -> bool {
+        let mut s = self.lock();
+        let was_open = !matches!(*s, State::Closed { .. });
+        *s = State::Closed { failures: 0 };
+        was_open
+    }
+
+    /// The primary failed in a way that could be the provider. Returns true when this opened
+    /// (or re-opened after a failed probe) the breaker.
+    pub(crate) fn primary_failed(&self, now: Instant) -> bool {
+        let mut s = self.lock();
+        match *s {
+            State::Closed { failures } => {
+                let failures = failures.saturating_add(1);
+                if failures >= self.policy.threshold {
+                    *s = State::Open {
+                        until: now + self.policy.cooldown,
+                    };
+                    true
+                } else {
+                    *s = State::Closed { failures };
+                    false
+                }
+            }
+            // A last-resort try while open keeps the running cooldown.
+            State::Open { .. } => false,
+            State::Probing { .. } => {
+                *s = State::Open {
+                    until: now + self.policy.cooldown,
+                };
+                true
+            }
+        }
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        !matches!(*self.lock(), State::Closed { .. })
+    }
+}
+
+/// An error that says the *address* is bad, not the provider: 550 mailbox unavailable, 551 user
+/// not local, 552 mailbox full, 553 mailbox name invalid. The other providers would refuse it
+/// too, so there is no failover and the primary is not blamed. 554 and the rest of 5xx (auth,
+/// config, policy) are provider-side and do fail over.
+pub(crate) fn is_recipient_rejection(e: &NotifyError) -> bool {
+    matches!(e, NotifyError::Provider(c) if (550..=553).contains(c))
+}
+
+#[derive(Default)]
+struct Counters {
+    sent_primary: AtomicU64,
+    sent_fallback: AtomicU64,
+    failed_primary: AtomicU64,
+    failed_fallback: AtomicU64,
+    rejected: AtomicU64,
+    failovers: AtomicU64,
+    opened: AtomicU64,
+}
+
+/// State and counters shared by every clone of one `Smtp`. Cheap to clone; read by `/metrics`.
+#[derive(Clone)]
+pub struct MailTransportStats {
+    inner: Arc<Shared>,
+}
+
+pub(crate) struct Shared {
+    pub(crate) breaker: Breaker,
+    counters: Counters,
+    /// Whether a fallback is configured (the breaker series only exist then).
+    has_fallback: bool,
+}
+
+/// A snapshot for tests and the metrics text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MailTransportSnapshot {
+    pub has_fallback: bool,
+    pub breaker_open: bool,
+    pub sent_primary: u64,
+    pub sent_fallback: u64,
+    pub failed_primary: u64,
+    pub failed_fallback: u64,
+    pub recipient_rejections: u64,
+    pub failovers: u64,
+    pub breaker_opened: u64,
+}
+
+impl MailTransportStats {
+    pub(crate) fn new(policy: FailoverPolicy, has_fallback: bool) -> Self {
+        Self {
+            inner: Arc::new(Shared {
+                breaker: Breaker::new(policy),
+                counters: Counters::default(),
+                has_fallback,
+            }),
+        }
+    }
+
+    pub(crate) fn shared(&self) -> &Shared {
+        &self.inner
+    }
+
+    pub(crate) fn sent(&self, lane: Lane) {
+        let c = &self.inner.counters;
+        match lane {
+            Lane::Primary => c.sent_primary.fetch_add(1, Ordering::Relaxed),
+            Lane::Fallback => c.sent_fallback.fetch_add(1, Ordering::Relaxed),
+        };
+    }
+
+    pub(crate) fn failed(&self, lane: Lane) {
+        let c = &self.inner.counters;
+        match lane {
+            Lane::Primary => c.failed_primary.fetch_add(1, Ordering::Relaxed),
+            Lane::Fallback => c.failed_fallback.fetch_add(1, Ordering::Relaxed),
+        };
+    }
+
+    pub(crate) fn rejected(&self) {
+        self.inner.counters.rejected.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn failover(&self) {
+        self.inner
+            .counters
+            .failovers
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn opened(&self) {
+        self.inner.counters.opened.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> MailTransportSnapshot {
+        let c = &self.inner.counters;
+        MailTransportSnapshot {
+            has_fallback: self.inner.has_fallback,
+            breaker_open: self.inner.breaker.is_open(),
+            sent_primary: c.sent_primary.load(Ordering::Relaxed),
+            sent_fallback: c.sent_fallback.load(Ordering::Relaxed),
+            failed_primary: c.failed_primary.load(Ordering::Relaxed),
+            failed_fallback: c.failed_fallback.load(Ordering::Relaxed),
+            recipient_rejections: c.rejected.load(Ordering::Relaxed),
+            failovers: c.failovers.load(Ordering::Relaxed),
+            breaker_opened: c.opened.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Prometheus text for the mail transports (labels are the two fixed lane names).
+    pub fn metrics_text(&self) -> String {
+        use std::fmt::Write as _;
+        let s = self.snapshot();
+        let mut out = String::new();
+        let mut family = |name: &str, kind: &str, help: &str, rows: &[(&str, u64)]| {
+            let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+            for (labels, v) in rows {
+                let _ = writeln!(out, "{name}{labels} {v}");
+            }
+        };
+        let mut sent = vec![("{transport=\"primary\"}", s.sent_primary)];
+        let mut failed = vec![("{transport=\"primary\"}", s.failed_primary)];
+        if s.has_fallback {
+            sent.push(("{transport=\"fallback\"}", s.sent_fallback));
+            failed.push(("{transport=\"fallback\"}", s.failed_fallback));
+        }
+        family(
+            "app_mail_sent_total",
+            "counter",
+            "Mails accepted by an SMTP transport.",
+            &sent,
+        );
+        family(
+            "app_mail_failures_total",
+            "counter",
+            "Sends a transport failed on its own account (not a bad recipient).",
+            &failed,
+        );
+        family(
+            "app_mail_recipient_rejections_total",
+            "counter",
+            "Sends refused for the recipient (no failover).",
+            &[("", s.recipient_rejections)],
+        );
+        if s.has_fallback {
+            family(
+                "app_mail_failovers_total",
+                "counter",
+                "Sends that moved to the other transport.",
+                &[("", s.failovers)],
+            );
+            family(
+                "app_mail_breaker_open",
+                "gauge",
+                "1 while the fallback is preferred.",
+                &[("", u64::from(s.breaker_open))],
+            );
+            family(
+                "app_mail_breaker_opened_total",
+                "counter",
+                "Times the breaker opened.",
+                &[("", s.breaker_opened)],
+            );
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use std::sync::atomic::AtomicUsize;
+
+    use kit_egress::Secret;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
+    use super::*;
+    use crate::{Smtp, SmtpConfig, SmtpFallback, SmtpTls};
+
+    // ---- breaker state machine (synthetic clock) ----
+
+    #[test]
+    fn breaker_opens_after_threshold_probes_after_cooldown_and_closes() {
+        let policy = FailoverPolicy {
+            threshold: 3,
+            cooldown: Duration::from_secs(300),
+        };
+        let b = Breaker::new(policy);
+        let t0 = Instant::now();
+        assert_eq!(b.route(t0), Route::PrimaryFirst);
+        assert!(!b.primary_failed(t0));
+        assert!(!b.primary_failed(t0));
+        // A success in between resets the streak.
+        b.primary_ok();
+        assert!(!b.primary_failed(t0));
+        assert!(!b.primary_failed(t0));
+        assert!(b.primary_failed(t0), "third consecutive failure opens");
+        assert!(b.is_open());
+        assert_eq!(b.route(t0 + Duration::from_secs(299)), Route::FallbackFirst);
+        // Cooldown over: exactly one caller probes, the others keep the fallback first.
+        let t1 = t0 + Duration::from_secs(301);
+        assert_eq!(b.route(t1), Route::Probe);
+        assert_eq!(b.route(t1), Route::FallbackFirst);
+        // A failed probe re-opens for a full cooldown.
+        assert!(b.primary_failed(t1));
+        assert_eq!(b.route(t1 + Duration::from_secs(299)), Route::FallbackFirst);
+        let t2 = t1 + Duration::from_secs(301);
+        assert_eq!(b.route(t2), Route::Probe);
+        // A successful probe closes it.
+        assert!(b.primary_ok());
+        assert!(!b.is_open());
+        assert_eq!(b.route(t2), Route::PrimaryFirst);
+        assert!(!b.primary_ok(), "already closed");
+    }
+
+    #[test]
+    fn a_probe_that_never_reports_is_replaced() {
+        let b = Breaker::new(FailoverPolicy {
+            threshold: 1,
+            cooldown: Duration::from_secs(10),
+        });
+        let t0 = Instant::now();
+        assert!(b.primary_failed(t0));
+        let t1 = t0 + Duration::from_secs(11);
+        assert_eq!(b.route(t1), Route::Probe);
+        assert_eq!(b.route(t1 + Duration::from_secs(5)), Route::FallbackFirst);
+        assert_eq!(b.route(t1 + Duration::from_secs(31)), Route::Probe);
+    }
+
+    #[test]
+    fn only_recipient_codes_skip_the_failover() {
+        for c in [550, 551, 552, 553] {
+            assert!(is_recipient_rejection(&NotifyError::Provider(c)), "{c}");
+        }
+        for c in [500, 530, 535, 554] {
+            assert!(!is_recipient_rejection(&NotifyError::Provider(c)), "{c}");
+        }
+        assert!(!is_recipient_rejection(&NotifyError::Unreachable));
+        assert!(!is_recipient_rejection(&NotifyError::BadResponse));
+    }
+
+    // ---- fake SMTP servers on a tokio listener ----
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Mode {
+        Accept,
+        /// Refuse `RCPT TO` with this code.
+        Rcpt(u16),
+        /// Answer the greeting with this code and hang up.
+        Greeting(u16),
+        /// Hang up without a word.
+        Drop,
+    }
+
+    struct Fake {
+        port: u16,
+        mode: Arc<Mutex<Mode>>,
+        connections: Arc<AtomicUsize>,
+        delivered: Arc<AtomicUsize>,
+        mail_from: Arc<Mutex<Vec<String>>>,
+        data: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Fake {
+        fn set(&self, m: Mode) {
+            *self.mode.lock().unwrap() = m;
+        }
+        fn connections(&self) -> usize {
+            self.connections.load(Ordering::SeqCst)
+        }
+        fn delivered(&self) -> usize {
+            self.delivered.load(Ordering::SeqCst)
+        }
+    }
+
+    async fn fake(mode: Mode) -> Fake {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let f = Fake {
+            port: listener.local_addr().unwrap().port(),
+            mode: Arc::new(Mutex::new(mode)),
+            connections: Arc::default(),
+            delivered: Arc::default(),
+            mail_from: Arc::default(),
+            data: Arc::default(),
+        };
+        let (m, c, d, mf, data) = (
+            f.mode.clone(),
+            f.connections.clone(),
+            f.delivered.clone(),
+            f.mail_from.clone(),
+            f.data.clone(),
+        );
+        tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    return;
+                };
+                c.fetch_add(1, Ordering::SeqCst);
+                let mode = *m.lock().unwrap();
+                let (d, mf, data) = (d.clone(), mf.clone(), data.clone());
+                tokio::spawn(async move {
+                    let (r, mut w) = sock.into_split();
+                    let mut r = BufReader::new(r);
+                    match mode {
+                        Mode::Drop => return,
+                        Mode::Greeting(code) => {
+                            let _ = w
+                                .write_all(format!("{code} service busy\r\n").as_bytes())
+                                .await;
+                            return;
+                        }
+                        _ => {}
+                    }
+                    let _ = w.write_all(b"220 fake ESMTP\r\n").await;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if r.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let up = line.to_ascii_uppercase();
+                        let reply = if up.starts_with("EHLO") || up.starts_with("HELO") {
+                            "250 fake\r\n".to_owned()
+                        } else if up.starts_with("MAIL FROM") {
+                            mf.lock().unwrap().push(line.trim().to_owned());
+                            "250 ok\r\n".to_owned()
+                        } else if up.starts_with("RCPT TO") {
+                            match mode {
+                                Mode::Rcpt(code) => format!("{code} refused\r\n"),
+                                _ => "250 ok\r\n".to_owned(),
+                            }
+                        } else if up.starts_with("DATA") {
+                            let _ = w.write_all(b"354 go\r\n").await;
+                            let mut body = String::new();
+                            loop {
+                                line.clear();
+                                if r.read_line(&mut line).await.unwrap_or(0) == 0 {
+                                    return;
+                                }
+                                if line == ".\r\n" {
+                                    break;
+                                }
+                                body.push_str(&line);
+                            }
+                            data.lock().unwrap().push(body);
+                            d.fetch_add(1, Ordering::SeqCst);
+                            "250 queued\r\n".to_owned()
+                        } else if up.starts_with("QUIT") {
+                            let _ = w.write_all(b"221 bye\r\n").await;
+                            return;
+                        } else {
+                            "250 ok\r\n".to_owned()
+                        };
+                        let _ = w.write_all(reply.as_bytes()).await;
+                    }
+                });
+            }
+        });
+        f
+    }
+
+    /// A port nobody listens on (connection refused).
+    async fn dead_port() -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    }
+
+    fn config(fallback: Option<SmtpFallback>) -> SmtpConfig {
+        SmtpConfig {
+            host: "smtp.example.com".into(),
+            port: 587,
+            tls: SmtpTls::StartTls,
+            username: Some("primary-user".into()),
+            password: Some(Secret::new("primary-pw-123")),
+            from_address: "no-reply@example.com".into(),
+            from_name: "Acme".into(),
+            brand: "Acme".into(),
+            fallback,
+        }
+    }
+
+    fn fb(from: Option<&str>) -> SmtpFallback {
+        SmtpFallback {
+            host: "backup.example.net".into(),
+            port: 587,
+            tls: SmtpTls::StartTls,
+            username: Some("fallback-user".into()),
+            password: Some(Secret::new("fallback-pw-456")),
+            from_address: from.map(Into::into),
+        }
+    }
+
+    fn fast() -> FailoverPolicy {
+        FailoverPolicy {
+            threshold: 2,
+            cooldown: Duration::from_millis(300),
+        }
+    }
+
+    async fn send(s: &Smtp) -> Result<(), NotifyError> {
+        s.send_otp("user@example.org", "123456", 2, "en").await
+    }
+
+    fn pair(primary: &Fake, fallback: &Fake, from: Option<&str>) -> Smtp {
+        Smtp::new(config(Some(fb(from))))
+            .unwrap()
+            .with_failover_policy(fast())
+            .plaintext_for_tests(primary.port, Some(fallback.port))
+    }
+
+    // ---- end to end through lettre ----
+
+    #[tokio::test]
+    async fn primary_ok_never_touches_the_fallback() {
+        let (p, f) = (fake(Mode::Accept).await, fake(Mode::Accept).await);
+        let s = pair(&p, &f, None);
+        send(&s).await.unwrap();
+        assert_eq!((p.delivered(), f.connections()), (1, 0));
+        let snap = s.transport_stats().snapshot();
+        assert_eq!(
+            (snap.sent_primary, snap.sent_fallback, snap.failovers),
+            (1, 0, 0)
+        );
+        assert!(!snap.breaker_open);
+    }
+
+    #[tokio::test]
+    async fn primary_down_or_4xx_or_busy_falls_over_in_the_same_attempt() {
+        for mode in [
+            Mode::Drop,
+            Mode::Greeting(421),
+            Mode::Rcpt(451),
+            Mode::Greeting(554),
+        ] {
+            let (p, f) = (fake(mode).await, fake(Mode::Accept).await);
+            let s = pair(&p, &f, None);
+            send(&s).await.unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+            assert_eq!((p.delivered(), f.delivered()), (0, 1), "{mode:?}");
+            let snap = s.transport_stats().snapshot();
+            assert_eq!(
+                (snap.sent_fallback, snap.failed_primary, snap.failovers),
+                (1, 1, 1),
+                "{mode:?}"
+            );
+        }
+        // Connection refused.
+        let f = fake(Mode::Accept).await;
+        let s = Smtp::new(config(Some(fb(None))))
+            .unwrap()
+            .plaintext_for_tests(dead_port().await, Some(f.port));
+        send(&s).await.unwrap();
+        assert_eq!(f.delivered(), 1);
+    }
+
+    #[tokio::test]
+    async fn recipient_5xx_does_not_fail_over_and_does_not_blame_the_primary() {
+        for code in [550u16, 551, 552, 553] {
+            let (p, f) = (fake(Mode::Rcpt(code)).await, fake(Mode::Accept).await);
+            let s = pair(&p, &f, None);
+            // Even a threshold's worth of bad addresses must not open the breaker.
+            for _ in 0..3 {
+                assert_eq!(
+                    send(&s).await.unwrap_err(),
+                    NotifyError::Provider(i64::from(code))
+                );
+            }
+            assert_eq!((f.connections(), f.delivered()), (0, 0), "{code}");
+            let snap = s.transport_stats().snapshot();
+            assert_eq!(
+                (
+                    snap.recipient_rejections,
+                    snap.failed_primary,
+                    snap.failovers
+                ),
+                (3, 0, 0)
+            );
+            assert!(!snap.breaker_open);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fallback_recipient_rejection_is_reported_as_such() {
+        let (p, f) = (fake(Mode::Drop).await, fake(Mode::Rcpt(550)).await);
+        let s = pair(&p, &f, None);
+        assert_eq!(send(&s).await.unwrap_err(), NotifyError::Provider(550));
+        // Both down: the caller sees the primary's (retryable) error.
+        let (p, f) = (fake(Mode::Drop).await, fake(Mode::Drop).await);
+        let s = pair(&p, &f, None);
+        assert_eq!(send(&s).await.unwrap_err(), NotifyError::Unreachable);
+    }
+
+    #[tokio::test]
+    async fn breaker_opens_skips_the_primary_then_probes_and_closes() {
+        let (p, f) = (fake(Mode::Drop).await, fake(Mode::Accept).await);
+        let s = pair(&p, &f, None);
+        let stats = s.transport_stats();
+        send(&s).await.unwrap();
+        send(&s).await.unwrap();
+        assert_eq!(p.connections(), 2);
+        assert!(stats.snapshot().breaker_open, "two failures open it");
+        // Open: the primary is not even dialled, even though it recovered.
+        p.set(Mode::Accept);
+        send(&s).await.unwrap();
+        send(&s).await.unwrap();
+        assert_eq!((p.connections(), f.delivered()), (2, 4));
+        // After the cooldown one send probes the primary and closes the breaker.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        send(&s).await.unwrap();
+        assert_eq!((p.delivered(), f.delivered()), (1, 4));
+        let snap = stats.snapshot();
+        assert!(!snap.breaker_open);
+        assert_eq!((snap.sent_primary, snap.breaker_opened), (1, 1));
+        send(&s).await.unwrap();
+        assert_eq!(p.delivered(), 2, "back to primary first");
+    }
+
+    #[tokio::test]
+    async fn a_failed_probe_reopens_for_another_cooldown() {
+        let (p, f) = (fake(Mode::Drop).await, fake(Mode::Accept).await);
+        let s = pair(&p, &f, None);
+        send(&s).await.unwrap();
+        send(&s).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let before = p.connections();
+        send(&s).await.unwrap(); // probe: primary still down, fallback delivers
+        assert_eq!(p.connections(), before + 1);
+        send(&s).await.unwrap(); // re-opened: primary skipped
+        assert_eq!(p.connections(), before + 1);
+        assert_eq!(f.delivered(), 4);
+        assert_eq!(s.transport_stats().snapshot().breaker_opened, 2);
+    }
+
+    #[tokio::test]
+    async fn open_breaker_still_tries_the_primary_when_the_fallback_is_down() {
+        let (p, f) = (fake(Mode::Drop).await, fake(Mode::Accept).await);
+        let s = pair(&p, &f, None);
+        send(&s).await.unwrap();
+        send(&s).await.unwrap();
+        f.set(Mode::Drop);
+        p.set(Mode::Accept);
+        send(&s).await.unwrap();
+        assert_eq!(p.delivered(), 1);
+    }
+
+    #[tokio::test]
+    async fn fallback_unset_keeps_todays_behavior() {
+        let p = fake(Mode::Drop).await;
+        let s = Smtp::new(config(None))
+            .unwrap()
+            .plaintext_for_tests(p.port, None);
+        assert_eq!(send(&s).await.unwrap_err(), NotifyError::Unreachable);
+        let snap = s.transport_stats().snapshot();
+        assert!(!snap.has_fallback);
+        assert_eq!(
+            (snap.failed_primary, snap.failovers, snap.breaker_opened),
+            (1, 0, 0)
+        );
+        assert!(!s.transport_stats().metrics_text().contains("fallback"));
+        // The breaker never engages without a fallback: still dialled every time.
+        for _ in 0..4 {
+            let _ = send(&s).await;
+        }
+        assert_eq!(p.connections(), 5);
+        p.set(Mode::Accept);
+        send(&s).await.unwrap();
+        assert_eq!(p.delivered(), 1);
+    }
+
+    #[tokio::test]
+    async fn fallback_from_address_is_used_in_envelope_and_header() {
+        let (p, f) = (fake(Mode::Drop).await, fake(Mode::Accept).await);
+        let s = pair(&p, &f, Some("alerts@other.example"));
+        send(&s).await.unwrap();
+        let mf = f.mail_from.lock().unwrap().clone();
+        assert!(
+            mf.iter().all(|l| l.contains("alerts@other.example")),
+            "{mf:?}"
+        );
+        let data = f.data.lock().unwrap().clone();
+        assert!(
+            data[0].contains("From: Acme <alerts@other.example>"),
+            "{}",
+            data[0]
+        );
+        assert!(!data[0].contains("no-reply@example.com"));
+        // Same address as the primary: nothing is rewritten.
+        let (p, f) = (fake(Mode::Drop).await, fake(Mode::Accept).await);
+        let s = pair(&p, &f, Some("no-reply@example.com"));
+        send(&s).await.unwrap();
+        assert!(f.mail_from.lock().unwrap()[0].contains("no-reply@example.com"));
+    }
+
+    #[test]
+    fn bad_fallback_config_is_refused_without_echo() {
+        let mut bad = fb(Some("not an address"));
+        let err = Smtp::new(config(Some(bad.clone()))).err().unwrap();
+        assert_eq!(err, "MAIL_FALLBACK_FROM is not a valid e-mail address");
+        bad.from_address = None;
+        assert!(Smtp::new(config(Some(bad))).is_ok());
+    }
+
+    #[tokio::test]
+    async fn no_secret_or_recipient_in_debug_errors_or_metrics() {
+        let cfg = config(Some(fb(Some("alerts@other.example"))));
+        let dbg = format!("{cfg:?}");
+        for secret in [
+            "primary-pw-123",
+            "fallback-pw-456",
+            "primary-user",
+            "fallback-user",
+        ] {
+            assert!(!dbg.contains(secret), "{secret} in {dbg}");
+        }
+        let (p, f) = (fake(Mode::Rcpt(550)).await, fake(Mode::Accept).await);
+        let s = pair(&p, &f, None);
+        let err = send(&s).await.unwrap_err();
+        assert!(!err.to_string().contains("example.org"));
+        let (p, f) = (fake(Mode::Drop).await, fake(Mode::Drop).await);
+        let s = pair(&p, &f, None);
+        let err = send(&s).await.unwrap_err();
+        assert!(!format!("{err:?} {err}").contains("example.org"));
+        let m = s.transport_stats().metrics_text();
+        assert!(!m.contains("example") && !m.contains("pw"), "{m}");
+        assert!(
+            m.contains("app_mail_sent_total{transport=\"fallback\"}"),
+            "{m}"
+        );
+    }
+}
