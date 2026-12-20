@@ -1,0 +1,21 @@
+[package]
+name = "kit-egress"
+description = "Outbound HTTP client with per-destination egress routes (direct or authenticated relay), failover and circuit breaking"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde.workspace = true
+thiserror = "2"
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "net", "time", "macros", "rt-multi-thread", "sync"] }
+toml = "0.8"
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

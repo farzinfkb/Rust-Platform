@@ -1,0 +1,17 @@
+[package]
+name = "kit-money"
+description = "Money as integer minor units + currency; decimal-string wire format. No I/O (wasm32)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+schemars = "1.2"
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

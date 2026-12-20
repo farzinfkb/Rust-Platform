@@ -1,0 +1,34 @@
+# Starter workspace. In a new project, copy this folder and replace each `path = "../../../crates/…"`
+# dependency with a git dependency pinned to a platform tag, e.g.
+#   kit-api = { git = "https://github.com/farzinfkb/Rust-Platform", tag = "v0.1.0" }
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace.dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+kit-api = { path = "../crates/kit-api" }
+kit-db = { path = "../crates/kit-db" }
+kit-http = { path = "../crates/kit-http" }
+kit-metrics = { path = "../crates/kit-metrics" }
+kit-tsgen = { path = "../crates/kit-tsgen" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+print_stdout = "warn"
+unwrap_used = "warn"

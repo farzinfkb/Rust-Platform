@@ -1,0 +1,19 @@
+[package]
+name = "kit-metrics"
+description = "Prometheus text metrics: HTTP request counters and latency histograms by route template, bearer-protected scrape endpoint"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum.workspace = true
+subtle = "2.6"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+
+[lints]
+workspace = true

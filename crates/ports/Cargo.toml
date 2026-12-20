@@ -1,0 +1,19 @@
+[package]
+name = "ports"
+description = "Contracts between domain modules (decisions §5): traits + plain data, no implementations"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+schemars = { version = "1.2", features = ["uuid1", "chrono04"] }
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+kit-db = { path = "../kit-db" }
+kit-money = { path = "../kit-money" }
+
+[lints]
+workspace = true

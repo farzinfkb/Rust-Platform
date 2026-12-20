@@ -1,0 +1,160 @@
+//! The MCP tool catalog, generated from the route table (decisions §69). The MCP server itself
+//! (JSON-RPC, auth, dispatch) lives in `app-server`; this module only decides **which routes are
+//! tools** and what their input looks like, so the rule is next to the route flags it reads.
+
+use schemars::generate::SchemaSettings;
+use serde_json::{Map, Value, json};
+
+use crate::access::Access;
+use crate::route::{Api, Method, Route};
+
+/// Words that keep a route out of the agent surface whatever its flags say: a route whose name or
+/// path mentions one of them reveals, lists or handles secrets. Defense in depth next to
+/// `.no_mcp()`; a catalog test also fails when such a route is left MCP-enabled.
+pub const DENIED_WORDS: &[&str] = &["reveal", "secret", "credential"];
+
+/// True when the operation id or path contains a [`DENIED_WORDS`] entry (case-insensitive).
+pub fn mcp_name_denied(operation_id: &str, path: &str) -> bool {
+    let hay = format!("{operation_id} {path}").to_ascii_lowercase();
+    DENIED_WORDS.iter().any(|w| hay.contains(w))
+}
+
+/// One route offered to agents as a tool.
+#[derive(Debug, Clone)]
+pub struct McpTool {
+    /// The operation id (camelCase, unique).
+    pub name: &'static str,
+    pub description: String,
+    pub method: Method,
+    /// axum path syntax with `{param}` segments.
+    pub path: &'static str,
+    /// The one permission that gates the route; a token lists and calls the tool only with it.
+    pub permission: &'static str,
+    /// Needs `confirm: true` in the arguments.
+    pub dangerous: bool,
+    pub idempotent: bool,
+    pub if_match: bool,
+    pub if_match_optional: bool,
+    pub has_query: bool,
+    pub has_body: bool,
+    pub body_required: bool,
+    pub path_params: Vec<&'static str>,
+    /// JSON Schema (2020-12, self-contained: definitions are under `$defs`).
+    pub input_schema: Value,
+}
+
+fn path_params(path: &'static str) -> Vec<&'static str> {
+    path.split('/')
+        .filter_map(|s| s.strip_prefix('{')?.strip_suffix('}'))
+        .collect()
+}
+
+impl<S: Clone + Send + Sync + 'static> Api<S> {
+    /// The routes agents may call: MCP-enabled, gated by a named permission (a token is refused
+    /// on signed-in-only routes and looks anonymous on public ones), not a stream, a CSV download
+    /// or a redirect, and not named like a secret route. Routes that are `dangerous` are included
+    /// and need `confirm: true`.
+    pub fn mcp_tools(&self) -> Vec<McpTool> {
+        self.routes.iter().filter_map(tool).collect()
+    }
+}
+
+fn tool<S>(r: &Route<S>) -> Option<McpTool> {
+    let Access::Perm(permission) = r.access else {
+        return None;
+    };
+    if !r.mcp || r.stream || r.csv || r.status == 302 || mcp_name_denied(r.operation_id, r.path) {
+        return None;
+    }
+    let mut g = SchemaSettings::draft2020_12().into_generator();
+    let params = path_params(r.path);
+    let mut props = Map::new();
+    let mut required: Vec<&str> = Vec::new();
+    if !params.is_empty() {
+        let p: Map<String, Value> = params
+            .iter()
+            .map(|n| ((*n).to_owned(), json!({"type": "string", "minLength": 1})))
+            .collect();
+        props.insert(
+            "path".into(),
+            json!({"type": "object", "properties": p, "required": params,
+                   "additionalProperties": false}),
+        );
+        required.push("path");
+    }
+    if let Some(q) = r.query {
+        props.insert(
+            "query".into(),
+            serde_json::to_value(q(&mut g)).unwrap_or_default(),
+        );
+    }
+    if let Some(b) = r.body {
+        props.insert(
+            "body".into(),
+            serde_json::to_value(b(&mut g)).unwrap_or_default(),
+        );
+        if !r.body_optional {
+            required.push("body");
+        }
+    }
+    if r.if_match || r.if_match_optional {
+        props.insert(
+            "if_match".into(),
+            json!({"type": "string", "description": "Current ETag of the item (If-Match)"}),
+        );
+        if r.if_match {
+            required.push("if_match");
+        }
+    }
+    if r.idempotent {
+        props.insert(
+            "idempotency_key".into(),
+            json!({"type": "string", "minLength": 1, "maxLength": 128,
+                   "description": "Same key and arguments run once (Idempotency-Key)"}),
+        );
+    }
+    if r.dangerous {
+        props.insert(
+            "confirm".into(),
+            json!({"const": true,
+                   "description": "Must be true: this action deletes or changes data that cannot be restored"}),
+        );
+        required.push("confirm");
+    }
+    let mut schema = json!({
+        "type": "object",
+        "properties": props,
+        "required": required,
+        "additionalProperties": false,
+    });
+    let defs: Map<String, Value> = g.take_definitions(true).into_iter().collect();
+    if !defs.is_empty() {
+        schema["$defs"] = Value::Object(defs);
+    }
+    let mut description = format!(
+        "{} [{} {}; needs {}]",
+        r.summary,
+        r.method.lower().to_ascii_uppercase(),
+        r.path,
+        permission
+    );
+    if r.dangerous {
+        description.push_str(" DANGEROUS: pass confirm=true to run it.");
+    }
+    Some(McpTool {
+        name: r.operation_id,
+        description,
+        method: r.method,
+        path: r.path,
+        permission,
+        dangerous: r.dangerous,
+        idempotent: r.idempotent,
+        if_match: r.if_match,
+        if_match_optional: r.if_match_optional,
+        has_query: r.query.is_some(),
+        has_body: r.body.is_some(),
+        body_required: r.body.is_some() && !r.body_optional,
+        path_params: params,
+        input_schema: schema,
+    })
+}

@@ -1,0 +1,27 @@
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/
+*.swp
+
+# Rust
+target/
+
+# Node (apps/)
+node_modules/
+.svelte-kit/
+build/
+dist/
+.pnpm-store/
+
+# Env and secrets — never commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local data
+/.data/
+*.log
+/.dev/

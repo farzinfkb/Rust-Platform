@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Platform quality gate (no CI yet). Run before every merge and before every tag.
+#
+#   scripts/check                 # full gate: platform, template, every consumer
+#   SKIP_CONSUMERS=1 scripts/check  # platform + template only (fast inner loop, never before a tag)
+#
+# Tests that need Postgres use DATABASE_URL (default: the local dev database, see scripts/dev-db).
+#
+# Consumers are built and tested against THIS checkout, in a copy of their committed HEAD under
+# .dev/consumers/ (the consumer's clone and its uncommitted work are never touched):
+#   * a consumer that depends on platform crates by git (this repo, or the interim source
+#     the web shop) gets a [patch] of those sources to this checkout;
+#   * a consumer that still carries its own copies of platform crates gets them replaced by ours.
+# Consumer list: PLATFORM_CONSUMERS (space-separated name=path), default below. A consumer whose
+# path is missing or has no Cargo.toml is reported and skipped.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+ROOT=$(pwd)
+REPO_URL="https://github.com/farzinfkb/Rust-Platform"
+# Git sources whose platform crates are redirected to this checkout.
+PATCH_URLS=("$REPO_URL" "https://github.com/example/web-shop.git")
+
+# Crates that must also build for the browser/edge (decisions.md §5).
+WASM_CRATES=(kit-tsgen kit-money)
+
+DEFAULT_CONSUMERS="web-shop=$HOME/Desktop/web-shop shop-bot=$HOME/Desktop/shop-bot"
+CONSUMERS=${PLATFORM_CONSUMERS:-$DEFAULT_CONSUMERS}
+
+echo "== brand names"
+# Technical names never contain a brand (decisions.md header).
+if grep -rniE 'acme|farzin|example' crates template/crates --include='*.rs' --include='*.toml' --include='*.sql'; then
+  echo "brand name in code"; exit 1
+fi
+
+echo "== migrations"
+# Every migration file must be registered (include_str!) in its crate, or it never runs.
+shopt -s nullglob
+for f in crates/*/migrations/*.sql; do
+  crate="${f%%/migrations/*}"
+  grep -rqF "migrations/$(basename "$f")" "$crate/src" || { echo "unregistered migration: $f"; exit 1; }
+done
+shopt -u nullglob
+
+echo "== fmt";    cargo fmt --all --check
+echo "== clippy"; cargo clippy --workspace --all-targets --all-features -- -D warnings
+echo "== test";   cargo test --workspace --all-features
+echo "== wasm32"; for c in "${WASM_CRATES[@]}"; do cargo check -q -p "$c" --target wasm32-unknown-unknown --no-default-features; done
+
+echo "== template"
+(cd template && cargo fmt --all --check \
+  && cargo clippy --workspace --all-targets -- -D warnings \
+  && cargo test --workspace)
+
+if [[ "${SKIP_CONSUMERS:-}" == 1 ]]; then
+  echo "consumers SKIPPED (SKIP_CONSUMERS=1) — not valid before a tag"
+  echo "OK"; exit 0
+fi
+
+platform_crates() { for d in crates/*/; do basename "$d"; done; }
+
+for entry in $CONSUMERS; do
+  name=${entry%%=*}; src=${entry#*=}
+  if ! git -C "$src" cat-file -e HEAD:Cargo.toml 2>/dev/null; then
+    echo "== consumer $name: SKIPPED (no committed Cargo.toml at $src)"; continue
+  fi
+  echo "== consumer $name ($src)"
+  work="$ROOT/.dev/consumers/$name"
+  rm -rf "$work/src"; mkdir -p "$work/src"
+  git -C "$src" archive HEAD | tar -x -C "$work/src"
+  cd "$work/src"
+  if ! compgen -G "crates/*/Cargo.toml" >/dev/null; then
+    echo "   SKIPPED (no crates committed yet)"; cd "$ROOT"; continue
+  fi
+  patched=0
+  for url in "${PATCH_URLS[@]}"; do
+    grep -rqF "${url%.git}" --include=Cargo.toml . || continue
+    {
+      echo; echo "[patch.\"$url\"]"
+      for c in $(cd "$ROOT" && platform_crates); do echo "$c = { path = \"$ROOT/crates/$c\" }"; done
+    } >> Cargo.toml
+    patched=1
+  done
+  if [[ $patched == 1 ]]; then
+    echo "   mode: [patch] of git sources to this checkout"
+  else
+    replaced=0
+    for c in $(cd "$ROOT" && platform_crates); do
+      if [[ -d "crates/$c" ]]; then rm -rf "crates/$c"; cp -R "$ROOT/crates/$c" "crates/$c"; replaced=$((replaced+1)); fi
+    done
+    echo "   mode: replaced $replaced own copies of platform crates"
+  fi
+  export CARGO_TARGET_DIR="$work/target"
+  cargo clippy --workspace --all-targets --all-features -- -D warnings
+  cargo test --workspace --all-features
+  unset CARGO_TARGET_DIR
+  cd "$ROOT"
+done
+echo "OK"

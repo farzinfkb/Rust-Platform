@@ -1,0 +1,237 @@
+use axum::{
+    Json,
+    body::Body,
+    http::{Request, StatusCode},
+    routing::{get, post},
+};
+use http_body_util::BodyExt;
+use kit_api::{Access, Api, ApiInfo, ErrorSpec, Method, Principal, Route};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tower::ServiceExt;
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct Product {
+    id: String,
+    title: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[allow(dead_code)]
+struct ListQuery {
+    /// 1-based page number
+    page: Option<u32>,
+    search: Option<String>,
+}
+
+const NOT_FOUND: &[ErrorSpec] = &[ErrorSpec {
+    status: 404,
+    code: "product_not_found",
+}];
+
+fn api() -> Api<()> {
+    Api::new().module(vec![
+        Route::new(
+            Method::Get,
+            "/api/v1/products",
+            "listProducts",
+            Access::Public,
+            get(|| async { Json(json!([])) }),
+        )
+        .doc("catalog", "List products")
+        .query::<ListQuery>()
+        .returns::<Vec<Product>>(200, || json!([{"id": "p1", "title": "Netflix"}])),
+        Route::new(
+            Method::Post,
+            "/api/v1/products",
+            "createProduct",
+            Access::Perm("products.create"),
+            post(|| async { StatusCode::CREATED }),
+        )
+        .doc("catalog", "Create a product")
+        .body::<Product>()
+        .returns::<Product>(201, || json!({"id": "p1", "title": "Netflix"}))
+        .errors(NOT_FOUND)
+        .idempotent(),
+    ])
+}
+
+#[test]
+fn validates_and_documents() {
+    let api = api();
+    api.validate().expect("valid");
+    let doc = api.openapi(&ApiInfo {
+        title: "t",
+        version: "1",
+        description: "",
+    });
+    let list = &doc["paths"]["/api/v1/products"]["get"];
+    assert_eq!(list["operationId"], "listProducts");
+    assert!(
+        list["parameters"]
+            .as_array()
+            .expect("params")
+            .iter()
+            .any(|p| p["name"] == "page")
+    );
+    assert!(list["responses"]["200"]["content"]["application/json"]["example"].is_array());
+    let create = &doc["paths"]["/api/v1/products"]["post"];
+    assert_eq!(create["x-permissions"][0], "products.create");
+    assert_eq!(
+        create["responses"]["404"]["x-error-codes"][0],
+        "product_not_found"
+    );
+    assert!(doc["components"]["schemas"]["Product"].is_object());
+    let codes = doc["components"]["schemas"]["ErrorCode"]["enum"]
+        .as_array()
+        .expect("codes");
+    assert!(codes.iter().any(|c| c == "product_not_found"));
+    assert_eq!(doc["x-permissions"][0], "products.create");
+}
+
+#[test]
+fn rejects_missing_example() {
+    let api: Api<()> = Api::new().module(vec![
+        Route::new(
+            Method::Get,
+            "/x",
+            "x",
+            Access::Public,
+            get(|| async { "x" }),
+        )
+        .doc("t", "s"),
+    ]);
+    assert!(api.validate().is_ok());
+    let mut r = Route::new(
+        Method::Get,
+        "/y",
+        "y",
+        Access::Public,
+        get(|| async { "y" }),
+    )
+    .doc("t", "s");
+    r.response = Some(kit_api_schema);
+    let api: Api<()> = Api::new().module(vec![r]);
+    assert!(api.validate().is_err());
+}
+
+fn kit_api_schema(g: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    g.subschema_for::<Product>()
+}
+
+#[tokio::test]
+async fn access_checks() {
+    let app = api().router();
+    let anon = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/products")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
+    let body = anon.into_body().collect().await.expect("body").to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(v["error"]["code"], "not_authenticated");
+
+    let mut req = Request::post("/api/v1/products")
+        .body(Body::empty())
+        .expect("req");
+    req.extensions_mut().insert(Principal {
+        user_id: Some("u1".into()),
+        ..Default::default()
+    });
+    assert_eq!(
+        app.clone().oneshot(req).await.expect("resp").status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let mut req = Request::post("/api/v1/products")
+        .body(Body::empty())
+        .expect("req");
+    req.extensions_mut().insert(Principal {
+        user_id: Some("u1".into()),
+        permissions: ["products.create".to_string()].into(),
+        ..Default::default()
+    });
+    assert_eq!(
+        app.clone().oneshot(req).await.expect("resp").status(),
+        StatusCode::CREATED
+    );
+
+    let pub_req = Request::get("/api/v1/products")
+        .body(Body::empty())
+        .expect("req");
+    assert_eq!(
+        app.oneshot(pub_req).await.expect("resp").status(),
+        StatusCode::OK
+    );
+}
+
+/// A token principal carries scopes only: refused on `Authenticated`, anonymous on `Public`,
+/// allowed on a `Perm` route it holds.
+#[tokio::test]
+async fn token_principals_only_reach_permission_routes() {
+    use axum::{Extension, routing::get};
+    let who = |p: Option<Extension<Principal>>| async move {
+        Json(json!({"user": p.and_then(|Extension(p)| p.user_id)}))
+    };
+    let app = Api::<()>::new()
+        .module(vec![
+            Route::new(Method::Get, "/pub", "pub", Access::Public, get(who))
+                .doc("t", "public that reads the caller")
+                .returns::<serde_json::Value>(200, || json!({})),
+            Route::new(
+                Method::Get,
+                "/auth",
+                "auth",
+                Access::Authenticated,
+                get(|| async { StatusCode::OK }),
+            )
+            .doc("t", "any signed-in user"),
+            Route::new(
+                Method::Get,
+                "/perm",
+                "perm",
+                Access::Perm("a.b"),
+                get(|| async { StatusCode::OK }),
+            )
+            .doc("t", "needs a.b"),
+        ])
+        .router();
+    let call = |path: &'static str, via_token: bool| {
+        let app = app.clone();
+        async move {
+            let mut req = Request::get(path).body(Body::empty()).expect("req");
+            req.extensions_mut().insert(Principal {
+                user_id: Some("u1".into()),
+                permissions: ["a.b".to_string()].into(),
+                via_token,
+            });
+            let resp = app.oneshot(req).await.expect("resp");
+            let status = resp.status();
+            let body = resp.into_body().collect().await.expect("body").to_bytes();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default(),
+            )
+        }
+    };
+    // Session principal: unchanged behaviour.
+    assert_eq!(call("/auth", false).await.0, StatusCode::OK);
+    assert_eq!(call("/pub", false).await.1["user"], "u1");
+    // Token principal.
+    let (st, v) = call("/auth", true).await;
+    assert_eq!(
+        (st, v["error"]["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("session_required"))
+    );
+    assert!(
+        call("/pub", true).await.1["user"].is_null(),
+        "anonymous on public routes"
+    );
+    assert_eq!(call("/perm", true).await.0, StatusCode::OK);
+}

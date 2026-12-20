@@ -1,0 +1,288 @@
+//! Prometheus text-format metrics, hand-rolled (no global recorder, nothing to configure).
+//!
+//! * [`Metrics::layer`] is an axum middleware that counts every request by **route template**
+//!   (the matched pattern such as `/api/v1/orders/{id}`, never the raw path), method and status
+//!   class (`2xx`, `4xx`, ...), and records a latency histogram. Requests that matched no route
+//!   share the label `unmatched`, so scanners cannot grow the series. A hard cap on distinct
+//!   series folds anything beyond it into one `other` series.
+//! * [`endpoint`] is the scrape handler: `Authorization: Bearer <token>`, compared in constant
+//!   time; without a configured token it answers 503 (the endpoint is unavailable).
+//! * Gauges from other sources (job queue, DB pool) come from a [`Collector`] run at scrape time.
+//!
+//! The scrape endpoint is meant to be reached on localhost or an internal network only; the
+//! token is a second line of defence, not a reason to expose it publicly.
+
+use std::{
+    collections::HashMap,
+    fmt::Write as _,
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::Instant,
+};
+
+use axum::{
+    body::Body,
+    extract::{MatchedPath, Request, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware::Next,
+    response::Response,
+};
+use subtle::ConstantTimeEq;
+
+/// Latency bucket upper bounds in seconds.
+const BUCKETS: [f64; 11] = [
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+];
+/// Most distinct (route, method, class) series kept.
+const MAX_SERIES: usize = 2000;
+const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+/// Extra text-format lines produced at scrape time (gauges that live in the database or pool).
+pub type Collector = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = String> + Send>> + Send + Sync>;
+
+#[derive(Default, Clone)]
+struct Series {
+    buckets: [u64; BUCKETS.len()],
+    count: u64,
+    sum: f64,
+}
+
+type Key = (String, &'static str, &'static str);
+
+#[derive(Default)]
+struct Inner {
+    series: Mutex<HashMap<Key, Series>>,
+    in_flight: AtomicI64,
+}
+
+/// Shared registry; cheap to clone.
+#[derive(Clone, Default)]
+pub struct Metrics {
+    inner: Arc<Inner>,
+}
+
+fn method_label(m: &axum::http::Method) -> &'static str {
+    match m.as_str() {
+        "GET" => "GET",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "PATCH" => "PATCH",
+        "DELETE" => "DELETE",
+        "HEAD" => "HEAD",
+        "OPTIONS" => "OPTIONS",
+        _ => "OTHER",
+    }
+}
+
+fn class_label(status: u16) -> &'static str {
+    match status {
+        100..=199 => "1xx",
+        200..=299 => "2xx",
+        300..=399 => "3xx",
+        400..=499 => "4xx",
+        500..=599 => "5xx",
+        _ => "other",
+    }
+}
+
+/// Prometheus label value escaping.
+fn esc(v: &str) -> String {
+    v.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+impl Metrics {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records one finished request. `route` must be a template, never a raw path.
+    pub fn record(&self, route: &str, method: &'static str, status: u16, seconds: f64) {
+        let class = class_label(status);
+        let Ok(mut map) = self.inner.series.lock() else {
+            return;
+        };
+        let mut key: Key = (route.to_owned(), method, class);
+        if !map.contains_key(&key) && map.len() >= MAX_SERIES {
+            key = ("other".to_owned(), method, class);
+        }
+        let s = map.entry(key).or_default();
+        s.count += 1;
+        s.sum += seconds;
+        for (i, le) in BUCKETS.iter().enumerate() {
+            if seconds <= *le {
+                s.buckets[i] += 1;
+            }
+        }
+    }
+
+    /// axum middleware: `.layer(middleware::from_fn_with_state(metrics, Metrics::layer))`.
+    /// Must be applied with `Router::layer` (not around it) so the matched route is known.
+    pub async fn layer(State(m): State<Metrics>, req: Request, next: Next) -> Response {
+        let route = req
+            .extensions()
+            .get::<MatchedPath>()
+            .map_or_else(|| "unmatched".to_owned(), |p| p.as_str().to_owned());
+        let method = method_label(req.method());
+        m.inner.in_flight.fetch_add(1, Ordering::Relaxed);
+        let started = Instant::now();
+        let resp = next.run(req).await;
+        m.inner.in_flight.fetch_sub(1, Ordering::Relaxed);
+        m.record(
+            &route,
+            method,
+            resp.status().as_u16(),
+            started.elapsed().as_secs_f64(),
+        );
+        resp
+    }
+
+    /// The HTTP metrics in Prometheus text format.
+    #[must_use]
+    pub fn render(&self) -> String {
+        let mut rows: Vec<(Key, Series)> = match self.inner.series.lock() {
+            Ok(map) => map.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            Err(_) => Vec::new(),
+        };
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut out = String::new();
+        out.push_str(
+            "# HELP app_http_requests_total Requests by route template, method and status class.\n",
+        );
+        out.push_str("# TYPE app_http_requests_total counter\n");
+        for ((route, method, class), s) in &rows {
+            let _ = writeln!(
+                out,
+                "app_http_requests_total{{route=\"{}\",method=\"{method}\",status=\"{class}\"}} {}",
+                esc(route),
+                s.count
+            );
+        }
+        out.push_str(
+            "# HELP app_http_request_duration_seconds Request latency by route template.\n",
+        );
+        out.push_str("# TYPE app_http_request_duration_seconds histogram\n");
+        for ((route, method, class), s) in &rows {
+            let labels = format!(
+                "route=\"{}\",method=\"{method}\",status=\"{class}\"",
+                esc(route)
+            );
+            for (i, le) in BUCKETS.iter().enumerate() {
+                let _ = writeln!(
+                    out,
+                    "app_http_request_duration_seconds_bucket{{{labels},le=\"{le}\"}} {}",
+                    s.buckets[i]
+                );
+            }
+            let _ = writeln!(
+                out,
+                "app_http_request_duration_seconds_bucket{{{labels},le=\"+Inf\"}} {}",
+                s.count
+            );
+            let _ = writeln!(
+                out,
+                "app_http_request_duration_seconds_sum{{{labels}}} {}",
+                s.sum
+            );
+            let _ = writeln!(
+                out,
+                "app_http_request_duration_seconds_count{{{labels}}} {}",
+                s.count
+            );
+        }
+        out.push_str("# HELP app_http_requests_in_flight Requests being served now.\n");
+        out.push_str("# TYPE app_http_requests_in_flight gauge\n");
+        let _ = writeln!(
+            out,
+            "app_http_requests_in_flight {}",
+            self.inner.in_flight.load(Ordering::Relaxed).max(0)
+        );
+        out
+    }
+}
+
+/// Scrape endpoint state.
+#[derive(Clone)]
+pub struct Endpoint {
+    pub metrics: Metrics,
+    /// Bearer token; `None` makes the endpoint answer 503.
+    pub token: Option<Arc<str>>,
+    pub collector: Option<Collector>,
+}
+
+/// Constant-time token check of an `Authorization` header.
+#[must_use]
+pub fn bearer_matches(headers: &HeaderMap, token: &str) -> bool {
+    let given = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            let (scheme, rest) = v.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then_some(rest.trim())
+        })
+        .unwrap_or("");
+    // Compare fixed-length digests' worth of bytes: pad both to the same length so only the
+    // length of the configured token, never the guess's, decides how long the comparison takes.
+    let want = token.as_bytes();
+    let mut padded = vec![0u8; want.len().max(given.len())];
+    padded[..given.len()].copy_from_slice(given.as_bytes());
+    let mut want_padded = vec![0u8; padded.len()];
+    want_padded[..want.len()].copy_from_slice(want);
+    let same = padded.ct_eq(&want_padded).unwrap_u8() == 1;
+    same & (given.len() == want.len())
+}
+
+fn plain(status: StatusCode, body: &'static str) -> Response {
+    let mut r = Response::new(Body::from(body));
+    *r.status_mut() = status;
+    r.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    r.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    r
+}
+
+/// `GET /metrics` handler.
+pub async fn endpoint(State(e): State<Endpoint>, headers: HeaderMap) -> Response {
+    let Some(token) = e.token.as_deref() else {
+        return plain(StatusCode::SERVICE_UNAVAILABLE, "metrics unavailable\n");
+    };
+    if !bearer_matches(&headers, token) {
+        let mut r = plain(StatusCode::UNAUTHORIZED, "unauthorized\n");
+        r.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            header::HeaderValue::from_static("Bearer"),
+        );
+        return r;
+    }
+    let mut body = e.metrics.render();
+    if let Some(c) = &e.collector {
+        body.push_str(&c().await);
+    }
+    let mut r = Response::new(Body::from(body));
+    r.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static(CONTENT_TYPE),
+    );
+    r.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    r
+}
+
+/// Escapes a label value for collectors that write their own lines.
+#[must_use]
+pub fn escape_label(v: &str) -> String {
+    esc(v)
+}

@@ -1,0 +1,206 @@
+//! Read-only user facts other modules need (implemented by auth).
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+
+use crate::{PgConnection, PortError, Uuid};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserSummary {
+    pub id: Uuid,
+    pub created_at: DateTime<Utc>,
+    /// `active`, `blocked` or `deleted`.
+    pub status: String,
+    /// The user's verified phone number in E.164 (`+989121234567`), if any.
+    pub verified_phone: Option<String>,
+    /// Name the user chose (may be absent).
+    pub display_name: Option<String>,
+    /// The user's verified e-mail (lower case), if any.
+    pub verified_email: Option<String>,
+}
+
+/// Who owns a verified Telegram identity (decisions §112). Ids only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TelegramOwner {
+    pub user_id: Uuid,
+    /// The account is `active` (not blocked, not erased).
+    pub active: bool,
+}
+
+/// An active staff member, as shown in pickers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaffMember {
+    pub id: Uuid,
+    /// Display name, else the staff sign-in e-mail.
+    pub name: String,
+}
+
+impl UserSummary {
+    pub fn is_active(&self) -> bool {
+        self.status == "active"
+    }
+}
+
+#[async_trait]
+pub trait UserDirectoryPort: Send + Sync {
+    /// Summaries of the given users; unknown ids are simply absent.
+    async fn summaries(
+        &self,
+        conn: &mut PgConnection,
+        ids: &[Uuid],
+    ) -> Result<Vec<UserSummary>, PortError>;
+
+    /// The user's preferred locale (`fa`, `en` or `ar`) when they chose one. Default: unknown, so
+    /// existing implementations keep working.
+    async fn locale(
+        &self,
+        _conn: &mut PgConnection,
+        _user: Uuid,
+    ) -> Result<Option<String>, PortError> {
+        Ok(None)
+    }
+
+    /// The preferred locales of many users at once (`None` = never chose one); ids the directory
+    /// does not know are absent. Default: one [`UserDirectoryPort::locale`] call per id, so
+    /// existing implementations keep working; the real directory answers in one query.
+    async fn locales(
+        &self,
+        conn: &mut PgConnection,
+        ids: &[Uuid],
+    ) -> Result<Vec<(Uuid, Option<String>)>, PortError> {
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.push((*id, self.locale(&mut *conn, *id).await?));
+        }
+        Ok(out)
+    }
+
+    /// Takes a shared row lock on the user (`FOR SHARE`, held until the caller's transaction ends)
+    /// and returns the status (`active`, `blocked`, `deleted`); `None` when the user is unknown.
+    /// Account deletion approval locks the same row `FOR UPDATE`, so a start path that calls this
+    /// inside its own transaction either finishes before the erasure or sees `deleted` (§79.9).
+    /// Default: `active`, so test doubles keep working; the real directory overrides it.
+    async fn lock_status(
+        &self,
+        _conn: &mut PgConnection,
+        _user: Uuid,
+    ) -> Result<Option<String>, PortError> {
+        Ok(Some("active".to_owned()))
+    }
+
+    /// Whether the user holds any staff role. Default: no, so existing implementations keep
+    /// working; callers that must exclude staff (welcome voucher) wire the real implementation.
+    async fn has_staff_role(
+        &self,
+        _conn: &mut PgConnection,
+        _user: Uuid,
+    ) -> Result<bool, PortError> {
+        Ok(false)
+    }
+
+    /// Whether the user has a verified linked Telegram identity (decisions §77). Default: no, so
+    /// existing implementations keep working.
+    async fn has_telegram(&self, _conn: &mut PgConnection, _user: Uuid) -> Result<bool, PortError> {
+        Ok(false)
+    }
+
+    /// The Telegram user id verified for `user`, if any (decisions §112: the social event channel
+    /// sends it on link events only). Personal data: never log it. Default: none.
+    async fn telegram_user_id(
+        &self,
+        _conn: &mut PgConnection,
+        _user: Uuid,
+    ) -> Result<Option<i64>, PortError> {
+        Ok(None)
+    }
+
+    /// The owner of a verified Telegram identity, if any (decisions §112). Default: none.
+    async fn find_by_telegram(
+        &self,
+        _conn: &mut PgConnection,
+        _telegram_user_id: i64,
+    ) -> Result<Option<TelegramOwner>, PortError> {
+        Ok(None)
+    }
+
+    /// Users whose display name, e-mail or phone number contains `needle` (case-insensitive), at
+    /// most `limit` ids (staff order search, decisions §81). The needle is personal data: never
+    /// log it. Default: unsupported, so existing implementations keep working.
+    async fn search_ids(
+        &self,
+        _conn: &mut PgConnection,
+        _needle: &str,
+        _limit: i64,
+    ) -> Result<Vec<Uuid>, PortError> {
+        Err(PortError("user search is not supported".into()))
+    }
+
+    /// Active staff whose staff roles grant `permission` (or all permissions), by name.
+    async fn staff_with_permission(
+        &self,
+        conn: &mut PgConnection,
+        permission: &str,
+    ) -> Result<Vec<StaffMember>, PortError>;
+}
+
+/// `true` when the user is erased. Locks the user row `FOR SHARE` through
+/// [`UserDirectoryPort::lock_status`]; call it inside the transaction that creates the row which
+/// points at the user, then refuse with 403 `account_deleted`.
+pub async fn is_deleted_locked(
+    users: &dyn UserDirectoryPort,
+    conn: &mut PgConnection,
+    user: Uuid,
+) -> Result<bool, PortError> {
+    Ok(users.lock_status(conn, user).await?.as_deref() == Some("deleted"))
+}
+
+/// Grants and revokes roles by name (implemented by auth). Both calls are idempotent and run on
+/// the caller's connection so a role change can share a transaction with the caller's own rows.
+/// Roles take effect on the user's next request (permissions are read per request, not cached
+/// in the session).
+#[async_trait]
+pub trait RolePort: Send + Sync {
+    /// Gives the user the role. `Ok(false)` when they already had it; an unknown role is an error.
+    async fn grant_role(
+        &self,
+        conn: &mut PgConnection,
+        user: Uuid,
+        role_name: &str,
+    ) -> Result<bool, PortError>;
+
+    /// Takes the role away. `Ok(false)` when the user did not have it.
+    async fn revoke_role(
+        &self,
+        conn: &mut PgConnection,
+        user: Uuid,
+        role_name: &str,
+    ) -> Result<bool, PortError>;
+}
+
+/// A notice about a staff-made contact change that still has to go out by e-mail (decisions §64).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContactNotice {
+    pub user_id: Uuid,
+    /// What changed: `phone` or `email`. Never the old or the new value.
+    pub kind: String,
+    /// Where the e-mail goes: the customer's OLD e-mail when the e-mail was changed, otherwise
+    /// the e-mail on file (an old phone cannot be reached until SMS exists). `None`: no address.
+    pub email: Option<String>,
+}
+
+/// Hands the mailer the address of a pending contact-change notice and lets it wipe the address
+/// afterwards (implemented by auth, which owns the stored address). The outbox event carries only
+/// the notice id, so no contact value travels through the queue.
+#[async_trait]
+pub trait ContactNoticePort: Send + Sync {
+    /// The notice for `notice_id` when it exists, belongs to `user` and was not completed.
+    async fn pending(
+        &self,
+        conn: &mut PgConnection,
+        notice_id: Uuid,
+        user: Uuid,
+    ) -> Result<Option<ContactNotice>, PortError>;
+
+    /// Marks the notice done and erases the stored address. Idempotent.
+    async fn complete(&self, conn: &mut PgConnection, notice_id: Uuid) -> Result<(), PortError>;
+}

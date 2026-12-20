@@ -1,0 +1,27 @@
+[package]
+name = "kit-db"
+description = "Database layer: Postgres pool, per-module forward-only migrations, UUIDv7 ids, test harness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Throwaway-database harness for tests in this and other crates.
+testing = []
+
+[dependencies]
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "macros"] }
+tokio = { version = "1", features = ["rt", "time"] }
+uuid = { version = "1", features = ["v7", "serde"] }
+sha2 = "0.11"
+thiserror = "2"
+chrono = "0.4"
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

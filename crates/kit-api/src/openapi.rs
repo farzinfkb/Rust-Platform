@@ -1,0 +1,315 @@
+use std::collections::BTreeSet;
+
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+
+use crate::access::Access;
+use crate::route::{Api, Route};
+
+/// Document-level information.
+#[derive(Debug, Clone)]
+pub struct ApiInfo {
+    pub title: &'static str,
+    pub version: &'static str,
+    pub description: &'static str,
+}
+
+/// One action for the MCP server / agents, generated from the route table.
+#[derive(Debug, Clone, Serialize)]
+pub struct CatalogEntry {
+    pub operation_id: &'static str,
+    pub method: &'static str,
+    pub path: &'static str,
+    pub tag: &'static str,
+    pub summary: &'static str,
+    pub permission: Option<&'static str>,
+    pub dangerous: bool,
+    pub idempotent: bool,
+    /// False for routes that return secrets; the MCP generator must skip them.
+    pub mcp: bool,
+}
+
+fn path_params(path: &str) -> Vec<&str> {
+    path.split('/')
+        .filter_map(|s| s.strip_prefix('{')?.strip_suffix('}'))
+        .collect()
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        302 => "Found",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        412 => "Precondition Failed",
+        422 => "Unprocessable Entity",
+        428 => "Precondition Required",
+        429 => "Too Many Requests",
+        _ => "Response",
+    }
+}
+
+impl<S: Clone + Send + Sync + 'static> Api<S> {
+    /// All error codes any route declares, plus the ones the kit itself emits.
+    pub fn error_codes(&self) -> BTreeSet<&'static str> {
+        let mut codes: BTreeSet<&'static str> = [
+            "not_found",
+            "not_authenticated",
+            "permission_denied",
+            "csrf_failed",
+            "validation_failed",
+            "rate_limited",
+            "precondition_required",
+            "precondition_failed",
+            "idempotency_conflict",
+            "idempotency_mismatch",
+            "internal_error",
+        ]
+        .into_iter()
+        .collect();
+        for r in &self.routes {
+            codes.extend(r.errors.iter().map(|e| e.code));
+        }
+        codes
+    }
+
+    pub fn catalog(&self) -> Vec<CatalogEntry> {
+        self.routes
+            .iter()
+            .map(|r| CatalogEntry {
+                operation_id: r.operation_id,
+                method: r.method.lower(),
+                path: r.path,
+                tag: r.tag,
+                summary: r.summary,
+                permission: match r.access {
+                    Access::Perm(p) => Some(p),
+                    _ => None,
+                },
+                dangerous: r.dangerous,
+                idempotent: r.idempotent,
+                mcp: r.mcp,
+            })
+            .collect()
+    }
+
+    /// The OpenAPI 3.1 document.
+    pub fn openapi(&self, info: &ApiInfo) -> Value {
+        let mut generator = Self::generator();
+        let mut paths: Map<String, Value> = Map::new();
+        let mut perms: BTreeSet<&'static str> = BTreeSet::new();
+
+        for r in &self.routes {
+            if let Access::Perm(p) = r.access {
+                perms.insert(p);
+            }
+            let op = operation(r, &mut generator);
+            let item = paths.entry(r.path.to_string()).or_insert_with(|| json!({}));
+            item[r.method.lower()] = op;
+        }
+
+        let mut schemas: Map<String, Value> =
+            generator.take_definitions(true).into_iter().collect();
+        let codes: Vec<&str> = self.error_codes().into_iter().collect();
+        schemas.insert("ErrorCode".into(), json!({"type": "string", "enum": codes}));
+        schemas.insert(
+            "Error".into(),
+            json!({
+                "type": "object",
+                "required": ["error"],
+                "properties": {"error": {
+                    "type": "object",
+                    "required": ["code", "message"],
+                    "properties": {
+                        "code": {"$ref": "#/components/schemas/ErrorCode"},
+                        "message": {"type": "string", "description": "Localized by Accept-Language (fa, ar, en)"},
+                        "fields": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "string"}}},
+                        "details": {"type": "object", "additionalProperties": true, "description": "Optional machine-readable extra data for some errors (e.g. ids that caused it)"}
+                    }
+                }}
+            }),
+        );
+
+        json!({
+            "openapi": "3.1.0",
+            "info": {"title": info.title, "version": info.version, "description": info.description},
+            "paths": paths,
+            "components": {
+                "schemas": schemas,
+                "parameters": {
+                    "CsrfToken": {"name": "X-CSRFToken", "in": "header", "required": true, "schema": {"type": "string"},
+                                  "description": "Value of the csrftoken cookie (session-cookie callers only)"},
+                    "IfMatch": {"name": "If-Match", "in": "header", "required": true, "schema": {"type": "string"}},
+                    "IfMatchOptional": {"name": "If-Match", "in": "header", "required": false, "schema": {"type": "string"},
+                                        "description": "Current ETag of the item; when sent and stale the change is refused with 412"},
+                    "IdempotencyKey": {"name": "Idempotency-Key", "in": "header", "required": false, "schema": {"type": "string", "maxLength": 128}},
+                    "AcceptLanguage": {"name": "Accept-Language", "in": "header", "required": false, "schema": {"type": "string", "enum": ["fa", "ar", "en"]}}
+                },
+                "securitySchemes": {
+                    "session": {"type": "apiKey", "in": "cookie", "name": "sessionid"},
+                    "bearer": {"type": "http", "scheme": "bearer"}
+                }
+            },
+            "x-permissions": perms,
+        })
+    }
+}
+
+fn operation<S>(r: &Route<S>, g: &mut schemars::SchemaGenerator) -> Value {
+    let mut params: Vec<Value> = path_params(r.path)
+        .into_iter()
+        .map(|n| json!({"name": n, "in": "path", "required": true, "schema": {"type": "string"}}))
+        .collect();
+    if let Some(q) = r.query {
+        // query structs are inlined into individual parameters
+        let s = serde_json::to_value(q(g)).unwrap_or_default();
+        let s = resolve(&s, g);
+        let required: Vec<String> = s["required"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(props) = s["properties"].as_object() {
+            for (name, schema) in props {
+                params.push(json!({"name": name, "in": "query", "required": required.contains(name), "schema": schema}));
+            }
+        }
+    }
+    params.push(json!({"$ref": "#/components/parameters/AcceptLanguage"}));
+    if r.method.changes() {
+        params.push(json!({"$ref": "#/components/parameters/CsrfToken"}));
+    }
+    if r.if_match {
+        params.push(json!({"$ref": "#/components/parameters/IfMatch"}));
+    } else if r.if_match_optional {
+        params.push(json!({"$ref": "#/components/parameters/IfMatchOptional"}));
+    }
+    if r.idempotent {
+        params.push(json!({"$ref": "#/components/parameters/IdempotencyKey"}));
+    }
+
+    let mut responses = Map::new();
+    let mut ok = json!({"description": reason(r.status)});
+    if let Some(resp) = r.response
+        && r.stream
+    {
+        let mut media = json!({"schema": resp(g)});
+        if let Some(ex) = r.example {
+            media["example"] = ex();
+        }
+        ok["description"] = json!(
+            "Server-sent events (text/event-stream): each event has `event: <type>` and a `data:` line with the JSON schema shown"
+        );
+        ok["content"] = json!({"text/event-stream": media});
+    } else if let Some(resp) = r.response
+        && r.csv
+    {
+        let mut media = json!({"schema": resp(g)});
+        if let Some(ex) = r.example {
+            media["example"] = ex();
+        }
+        ok["description"] =
+            json!("A CSV file (text/csv; UTF-8 with a byte-order mark, CRLF lines)");
+        ok["content"] = json!({"text/csv": media});
+    } else if let Some(resp) = r.response {
+        let mut media = json!({"schema": resp(g)});
+        if let Some(ex) = r.example {
+            media["example"] = ex();
+        }
+        ok["content"] = json!({"application/json": media});
+    }
+    responses.insert(r.status.to_string(), ok);
+
+    let mut statuses: Vec<u16> = r.errors.iter().map(|e| e.status).collect();
+    match r.access {
+        Access::Public => {}
+        Access::Authenticated => statuses.push(401),
+        Access::Perm(_) => statuses.extend([401, 403]),
+    }
+    if r.body.is_some() {
+        statuses.push(422);
+    }
+    if r.method.changes() {
+        statuses.push(403);
+    }
+    if r.if_match {
+        statuses.extend([412, 428]);
+    }
+    statuses.sort_unstable();
+    statuses.dedup();
+    for st in statuses {
+        let mut codes: Vec<&str> = r
+            .errors
+            .iter()
+            .filter(|e| e.status == st)
+            .map(|e| e.code)
+            .collect();
+        match st {
+            401 if r.access != Access::Public => codes.push("not_authenticated"),
+            403 if matches!(r.access, Access::Perm(_)) => codes.push("permission_denied"),
+            _ => {}
+        }
+        if st == 403 && r.method.changes() {
+            codes.push("csrf_failed");
+        }
+        if st == 422 && r.body.is_some() {
+            codes.push("validation_failed");
+        }
+        if st == 412 && r.if_match {
+            codes.push("precondition_failed");
+        }
+        if st == 428 && r.if_match {
+            codes.push("precondition_required");
+        }
+        let mut resp = json!({
+            "description": reason(st),
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+        });
+        if !codes.is_empty() {
+            resp["x-error-codes"] = json!(codes);
+        }
+        responses.insert(st.to_string(), resp);
+    }
+
+    let mut op = json!({
+        "operationId": r.operation_id,
+        "tags": [r.tag],
+        "summary": r.summary,
+        "parameters": params,
+        "responses": responses,
+        "security": match r.access { Access::Public => json!([]), _ => json!([{"session": []}, {"bearer": []}]) },
+    });
+    if let Some(b) = r.body {
+        op["requestBody"] = json!({"required": !r.body_optional, "content": {"application/json": {"schema": b(g)}}});
+    }
+    if let Access::Perm(p) = r.access {
+        op["x-permissions"] = json!([p]);
+    }
+    if !r.mcp {
+        op["x-mcp"] = json!(false);
+    }
+    if r.dangerous {
+        op["x-dangerous"] = json!(true);
+    }
+    op
+}
+
+/// Follows a top-level `$ref` into the generator's definitions (for inlining query params).
+fn resolve(s: &Value, g: &schemars::SchemaGenerator) -> Value {
+    if let Some(r) = s.get("$ref").and_then(Value::as_str)
+        && let Some(name) = r.rsplit('/').next()
+        && let Some(def) = g.definitions().get(name)
+    {
+        return def.clone();
+    }
+    s.clone()
+}

@@ -1,0 +1,571 @@
+//! Client pool, request builder, failover and health tracking.
+
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::{Duration, Instant},
+};
+
+use reqwest::{
+    Client, Method, Proxy, Response, Url,
+    header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, PROXY_AUTHORIZATION},
+    redirect,
+};
+use tracing::{Instrument, field, info_span, warn};
+
+use crate::{
+    breaker::BreakerState,
+    config::{BreakerConfig, ConfigError, DIRECT, EgressConfig, RelayConfig},
+    rules::{Policy, RuleSet, normalize_host},
+    secret::Secret,
+};
+
+/// Why an attempt failed (coarse; safe to log).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// Could not connect (including connect timeout and proxy tunnel refusal).
+    Connect,
+    /// The overall request timeout elapsed after connecting.
+    Timeout,
+    Other,
+}
+
+impl ErrorKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Connect => "connect",
+            Self::Timeout => "timeout",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum EgressError {
+    #[error("invalid url: {0}")]
+    InvalidUrl(&'static str),
+    #[error("could not build http client for route `{route}`")]
+    ClientBuild {
+        route: String,
+        #[source]
+        source: reqwest::Error,
+    },
+    /// The request failed on the last route that was tried.
+    #[error("request via route `{route}` failed ({})", kind.as_str())]
+    Transport {
+        route: String,
+        kind: ErrorKind,
+        #[source]
+        source: reqwest::Error,
+    },
+}
+
+impl EgressError {
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Transport { kind, .. } => *kind,
+            _ => ErrorKind::Other,
+        }
+    }
+}
+
+/// Snapshot of a tracked failure scope (a relay, or `direct@host`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteHealth {
+    pub scope: String,
+    pub consecutive_failures: u32,
+    pub open: bool,
+}
+
+enum RouteKind {
+    Direct,
+    Relay {
+        url: Url,
+        username: Option<Secret>,
+        password: Option<Secret>,
+    },
+}
+
+struct Route {
+    name: String,
+    kind: RouteKind,
+}
+
+struct Inner {
+    routes: Vec<Route>,
+    rules: RuleSet,
+    breaker_cfg: BreakerConfig,
+    /// Keyed by (route index, connect timeout).
+    clients: Mutex<HashMap<(usize, Duration), Client>>,
+    /// Only failing scopes have an entry; a success removes it.
+    breakers: Mutex<HashMap<String, BreakerState>>,
+}
+
+/// Cheap to clone; share one instance per process.
+#[derive(Clone)]
+pub struct Egress {
+    inner: Arc<Inner>,
+}
+
+impl fmt::Debug for Egress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.inner.routes.iter().map(|r| r.name.as_str()).collect();
+        f.debug_struct("Egress").field("routes", &names).finish()
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn parse_relay(r: &RelayConfig) -> Result<Url, ConfigError> {
+    let bad = |reason| ConfigError::InvalidRelay {
+        name: r.name.clone(),
+        reason,
+    };
+    let url = Url::parse(&r.url).map_err(|_| bad("url is not valid"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(bad("url scheme must be http or https"));
+    }
+    if url.host_str().is_none() {
+        return Err(bad("url has no host"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(bad("credentials must use username/password, not the url"));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(bad("url must not have a query or fragment"));
+    }
+    if r.password.is_some() && r.username.is_none() {
+        return Err(bad("password given without username"));
+    }
+    Ok(url)
+}
+
+impl Egress {
+    pub fn new(config: EgressConfig) -> Result<Self, ConfigError> {
+        let mut routes = vec![Route {
+            name: DIRECT.to_owned(),
+            kind: RouteKind::Direct,
+        }];
+        let mut index: HashMap<String, usize> = HashMap::from([(DIRECT.to_owned(), 0)]);
+        for relay in &config.relays {
+            if relay.name.is_empty() || relay.name == DIRECT {
+                return Err(ConfigError::ReservedRelayName(relay.name.clone()));
+            }
+            let url = parse_relay(relay)?;
+            if index.insert(relay.name.clone(), routes.len()).is_some() {
+                return Err(ConfigError::DuplicateRelay(relay.name.clone()));
+            }
+            routes.push(Route {
+                name: relay.name.clone(),
+                kind: RouteKind::Relay {
+                    url,
+                    username: relay.username.clone(),
+                    password: relay.password.clone(),
+                },
+            });
+        }
+        if config.breaker.failure_threshold == 0 {
+            return Err(ConfigError::ZeroThreshold);
+        }
+        let rules = RuleSet::build(&config.rules, &config.default, &index)?;
+        Ok(Self {
+            inner: Arc::new(Inner {
+                routes,
+                rules,
+                breaker_cfg: config.breaker,
+                clients: Mutex::default(),
+                breakers: Mutex::default(),
+            }),
+        })
+    }
+
+    /// The reused `reqwest::Client` for the first currently-healthy route of
+    /// `host`'s rule. Requests made directly with it get **no failover**; prefer
+    /// [`Egress::request`] unless a library needs a raw client.
+    pub fn client_for(&self, host: &str) -> Result<Client, EgressError> {
+        let host = normalize_host(host);
+        let policy = self.inner.rules.lookup(&host);
+        let route = self.inner.candidates(policy, &host, Instant::now())[0];
+        self.inner.client(route, policy.connect_timeout)
+    }
+
+    /// Names of the routes (in order) that `host` would use.
+    pub fn routes_for(&self, host: &str) -> Vec<String> {
+        let host = normalize_host(host);
+        self.inner
+            .rules
+            .lookup(&host)
+            .routes
+            .iter()
+            .map(|&i| self.inner.routes[i].name.clone())
+            .collect()
+    }
+
+    pub fn request(&self, method: Method, url: &str) -> Result<EgressRequest, EgressError> {
+        let url = Url::parse(url).map_err(|_| EgressError::InvalidUrl("not a valid url"))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(EgressError::InvalidUrl("scheme must be http or https"));
+        }
+        if url.host_str().is_none_or(str::is_empty) {
+            return Err(EgressError::InvalidUrl("missing host"));
+        }
+        Ok(EgressRequest {
+            egress: self.clone(),
+            method,
+            url,
+            headers: HeaderMap::new(),
+            body: None,
+            timeout: None,
+            retryable: false,
+        })
+    }
+
+    pub fn get(&self, url: &str) -> Result<EgressRequest, EgressError> {
+        self.request(Method::GET, url)
+    }
+
+    pub fn post(&self, url: &str) -> Result<EgressRequest, EgressError> {
+        self.request(Method::POST, url)
+    }
+
+    /// Current breaker state of every scope that has recorded failures.
+    pub fn health(&self) -> Vec<RouteHealth> {
+        let now = Instant::now();
+        let mut v: Vec<_> = lock(&self.inner.breakers)
+            .iter()
+            .map(|(scope, s)| RouteHealth {
+                scope: scope.clone(),
+                consecutive_failures: s.consecutive_failures,
+                open: s.is_open(now),
+            })
+            .collect();
+        v.sort_by(|a, b| a.scope.cmp(&b.scope));
+        v
+    }
+}
+
+impl Inner {
+    /// Relays share one breaker each; `direct` is tracked per destination host
+    /// so one unreachable gateway does not disable direct calls to others.
+    fn scope(&self, route: usize, host: &str) -> String {
+        match self.routes[route].kind {
+            RouteKind::Direct => format!("{DIRECT}@{host}"),
+            RouteKind::Relay { .. } => self.routes[route].name.clone(),
+        }
+    }
+
+    /// Routes in preference order, skipping open breakers. If every route is
+    /// open, all are returned (failing fast with no attempt would be worse).
+    fn candidates(&self, policy: &Policy, host: &str, now: Instant) -> Vec<usize> {
+        let breakers = lock(&self.breakers);
+        let healthy: Vec<usize> = policy
+            .routes
+            .iter()
+            .copied()
+            .filter(|&r| {
+                !breakers
+                    .get(&self.scope(r, host))
+                    .is_some_and(|s| s.is_open(now))
+            })
+            .collect();
+        if healthy.is_empty() {
+            policy.routes.clone()
+        } else {
+            healthy
+        }
+    }
+
+    fn record_failure(&self, route: usize, host: &str) {
+        let cfg = self.breaker_cfg;
+        lock(&self.breakers)
+            .entry(self.scope(route, host))
+            .or_default()
+            .on_failure(
+                Instant::now(),
+                cfg.failure_threshold,
+                Duration::from_secs(cfg.cooldown_secs),
+            );
+    }
+
+    fn record_success(&self, route: usize, host: &str) {
+        lock(&self.breakers).remove(&self.scope(route, host));
+    }
+
+    fn client(&self, route: usize, connect_timeout: Duration) -> Result<Client, EgressError> {
+        let mut clients = lock(&self.clients);
+        if let Some(c) = clients.get(&(route, connect_timeout)) {
+            return Ok(c.clone());
+        }
+        let r = &self.routes[route];
+        let build_err = |source: reqwest::Error| EgressError::ClientBuild {
+            route: r.name.clone(),
+            source: source.without_url(),
+        };
+        let mut b = Client::builder()
+            .use_rustls_tls()
+            .connect_timeout(connect_timeout)
+            .redirect(redirect::Policy::none());
+        match &r.kind {
+            RouteKind::Direct => b = b.no_proxy(),
+            RouteKind::Relay {
+                url,
+                username,
+                password,
+            } => {
+                let mut proxy = Proxy::all(url.as_str()).map_err(build_err)?;
+                if let Some(user) = username {
+                    let pass = password.as_ref().map_or("", Secret::expose);
+                    proxy = proxy.basic_auth(user.expose(), pass);
+                }
+                b = b.no_proxy().proxy(proxy);
+            }
+        }
+        let client = b.build().map_err(build_err)?;
+        clients.insert((route, connect_timeout), client.clone());
+        Ok(client)
+    }
+}
+
+fn is_idempotent(m: &Method) -> bool {
+    matches!(
+        *m,
+        Method::GET | Method::HEAD | Method::OPTIONS | Method::PUT | Method::DELETE | Method::TRACE
+    )
+}
+
+fn classify(e: &reqwest::Error) -> ErrorKind {
+    if e.is_connect() {
+        ErrorKind::Connect
+    } else if e.is_timeout() {
+        ErrorKind::Timeout
+    } else {
+        ErrorKind::Other
+    }
+}
+
+/// A buffered, replayable request. Created by [`Egress::request`].
+#[derive(Debug)]
+pub struct EgressRequest {
+    egress: Egress,
+    method: Method,
+    url: Url,
+    headers: HeaderMap,
+    body: Option<Vec<u8>>,
+    timeout: Option<Duration>,
+    retryable: bool,
+}
+
+impl EgressRequest {
+    /// `Authorization` / `Proxy-Authorization` values are marked sensitive so
+    /// they are hidden from `Debug`.
+    pub fn header(mut self, name: HeaderName, mut value: HeaderValue) -> Self {
+        if name == AUTHORIZATION || name == PROXY_AUTHORIZATION {
+            value.set_sensitive(true);
+        }
+        self.headers.insert(name, value);
+        self
+    }
+
+    pub fn body(mut self, body: impl Into<Vec<u8>>) -> Self {
+        self.body = Some(body.into());
+        self
+    }
+
+    /// Overrides the rule's total timeout for this request.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Declares a non-idempotent request (e.g. a POST carrying an idempotency
+    /// key) safe to retry through the next route.
+    pub fn retryable(mut self, retryable: bool) -> Self {
+        self.retryable = retryable;
+        self
+    }
+
+    pub async fn send(self) -> Result<Response, EgressError> {
+        let inner = &self.egress.inner;
+        let host = normalize_host(self.url.host_str().unwrap_or_default());
+        let policy = inner.rules.lookup(&host);
+        let total = self.timeout.unwrap_or(policy.timeout);
+        let may_failover = self.retryable || is_idempotent(&self.method);
+        let candidates = inner.candidates(policy, &host, Instant::now());
+        let last = candidates.len() - 1;
+
+        for (attempt, &route) in candidates.iter().enumerate() {
+            let route_name = inner.routes[route].name.as_str();
+            let span = info_span!(
+                "egress.request",
+                host = %host,
+                route = route_name,
+                method = %self.method,
+                attempt,
+                status = field::Empty,
+                latency_ms = field::Empty,
+                outcome = field::Empty,
+            );
+            let client = inner.client(route, policy.connect_timeout)?;
+            let mut rb = client
+                .request(self.method.clone(), self.url.clone())
+                .headers(self.headers.clone())
+                .timeout(total);
+            if let Some(body) = &self.body {
+                rb = rb.body(body.clone());
+            }
+            let started = Instant::now();
+            let result = rb.send().instrument(span.clone()).await;
+            span.record("latency_ms", started.elapsed().as_millis() as u64);
+
+            match result {
+                Ok(resp) => {
+                    span.record("status", resp.status().as_u16());
+                    span.record("outcome", "ok");
+                    inner.record_success(route, &host);
+                    return Ok(resp);
+                }
+                Err(err) => {
+                    let kind = classify(&err);
+                    span.record("outcome", kind.as_str());
+                    if kind == ErrorKind::Connect {
+                        inner.record_failure(route, &host);
+                    }
+                    let failover = may_failover
+                        && attempt < last
+                        && matches!(kind, ErrorKind::Connect | ErrorKind::Timeout);
+                    if failover {
+                        span.in_scope(|| {
+                            warn!(error_kind = kind.as_str(), "egress failover to next route");
+                        });
+                        continue;
+                    }
+                    span.in_scope(|| {
+                        warn!(error_kind = kind.as_str(), "egress request failed");
+                    });
+                    return Err(EgressError::Transport {
+                        route: route_name.to_owned(),
+                        kind,
+                        source: err.without_url(),
+                    });
+                }
+            }
+        }
+        unreachable_no_candidates()
+    }
+}
+
+/// `candidates` is never empty (rules require at least one route), so the loop
+/// above always returns; this keeps the function total without `unreachable!`.
+fn unreachable_no_candidates() -> Result<Response, EgressError> {
+    Err(EgressError::InvalidUrl("no route available"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn egress(toml_like: EgressConfig) -> Egress {
+        Egress::new(toml_like).unwrap()
+    }
+
+    fn cfg(relays: &[(&str, &str)]) -> EgressConfig {
+        EgressConfig {
+            relays: relays
+                .iter()
+                .map(|(n, u)| RelayConfig {
+                    name: (*n).into(),
+                    url: (*u).into(),
+                    username: Some(Secret::new("u-secret")),
+                    password: Some(Secret::new("p-secret")),
+                })
+                .collect(),
+            ..EgressConfig::default()
+        }
+    }
+
+    #[test]
+    fn debug_output_has_no_credentials() {
+        let e = egress(cfg(&[("a", "http://10.0.0.1:3128")]));
+        let s = format!("{e:?}");
+        assert!(!s.contains("secret") && !s.contains("10.0.0.1"));
+        let req = e
+            .get("https://x.org/p?token=T0KEN")
+            .unwrap()
+            .header(AUTHORIZATION, HeaderValue::from_static("Bearer B34RER"));
+        let s = format!("{req:?}");
+        assert!(!s.contains("B34RER"), "{s}");
+    }
+
+    #[test]
+    fn relay_validation() {
+        let bad = |url: &str| Egress::new(cfg(&[("a", url)])).is_err();
+        assert!(bad("socks5://h:1"));
+        assert!(bad("http://user:pw@h:1"));
+        assert!(bad("not a url"));
+        assert!(bad("http://h:1/?q=1"));
+        assert!(Egress::new(cfg(&[("direct", "http://h:1")])).is_err());
+        assert!(Egress::new(cfg(&[("a", "http://h:1"), ("a", "http://h:2")])).is_err());
+        assert!(Egress::new(cfg(&[("a", "https://h:443")])).is_ok());
+        let mut c = cfg(&[("a", "http://h:1")]);
+        c.relays[0].username = None;
+        assert!(Egress::new(c).is_err());
+        let mut c = cfg(&[]);
+        c.breaker.failure_threshold = 0;
+        assert!(Egress::new(c).is_err());
+    }
+
+    #[test]
+    fn config_errors_do_not_leak_urls_or_secrets() {
+        let err = Egress::new(cfg(&[("a", "http://user:pw-leak@h:1")])).unwrap_err();
+        let s = format!("{err} {err:?}");
+        assert!(!s.contains("pw-leak") && !s.contains("h:1"), "{s}");
+    }
+
+    #[test]
+    fn clients_are_reused_per_route_and_timeout() {
+        let e = egress(cfg(&[("a", "http://10.0.0.1:3128")]));
+        e.client_for("x.org").unwrap();
+        e.client_for("y.org").unwrap();
+        assert_eq!(lock(&e.inner.clients).len(), 1);
+    }
+
+    #[test]
+    fn open_breaker_is_skipped_and_all_open_falls_back_to_all() {
+        let mut c = cfg(&[("a", "http://10.0.0.1:1"), ("b", "http://10.0.0.2:1")]);
+        c.rules.push(crate::RuleConfig {
+            hosts: vec!["x.org".into()],
+            routes: vec!["a".into(), "b".into()],
+            connect_timeout_ms: None,
+            timeout_ms: None,
+        });
+        c.breaker.failure_threshold = 1;
+        let e = egress(c);
+        let p = e.inner.rules.lookup("x.org").clone();
+        let now = Instant::now();
+        assert_eq!(e.inner.candidates(&p, "x.org", now), [1, 2]);
+        e.inner.record_failure(1, "x.org");
+        assert_eq!(e.inner.candidates(&p, "x.org", now), [2]);
+        e.inner.record_failure(2, "x.org");
+        assert_eq!(e.inner.candidates(&p, "x.org", now), [1, 2]);
+        e.inner.record_success(1, "x.org");
+        assert_eq!(e.inner.candidates(&p, "x.org", now), [1]);
+    }
+
+    #[test]
+    fn direct_breaker_is_per_host() {
+        let e = egress(EgressConfig::default());
+        e.inner.record_failure(0, "gw1.ir");
+        let scopes: Vec<_> = e.health().into_iter().map(|h| h.scope).collect();
+        assert_eq!(scopes, ["direct@gw1.ir"]);
+    }
+
+    #[test]
+    fn rejects_bad_request_urls() {
+        let e = egress(EgressConfig::default());
+        assert!(e.get("ftp://x.org").is_err());
+        assert!(e.get("nonsense").is_err());
+    }
+}

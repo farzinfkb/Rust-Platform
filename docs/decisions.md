@@ -1,0 +1,93 @@
+# Rust-Platform — architecture decisions
+
+Status: **locked** (owner approval 2026-12-20). Append-only: new decisions go at the end;
+superseded entries are struck, not deleted.
+
+Technical names (crates, schemas, tables, routes, env vars) never contain a brand.
+
+---
+
+## 1. Purpose and consumers
+
+Shared Rust kits and generic domain modules for several projects. Consumers today:
+
+| Consumer | Repo | State |
+|---|---|---|
+| Web shop rewrite | `example/web-shop` | source of the first crates; switches stage by stage |
+| Telegram shop bot rewrite | `example/shop-bot` | phase 0; first consumer of the new modules |
+| Social CRM | `example/social-app` | rewrite after the platform matures |
+
+Conventions are inherited from the web shop `docs/rebuild/decisions.md` §3–§7 (stack, module
+architecture, API contract = svelte-dashboard `docs/contract/api-contract.md`, data rules).
+
+## 2. Ownership
+
+- This repo owns `kit-*`, generic `mod-*`, `ports`, `kit-tsgen`, the starter template and
+  `scripts/check`. Consumers own their `app-*` crates and project-only modules.
+- Consumers request changes with issues labelled `platform`; urgent-fix PRs are welcome.
+  Shared kit contracts and security-critical code (auth, ledger, payments, crypto signer) are
+  reviewed by the platform session before merge.
+
+## 3. Repository layout
+
+```
+Cargo.toml          # workspace; one shared version for every crate
+crates/kit-*        # infrastructure, no domain logic
+crates/ports        # traits + DTOs, one file per domain
+crates/mod-*        # generic domain modules
+template/           # starter app (own workspace, depends on the platform by path)
+scripts/check       # quality gate; also builds and tests every consumer
+docs/decisions.md   # this file
+CHANGELOG.md
+```
+
+## 4. Releases
+
+- One workspace version and one git tag `vX.Y.Z` for all crates. Consumers use cargo git
+  dependencies pinned to that tag.
+- Before 1.0, a minor bump (`0.2` → `0.3`) may contain breaking changes; patch bumps never do.
+  Every breaking change is listed in `CHANGELOG.md` and announced to every consumer session.
+- Code moved from a consumer is copied without history; the source commit is recorded in
+  `CHANGELOG.md`.
+- `kit-api` changes reach FrontEnd's generated types through consumers, so they are additive only.
+
+## 5. Core and adapters
+
+- For now the web shop layout stays: pure logic in a `core` module inside each crate,
+  building for `wasm32-unknown-unknown` with `--no-default-features`. The wasm32 check grows to
+  more crates over time; separate core crates only if a real need appears.
+- Each module keeps its own Postgres schema and forward-only migrations in its crate, registered
+  through `kit_db::migrate::ModuleMigrations`; consumers run them through the shared runner.
+
+## 6. Quality gate
+
+`scripts/check`: migrations registered, fmt, clippy `-D warnings`, tests on real Postgres, wasm32
+check, template build, and building/testing every consumer against the local checkout (a copy in
+a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
+
+## 7. Release plan
+
+| Release | Content | Consumer need |
+|---|---|---|
+| v0.1.0 | kit-api, kit-db, kit-egress, kit-http, kit-jobs, kit-llm, kit-metrics, kit-money, kit-tsgen, ports; template skeleton (health, OpenAPI, TS types, migrations) | all |
+| v0.2.0 | mod-auth, mod-audit, mod-settings, mod-media, mod-notify, mod-inbox, mod-backup; full template (auth, roles, audit, settings) | the shop bot phase 0 |
+| v0.3.0 | kit-telegram (new), mod-fx, mod-wallet, mod-payments, top-up matcher port | the shop bot 1a |
+| v0.4.0 | mod-catalog, mod-pricing, mod-inventory, mod-orders, mod-vouchers (+ gift top-up codes), mod-provisioning (new, the gateway adapter + HMAC webhook intake) | the shop bot 1b |
+| v0.5.0 | mod-subscriptions (new) | the shop bot 1c |
+| v0.6.0 | mod-referral (configurable rules), mod-cms + mod-proposals, mod-tickets, mod-reviews, Telegram broadcast | the shop bot 1d |
+| v0.7.0 | support conversations (the social app-aligned model), AI Suggest pipeline on kit-llm | the shop bot 1e |
+
+- Stay in the web shop: app-server, tool-import, mod-reseller, mod-hr, mod-training, mod-seo,
+  mod-kyc. Not moved for now: mod-cryptopay, mod-social (only when a second consumer needs them).
+- mod-audit's cross-module dev tests stay in the web shop.
+- Freeze rule: a stage's crates are frozen in the web shop from the platform copy until its
+  switch PR merges (target ≤ 2 days); kits any time, other stages with a day's notice.
+- Referral reversal on refund is a configurable rule in the generic module: on for the shop bot,
+  off for the web shop until the owner sets that policy.
+
+## 8. v0.1.0 notes (2026-12-20)
+
+- Source: the web shop `7865fe45613e3a5129878c3e9a76a428bacb1b4e`.
+- `kit_db::DEFAULT_DATABASE_URL` is now `postgres://app:app_dev@127.0.0.1:5432/app_dev`
+  (`scripts/dev-db` creates it). Consumers that relied on the old branded default set
+  `DATABASE_URL`.

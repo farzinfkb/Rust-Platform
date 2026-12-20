@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Idempotently create the local dev Postgres role + database (dev-only credentials).
+# Connects as the current OS user (Homebrew default superuser) unless PGSUPERUSER is set.
+set -euo pipefail
+
+BIN=/opt/homebrew/opt/postgresql@18/bin
+command -v psql >/dev/null 2>&1 || export PATH="$BIN:$PATH"
+
+HOST=${PGHOST:-127.0.0.1}
+PORT=${PGPORT:-5432}
+ROLE=app
+PASS=app_dev
+DB=app_dev
+ADMIN=${PGSUPERUSER:-$(id -un)}
+
+psql_admin() { psql -X -q -v ON_ERROR_STOP=1 -h "$HOST" -p "$PORT" -U "$ADMIN" -d postgres "$@"; }
+
+if ! psql_admin -tAc "SELECT 1" >/dev/null 2>&1; then
+  # Already provisioned? Then the dev role itself works.
+  if PGPASSWORD=$PASS psql -X -q -h "$HOST" -p "$PORT" -U "$ROLE" -d "$DB" -tAc "SELECT 1" >/dev/null 2>&1; then
+    echo "dev-db: $ROLE@$DB already usable"
+    exit 0
+  fi
+  echo "dev-db: cannot connect to postgres at $HOST:$PORT as $ADMIN (set PGSUPERUSER)" >&2
+  exit 1
+fi
+
+if [ "$(psql_admin -tAc "SELECT 1 FROM pg_roles WHERE rolname='$ROLE'")" != 1 ]; then
+  psql_admin -c "CREATE ROLE $ROLE LOGIN SUPERUSER PASSWORD '$PASS'"
+  echo "dev-db: created role $ROLE"
+fi
+if [ "$(psql_admin -tAc "SELECT 1 FROM pg_database WHERE datname='$DB'")" != 1 ]; then
+  psql_admin -c "CREATE DATABASE $DB OWNER $ROLE"
+  echo "dev-db: created database $DB"
+fi
+echo "dev-db: ready -> postgres://$ROLE:$PASS@$HOST:$PORT/$DB"
