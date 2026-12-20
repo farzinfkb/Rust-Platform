@@ -147,3 +147,10 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   construction with a hand-built test and the app pins its old tokens with a fixture test.
 - Test suites of moved modules run against a test copy of the source app's catalog, checked
   against the source text string by string; brand-bearing samples become neutral (`Acme`).
+
+## 13. Consumer priority (owner decision 2026-12-20)
+
+- Work for the shop bot, the web shop and, once it becomes a consumer, the gateway always comes before
+  the social app's. Social's requests (reviews, freezes, copies, releases) are taken only when
+  nothing from those three is pending; a ready Social freeze waits behind their work.
+- So the shop bot's v0.3.0 goes before any Social module; Social's #1–#3 land in later releases.
