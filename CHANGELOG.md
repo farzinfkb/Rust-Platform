@@ -3,9 +3,12 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
-## Unreleased
+## v0.2.1 — 2026-12-20
 
-Security and reliability fixes.
+- `mod-auth`: `with_not_delegable`, `with_permission_descriptions`, `with_kyc`,
+  `with_media` and `with_support` **panic** when called after the state was cloned. Build `Auth` fully before cloning it into routers or layers.
+- `mod-auth`: `Auth::not_delegable(perm)` is public, so an app can assert its token scopes.
+- `scripts/check` refuses a consumer switch patch that adds absolute paths.
 
 ## v0.2.0 — 2026-12-20
 

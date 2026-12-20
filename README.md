@@ -3,7 +3,7 @@
 Shared Rust kits and generic domain modules for several projects. Architecture and the release
 plan: [`docs/decisions.md`](docs/decisions.md). Changes per release: [`CHANGELOG.md`](CHANGELOG.md).
 
-## Crates (v0.2.0)
+## Crates (v0.2.1)
 
 | Crate | What it is |
 |---|---|
@@ -26,7 +26,7 @@ plan: [`docs/decisions.md`](docs/decisions.md). Changes per release: [`CHANGELOG
 
 ```toml
 [dependencies]
-kit-api = { git = "https://github.com/farzinfkb/Rust-Platform", tag = "v0.2.0" }
+kit-api = { git = "https://github.com/farzinfkb/Rust-Platform", tag = "v0.2.1" }
 ```
 
 Pin every platform crate to the same tag. New projects start from [`template/`](template/).

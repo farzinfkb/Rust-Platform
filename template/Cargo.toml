@@ -1,6 +1,6 @@
 # Starter workspace. In a new project, copy this folder and replace each `path = "../../../crates/…"`
 # dependency with a git dependency pinned to a platform tag, e.g.
-#   kit-api = { git = "https://github.com/farzinfkb/Rust-Platform", tag = "v0.2.0" }
+#   kit-api = { git = "https://github.com/farzinfkb/Rust-Platform", tag = "v0.2.1" }
 [workspace]
 resolver = "3"
 members = ["crates/*"]
