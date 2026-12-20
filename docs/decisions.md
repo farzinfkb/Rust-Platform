@@ -91,3 +91,21 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - `kit_db::DEFAULT_DATABASE_URL` is now `postgres://app:app_dev@127.0.0.1:5432/app_dev`
   (`scripts/dev-db` creates it). Consumers that relied on the old branded default set
   `DATABASE_URL`.
+
+## 9. Generic base modules: registries (owner approval 2026-12-20)
+
+- Shop concepts compiled into the base modules move out through **registries that each app fills
+  at startup**: media purposes (rules, rendition widths), notification kinds (placeholders,
+  default texts per locale, preference category), settings sections (key, schema, validator,
+  defaults), inbox kinds, permissions and default roles (each module declares its own), audit
+  kinds and labels. Shop lists move to the consumer's app.
+- Stored keys stay the same strings, so existing rows stay valid. Constraints that list shop keys
+  (mod-media purpose CHECK) are dropped by a forward migration; validation moves to the registry.
+- Account deletion and contact-change checks that depend on other domains go through a guard port
+  the app implements.
+- **API types stay closed:** each registry emits a closed JSON Schema enum of its registered keys
+  when the OpenAPI document is built. Acceptance test for a consumer's switch: its generated
+  `schema.ts` is byte-identical.
+- Split: **v0.2.0** = mod-auth, mod-audit, mod-settings, mod-backup (the shop bot phase 0);
+  **v0.2.x** = mod-media, mod-notify, mod-inbox. Registry APIs are sent to the web shop for
+  review before each copy; the freeze starts at the copy.
