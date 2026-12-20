@@ -1,16 +1,16 @@
 //! Outbox event handlers: turn domain events into notifications.
 //!
 //! Events are `kit_jobs` jobs. The app-server registers [`handle_event`] for each kind in
-//! [`EVENT_KINDS`]. Inserts use `ON CONFLICT (dedupe_key) DO NOTHING`, so a replay (retry or
-//! re-enqueue) never creates a second notification. Irrelevant or malformed payloads are a no-op.
+//! [`EVENT_KINDS`]. The module inserts with `ON CONFLICT (dedupe_key) DO NOTHING`, so a replay
+//! (retry or re-enqueue) never creates a second notification. Irrelevant or malformed payloads
+//! are a no-op.
 
 use kit_db::Uuid;
 use ports::orders::ExpiryReminder;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-use crate::model::NotificationKind;
-use crate::stream::{self, Signal};
+use super::kind::{Catalog, NotificationKind};
 
 pub const INVOICE_PAID_EVENT: &str = "orders.invoice_paid";
 pub const ORDER_STATUS_CHANGED_EVENT: &str = "orders.order_status_changed";
@@ -78,14 +78,7 @@ const NOTIFIED_STATUSES: [&str; 5] = [
 ];
 
 /// A notification to insert.
-#[derive(Debug, Clone, PartialEq)]
-pub struct NewNotification {
-    pub user_id: Uuid,
-    pub kind: NotificationKind,
-    pub params: Value,
-    pub link: Option<String>,
-    pub dedupe_key: String,
-}
+pub type NewNotification = mod_inbox::NewNotification<NotificationKind>;
 
 /// The one place links are built: always a panel-relative path, never absolute. Ids are parsed
 /// UUIDs, so no segment can carry a slash or a scheme.
@@ -386,43 +379,14 @@ pub async fn handle_event(
     if plans.is_empty() {
         return Ok(false);
     }
-    insert_all(pool, plans).await
+    insert_plans(pool, plans).await
 }
 
 /// Inserts the notifications in one transaction; `Ok(true)` when at least one was new. The
 /// dispatcher (app-server, decisions §77) filters [`plan_all`] by the user's in-app preferences
 /// and inserts what is left through this.
 pub async fn insert_plans(pool: &PgPool, plans: Vec<NewNotification>) -> Result<bool, sqlx::Error> {
-    if plans.is_empty() {
-        return Ok(false);
-    }
-    insert_all(pool, plans).await
-}
-
-async fn insert_all(pool: &PgPool, plans: Vec<NewNotification>) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let mut any = false;
-    for n in plans {
-        let res = sqlx::query(
-            "INSERT INTO inbox.notifications (id, user_id, kind, params, link, dedupe_key)
-             VALUES ($1, $2, $3, $4, $5, $6)
-             ON CONFLICT (dedupe_key) DO NOTHING",
-        )
-        .bind(kit_db::new_id())
-        .bind(n.user_id)
-        .bind(n.kind.as_str())
-        .bind(&n.params)
-        .bind(&n.link)
-        .bind(&n.dedupe_key)
-        .execute(&mut *tx)
-        .await?;
-        if res.rows_affected() == 1 {
-            any = true;
-            stream::notify(&mut tx, Signal::User(n.user_id)).await?;
-        }
-    }
-    tx.commit().await?;
-    Ok(any)
+    mod_inbox::insert_plans::<Catalog>(pool, plans).await
 }
 
 /// The in-app item for an order expiry reminder (decisions §58). The dedupe key is the reminder's
@@ -459,7 +423,7 @@ pub async fn handle_expiry_reminder(
     reminder: &ExpiryReminder,
     days_before: i32,
 ) -> Result<bool, sqlx::Error> {
-    insert_all(
+    insert_plans(
         pool,
         vec![plan_expiry_reminder(user_id, reminder, days_before)],
     )

@@ -2,22 +2,25 @@
 //!
 //! * Only `kind` + `params` are stored; title and body are rendered at read time in the request
 //!   locale (`Accept-Language`, fa default), so wording fixes and new locales apply to old rows.
-//! * Notifications come from outbox events ([`handle_event`], registered by the app-server for
-//!   each of [`EVENT_KINDS`]); `dedupe_key` makes replays harmless.
+//! * The kinds, their texts and the broadcast audiences come from the app's [`InboxCatalog`].
+//!   The app plans notifications from its own events and stores them with [`insert_plans`];
+//!   `dedupe_key` makes replays harmless.
 //! * Every endpoint is scoped to the caller; another user's id answers 404.
-//! * `link` is always a panel-relative path (`/panel/...`), built in one place ([`link_for`]).
+//! * `link` is always an app-relative path under the catalog's [`InboxCatalog::LINK_PREFIX`],
+//!   checked by one rule ([`valid_link`]) on every write path.
 
 mod audit_source;
 pub use audit_source::AuditService;
 mod admin;
 mod api;
-mod events;
+mod catalog;
 mod messages;
 mod model;
-mod render;
+mod plans;
 mod send;
 mod stream;
 
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use axum::extract::FromRef;
@@ -25,22 +28,14 @@ use kit_api::{Access, ErrorSpec, Method, Route};
 use kit_db::{Db, Migration, ModuleMigrations};
 use ports::users::UserDirectoryPort;
 
-pub use events::{
-    CONTACT_CHANGED_BY_STAFF_EVENT, DELIVERY_UPDATED_EVENT, EVENT_KINDS, FX_DONE_EVENT,
-    FX_EVENT_KINDS, FX_FAILED_EVENT, FX_PAID_EVENT, HR_ANNOUNCEMENT_POSTED_EVENT,
-    HR_LEAVE_CANCELLED_EVENT, HR_LEAVE_DECIDED_EVENT, HR_LEAVE_REQUESTED_EVENT, INVOICE_PAID_EVENT,
-    NewNotification, ORDER_EXPIRY_REMINDER_EVENT, ORDER_REFUNDED_EVENT, ORDER_STATUS_CHANGED_EVENT,
-    PAYMENT_SUCCEEDED_EVENT, PROPOSAL_DECIDED_EVENT, REFERRAL_REWARDED_EVENT, TICKET_REPLIED_EVENT,
-    WELCOME_GRANTED_EVENT, handle_event, handle_expiry_reminder, insert_plans, link_for, plan,
-    plan_all, plan_expiry_reminder, plan_hr,
-};
+pub use catalog::{AudienceFilter, InboxCatalog, check_catalog, valid_link};
 pub use messages::MESSAGES;
 pub use model::{
-    Audience, Broadcast, BroadcastListQuery, BroadcastPage, CreateBroadcast, InboxStreamEvent,
-    InboxStreamEventType, ListQuery, Notification, NotificationKind, NotificationSource,
-    ReadAllResult, SendNotification, SendResult, UnreadCount, UpdateBroadcast,
+    Broadcast, BroadcastListQuery, BroadcastPage, CreateBroadcast, InboxStreamEvent,
+    InboxStreamEventType, ListQuery, MAX_BODY, MAX_LINK, MAX_RECIPIENTS, MAX_TITLE, Notification,
+    NotificationSource, ReadAllResult, SendNotification, SendResult, UnreadCount, UpdateBroadcast,
 };
-pub use render::{render, toman};
+pub use plans::{NewNotification, insert_plans};
 
 pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
     schema: "inbox",
@@ -61,6 +56,11 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             name: "targeted_sends",
             sql: include_str!("../migrations/0003_targeted_sends.sql"),
         },
+        Migration {
+            version: 4,
+            name: "audience_free",
+            sql: include_str!("../migrations/0004_audience_free.sql"),
+        },
     ],
 };
 
@@ -68,25 +68,39 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
 /// users (decisions §90, seeded into no role); the customer endpoints are the caller's own data.
 pub const PERMISSIONS: &[&str] = &["notifications.manage", "notifications.send"];
 
-/// Module state: the database.
-#[derive(Clone)]
-pub struct Inbox {
+/// Module state: the database, for the app's catalog `C`.
+pub struct Inbox<C> {
     db: Db,
     /// Account creation times: a user does not see broadcasts from before they joined.
     users: Arc<dyn UserDirectoryPort>,
     /// Realtime fan-in for `GET /notifications/stream`; shared by every clone.
     hub: Arc<stream::Hub>,
+    catalog: PhantomData<fn() -> C>,
 }
 
-impl Inbox {
+impl<C> Clone for Inbox<C> {
+    fn clone(&self) -> Self {
+        Inbox {
+            db: self.db.clone(),
+            users: Arc::clone(&self.users),
+            hub: Arc::clone(&self.hub),
+            catalog: PhantomData,
+        }
+    }
+}
+
+impl<C: InboxCatalog> Inbox<C> {
     pub fn new(db: Db, users: Arc<dyn UserDirectoryPort>) -> Self {
         Inbox {
             db,
             users,
             hub: Arc::new(stream::Hub::new()),
+            catalog: PhantomData,
         }
     }
+}
 
+impl<C> Inbox<C> {
     pub(crate) fn users(&self) -> &dyn UserDirectoryPort {
         &*self.users
     }
@@ -112,9 +126,9 @@ const BROADCAST_UPDATE_ERRORS: &[ErrorSpec] =
     &[err(404, "not_found"), err(422, "validation_failed")];
 
 /// The module's routes.
-pub fn routes<S>() -> Vec<Route<S>>
+pub fn routes<S, C: InboxCatalog>() -> Vec<Route<S>>
 where
-    Inbox: FromRef<S>,
+    Inbox<C>: FromRef<S>,
     S: Clone + Send + Sync + 'static,
 {
     use axum::routing::{get, patch, post};
@@ -124,21 +138,21 @@ where
             "/api/v1/notifications",
             "listNotifications",
             Access::Authenticated,
-            get(api::list::<S>),
+            get(api::list::<S, C>),
         )
         .doc(
             "notifications",
             "The caller's notifications and the staff broadcasts visible to them, newest first (personal titles and bodies in the request locale; broadcasts as written by staff)",
         )
         .query::<ListQuery>()
-        .returns::<kit_api::Page<Notification>>(200, model::page_example)
+        .returns::<kit_api::Page<Notification<C::Kind>>>(200, model::page_example::<C>)
         .errors(LIST_ERRORS),
         Route::new(
             Method::Get,
             "/api/v1/notifications/unread-count",
             "unreadNotificationCount",
             Access::Authenticated,
-            get(api::unread_count::<S>),
+            get(api::unread_count::<S, C>),
         )
         .doc(
             "notifications",
@@ -150,7 +164,7 @@ where
             "/api/v1/notifications/stream",
             "streamNotifications",
             Access::Authenticated,
-            get(stream::stream::<S>),
+            get(stream::stream::<S, C>),
         )
         .doc(
             "notifications",
@@ -164,7 +178,7 @@ where
             "/api/v1/notifications/read-all",
             "markAllNotificationsRead",
             Access::Authenticated,
-            post(api::read_all::<S>),
+            post(api::read_all::<S, C>),
         )
         .doc(
             "notifications",
@@ -176,62 +190,62 @@ where
             "/api/v1/notifications/{id}/read",
             "markNotificationRead",
             Access::Authenticated,
-            post(api::mark_read::<S>),
+            post(api::mark_read::<S, C>),
         )
         .doc(
             "notifications",
             "Mark one notification or visible broadcast as read (idempotent: the first read time is kept)",
         )
-        .returns::<Notification>(200, model::notification_example)
+        .returns::<Notification<C::Kind>>(200, C::notification_example)
         .errors(NOT_FOUND),
         Route::new(
             Method::Get,
             "/api/v1/admin/notifications/broadcasts",
             "adminListBroadcasts",
             Access::Perm("notifications.manage"),
-            get(admin::list::<S>),
+            get(admin::list::<S, C>),
         )
         .doc(
             "admin-notifications",
             "Broadcasts, newest first (filter active); each with its read count",
         )
         .query::<BroadcastListQuery>()
-        .returns::<BroadcastPage>(200, model::broadcast_page_example)
+        .returns::<BroadcastPage<C::Audience>>(200, model::broadcast_page_example)
         .errors(LIST_ERRORS),
         Route::new(
             Method::Post,
             "/api/v1/admin/notifications/broadcasts",
             "adminCreateBroadcast",
             Access::Perm("notifications.manage"),
-            post(admin::create::<S>),
+            post(admin::create::<S, C>),
         )
         .doc(
             "admin-notifications",
             "Create a broadcast for all users, customers or resellers (plain text, optional /panel/ link and time window)",
         )
-        .body::<CreateBroadcast>()
-        .returns::<Broadcast>(201, model::broadcast_example)
+        .body::<CreateBroadcast<C::Audience>>()
+        .returns::<Broadcast<C::Audience>>(201, model::broadcast_example)
         .errors(BROADCAST_CREATE_ERRORS),
         Route::new(
             Method::Patch,
             "/api/v1/admin/notifications/broadcasts/{id}",
             "adminUpdateBroadcast",
             Access::Perm("notifications.manage"),
-            patch(admin::update::<S>),
+            patch(admin::update::<S, C>),
         )
         .doc(
             "admin-notifications",
             "Partial update (audience, title, body, link, active, ends_at); deactivate with active=false (no delete)",
         )
-        .body::<UpdateBroadcast>()
-        .returns::<Broadcast>(200, model::broadcast_example)
+        .body::<UpdateBroadcast<C::Audience>>()
+        .returns::<Broadcast<C::Audience>>(200, model::broadcast_example)
         .errors(BROADCAST_UPDATE_ERRORS),
         Route::new(
             Method::Post,
             "/api/v1/admin/notifications/send",
             "adminSendNotification",
             Access::Perm("notifications.send"),
-            post(send::send::<S>),
+            post(send::send::<S, C>),
         )
         .doc(
             "admin-notifications",

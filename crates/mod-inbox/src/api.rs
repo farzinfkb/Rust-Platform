@@ -16,10 +16,8 @@ use serde_json::Value;
 use sqlx::FromRow;
 
 use crate::Inbox;
-use crate::model::{
-    ListQuery, Notification, NotificationKind, NotificationSource, ReadAllResult, UnreadCount,
-};
-use crate::render::render;
+use crate::catalog::InboxCatalog;
+use crate::model::{ListQuery, Notification, NotificationSource, ReadAllResult, UnreadCount};
 use crate::stream::{self, Signal};
 
 pub(crate) fn db_err(e: sqlx::Error) -> ApiError {
@@ -72,20 +70,20 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for Qs<T> {
     }
 }
 
-/// Permission carried by the `reseller` role (mod-reseller); decides the `resellers`/`customers`
-/// broadcast audiences.
-const RESELLER_PERMISSION: &str = "reseller.access";
-
 /// What decides which broadcasts a user may see.
 pub(crate) struct Viewer {
     pub(crate) user: Uuid,
     /// The account's creation time; `None` (unknown to the directory) shows no broadcasts.
     joined: Option<DateTime<Utc>>,
-    reseller: bool,
+    /// Keys of the catalog audiences whose filter matches the caller's permissions.
+    audiences: Vec<&'static str>,
 }
 
 impl Viewer {
-    pub(crate) async fn load(w: &Inbox, caller: &Caller) -> Result<Viewer, ApiError> {
+    pub(crate) async fn load<C: InboxCatalog>(
+        w: &Inbox<C>,
+        caller: &Caller,
+    ) -> Result<Viewer, ApiError> {
         let user = caller.user()?;
         let mut conn = w.db().pool().acquire().await.map_err(db_err)?;
         let summaries = w.users().summaries(&mut conn, &[user]).await.map_err(|e| {
@@ -98,19 +96,23 @@ impl Viewer {
                 .iter()
                 .find(|u| u.id == user)
                 .map(|u| u.created_at),
-            reseller: caller.perms.contains(RESELLER_PERMISSION),
+            audiences: C::audiences()
+                .iter()
+                .filter(|a| C::audience_filter(**a).matches(&caller.perms))
+                .map(|a| C::audience_key(*a))
+                .collect(),
         })
     }
 }
 
 /// Broadcast visibility; `b` is `inbox.broadcasts`, `$1` the user, `$2` the account's creation
-/// time (null hides everything), `$3` whether the user is a reseller.
+/// time (null hides everything), `$3` the audience keys the user belongs to (a bound array:
+/// the catalog decides membership in Rust, never with SQL text).
 macro_rules! visible {
     () => {
         "b.active AND b.starts_at <= now() AND (b.ends_at IS NULL OR b.ends_at > now())
          AND $2::timestamptz IS NOT NULL AND (b.starts_at >= $2 OR b.ends_at IS NOT NULL)
-         AND (b.audience = 'all' OR (b.audience = 'resellers' AND $3)
-              OR (b.audience = 'customers' AND NOT $3))"
+         AND b.audience = ANY($3::text[])"
     };
 }
 
@@ -143,7 +145,7 @@ impl Viewer {
         ))
         .bind(self.user)
         .bind(self.joined)
-        .bind(self.reseller)
+        .bind(&self.audiences)
         .fetch_one(pool)
         .await
         .map_err(db_err)?;
@@ -166,11 +168,11 @@ struct Row {
 
 impl Row {
     /// `None` for a kind this build does not know (written by a newer version).
-    fn into_notification(self) -> Option<Notification> {
+    fn into_notification<C: InboxCatalog>(self) -> Option<Notification<C::Kind>> {
         if self.source == "broadcast" {
             return Some(Notification {
                 id: self.id,
-                kind: NotificationKind::Broadcast,
+                kind: C::broadcast(),
                 source: Some(NotificationSource::Broadcast),
                 title: self.title.unwrap_or_default(),
                 body: self.body.unwrap_or_default(),
@@ -180,8 +182,8 @@ impl Row {
                 params: Value::Object(serde_json::Map::new()),
             });
         }
-        let kind = NotificationKind::parse(&self.kind)?;
-        let (title, body) = render(kind, &self.params, i18n::current());
+        let kind = C::parse_kind(&self.kind)?;
+        let (title, body) = C::render(kind, &self.params, i18n::current());
         Some(Notification {
             id: self.id,
             kind,
@@ -196,16 +198,16 @@ impl Row {
     }
 }
 
-pub(crate) async fn list<S>(
+pub(crate) async fn list<S, C: InboxCatalog>(
     State(s): State<S>,
     caller: Caller,
     Qs(q): Qs<ListQuery>,
-) -> Result<Json<Page<Notification>>, ApiError>
+) -> Result<Json<Page<Notification<C::Kind>>>, ApiError>
 where
-    Inbox: FromRef<S>,
+    Inbox<C>: FromRef<S>,
     S: Clone + Send + Sync + 'static,
 {
-    let w = Inbox::from_ref(&s);
+    let w = Inbox::<C>::from_ref(&s);
     let v = Viewer::load(&w, &caller).await?;
     let page = PageQuery {
         page: q.page,
@@ -218,7 +220,7 @@ where
     ))
     .bind(v.user)
     .bind(v.joined)
-    .bind(v.reseller)
+    .bind(&v.audiences)
     .bind(q.unread)
     .fetch_one(w.db().pool())
     .await
@@ -234,7 +236,7 @@ where
     ))
     .bind(v.user)
     .bind(v.joined)
-    .bind(v.reseller)
+    .bind(&v.audiences)
     .bind(q.unread)
     .bind(page.limit())
     .bind(page.offset())
@@ -243,35 +245,35 @@ where
     .map_err(db_err)?;
     Ok(Json(Page::new(
         rows.into_iter()
-            .filter_map(Row::into_notification)
+            .filter_map(Row::into_notification::<C>)
             .collect(),
         count,
     )))
 }
 
-pub(crate) async fn unread_count<S>(
+pub(crate) async fn unread_count<S, C: InboxCatalog>(
     State(s): State<S>,
     caller: Caller,
 ) -> Result<Json<UnreadCount>, ApiError>
 where
-    Inbox: FromRef<S>,
+    Inbox<C>: FromRef<S>,
     S: Clone + Send + Sync + 'static,
 {
-    let w = Inbox::from_ref(&s);
+    let w = Inbox::<C>::from_ref(&s);
     let v = Viewer::load(&w, &caller).await?;
     Ok(Json(v.unread(w.db().pool()).await?))
 }
 
-pub(crate) async fn mark_read<S>(
+pub(crate) async fn mark_read<S, C: InboxCatalog>(
     State(s): State<S>,
     caller: Caller,
     Path(id): Path<String>,
-) -> Result<Json<Notification>, ApiError>
+) -> Result<Json<Notification<C::Kind>>, ApiError>
 where
-    Inbox: FromRef<S>,
+    Inbox<C>: FromRef<S>,
     S: Clone + Send + Sync + 'static,
 {
-    let w = Inbox::from_ref(&s);
+    let w = Inbox::<C>::from_ref(&s);
     let v = Viewer::load(&w, &caller).await?;
     let id = Uuid::parse_str(&id).map_err(|_| ApiError::not_found())?;
     // Another user's id matches no row: 404, same as a missing one. The first read_at is kept.
@@ -293,7 +295,7 @@ where
             .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
         return row
-            .into_notification()
+            .into_notification::<C>()
             .map(Json)
             .ok_or_else(ApiError::not_found);
     }
@@ -306,7 +308,7 @@ where
     ))
     .bind(v.user)
     .bind(v.joined)
-    .bind(v.reseller)
+    .bind(&v.audiences)
     .bind(id)
     .fetch_optional(&mut *tx)
     .await
@@ -333,20 +335,20 @@ where
         .await
         .map_err(db_err)?;
     tx.commit().await.map_err(db_err)?;
-    b.into_notification()
+    b.into_notification::<C>()
         .map(Json)
         .ok_or_else(ApiError::not_found)
 }
 
-pub(crate) async fn read_all<S>(
+pub(crate) async fn read_all<S, C: InboxCatalog>(
     State(s): State<S>,
     caller: Caller,
 ) -> Result<Json<ReadAllResult>, ApiError>
 where
-    Inbox: FromRef<S>,
+    Inbox<C>: FromRef<S>,
     S: Clone + Send + Sync + 'static,
 {
-    let w = Inbox::from_ref(&s);
+    let w = Inbox::<C>::from_ref(&s);
     let v = Viewer::load(&w, &caller).await?;
     let mut tx = w.db().pool().begin().await.map_err(db_err)?;
     let personal = sqlx::query(
@@ -364,7 +366,7 @@ where
     ))
     .bind(v.user)
     .bind(v.joined)
-    .bind(v.reseller)
+    .bind(&v.audiences)
     .execute(&mut *tx)
     .await
     .map_err(db_err)?;

@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -15,12 +17,12 @@ use chrono::{DateTime, Duration, Utc};
 use http_body_util::BodyExt;
 use kit_api::{Api, Principal};
 use kit_db::{Uuid, testing::TestDb};
-use mod_inbox::{Inbox, handle_event};
 use ports::{
     PgConnection, PortError,
     users::{StaffMember, UserDirectoryPort, UserSummary},
 };
 use serde_json::{Value, json};
+use support::{Inbox, handle_event};
 use tower::ServiceExt;
 
 async fn db() -> TestDb {
@@ -90,7 +92,7 @@ fn router_for(inbox: &Inbox, user: Uuid, perms: &[&str]) -> Router {
         ..Default::default()
     };
     Api::<Inbox>::new()
-        .module(mod_inbox::routes())
+        .module(support::routes())
         .router()
         .layer(middleware::from_fn(move |mut req: Request, next: Next| {
             let p = principal.clone();
@@ -134,7 +136,7 @@ async fn invoice_paid(t: &TestDb, user: Uuid, invoice: u128, total: &str) -> boo
     });
     handle_event(
         t.db().pool(),
-        mod_inbox::INVOICE_PAID_EVENT,
+        support::INVOICE_PAID_EVENT,
         kit_db::new_id(),
         &payload,
     )
@@ -155,14 +157,9 @@ async fn handler_creates_one_row_and_replay_none() {
     let job = kit_db::new_id();
     let p = json!({"order_id": uid(5), "number": "A1", "user_id": user, "from": "awaiting_review", "to": "in_progress"});
     for expect in [true, false] {
-        let created = handle_event(
-            t.db().pool(),
-            mod_inbox::ORDER_STATUS_CHANGED_EVENT,
-            job,
-            &p,
-        )
-        .await
-        .unwrap();
+        let created = handle_event(t.db().pool(), support::ORDER_STATUS_CHANGED_EVENT, job, &p)
+            .await
+            .unwrap();
         assert_eq!(created, expect);
     }
     // Statuses with their own event, unknown events and invoice-purpose payments are no-ops.
@@ -170,7 +167,7 @@ async fn handler_creates_one_row_and_replay_none() {
     assert!(
         !handle_event(
             t.db().pool(),
-            mod_inbox::ORDER_STATUS_CHANGED_EVENT,
+            support::ORDER_STATUS_CHANGED_EVENT,
             kit_db::new_id(),
             &refunded
         )
@@ -186,7 +183,7 @@ async fn handler_creates_one_row_and_replay_none() {
     assert!(
         !handle_event(
             t.db().pool(),
-            mod_inbox::PAYMENT_SUCCEEDED_EVENT,
+            support::PAYMENT_SUCCEEDED_EVENT,
             kit_db::new_id(),
             &pay("invoice")
         )
@@ -196,7 +193,7 @@ async fn handler_creates_one_row_and_replay_none() {
     assert!(
         handle_event(
             t.db().pool(),
-            mod_inbox::PAYMENT_SUCCEEDED_EVENT,
+            support::PAYMENT_SUCCEEDED_EVENT,
             kit_db::new_id(),
             &pay("topup")
         )
@@ -208,7 +205,7 @@ async fn handler_creates_one_row_and_replay_none() {
     assert!(
         handle_event(
             t.db().pool(),
-            mod_inbox::DELIVERY_UPDATED_EVENT,
+            support::DELIVERY_UPDATED_EVENT,
             kit_db::new_id(),
             &d
         )
@@ -219,7 +216,7 @@ async fn handler_creates_one_row_and_replay_none() {
     assert!(
         handle_event(
             t.db().pool(),
-            mod_inbox::ORDER_REFUNDED_EVENT,
+            support::ORDER_REFUNDED_EVENT,
             kit_db::new_id(),
             &r
         )
@@ -229,7 +226,7 @@ async fn handler_creates_one_row_and_replay_none() {
     assert!(
         !handle_event(
             t.db().pool(),
-            mod_inbox::ORDER_REFUNDED_EVENT,
+            support::ORDER_REFUNDED_EVENT,
             kit_db::new_id(),
             &r
         )
@@ -243,7 +240,7 @@ async fn handler_creates_one_row_and_replay_none() {
         let pool = t.db().pool().clone();
         let p = tr(by);
         async move {
-            handle_event(&pool, mod_inbox::TICKET_REPLIED_EVENT, job, &p)
+            handle_event(&pool, support::TICKET_REPLIED_EVENT, job, &p)
                 .await
                 .unwrap()
         }
@@ -383,7 +380,7 @@ async fn rendering_follows_the_request_locale() {
     let p = json!({"order_id": uid(5), "number": "A1", "user_id": user, "to": "awaiting_customer"});
     handle_event(
         t.db().pool(),
-        mod_inbox::ORDER_STATUS_CHANGED_EVENT,
+        support::ORDER_STATUS_CHANGED_EVENT,
         kit_db::new_id(),
         &p,
     )
@@ -424,14 +421,14 @@ async fn rendering_follows_the_request_locale() {
 
 #[tokio::test]
 async fn route_table_is_valid_and_messages_cover_every_code() {
-    let api = Api::<Inbox>::new().module(mod_inbox::routes());
+    let api = Api::<Inbox>::new().module(support::routes());
     api.validate().expect("valid route table");
     kit_http::i18n::register(mod_inbox::MESSAGES);
     let known = kit_http::i18n::registered_codes();
     for code in api.error_codes() {
         assert!(known.contains(&code), "no message for {code}");
     }
-    for m in mod_inbox::MESSAGES {
+    for m in mod_inbox::MESSAGES.iter().chain(support::MESSAGES) {
         assert!(
             !m.fa.is_empty() && !m.ar.is_empty() && !m.en.is_empty(),
             "{}",
@@ -439,11 +436,11 @@ async fn route_table_is_valid_and_messages_cover_every_code() {
         );
     }
     // Every event kind has a title and body, and every order status a label.
-    let codes: Vec<&str> = mod_inbox::MESSAGES.iter().map(|m| m.code).collect();
-    for k in mod_inbox::NotificationKind::ALL {
+    let codes: Vec<&str> = support::MESSAGES.iter().map(|m| m.code).collect();
+    for k in support::NotificationKind::ALL {
         if matches!(
             k,
-            mod_inbox::NotificationKind::Broadcast | mod_inbox::NotificationKind::StaffMessage
+            support::NotificationKind::Broadcast | support::NotificationKind::StaffMessage
         ) {
             continue; // broadcasts and staff messages carry the author's own text
         }
@@ -491,14 +488,9 @@ async fn an_expired_order_notifies_once_per_job_and_links_the_order() {
                    "to": "expired", "auto": true});
     let job = kit_db::new_id();
     for expect in [true, false] {
-        let created = handle_event(
-            t.db().pool(),
-            mod_inbox::ORDER_STATUS_CHANGED_EVENT,
-            job,
-            &p,
-        )
-        .await
-        .unwrap();
+        let created = handle_event(t.db().pool(), support::ORDER_STATUS_CHANGED_EVENT, job, &p)
+            .await
+            .unwrap();
         assert_eq!(created, expect);
     }
     let (st, v) = call(&app(&t, user), "GET", "/api/v1/notifications", Some("en")).await;
@@ -517,7 +509,7 @@ async fn expiry_reminders_become_localized_items_deduped_per_threshold_and_date(
     let make = |r: ports::orders::ExpiryReminder, before: i32| {
         let pool = t.db().pool().clone();
         async move {
-            mod_inbox::handle_expiry_reminder(&pool, user, &r, before)
+            support::handle_expiry_reminder(&pool, user, &r, before)
                 .await
                 .unwrap()
         }
@@ -1302,7 +1294,7 @@ async fn stream_needs_sign_in_and_ends_on_shutdown() {
         .await;
     // No user in the principal: 401, no slot taken.
     let anon = Api::<Inbox>::new()
-        .module(mod_inbox::routes())
+        .module(support::routes())
         .router()
         .layer(middleware::from_fn(
             |mut req: Request, next: Next| async move {
@@ -1326,7 +1318,7 @@ async fn stream_needs_sign_in_and_ends_on_shutdown() {
 
 #[tokio::test]
 async fn stream_route_is_documented_as_event_stream_and_hidden_from_mcp() {
-    let api = Api::<Inbox>::new().module(mod_inbox::routes());
+    let api = Api::<Inbox>::new().module(support::routes());
     let entry = api
         .catalog()
         .into_iter()
@@ -1358,15 +1350,15 @@ async fn fx_request_events_become_inbox_items_with_localized_text() {
         let p = payload.clone();
         async move { handle_event(&pool, kind, job, &p).await.unwrap() }
     };
-    assert!(run(mod_inbox::FX_PAID_EVENT, paid_job).await);
+    assert!(run(support::FX_PAID_EVENT, paid_job).await);
     // A replay (same job, or the same request for `paid`) never doubles an item.
-    assert!(!run(mod_inbox::FX_PAID_EVENT, paid_job).await);
-    assert!(!run(mod_inbox::FX_PAID_EVENT, kit_db::new_id()).await);
-    assert!(run(mod_inbox::FX_DONE_EVENT, done_job).await);
-    assert!(!run(mod_inbox::FX_DONE_EVENT, done_job).await);
+    assert!(!run(support::FX_PAID_EVENT, paid_job).await);
+    assert!(!run(support::FX_PAID_EVENT, kit_db::new_id()).await);
+    assert!(run(support::FX_DONE_EVENT, done_job).await);
+    assert!(!run(support::FX_DONE_EVENT, done_job).await);
     // A request that failed twice (retried by staff) notifies twice: two jobs.
-    assert!(run(mod_inbox::FX_FAILED_EVENT, failed_job).await);
-    assert!(run(mod_inbox::FX_FAILED_EVENT, kit_db::new_id()).await);
+    assert!(run(support::FX_FAILED_EVENT, failed_job).await);
+    assert!(run(support::FX_FAILED_EVENT, kit_db::new_id()).await);
     assert_eq!(sqlx_count(&t).await, 4);
 
     let a = app(&t, user);
@@ -1397,7 +1389,7 @@ async fn fx_request_events_become_inbox_items_with_localized_text() {
     assert!(
         !handle_event(
             t.db().pool(),
-            mod_inbox::FX_PAID_EVENT,
+            support::FX_PAID_EVENT,
             kit_db::new_id(),
             &bad
         )
@@ -1415,7 +1407,7 @@ async fn referral_and_welcome_events_tell_the_right_people_once() {
         let pool = t.db().pool().clone();
         let p = payload.clone();
         async move {
-            handle_event(&pool, mod_inbox::REFERRAL_REWARDED_EVENT, job, &p)
+            handle_event(&pool, support::REFERRAL_REWARDED_EVENT, job, &p)
                 .await
                 .unwrap()
         }
@@ -1454,7 +1446,7 @@ async fn referral_and_welcome_events_tell_the_right_people_once() {
     for _ in 0..2 {
         handle_event(
             t.db().pool(),
-            mod_inbox::WELCOME_GRANTED_EVENT,
+            support::WELCOME_GRANTED_EVENT,
             kit_db::new_id(),
             &welcome,
         )
@@ -1468,7 +1460,7 @@ async fn referral_and_welcome_events_tell_the_right_people_once() {
     assert!(
         !handle_event(
             t.db().pool(),
-            mod_inbox::REFERRAL_REWARDED_EVENT,
+            support::REFERRAL_REWARDED_EVENT,
             kit_db::new_id(),
             &bad
         )
@@ -1582,7 +1574,7 @@ async fn send_needs_its_own_permission_and_is_a_dangerous_no_mcp_route() {
     assert_eq!(st, StatusCode::OK, "{v}");
     // Declared (so role editors can grant it), and the route is flagged.
     assert!(mod_inbox::PERMISSIONS.contains(&SEND_PERM));
-    let api = Api::<Inbox>::new().module(mod_inbox::routes());
+    let api = Api::<Inbox>::new().module(support::routes());
     api.validate().expect("valid route table");
     let e = api
         .catalog()

@@ -6,102 +6,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum NotificationKind {
-    InvoicePaid,
-    OrderStatusChanged,
-    OrderDelivered,
-    OrderRefunded,
-    WalletTopupSucceeded,
-    TicketReplied,
-    FxPaid,
-    FxDone,
-    FxFailed,
-    /// A completed order is about to expire (decisions §58).
-    OrderExpiryReminder,
-    /// You invited someone and their first purchase earned you a reward.
-    ReferralInviterRewarded,
-    /// Your first purchase earned you a referral reward.
-    ReferralRefereeRewarded,
-    /// The welcome voucher was granted to you.
-    WelcomeVoucher,
-    /// Support replaced your phone number or e-mail (decisions §64).
-    ContactChangedByStaff,
-    /// A staff broadcast (title and body are the author's text, not localized).
-    Broadcast,
-    /// A staff message to chosen users (decisions §90). `params` holds the author's plain-text
-    /// `title` and `body`; they are shown as written, not localized, and are never HTML.
-    StaffMessage,
-    /// A staff member asked for leave; told to the approvers (decisions §101).
-    HrLeaveRequested,
-    /// A pending leave request was withdrawn by its owner; told to the approvers (decisions §101).
-    HrLeaveCancelled,
-    /// A manager approved or rejected your leave request (decisions §101).
-    HrLeaveDecided,
-    /// An HR announcement was posted; `params` holds the author's `title` (decisions §101).
-    HrAnnouncement,
-    /// A proposal you made was decided or expired (decisions §107). `params` holds the
-    /// `proposal_id`, the final `status` and the `proposal_kind` token.
-    ProposalDecided,
-}
-
-impl NotificationKind {
-    pub const ALL: [NotificationKind; 21] = [
-        NotificationKind::InvoicePaid,
-        NotificationKind::OrderStatusChanged,
-        NotificationKind::OrderDelivered,
-        NotificationKind::OrderRefunded,
-        NotificationKind::WalletTopupSucceeded,
-        NotificationKind::TicketReplied,
-        NotificationKind::FxPaid,
-        NotificationKind::FxDone,
-        NotificationKind::FxFailed,
-        NotificationKind::OrderExpiryReminder,
-        NotificationKind::ReferralInviterRewarded,
-        NotificationKind::ReferralRefereeRewarded,
-        NotificationKind::WelcomeVoucher,
-        NotificationKind::ContactChangedByStaff,
-        NotificationKind::Broadcast,
-        NotificationKind::StaffMessage,
-        NotificationKind::HrLeaveRequested,
-        NotificationKind::HrLeaveCancelled,
-        NotificationKind::HrLeaveDecided,
-        NotificationKind::HrAnnouncement,
-        NotificationKind::ProposalDecided,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            NotificationKind::InvoicePaid => "invoice_paid",
-            NotificationKind::OrderStatusChanged => "order_status_changed",
-            NotificationKind::OrderDelivered => "order_delivered",
-            NotificationKind::OrderRefunded => "order_refunded",
-            NotificationKind::WalletTopupSucceeded => "wallet_topup_succeeded",
-            NotificationKind::TicketReplied => "ticket_replied",
-            NotificationKind::FxPaid => "fx_paid",
-            NotificationKind::FxDone => "fx_done",
-            NotificationKind::FxFailed => "fx_failed",
-            NotificationKind::OrderExpiryReminder => "order_expiry_reminder",
-            NotificationKind::ReferralInviterRewarded => "referral_inviter_rewarded",
-            NotificationKind::ReferralRefereeRewarded => "referral_referee_rewarded",
-            NotificationKind::WelcomeVoucher => "welcome_voucher",
-            NotificationKind::ContactChangedByStaff => "contact_changed_by_staff",
-            NotificationKind::Broadcast => "broadcast",
-            NotificationKind::StaffMessage => "staff_message",
-            NotificationKind::HrLeaveRequested => "hr_leave_requested",
-            NotificationKind::HrLeaveCancelled => "hr_leave_cancelled",
-            NotificationKind::HrLeaveDecided => "hr_leave_decided",
-            NotificationKind::HrAnnouncement => "hr_announcement",
-            NotificationKind::ProposalDecided => "proposal_decided",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<NotificationKind> {
-        NotificationKind::ALL.into_iter().find(|k| k.as_str() == s)
-    }
-}
-
 /// Where a list item comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -116,9 +20,10 @@ pub enum NotificationSource {
 /// the request locale; for broadcasts (`source = broadcast`, `kind = broadcast`) they are the
 /// author's text as stored and `params` is empty.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct Notification {
+#[schemars(rename = "Notification")]
+pub struct Notification<K> {
     pub id: Uuid,
-    pub kind: NotificationKind,
+    pub kind: K,
     /// Always sent by the server; typed optional in the schema so existing client mocks keep
     /// compiling (absent is read as `personal`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -186,22 +91,21 @@ pub struct ReadAllResult {
     pub updated: i64,
 }
 
-pub(crate) fn notification_example() -> Value {
-    json!({
-        "id": "0194f0a2-7b1c-7c3e-9a55-3f1d2e4b5a60",
-        "kind": "invoice_paid",
-        "source": "personal",
-        "title": "Invoice paid",
-        "body": "Invoice INV-1042 for 1,250,000 toman was paid.",
-        "link": "/panel/invoices/0194f0a2-7b1c-7c3e-9a55-3f1d2e4b5a61",
-        "created_at": "2026-12-13T10:15:00Z",
-        "read_at": null,
-        "params": {"invoice_id": "0194f0a2-7b1c-7c3e-9a55-3f1d2e4b5a61", "number": "INV-1042", "total": "12500000"}
-    })
+impl<A> Default for UpdateBroadcast<A> {
+    fn default() -> Self {
+        UpdateBroadcast {
+            audience: None,
+            title: None,
+            body: None,
+            link: None,
+            active: None,
+            ends_at: None,
+        }
+    }
 }
 
-pub(crate) fn page_example() -> Value {
-    json!({"results": [notification_example()], "count": 1})
+pub(crate) fn page_example<C: crate::InboxCatalog>() -> Value {
+    json!({"results": [C::notification_example()], "count": 1})
 }
 
 pub(crate) fn unread_example() -> Value {
@@ -229,38 +133,12 @@ pub const MAX_TITLE: usize = 150;
 pub const MAX_BODY: usize = 2000;
 pub const MAX_LINK: usize = 500;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Audience {
-    /// Every signed-in user.
-    All,
-    /// Users without the reseller permission.
-    Customers,
-    /// Users with the reseller permission.
-    Resellers,
-}
-
-impl Audience {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Audience::All => "all",
-            Audience::Customers => "customers",
-            Audience::Resellers => "resellers",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Audience> {
-        [Audience::All, Audience::Customers, Audience::Resellers]
-            .into_iter()
-            .find(|a| a.as_str() == s)
-    }
-}
-
 /// A broadcast as staff see it.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct Broadcast {
+#[schemars(rename = "Broadcast")]
+pub struct Broadcast<A> {
     pub id: Uuid,
-    pub audience: Audience,
+    pub audience: A,
     pub title: String,
     pub body: String,
     /// Panel-relative path (always starts with `/panel/`).
@@ -278,14 +156,16 @@ pub struct Broadcast {
 /// Same JSON as `kit_api::Page`, but a named type: the generic `Page<T>` schemas are numbered by
 /// registration order, so one more instantiation would renumber the ones the apps reference.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct BroadcastPage {
-    pub results: Vec<Broadcast>,
+#[schemars(rename = "BroadcastPage")]
+pub struct BroadcastPage<A> {
+    pub results: Vec<Broadcast<A>>,
     pub count: i64,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct CreateBroadcast {
-    pub audience: Audience,
+#[schemars(rename = "CreateBroadcast")]
+pub struct CreateBroadcast<A> {
+    pub audience: A,
     /// 1..=150 characters, plain text.
     pub title: String,
     /// 1..=2000 characters, plain text.
@@ -299,9 +179,10 @@ pub struct CreateBroadcast {
 }
 
 /// Partial update: absent keeps, `null` clears `link` and `ends_at`.
-#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
-pub struct UpdateBroadcast {
-    pub audience: Option<Audience>,
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[schemars(rename = "UpdateBroadcast")]
+pub struct UpdateBroadcast<A> {
+    pub audience: Option<A>,
     pub title: Option<String>,
     pub body: Option<String>,
     #[serde(default, deserialize_with = "double_option")]

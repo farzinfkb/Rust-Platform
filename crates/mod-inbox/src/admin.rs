@@ -17,9 +17,10 @@ use sqlx::{FromRow, PgConnection};
 
 use crate::Inbox;
 use crate::api::{Caller, Qs, db_err};
+use crate::catalog::{InboxCatalog, valid_link};
 use crate::model::{
-    Audience, Broadcast, BroadcastListQuery, BroadcastPage, CreateBroadcast, MAX_BODY, MAX_LINK,
-    MAX_TITLE, UpdateBroadcast,
+    Broadcast, BroadcastListQuery, BroadcastPage, CreateBroadcast, MAX_BODY, MAX_LINK, MAX_TITLE,
+    UpdateBroadcast,
 };
 use crate::stream::{self, Signal};
 
@@ -44,8 +45,8 @@ struct Row {
 }
 
 impl Row {
-    fn into_view(self) -> Result<Broadcast, ApiError> {
-        let audience = Audience::parse(&self.audience).ok_or_else(|| {
+    fn into_view<C: InboxCatalog>(self) -> Result<Broadcast<C::Audience>, ApiError> {
+        let audience = C::parse_audience(&self.audience).ok_or_else(|| {
             tracing::error!(broadcast = %self.id, "unknown broadcast audience");
             ApiError::internal()
         })?;
@@ -100,29 +101,16 @@ impl Problems {
         t.to_owned()
     }
 
-    /// An optional panel-relative link; empty counts as absent.
-    fn link(&mut self, s: Option<&str>) -> Option<String> {
+    /// An optional link under the catalog's prefix; empty counts as absent.
+    fn link(&mut self, prefix: &str, s: Option<&str>) -> Option<String> {
         let t = s.map(str::trim).filter(|t| !t.is_empty())?;
         if t.chars().count() > MAX_LINK {
             self.0.push(("link", "field_too_long"));
-        } else if !valid_link(t) {
+        } else if !valid_link(prefix, t) {
             self.0.push(("link", "field_invalid"));
         }
         Some(t.to_owned())
     }
-}
-
-/// Same rule as every notification link (decisions §22): a panel-relative path starting with
-/// `/panel/`; no scheme, no `//`, no `..` segment, no whitespace, control or backslash.
-pub(crate) fn valid_link(s: &str) -> bool {
-    s.starts_with("/panel/")
-        && s.len() > "/panel/".len()
-        && !s.contains("//")
-        && !s.contains(':')
-        && !s
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
-        && !s.split(['/', '?', '#']).any(|seg| seg == "..")
 }
 
 async fn audit(
@@ -147,15 +135,15 @@ async fn audit(
     Ok(())
 }
 
-pub(crate) async fn list<S>(
+pub(crate) async fn list<S, C: InboxCatalog>(
     State(s): State<S>,
     Qs(q): Qs<BroadcastListQuery>,
-) -> Result<Json<BroadcastPage>, ApiError>
+) -> Result<Json<BroadcastPage<C::Audience>>, ApiError>
 where
-    Inbox: FromRef<S>,
+    Inbox<C>: FromRef<S>,
     S: Clone + Send + Sync + 'static,
 {
-    let w = Inbox::from_ref(&s);
+    let w = Inbox::<C>::from_ref(&s);
     let page = PageQuery {
         page: q.page,
         page_size: q.page_size,
@@ -182,26 +170,26 @@ where
     .map_err(db_err)?;
     let results = rows
         .into_iter()
-        .map(Row::into_view)
+        .map(Row::into_view::<C>)
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Json(BroadcastPage { results, count }))
 }
 
-pub(crate) async fn create<S>(
+pub(crate) async fn create<S, C: InboxCatalog>(
     State(s): State<S>,
     caller: Caller,
-    JsonBody(body): JsonBody<CreateBroadcast>,
+    JsonBody(body): JsonBody<CreateBroadcast<C::Audience>>,
 ) -> Result<Response, ApiError>
 where
-    Inbox: FromRef<S>,
+    Inbox<C>: FromRef<S>,
     S: Clone + Send + Sync + 'static,
 {
-    let w = Inbox::from_ref(&s);
+    let w = Inbox::<C>::from_ref(&s);
     let actor = caller.user()?;
     let mut p = Problems::default();
     let title = p.text("title", &body.title, MAX_TITLE);
     let text = p.text("body", &body.body, MAX_BODY);
-    let link = p.link(body.link.as_deref());
+    let link = p.link(C::LINK_PREFIX, body.link.as_deref());
     let starts_at = body.starts_at.unwrap_or_else(Utc::now);
     if body.ends_at.is_some_and(|e| e <= starts_at) {
         p.0.push(("ends_at", "field_invalid"));
@@ -215,7 +203,7 @@ where
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(id)
-    .bind(body.audience.as_str())
+    .bind(C::audience_key(body.audience))
     .bind(&title)
     .bind(&text)
     .bind(&link)
@@ -231,7 +219,7 @@ where
         id,
         actor,
         "create",
-        json!({"audience": body.audience.as_str()}),
+        json!({"audience": C::audience_key(body.audience)}),
     )
     .await?;
     let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -243,7 +231,7 @@ where
     .map_err(db_err)?;
     stream::notify(&mut tx, Signal::All).await.map_err(db_err)?;
     tx.commit().await.map_err(db_err)?;
-    let view = row.into_view()?;
+    let view = row.into_view::<C>()?;
     let mut resp = (StatusCode::CREATED, Json(&view)).into_response();
     if let Ok(v) = HeaderValue::from_str(&format!("/api/v1/admin/notifications/broadcasts/{id}")) {
         resp.headers_mut().insert(header::LOCATION, v);
@@ -251,17 +239,17 @@ where
     Ok(resp)
 }
 
-pub(crate) async fn update<S>(
+pub(crate) async fn update<S, C: InboxCatalog>(
     State(s): State<S>,
     caller: Caller,
     Path(id): Path<String>,
-    JsonBody(body): JsonBody<UpdateBroadcast>,
-) -> Result<Json<Broadcast>, ApiError>
+    JsonBody(body): JsonBody<UpdateBroadcast<C::Audience>>,
+) -> Result<Json<Broadcast<C::Audience>>, ApiError>
 where
-    Inbox: FromRef<S>,
+    Inbox<C>: FromRef<S>,
     S: Clone + Send + Sync + 'static,
 {
-    let w = Inbox::from_ref(&s);
+    let w = Inbox::<C>::from_ref(&s);
     let actor = caller.user()?;
     let id = Uuid::parse_str(&id).map_err(|_| ApiError::not_found())?;
     let mut tx = w.db().pool().begin().await.map_err(db_err)?;
@@ -293,14 +281,14 @@ where
     let link = match &body.link {
         Some(l) => {
             changed.push("link");
-            p.link(l.as_deref())
+            p.link(C::LINK_PREFIX, l.as_deref())
         }
         None => cur.link.clone(),
     };
     let audience = match body.audience {
         Some(a) => {
             changed.push("audience");
-            a.as_str().to_owned()
+            C::audience_key(a).to_owned()
         }
         None => cur.audience.clone(),
     };
@@ -359,5 +347,5 @@ where
     .map_err(db_err)?;
     stream::notify(&mut tx, Signal::All).await.map_err(db_err)?;
     tx.commit().await.map_err(db_err)?;
-    Ok(Json(row.into_view()?))
+    Ok(Json(row.into_view::<C>()?))
 }

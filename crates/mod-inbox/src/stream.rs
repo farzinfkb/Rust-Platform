@@ -33,6 +33,7 @@ use tokio::sync::{broadcast, watch};
 
 use crate::Inbox;
 use crate::api::{Caller, Viewer};
+use crate::catalog::InboxCatalog;
 use crate::model::{InboxStreamEvent, UnreadCount};
 
 /// The Postgres channel the inbox writes announce on.
@@ -153,7 +154,7 @@ impl Drop for Slot {
     }
 }
 
-impl Inbox {
+impl<C> Inbox<C> {
     /// Starts this process's `LISTEN inbox_changed` task and returns once the first `LISTEN` is
     /// registered (so a write made afterwards is seen). The task reconnects with backoff and
     /// treats every reconnect as "everything may have changed". When `shutdown` completes it
@@ -226,7 +227,7 @@ async fn listen_loop(pool: &sqlx::PgPool, hub: &Hub, mut current: Option<PgListe
 
 /// One connection's state.
 struct Conn {
-    inbox: Inbox,
+    pool: sqlx::PgPool,
     viewer: Viewer,
     rx: broadcast::Receiver<Signal>,
     closed: watch::Receiver<bool>,
@@ -241,7 +242,7 @@ impl Conn {
             if self.last.is_some() {
                 self.wait_for_change().await?;
             }
-            let count = match self.viewer.unread(self.inbox.db().pool()).await {
+            let count = match self.viewer.unread(&self.pool).await {
                 Ok(c) => c,
                 Err(_) => {
                     // Already logged; keep the stream and wait for the next signal. Without a
@@ -301,12 +302,15 @@ fn events(conn: Conn) -> impl Stream<Item = Result<Event, Infallible>> {
     })
 }
 
-pub(crate) async fn stream<S>(State(s): State<S>, caller: Caller) -> Result<Response, ApiError>
+pub(crate) async fn stream<S, C: InboxCatalog>(
+    State(s): State<S>,
+    caller: Caller,
+) -> Result<Response, ApiError>
 where
-    Inbox: FromRef<S>,
+    Inbox<C>: FromRef<S>,
     S: Clone + Send + Sync + 'static,
 {
-    let inbox = Inbox::from_ref(&s);
+    let inbox = Inbox::<C>::from_ref(&s);
     let viewer = Viewer::load(&inbox, &caller).await?;
     let slot = inbox.hub.acquire(viewer.user).ok_or_else(|| {
         ApiError::new(
@@ -320,7 +324,7 @@ where
     let conn = Conn {
         rx: inbox.hub.tx.subscribe(),
         closed: inbox.hub.closed.subscribe(),
-        inbox,
+        pool: inbox.db().pool().clone(),
         viewer,
         last: None,
         _slot: slot,

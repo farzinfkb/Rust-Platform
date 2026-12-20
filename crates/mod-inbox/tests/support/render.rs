@@ -4,8 +4,8 @@ use kit_http::i18n::Locale;
 use ports::orders::{self, LocalizedName};
 use serde_json::Value;
 
-use crate::messages::MESSAGES;
-use crate::model::NotificationKind;
+use super::kind::NotificationKind;
+use super::messages::MESSAGES;
 
 fn text(code: &str, locale: Locale) -> String {
     MESSAGES

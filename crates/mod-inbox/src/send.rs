@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 use crate::Inbox;
 use crate::admin::Problems;
 use crate::api::{Caller, db_err};
+use crate::catalog::InboxCatalog;
 use crate::model::{
     MAX_BODY, MAX_REASON, MAX_RECIPIENTS, MAX_TITLE, MIN_REASON, SendNotification, SendResult,
 };
@@ -98,17 +99,17 @@ fn result(s: &Stored) -> SendResult {
     }
 }
 
-pub(crate) async fn send<S>(
+pub(crate) async fn send<S, C: InboxCatalog>(
     State(s): State<S>,
     caller: Caller,
     headers: HeaderMap,
     JsonBody(body): JsonBody<SendNotification>,
 ) -> Result<Json<SendResult>, ApiError>
 where
-    Inbox: FromRef<S>,
+    Inbox<C>: FromRef<S>,
     S: Clone + Send + Sync + 'static,
 {
-    let w = Inbox::from_ref(&s);
+    let w = Inbox::<C>::from_ref(&s);
     let actor = caller.user()?;
     let key = required_key(&headers)?;
 
@@ -191,7 +192,7 @@ where
         let row_ids: Vec<Uuid> = targets.iter().map(|_| kit_db::new_id()).collect();
         sqlx::query(
             "INSERT INTO inbox.notifications (id, user_id, kind, params, dedupe_key)
-             SELECT t.id, t.user_id, 'staff_message', $3, 'staff:' || $4::text || ':' || t.user_id::text
+             SELECT t.id, t.user_id, $5, $3, 'staff:' || $4::text || ':' || t.user_id::text
                FROM unnest($1::uuid[], $2::uuid[]) AS t(id, user_id)
              ON CONFLICT (dedupe_key) DO NOTHING",
         )
@@ -199,6 +200,7 @@ where
         .bind(&targets)
         .bind(json!({"title": title, "body": text}))
         .bind(send_id)
+        .bind(C::kind_key(C::staff_message()))
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;

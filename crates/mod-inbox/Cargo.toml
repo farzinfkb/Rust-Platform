@@ -1,6 +1,6 @@
 [package]
 name = "mod-inbox"
-description = "In-app user notifications: stored as kind+params, rendered at read time in the request locale; fed by outbox events"
+description = "In-app user notifications over an app catalog of kinds and audiences: stored as kind+params, rendered at read time in the request locale"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
