@@ -262,26 +262,37 @@ impl Auth {
         mut self,
         descriptions: &[(&'static str, &'static str)],
     ) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.0) {
-            inner
-                .permission_descriptions
-                .extend_from_slice(descriptions);
-        }
+        self.building("with_permission_descriptions")
+            .permission_descriptions
+            .extend_from_slice(descriptions);
         self
     }
 
     /// Permissions an API token may never carry, on top of [`AUTH_NOT_DELEGABLE`]: areas that are
     /// personal or customer-facing rather than staff work (security: a token that could carry
     /// them would act as the person). Call while building the state, before cloning.
+    ///
+    /// # Panics
+    /// When the state was already cloned (the setting would not reach the clones).
     pub fn with_not_delegable(mut self, perms: &[&'static str]) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.0) {
-            inner.not_delegable.extend_from_slice(perms);
-        }
+        self.building("with_not_delegable")
+            .not_delegable
+            .extend_from_slice(perms);
         self
     }
 
-    /// Whether an API token may never carry `perm`.
-    pub(crate) fn not_delegable(&self, perm: &str) -> bool {
+    /// The state while it is being built. A builder call after the state was cloned would change
+    /// nothing for the clones (security settings among them), so it panics at startup instead.
+    fn building(&mut self, call: &str) -> &mut Inner {
+        match Arc::get_mut(&mut self.0) {
+            Some(inner) => inner,
+            None => panic!("Auth::{call} must be called before the state is cloned"),
+        }
+    }
+
+    /// Whether an API token may never carry `perm` ([`AUTH_NOT_DELEGABLE`] plus the app's), so
+    /// an app can assert its setup.
+    pub fn not_delegable(&self, perm: &str) -> bool {
         AUTH_NOT_DELEGABLE.contains(&perm) || self.0.not_delegable.contains(&perm)
     }
 
@@ -298,9 +309,7 @@ impl Auth {
     /// `kyc_locked`); a failing port refuses too (503 `kyc_unavailable`). Without this call
     /// nothing is locked (tests, development). Call while building the state, before cloning.
     pub fn with_kyc(mut self, kyc: Arc<dyn ports::kyc::KycPort>) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.0) {
-            inner.kyc = Some(kyc);
-        }
+        self.building("with_kyc").kyc = Some(kyc);
         self
     }
 
@@ -323,9 +332,7 @@ impl Auth {
     /// Turns on the profile avatar (decisions §87): `PATCH /me` may set an `avatar` upload of the
     /// caller and `/me` shows its public URL. Call while building the state, before cloning.
     pub fn with_media(mut self, media: Arc<dyn ports::media::MediaLookupPort>) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.0) {
-            inner.media = Some(media);
-        }
+        self.building("with_media").media = Some(media);
         self
     }
 
@@ -339,9 +346,7 @@ impl Auth {
         port: Arc<dyn ports::support::SupportChannelPort>,
         login_url: Option<String>,
     ) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.0) {
-            inner.support = Some(telegram::SupportHook { port, login_url });
-        }
+        self.building("with_support").support = Some(telegram::SupportHook { port, login_url });
         self
     }
 

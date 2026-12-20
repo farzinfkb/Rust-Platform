@@ -88,6 +88,10 @@ for entry in $CONSUMERS; do
   # applied to the copy: a breaking release is gated on the consumers as they will be.
   cpatch="$ROOT/.dev/consumer-patches/$name.patch"
   if [[ -f "$cpatch" ]]; then
+    # The patch is what the consumer commits: it must not carry this machine's paths.
+    if grep -qE '^\+.*(path = "/|'"$ROOT"')' "$cpatch"; then
+      echo "   FAIL: $cpatch adds absolute paths (local rewiring leaked into the patch)"; exit 1
+    fi
     # The copy lives inside this repo: stop git from finding it, or apply skips every path.
     GIT_CEILING_DIRECTORIES="$work" git apply --whitespace=nowarn "$cpatch"
     echo "   applied switch patch $cpatch"

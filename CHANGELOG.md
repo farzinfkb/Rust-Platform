@@ -3,6 +3,10 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
+## Unreleased
+
+Security and reliability fixes.
+
 ## v0.2.0 — 2026-12-20
 
 Base modules `mod-auth`, `mod-audit`, `mod-settings`, `mod-backup`, moved from the web shop

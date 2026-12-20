@@ -42,6 +42,7 @@ const KNOWN: &[&str] = &[
 struct Env {
     db: TestDb,
     app: Router,
+    auth: Auth,
 }
 
 async fn env() -> Env {
@@ -81,7 +82,7 @@ async fn env() -> Env {
             mod_auth::session_layer,
         ))
         .with_state(auth.clone());
-    Env { db, app }
+    Env { db, app, auth }
 }
 
 impl Env {
@@ -1164,4 +1165,20 @@ async fn identity_bound_scopes_are_not_delegable_and_dropped_if_stored() {
         e.bearer("GET", "/api/v1/admin/users", None, &t).await.0,
         StatusCode::UNAUTHORIZED
     );
+}
+
+#[tokio::test]
+async fn the_apps_non_delegable_scopes_are_visible_and_late_builders_panic() {
+    let e = env().await;
+    assert!(e.auth.not_delegable("admin.access"));
+    assert!(e.auth.not_delegable("reseller.access"));
+    assert!(e.auth.not_delegable("training.view"));
+    assert!(!e.auth.not_delegable("users.view"));
+    // A setting added after the state was shared would not reach the clones: refuse loudly.
+    let shared = e.auth.clone();
+    let late = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        e.auth.clone().with_not_delegable(&["users.view"])
+    }));
+    assert!(late.is_err(), "a builder after clone must panic");
+    assert!(!shared.not_delegable("users.view"));
 }
