@@ -126,3 +126,10 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   literal cannot build against v0.2.0 kits. the shop bot moves to v0.2.0 once the web shop's
   switch is merged (pin `mod-wallet` at that commit) or once `mod-wallet` moves here; until then
   the v0.2.0 gate runs without the shop bot (`PLATFORM_CONSUMERS`), and the shop bot stays on its pins.
+
+## 11. mod-provisioning and mod-subscriptions (owner decision 2026-12-20)
+
+- Built in the shop bot first, then moved here as generic modules (same path as the v0.2.0 modules:
+  contract, copy, freeze in the shop bot, switch patch). the shop bot keeps them brand-free and inside
+  the module rules (own crate and schema, ports and IDs only, forward-only migrations) so the
+  move needs no rewrite.
