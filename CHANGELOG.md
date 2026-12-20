@@ -3,7 +3,22 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
-## v0.2.3 — 2026-12-20
+## v0.2.4 — 2026-12-20
+
+`mod-media` fix (the web shop request): rendition policy v2. Before, a rendition not smaller than
+the original was dropped per format, so for small, well-compressed originals WebP often had fewer
+widths than AVIF (a browser without AVIF then picked from a shorter srcset; the native width was
+lost most). Now every rendition the transcoder makes is kept, so both formats cover the same
+widths.
+
+- The variants job's dedupe key gains the policy version: `media.variants:<id>:w<widths>:v2`
+  (`RENDITION_POLICY`; bump it whenever the output rules change). Finished jobs under the old
+  keys no longer block the re-run.
+- Migration 0009 sets `variants_state = NULL` for every image the job finished (`done`), so the
+  sweep makes their renditions again and the job replaces the old files.
+- No API change. Consumers only move the tag; the sweep re-runs on the next deploy.
+
+
 
 New crate `mod-inbox`, moved from the web shop `5e27c617` and made generic over the app's
 notification kinds, broadcast audiences and link prefix (contract:
