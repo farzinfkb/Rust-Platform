@@ -2519,6 +2519,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "mod-inbox"
+version = "0.2.2"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "futures-util",
+ "http-body-util",
+ "kit-api",
+ "kit-db",
+ "kit-http",
+ "ports",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tokio",
+ "tower",
+ "tracing",
+]
+
+[[package]]
 name = "mod-media"
 version = "0.2.2"
 dependencies = [
