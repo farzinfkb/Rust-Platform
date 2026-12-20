@@ -45,6 +45,7 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
         name: "http_log",
         sql: include_str!("../migrations/0001_http_log.sql"),
     }],
+    baseline: None,
 };
 
 /// Rows a CSV export writes at most.

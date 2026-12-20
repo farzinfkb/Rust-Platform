@@ -13,9 +13,20 @@
 #   * a consumer that still carries its own copies of platform crates gets them replaced by ours.
 # Consumer list: PLATFORM_CONSUMERS (space-separated name=path), default below. A consumer whose
 # path is missing or has no Cargo.toml is reported and skipped.
+#
+# Disk: each consumer build needs several GB. The gate refuses to start below MIN_FREE_GB
+# (default 15) and deletes each consumer's build output when that consumer is done
+# (KEEP_CONSUMER_TARGETS=1 keeps them for faster reruns).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
+
+free_gb() { df -Pk "$ROOT" | awk 'NR==2 {print int($4 / 1048576)}'; }
+MIN_FREE_GB=${MIN_FREE_GB:-15}
+if (( $(free_gb) < MIN_FREE_GB )); then
+  echo "!! only $(free_gb) GB free on the disk holding $ROOT (need ${MIN_FREE_GB}); free space or set MIN_FREE_GB" >&2
+  exit 1
+fi
 REPO_URL="https://github.com/farzinfkb/Rust-Platform"
 # Git sources whose platform crates are redirected to this checkout.
 PATCH_URLS=("$REPO_URL" "https://github.com/example/web-shop.git")
@@ -94,5 +105,6 @@ for entry in $CONSUMERS; do
   cargo test --workspace --all-features
   unset CARGO_TARGET_DIR
   cd "$ROOT"
+  if [[ "${KEEP_CONSUMER_TARGETS:-}" != 1 ]]; then rm -rf "$work/target"; fi
 done
 echo "OK"

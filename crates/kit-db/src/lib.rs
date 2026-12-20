@@ -15,7 +15,7 @@ pub mod testing;
 pub use db::{DEFAULT_DATABASE_URL, Db, database_url};
 pub use error::{Error, Result};
 pub use id::new_id;
-pub use migrate::{Migration, ModuleMigrations, migrate};
+pub use migrate::{Baseline, Migration, ModuleMigrations, migrate};
 
 /// Re-exported so modules use exactly the sqlx version this crate was built against.
 pub use sqlx;

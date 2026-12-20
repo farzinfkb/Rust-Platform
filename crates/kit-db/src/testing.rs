@@ -122,3 +122,152 @@ impl Drop for TestDb {
         let _ = handle.join();
     }
 }
+
+/// A canonical, order-independent description of everything in `schema`: tables and columns
+/// (type, nullability, default), constraints, indexes, views, sequences, functions and
+/// triggers. Two databases with equal snapshots have the same schema for that module. Built
+/// from the catalog rather than `pg_dump`, so it needs no client binary of a matching version.
+/// The schema name is replaced by `$schema` so snapshots of different modules' copies compare.
+#[allow(clippy::expect_used)]
+pub async fn schema_snapshot(db: &Db, schema: &str) -> Vec<String> {
+    const SQL: &str = r"
+        SELECT 'column ' || c.relname || '.' || a.attname || ' ' || format_type(a.atttypid, a.atttypmod)
+               || CASE WHEN a.attnotnull THEN ' not null' ELSE '' END
+               || coalesce(' default ' || pg_get_expr(d.adbin, d.adrelid), '')
+               || CASE WHEN a.attgenerated <> '' THEN ' generated' ELSE '' END
+          FROM pg_attribute a
+          JOIN pg_class c ON c.oid = a.attrelid
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+          LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+         WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'v', 'm') AND a.attnum > 0 AND NOT a.attisdropped
+        UNION ALL
+        SELECT 'constraint ' || c.relname || ' ' || pg_get_constraintdef(k.oid)
+          FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid
+          JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1
+        UNION ALL
+        SELECT 'domain-constraint ' || t.typname || ' ' || pg_get_constraintdef(k.oid)
+          FROM pg_constraint k JOIN pg_type t ON t.oid = k.contypid
+          JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = $1
+        UNION ALL
+        SELECT 'index ' || pg_get_indexdef(i.indexrelid)
+          FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+          JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1
+        UNION ALL
+        SELECT 'view ' || c.relname || ' ' || pg_get_viewdef(c.oid)
+          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = $1 AND c.relkind IN ('v', 'm')
+        UNION ALL
+        SELECT 'sequence ' || c.relname
+          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = $1 AND c.relkind = 'S'
+        UNION ALL
+        SELECT 'type ' || t.typname || ' ' || t.typtype::text
+               || coalesce(' ' || (SELECT string_agg(e.enumlabel, ',' ORDER BY e.enumsortorder)
+                                     FROM pg_enum e WHERE e.enumtypid = t.oid), '')
+          FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+         WHERE n.nspname = $1 AND t.typtype IN ('e', 'd', 'c')
+           AND NOT EXISTS (SELECT 1 FROM pg_class c WHERE c.reltype = t.oid)
+        UNION ALL
+        SELECT 'function ' || pg_get_functiondef(p.oid)
+          FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE n.nspname = $1 AND p.prokind IN ('f', 'p')
+        UNION ALL
+        SELECT 'trigger ' || pg_get_triggerdef(t.oid)
+          FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = $1 AND NOT t.tgisinternal";
+    let rows: Vec<(String,)> = sqlx::query_as(SQL)
+        .bind(schema)
+        .fetch_all(db.pool())
+        .await
+        .expect("schema snapshot");
+    let quoted = format!("\"{schema}\".");
+    let plain = format!("{schema}.");
+    let mut out: Vec<String> = rows
+        .into_iter()
+        .map(|(s,)| {
+            s.replace(&quoted, "$schema.")
+                .replace(&plain, "$schema.")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Row count of every table in `schema`, sorted by table name.
+#[allow(clippy::expect_used)]
+pub async fn row_counts(db: &Db, schema: &str) -> Vec<(String, i64)> {
+    let tables: Vec<(String,)> = sqlx::query_as(
+        "SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = $1 AND c.relkind IN ('r', 'p') ORDER BY 1",
+    )
+    .bind(schema)
+    .fetch_all(db.pool())
+    .await
+    .expect("list tables");
+    let mut out = Vec::with_capacity(tables.len());
+    for (t,) in tables {
+        let (n,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM \"{schema}\".\"{t}\""
+        )))
+        .fetch_one(db.pool())
+        .await
+        .expect("count rows");
+        out.push((t, n));
+    }
+    out
+}
+
+/// What differs between a module migrated through its baseline and through its full history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaselineDiff {
+    /// Snapshot lines present only with the full history (e.g. removed app-specific CHECKs).
+    pub only_history: Vec<String>,
+    /// Snapshot lines present only with the baseline. Should be empty.
+    pub only_baseline: Vec<String>,
+    /// Row counts per table: (table, history, baseline), only where they differ.
+    pub rows: Vec<(String, i64, i64)>,
+}
+
+/// Migrates two fresh databases: one with `m` as declared (baseline, then the remaining items)
+/// and one with every item of `m` run in order (baseline ignored), each after `deps`. Returns
+/// the differences in `m.schema`. Panics if `m` has no baseline.
+#[allow(clippy::expect_used)]
+pub async fn baseline_diff(m: &ModuleMigrations, deps: &[&ModuleMigrations]) -> BaselineDiff {
+    assert!(m.baseline.is_some(), "{} has no baseline", m.schema);
+    let history = ModuleMigrations {
+        baseline: None,
+        ..*m
+    };
+    let mut with_history: Vec<&ModuleMigrations> = deps.to_vec();
+    with_history.push(&history);
+    let mut with_baseline: Vec<&ModuleMigrations> = deps.to_vec();
+    with_baseline.push(m);
+
+    let h = TestDb::new(&with_history).await;
+    let b = TestDb::new(&with_baseline).await;
+    let hs = schema_snapshot(h.db(), m.schema).await;
+    let bs = schema_snapshot(b.db(), m.schema).await;
+    let hr = row_counts(h.db(), m.schema).await;
+    let br = row_counts(b.db(), m.schema).await;
+    h.cleanup().await;
+    b.cleanup().await;
+
+    let only_history = hs.iter().filter(|l| !bs.contains(l)).cloned().collect();
+    let only_baseline = bs.iter().filter(|l| !hs.contains(l)).cloned().collect();
+    let rows = hr
+        .iter()
+        .filter_map(|(t, n)| {
+            let m = br.iter().find(|(bt, _)| bt == t).map_or(0, |(_, n)| *n);
+            (m != *n).then(|| (t.clone(), *n, m))
+        })
+        .collect();
+    BaselineDiff {
+        only_history,
+        only_baseline,
+        rows,
+    }
+}

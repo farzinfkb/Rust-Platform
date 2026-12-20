@@ -289,14 +289,14 @@ mod tests {
 
     #[test]
     fn database_url_becomes_libpq_variables() {
-        let t = DbTarget::from_url("postgres://u%40x:p%2Fw%3Aord@127.0.0.1:25432/acme_staging")
-            .unwrap();
+        let t =
+            DbTarget::from_url("postgres://u%40x:p%2Fw%3Aord@127.0.0.1:25432/app_staging").unwrap();
         let env: HashMap<_, _> = t.env().into_iter().collect();
         assert_eq!(env["PGHOST"], "127.0.0.1");
         assert_eq!(env["PGPORT"], "25432");
         assert_eq!(env["PGUSER"], "u@x");
         assert_eq!(env["PGPASSWORD"], "p/w:ord");
-        assert_eq!(env["PGDATABASE"], "acme_staging");
+        assert_eq!(env["PGDATABASE"], "app_staging");
         let s =
             DbTarget::from_url("postgres:///db?host=/var/run/postgresql&sslmode=disable").unwrap();
         let env: HashMap<_, _> = s.env().into_iter().collect();

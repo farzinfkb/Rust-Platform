@@ -232,6 +232,10 @@ impl<S> Route<S> {
 /// The whole API: all modules' routes.
 pub struct Api<S> {
     pub(crate) routes: Vec<Route<S>>,
+    /// Components replaced when the document is built (see [`Api::key_component`]).
+    pub(crate) overrides: Vec<(&'static str, serde_json::Value)>,
+    /// String values replaced inside every example (see [`Api::example_text`]).
+    pub(crate) example_texts: Vec<(&'static str, &'static str)>,
 }
 
 impl<S: Clone + Send + Sync + 'static> Default for Api<S> {
@@ -242,13 +246,34 @@ impl<S: Clone + Send + Sync + 'static> Default for Api<S> {
 
 impl<S: Clone + Send + Sync + 'static> Api<S> {
     pub fn new() -> Self {
-        Self { routes: Vec::new() }
+        Self {
+            routes: Vec::new(),
+            overrides: Vec::new(),
+            example_texts: Vec::new(),
+        }
     }
 
     /// Adds a module's routes.
     #[must_use]
     pub fn module(mut self, routes: Vec<Route<S>>) -> Self {
         self.routes.extend(routes);
+        self
+    }
+
+    /// Replaces every string value equal to `from` inside response examples with `to`, so an app
+    /// can show its own name where shared modules use a neutral placeholder.
+    #[must_use]
+    pub fn example_text(mut self, from: &'static str, to: &'static str) -> Self {
+        self.example_texts.push((from, to));
+        self
+    }
+
+    /// Opt-in: replaces the existing component `reg.name()` with the registry's closed enum when
+    /// the OpenAPI document is built. [`Api::validate_components`] fails if no such component
+    /// exists, so a registry never adds a new type to the generated client.
+    #[must_use]
+    pub fn key_component<M>(mut self, reg: &crate::KeyRegistry<M>) -> Self {
+        self.overrides.push((reg.name(), reg.schema()));
         self
     }
 

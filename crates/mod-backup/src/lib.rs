@@ -45,6 +45,7 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
         name: "init",
         sql: include_str!("../migrations/0001_init.sql"),
     }],
+    baseline: None,
 };
 
 /// The scheduled job kind.

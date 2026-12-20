@@ -99,6 +99,18 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
             .collect()
     }
 
+    /// Fails when a [`Api::key_component`] names a component the document does not have.
+    pub fn validate_components(&self, info: &ApiInfo) -> Result<(), String> {
+        let doc = self.openapi(info);
+        let schemas = &doc["components"]["schemas"];
+        for (name, _) in &self.overrides {
+            if schemas.get(*name).is_none() {
+                return Err(format!("key_component: no component named {name}"));
+            }
+        }
+        Ok(())
+    }
+
     /// The OpenAPI 3.1 document.
     pub fn openapi(&self, info: &ApiInfo) -> Value {
         let mut generator = Self::generator();
@@ -114,8 +126,19 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
             item[r.method.lower()] = op;
         }
 
+        if !self.example_texts.is_empty() {
+            for item in paths.values_mut() {
+                replace_in_examples(item, &self.example_texts, false);
+            }
+        }
+
         let mut schemas: Map<String, Value> =
             generator.take_definitions(true).into_iter().collect();
+        for (name, schema) in &self.overrides {
+            if schemas.contains_key(*name) {
+                schemas.insert((*name).to_string(), schema.clone());
+            }
+        }
         let codes: Vec<&str> = self.error_codes().into_iter().collect();
         schemas.insert("ErrorCode".into(), json!({"type": "string", "enum": codes}));
         schemas.insert(
@@ -158,6 +181,26 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
             },
             "x-permissions": perms,
         })
+    }
+}
+
+/// Replaces whole string values inside `example` objects.
+fn replace_in_examples(v: &mut Value, texts: &[(&str, &str)], inside: bool) {
+    match v {
+        Value::String(s) if inside => {
+            if let Some((_, to)) = texts.iter().find(|(from, _)| *from == s.as_str()) {
+                *s = (*to).to_string();
+            }
+        }
+        Value::Array(a) => a
+            .iter_mut()
+            .for_each(|x| replace_in_examples(x, texts, inside)),
+        Value::Object(o) => {
+            for (k, x) in o.iter_mut() {
+                replace_in_examples(x, texts, inside || k == "example" || k == "examples");
+            }
+        }
+        _ => {}
     }
 }
 

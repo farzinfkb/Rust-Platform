@@ -21,6 +21,42 @@ pub struct Migration {
 pub struct ModuleMigrations {
     pub schema: &'static str,
     pub items: &'static [Migration],
+    /// Optional squash of `items[..=upto]` for databases where this schema has no applied
+    /// migrations yet. See [`Baseline`].
+    pub baseline: Option<Baseline>,
+}
+
+impl ModuleMigrations {
+    /// Migrations without a baseline.
+    #[must_use]
+    pub const fn new(schema: &'static str, items: &'static [Migration]) -> Self {
+        Self {
+            schema,
+            items,
+            baseline: None,
+        }
+    }
+
+    /// The same migrations with a baseline for new databases.
+    #[must_use]
+    pub const fn with_baseline(mut self, upto: i64, sql: &'static str) -> Self {
+        self.baseline = Some(Baseline { upto, sql });
+        self
+    }
+}
+
+/// A squash of a module's first migrations, used only when the module's schema has no applied
+/// migrations. The runner applies `sql` in one transaction and records every declared version
+/// `<= upto` (with that migration's own checksum, flagged `baseline`), then runs the remaining
+/// items as usual. Existing databases never see it, so released migrations stay byte-identical
+/// while new databases can skip app-specific seed rows those migrations once contained.
+///
+/// A baseline must create the same schema as `items[..=upto]` apart from documented
+/// differences; modules prove this with an equivalence test (see `testing::schema_dump`).
+#[derive(Debug, Clone, Copy)]
+pub struct Baseline {
+    pub upto: i64,
+    pub sql: &'static str,
 }
 
 fn checksum(sql: &str) -> String {
@@ -71,7 +107,48 @@ fn validate(modules: &[&ModuleMigrations]) -> Result<()> {
             }
             previous = it.version;
         }
+        if let Some(b) = m.baseline
+            && !m.items.iter().any(|i| i.version == b.upto)
+        {
+            return Err(Error::InvalidBaseline {
+                schema: m.schema.to_owned(),
+                upto: b.upto,
+            });
+        }
     }
+    Ok(())
+}
+
+async fn apply_baseline(conn: &mut PgConnection, m: &ModuleMigrations, b: Baseline) -> Result<()> {
+    let schema = m.schema;
+    let mut tx = conn.begin().await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET LOCAL search_path TO \"{schema}\""
+    )))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::raw_sql(b.sql)
+        .execute(&mut *tx)
+        .await
+        .map_err(|source| Error::MigrationFailed {
+            schema: schema.to_owned(),
+            version: b.upto,
+            name: "baseline".to_owned(),
+            source,
+        })?;
+    for it in m.items.iter().filter(|i| i.version <= b.upto) {
+        sqlx::query(
+            "INSERT INTO kit.schema_migrations (schema, version, name, checksum, baseline) VALUES ($1, $2, $3, $4, true)",
+        )
+        .bind(schema)
+        .bind(it.version)
+        .bind(it.name)
+        .bind(checksum(it.sql))
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    tracing::info!(schema, upto = b.upto, "migration baseline applied");
     Ok(())
 }
 
@@ -111,7 +188,9 @@ async fn run(conn: &mut PgConnection, modules: &[&ModuleMigrations]) -> Result<(
              checksum   text        NOT NULL,
              applied_at timestamptz NOT NULL DEFAULT now(),
              PRIMARY KEY (schema, version)
-         );",
+         );
+         ALTER TABLE kit.schema_migrations
+             ADD COLUMN IF NOT EXISTS baseline boolean NOT NULL DEFAULT false;",
     )
     .execute(&mut *conn)
     .await?;
@@ -142,6 +221,13 @@ async fn migrate_module(conn: &mut PgConnection, m: &ModuleMigrations) -> Result
         .map(|(v, n, c)| (*v, (n.clone(), c.clone())))
         .collect();
     let max_applied = rows.last().map_or(0, |r| r.0);
+
+    if rows.is_empty()
+        && let Some(b) = m.baseline
+    {
+        apply_baseline(conn, m, b).await?;
+        return Box::pin(migrate_module(conn, m)).await;
+    }
 
     let declared: HashMap<i64, &Migration> = m.items.iter().map(|i| (i.version, i)).collect();
     for (version, (name, sum)) in &applied {

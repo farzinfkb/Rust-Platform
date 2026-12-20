@@ -7,10 +7,12 @@ mod access;
 mod mcp;
 mod openapi;
 pub mod paging;
+mod registry;
 mod route;
 
 pub use access::{Access, Principal};
 pub use mcp::{DENIED_WORDS, McpTool, mcp_name_denied};
 pub use openapi::{ApiInfo, CatalogEntry};
 pub use paging::{Page, PageQuery};
+pub use registry::KeyRegistry;
 pub use route::{Api, ErrorSpec, Method, Route, SchemaRef};

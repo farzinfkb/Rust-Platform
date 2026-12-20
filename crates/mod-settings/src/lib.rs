@@ -67,6 +67,7 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             sql: include_str!("../migrations/0002_saved_filters.sql"),
         },
     ],
+    baseline: None,
 };
 
 /// Permissions this module checks.

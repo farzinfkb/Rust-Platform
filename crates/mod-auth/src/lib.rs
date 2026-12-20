@@ -148,6 +148,7 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             sql: include_str!("../migrations/0014_webauthn.sql"),
         },
     ],
+    baseline: None,
 };
 
 /// OTP policy.

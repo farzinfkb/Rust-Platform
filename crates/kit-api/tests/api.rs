@@ -235,3 +235,87 @@ async fn token_principals_only_reach_permission_routes() {
     );
     assert_eq!(call("/perm", true).await.0, StatusCode::OK);
 }
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Purpose {
+    Avatar,
+    Other,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Upload {
+    purpose: Purpose,
+}
+
+fn upload_api() -> Api<()> {
+    Api::new().module(vec![
+        Route::new(
+            Method::Get,
+            "/api/v1/upload",
+            "getUpload",
+            Access::Public,
+            get(|| async { Json(json!({"purpose": "avatar"})) }),
+        )
+        .doc("media", "Get an upload")
+        .returns::<Upload>(200, || json!({"purpose": "avatar"})),
+    ])
+}
+
+#[test]
+fn key_component_replaces_an_existing_component_only() {
+    let info = ApiInfo {
+        title: "t",
+        version: "1",
+        description: "",
+    };
+    let mut reg = kit_api::KeyRegistry::new("Purpose");
+    reg.add("avatar", ()).add("catalog_image", ());
+    let api = upload_api().key_component(&reg);
+    api.validate_components(&info).expect("component exists");
+    let doc = api.openapi(&info);
+    assert_eq!(
+        doc["components"]["schemas"]["Purpose"]["enum"],
+        json!(["avatar", "catalog_image"])
+    );
+
+    let missing = kit_api::KeyRegistry::<()>::new("NoSuchComponent");
+    let api = upload_api().key_component(&missing);
+    assert!(api.validate_components(&info).is_err());
+    assert!(
+        api.openapi(&info)["components"]["schemas"]
+            .get("NoSuchComponent")
+            .is_none()
+    );
+}
+
+#[test]
+fn without_key_component_the_document_is_unchanged() {
+    let info = ApiInfo {
+        title: "t",
+        version: "1",
+        description: "",
+    };
+    let mut reg = kit_api::KeyRegistry::new("Purpose");
+    reg.add("x", ());
+    // A validation-only registry: never passed to key_component.
+    assert_eq!(upload_api().openapi(&info), upload_api().openapi(&info));
+    assert!(reg.contains("x"));
+}
+
+#[test]
+fn example_text_replaces_whole_strings_in_examples_only() {
+    let info = ApiInfo {
+        title: "t",
+        version: "1",
+        description: "",
+    };
+    let doc = upload_api().example_text("avatar", "logo").openapi(&info);
+    let s = doc.to_string();
+    assert!(s.contains(r#""purpose":"logo""#), "{s}");
+    // The schema enum is not an example and keeps its value.
+    assert_eq!(
+        doc["components"]["schemas"]["Purpose"]["enum"],
+        json!(["avatar", "other"])
+    );
+}

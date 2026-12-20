@@ -45,6 +45,8 @@ pub enum Error {
         #[source]
         source: sqlx::Error,
     },
+    #[error("schema {schema:?}: baseline upto {upto} is not a declared migration version")]
+    InvalidBaseline { schema: String, upto: i64 },
     #[error("DATABASE_URL is not valid unicode")]
     BadEnv,
 }

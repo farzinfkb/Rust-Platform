@@ -19,6 +19,7 @@ static ALPHA_V1: ModuleMigrations = ModuleMigrations {
                   INSERT INTO things VALUES ('00000000-0000-7000-8000-000000000002', 'b');",
         },
     ],
+    baseline: None,
 };
 
 static ALPHA_TAMPERED: ModuleMigrations = ModuleMigrations {
@@ -31,6 +32,7 @@ static ALPHA_TAMPERED: ModuleMigrations = ModuleMigrations {
         },
         ALPHA_V1.items[1],
     ],
+    baseline: None,
 };
 
 static ALPHA_V3: ModuleMigrations = ModuleMigrations {
@@ -44,6 +46,7 @@ static ALPHA_V3: ModuleMigrations = ModuleMigrations {
             sql: "ALTER TABLE things ADD COLUMN extra int;",
         },
     ],
+    baseline: None,
 };
 
 static BETA: ModuleMigrations = ModuleMigrations {
@@ -54,6 +57,7 @@ static BETA: ModuleMigrations = ModuleMigrations {
         // Same table name as alpha: must not collide because schemas are separate.
         sql: "CREATE TABLE things (id uuid PRIMARY KEY, n int);",
     }],
+    baseline: None,
 };
 
 static BAD_ORDER: ModuleMigrations = ModuleMigrations {
@@ -70,11 +74,13 @@ static BAD_ORDER: ModuleMigrations = ModuleMigrations {
             sql: "SELECT 1",
         },
     ],
+    baseline: None,
 };
 
 static BAD_SCHEMA: ModuleMigrations = ModuleMigrations {
     schema: "Bad; DROP",
     items: &[],
+    baseline: None,
 };
 
 static FAILING: ModuleMigrations = ModuleMigrations {
@@ -91,6 +97,7 @@ static FAILING: ModuleMigrations = ModuleMigrations {
             sql: "CREATE TABLE half (id int); SELECT * FROM does_not_exist;",
         },
     ],
+    baseline: None,
 };
 
 async fn count(t: &TestDb, sql: &'static str) -> i64 {
@@ -158,6 +165,7 @@ async fn removed_applied_migration_is_rejected() {
     static ONLY_FIRST: ModuleMigrations = ModuleMigrations {
         schema: "alpha",
         items: &[ALPHA_V1.items[0]],
+        baseline: None,
     };
     let err = migrate(t.db(), &[&ONLY_FIRST]).await.unwrap_err();
     assert!(
@@ -183,6 +191,7 @@ async fn out_of_order_versions_rejected() {
             name: "two",
             sql: "SELECT 1",
         }],
+        baseline: None,
     };
     static V1_AND_V2: ModuleMigrations = ModuleMigrations {
         schema: "gap",
@@ -198,6 +207,7 @@ async fn out_of_order_versions_rejected() {
                 sql: "SELECT 1",
             },
         ],
+        baseline: None,
     };
     migrate(t.db(), &[&V2_ONLY]).await.unwrap();
     let err = migrate(t.db(), &[&V1_AND_V2]).await.unwrap_err();
