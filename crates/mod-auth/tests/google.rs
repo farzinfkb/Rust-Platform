@@ -1,0 +1,1536 @@
+//! Google sign-in (AUTH-05, decisions §63) against a local fake IdP: our own RSA keys, a JWKS
+//! and token endpoint served through the injectable `GoogleHttp` seam, no network.
+
+#[path = "support/google_keys.rs"]
+mod google_keys;
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering::SeqCst},
+};
+
+use async_trait::async_trait;
+use axum::{
+    Router,
+    body::Body,
+    http::{HeaderMap, Request, StatusCode, header},
+    middleware,
+};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use http_body_util::BodyExt;
+use kit_api::Api;
+use kit_db::{Uuid, testing::TestDb};
+use mod_auth::{
+    AppMeta, Auth, AuthConfig, Branding, GoogleConfig, GoogleHttp, HttpReply, Identifier,
+    MemorySender, OtpPolicy,
+};
+use ring::{
+    rand::SystemRandom,
+    signature::{RSA_PKCS1_SHA256, RsaKeyPair},
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tower::ServiceExt;
+
+const CLIENT_ID: &str = "client-123.apps.googleusercontent.com";
+const CLIENT_SECRET: &str = "test-client-secret-value";
+const REDIRECT: &str = "https://shop.example/api/v1/auth/google/callback";
+const KID1: &str = "kid-one";
+const KID2: &str = "kid-two";
+
+// ------------------------------------------------------------------------------------------
+// Fake IdP
+// ------------------------------------------------------------------------------------------
+
+#[derive(Default)]
+struct IdpState {
+    /// (kid, modulus base64url) served by the JWKS.
+    keys: Vec<(String, String)>,
+    /// code -> (id_token, PKCE code_challenge it must be redeemed with)
+    codes: HashMap<String, (String, String)>,
+    token_down: bool,
+    jwks_down: bool,
+}
+
+#[derive(Default)]
+struct FakeIdp {
+    state: Mutex<IdpState>,
+    jwks_calls: AtomicUsize,
+    token_calls: AtomicUsize,
+}
+
+impl FakeIdp {
+    fn serve_key(&self, kid: &str, n: &str) {
+        self.state
+            .lock()
+            .expect("lock")
+            .keys
+            .push((kid.into(), n.into()));
+    }
+
+    fn register(&self, code: &str, id_token: &str, challenge: &str) {
+        self.state
+            .lock()
+            .expect("lock")
+            .codes
+            .insert(code.into(), (id_token.into(), challenge.into()));
+    }
+}
+
+fn reply(status: u16, body: Value, max_age: Option<u64>) -> Result<HttpReply, String> {
+    Ok(HttpReply {
+        status,
+        body: serde_json::to_vec(&body).expect("json"),
+        max_age,
+    })
+}
+
+#[async_trait]
+impl GoogleHttp for FakeIdp {
+    async fn get(&self, url: &str) -> Result<HttpReply, String> {
+        assert_eq!(url, mod_auth::GoogleConfig::new("", "", "").jwks_uri);
+        self.jwks_calls.fetch_add(1, SeqCst);
+        let st = self.state.lock().expect("lock");
+        if st.jwks_down {
+            return Err("unreachable".into());
+        }
+        let keys: Vec<Value> = st
+            .keys
+            .iter()
+            .map(|(kid, n)| json!({"kty": "RSA", "alg": "RS256", "use": "sig", "kid": kid, "n": n, "e": "AQAB"}))
+            .collect();
+        reply(200, json!({"keys": keys}), Some(3600))
+    }
+
+    async fn post_form(&self, url: &str, form: &[(&str, &str)]) -> Result<HttpReply, String> {
+        assert_eq!(url, mod_auth::GoogleConfig::new("", "", "").token_endpoint);
+        self.token_calls.fetch_add(1, SeqCst);
+        let f: HashMap<&str, &str> = form.iter().copied().collect();
+        let mut st = self.state.lock().expect("lock");
+        if st.token_down {
+            return Err("unreachable".into());
+        }
+        let bad = || reply(400, json!({"error": "invalid_grant"}), None);
+        if f.get("grant_type") != Some(&"authorization_code")
+            || f.get("client_id") != Some(&CLIENT_ID)
+            || f.get("client_secret") != Some(&CLIENT_SECRET)
+            || f.get("redirect_uri") != Some(&REDIRECT)
+        {
+            return bad();
+        }
+        // A code works once and only with the verifier that matches the challenge (PKCE).
+        let Some((id_token, challenge)) = f.get("code").and_then(|c| st.codes.remove(*c)) else {
+            return bad();
+        };
+        let verifier = f.get("code_verifier").copied().unwrap_or_default();
+        if URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())) != challenge {
+            return bad();
+        }
+        reply(
+            200,
+            json!({"id_token": id_token, "access_token": "ignored", "token_type": "Bearer"}),
+            None,
+        )
+    }
+}
+
+fn sign(key_b64: &str, kid: &str, alg: &str, claims: &Value) -> String {
+    let b = |v: &Value| URL_SAFE_NO_PAD.encode(serde_json::to_vec(v).expect("json"));
+    let signing = format!(
+        "{}.{}",
+        b(&json!({"alg": alg, "kid": kid, "typ": "JWT"})),
+        b(claims)
+    );
+    let pair = RsaKeyPair::from_pkcs8(&STANDARD.decode(key_b64).expect("b64")).expect("key");
+    let mut sig = vec![0u8; pair.public().modulus_len()];
+    pair.sign(
+        &RSA_PKCS1_SHA256,
+        &SystemRandom::new(),
+        signing.as_bytes(),
+        &mut sig,
+    )
+    .expect("sign");
+    format!("{signing}.{}", URL_SAFE_NO_PAD.encode(sig))
+}
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn claims(nonce: &str, sub: &str, email: &str) -> Value {
+    json!({
+        "iss": "https://accounts.google.com",
+        "aud": CLIENT_ID,
+        "azp": CLIENT_ID,
+        "sub": sub,
+        "email": email,
+        "email_verified": true,
+        "name": "Ana Test",
+        "nonce": nonce,
+        "iat": now(),
+        "exp": now() + 3600,
+    })
+}
+
+// ------------------------------------------------------------------------------------------
+// Environment
+// ------------------------------------------------------------------------------------------
+
+struct Env {
+    db: TestDb,
+    auth: Auth,
+    app: Router,
+    idp: Arc<FakeIdp>,
+    sender: Arc<MemorySender>,
+}
+
+#[derive(Clone)]
+struct Opts {
+    channels: Vec<&'static str>,
+    google: bool,
+    telegram: bool,
+    refetch_secs: Option<u64>,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Self {
+            channels: vec!["email", "sms"],
+            google: true,
+            telegram: false,
+            refetch_secs: None,
+        }
+    }
+}
+
+async fn env_with(o: Opts) -> Env {
+    let db = TestDb::new(&[&mod_auth::MIGRATIONS]).await;
+    let sender = Arc::new(MemorySender::default());
+    let cfg = AuthConfig {
+        server_key: [7u8; 32],
+        production: false,
+        secure_cookies: true,
+        session_days: 30,
+        otp: OtpPolicy::default(),
+        otp_channels: o.channels.iter().map(|c| (*c).to_owned()).collect(),
+        app: AppMeta {
+            name: "Test".into(),
+            version: "0".into(),
+        },
+        branding: Branding {
+            name: "Test Brand".into(),
+            logo: None,
+        },
+        locales: vec!["fa".into(), "en".into()],
+        features: BTreeMap::new(),
+        known_permissions: vec!["admin.access".into()],
+        client_ip_header: "x-real-ip".into(),
+        telegram: o.telegram.then(|| mod_auth::TelegramConfig {
+            bot_username: "test_bot".into(),
+            webhook_secret: "hook-secret-0123456789".into(),
+        }),
+    };
+    kit_jobs::migrate(db.db().pool()).await.expect("kit_jobs");
+    let idp = Arc::new(FakeIdp::default());
+    idp.serve_key(KID1, google_keys::KEY1_N_B64URL);
+    let mut auth = Auth::new(db.db().clone(), cfg, sender.clone()).expect("auth");
+    if o.google {
+        let mut g = GoogleConfig::new(CLIENT_ID, CLIENT_SECRET, REDIRECT);
+        if let Some(s) = o.refetch_secs {
+            g.jwks_min_refetch_secs = s;
+        }
+        auth = auth.with_google(g, idp.clone()).expect("google");
+    }
+    kit_http::i18n::register(mod_auth::MESSAGES);
+    let app = Api::<Auth>::new()
+        .module(mod_auth::routes())
+        .router()
+        .layer(middleware::from_fn(mod_auth::csrf_layer))
+        .layer(middleware::from_fn_with_state(
+            auth.clone(),
+            mod_auth::session_layer,
+        ))
+        .with_state(auth.clone());
+    Env {
+        db,
+        auth,
+        app,
+        idp,
+        sender,
+    }
+}
+
+async fn env() -> Env {
+    env_with(Opts::default()).await
+}
+
+#[derive(Default)]
+struct Client {
+    cookies: BTreeMap<String, String>,
+}
+
+struct Answer {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Value,
+}
+
+impl Answer {
+    fn location(&self) -> String {
+        self.headers
+            .get(header::LOCATION)
+            .expect("Location header")
+            .to_str()
+            .expect("ascii")
+            .to_owned()
+    }
+
+    fn set_cookies(&self) -> Vec<String> {
+        self.headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().expect("ascii").to_owned())
+            .collect()
+    }
+}
+
+impl Client {
+    async fn call(
+        &mut self,
+        app: &Router,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Answer {
+        let mut b = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("x-real-ip", "10.0.0.1");
+        if !self.cookies.is_empty() {
+            let c: Vec<String> = self
+                .cookies
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            b = b.header(header::COOKIE, c.join("; "));
+        }
+        if let Some(t) = self.cookies.get("csrftoken") {
+            b = b.header("x-csrftoken", t);
+        }
+        let req = match body {
+            Some(v) => b
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(v.to_string())),
+            None => b.body(Body::empty()),
+        }
+        .expect("request");
+        let resp = app.clone().oneshot(req).await.expect("response");
+        for v in resp.headers().get_all(header::SET_COOKIE) {
+            let s = v.to_str().expect("ascii");
+            let (kv, _) = s.split_once(';').unwrap_or((s, ""));
+            let (k, v) = kv.split_once('=').expect("k=v");
+            if v.is_empty() {
+                self.cookies.remove(k);
+            } else {
+                self.cookies.insert(k.into(), v.into());
+            }
+        }
+        let (parts, body) = resp.into_parts();
+        let bytes = body.collect().await.expect("body").to_bytes();
+        Answer {
+            status: parts.status,
+            headers: parts.headers,
+            body: if bytes.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+            },
+        }
+    }
+
+    async fn get(&mut self, e: &Env, path: &str) -> Answer {
+        self.call(&e.app, "GET", path, None).await
+    }
+
+    /// A client that already holds a CSRF cookie (for unsafe methods).
+    async fn with_csrf(e: &Env) -> Self {
+        let mut c = Client::default();
+        c.get(e, "/api/v1/public/config").await;
+        c
+    }
+}
+
+/// What `start` told Google, as the browser would see it.
+struct Flow {
+    state: String,
+    nonce: String,
+    challenge: String,
+    url: kit_egress::Url,
+}
+
+async fn start(e: &Env, c: &mut Client, path: &str) -> (Flow, Answer) {
+    let a = c.get(e, path).await;
+    assert_eq!(a.status, StatusCode::FOUND, "{:?}", a.body);
+    let url = kit_egress::Url::parse(&a.location()).expect("google url");
+    let q: HashMap<String, String> = url
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let f = Flow {
+        state: q["state"].clone(),
+        nonce: q["nonce"].clone(),
+        challenge: q["code_challenge"].clone(),
+        url,
+    };
+    (f, a)
+}
+
+fn code_for(flow: &Flow, id_token: &str, e: &Env) -> String {
+    let code = format!("code-{}", &flow.state[..12]);
+    e.idp.register(&code, id_token, &flow.challenge);
+    code
+}
+
+/// Starts, lets the fake IdP issue `claims_of(nonce)` signed by key 1, and calls the callback.
+async fn login_with(e: &Env, c: &mut Client, claims_of: impl Fn(&str) -> Value) -> (Flow, Answer) {
+    let (flow, _) = start(e, c, "/api/v1/auth/google/start").await;
+    let token = sign(
+        google_keys::KEY1_PKCS8_B64,
+        KID1,
+        "RS256",
+        &claims_of(&flow.nonce),
+    );
+    let code = code_for(&flow, &token, e);
+    let a = c
+        .get(
+            e,
+            &format!(
+                "/api/v1/auth/google/callback?code={code}&state={}",
+                flow.state
+            ),
+        )
+        .await;
+    (flow, a)
+}
+
+async fn login(e: &Env, c: &mut Client, sub: &str, email: &str) -> Answer {
+    login_with(e, c, |nonce| claims(nonce, sub, email)).await.1
+}
+
+fn assert_signed_in(a: &Answer) {
+    assert_eq!(a.status, StatusCode::FOUND);
+    assert!(
+        a.location().starts_with("/panel/login/done"),
+        "{}",
+        a.location()
+    );
+    assert!(
+        a.set_cookies().iter().any(|c| c.starts_with("sessionid=")),
+        "session cookie"
+    );
+}
+
+fn assert_refused(a: &Answer, code: &str) {
+    assert_eq!(a.status, StatusCode::FOUND);
+    assert_eq!(a.location(), format!("/panel/login?error={code}"));
+    assert!(
+        !a.set_cookies().iter().any(|c| c.starts_with("sessionid=")),
+        "no session on a refusal"
+    );
+}
+
+async fn count(e: &Env, sql: &'static str) -> i64 {
+    kit_db::sqlx::query_scalar(sql)
+        .fetch_one(e.db.db().pool())
+        .await
+        .expect("count")
+}
+
+async fn user_for(e: &Env, kind: &str, value: &str) -> Option<Uuid> {
+    kit_db::sqlx::query_scalar("SELECT user_id FROM auth.identities WHERE kind = $1 AND value = $2")
+        .bind(kind)
+        .bind(value)
+        .fetch_optional(e.db.db().pool())
+        .await
+        .expect("identity")
+}
+
+/// A customer with an e-mail identity (what an OTP sign-up leaves behind) and a session.
+async fn customer(e: &Env, email: &str, status: &str) -> Uuid {
+    let id = kit_db::new_id();
+    let pool = e.db.db().pool();
+    kit_db::sqlx::query("INSERT INTO auth.users (id, status) VALUES ($1, $2)")
+        .bind(id)
+        .bind(status)
+        .execute(pool)
+        .await
+        .expect("user");
+    kit_db::sqlx::query(
+        "INSERT INTO auth.identities (id, user_id, kind, value, verified_at) VALUES ($1, $2, 'email', $3, now())",
+    )
+    .bind(kit_db::new_id())
+    .bind(id)
+    .bind(email)
+    .execute(pool)
+    .await
+    .expect("identity");
+    kit_db::sqlx::query(
+        "INSERT INTO auth.user_roles (user_id, role_id) SELECT $1, id FROM auth.roles WHERE name = 'customer'",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .expect("role");
+    id
+}
+
+/// Opens a session row directly and puts its cookie in `c`.
+async fn open_session(e: &Env, c: &mut Client, user: Uuid, kind: &str) {
+    let token = format!("test-session-token-{}", kit_db::new_id().simple());
+    kit_db::sqlx::query(
+        "INSERT INTO auth.sessions (id, token_hash, user_id, kind, expires_at)
+         VALUES ($1, $2, $3, $4, now() + interval '1 day')",
+    )
+    .bind(kit_db::new_id())
+    .bind(Sha256::digest(token.as_bytes()).to_vec())
+    .bind(user)
+    .bind(kind)
+    .execute(e.db.db().pool())
+    .await
+    .expect("session");
+    c.cookies.insert("sessionid".into(), token);
+    c.cookies.insert("csrftoken".into(), "csrf-test".into());
+}
+
+// ------------------------------------------------------------------------------------------
+// Tests
+// ------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn off_unless_configured_and_the_methods_say_so() {
+    let e = env_with(Opts {
+        google: false,
+        ..Opts::default()
+    })
+    .await;
+    let mut c = Client::default();
+    let cfg = c.get(&e, "/api/v1/public/config").await;
+    assert_eq!(cfg.body["auth"]["google"], false);
+    // Start is a browser navigation: it redirects to the login page with the code.
+    let a = c.get(&e, "/api/v1/auth/google/start").await;
+    assert!(a.status.is_redirection(), "{}", a.status);
+    assert!(
+        a.location().ends_with("error=google_unavailable"),
+        "{}",
+        a.location()
+    );
+    let a = c
+        .get(&e, "/api/v1/auth/google/callback?code=x&state=y")
+        .await;
+    assert_eq!(a.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(a.body["error"]["code"], "google_unavailable");
+    // A signed-in customer: link and unlink answer the same, the status says it is off.
+    let user = customer(&e, "ana@example.com", "active").await;
+    let mut s = Client::default();
+    open_session(&e, &mut s, user, "customer").await;
+    let a = s.get(&e, "/api/v1/auth/google/link").await;
+    assert!(a.status.is_redirection(), "{}", a.status);
+    assert!(
+        a.location().contains("google_error=google_unavailable"),
+        "{}",
+        a.location()
+    );
+    let a = s.call(&e.app, "DELETE", "/api/v1/me/google", None).await;
+    assert_eq!(a.status, StatusCode::SERVICE_UNAVAILABLE);
+    let a = s.get(&e, "/api/v1/me/google").await;
+    assert_eq!(
+        a.body,
+        json!({"enabled": false, "linked": false, "can_unlink": false})
+    );
+
+    let on = env().await;
+    let cfg = Client::default().get(&on, "/api/v1/public/config").await;
+    assert_eq!(cfg.body["auth"]["google"], true);
+}
+
+#[tokio::test]
+async fn new_customer_signs_in_once_and_the_session_is_issued_like_the_other_methods() {
+    let e = env().await;
+    let mut c = Client::default();
+    let (flow, started) = start(&e, &mut c, "/api/v1/auth/google/start?next=/panel/orders").await;
+
+    // The redirect to Google: code flow, PKCE S256, state and nonce, the registered redirect.
+    let q: HashMap<_, _> = flow.url.query_pairs().into_owned().collect();
+    assert_eq!(flow.url.host_str(), Some("accounts.google.com"));
+    assert_eq!(q["response_type"], "code");
+    assert_eq!(q["client_id"], CLIENT_ID);
+    assert_eq!(q["redirect_uri"], REDIRECT);
+    assert_eq!(q["code_challenge_method"], "S256");
+    assert!(q["scope"].contains("openid") && q["scope"].contains("email"));
+    assert!(flow.state.len() >= 40 && flow.nonce.len() >= 40 && flow.challenge.len() == 43);
+    assert!(!flow.url.as_str().contains(CLIENT_SECRET));
+    // The pre-auth cookie: HttpOnly, Secure, SameSite=Lax, short lived.
+    let cookie = started
+        .set_cookies()
+        .into_iter()
+        .find(|c| c.starts_with("g_login="))
+        .expect("g_login cookie");
+    for attr in ["HttpOnly", "Secure", "SameSite=Lax", "Max-Age=600"] {
+        assert!(cookie.contains(attr), "{attr} in {cookie}");
+    }
+    assert_eq!(
+        started
+            .headers
+            .get(header::CACHE_CONTROL)
+            .map(|v| v.to_str().expect("ascii")),
+        Some("no-store")
+    );
+
+    let token = sign(
+        google_keys::KEY1_PKCS8_B64,
+        KID1,
+        "RS256",
+        &claims(&flow.nonce, "sub-ana", "Ana@Example.com"),
+    );
+    let code = code_for(&flow, &token, &e);
+    let a = c
+        .get(
+            &e,
+            &format!(
+                "/api/v1/auth/google/callback?code={code}&state={}",
+                flow.state
+            ),
+        )
+        .await;
+    assert_signed_in(&a);
+    assert_eq!(a.location(), "/panel/login/done?next=%2Fpanel%2Forders");
+    // Nothing secret in the URL; the binding cookie is gone, the session cookies are set.
+    for secret in [&token, &code, &flow.state, &flow.nonce] {
+        assert!(!a.location().contains(secret.as_str()));
+    }
+    let cookies = a.set_cookies();
+    assert!(
+        cookies
+            .iter()
+            .any(|c| c.starts_with("sessionid=") && c.contains("HttpOnly"))
+    );
+    assert!(cookies.iter().any(|c| c.starts_with("csrftoken=")));
+    assert!(
+        cookies
+            .iter()
+            .any(|c| c.starts_with("g_login=;") && c.contains("Max-Age=0"))
+    );
+    assert!(!c.cookies.contains_key("g_login"));
+
+    let me = c.get(&e, "/api/v1/me").await;
+    assert_eq!(me.status, StatusCode::OK);
+    assert_eq!(me.body["user"]["email"], "ana@example.com");
+    assert_eq!(me.body["user"]["name"], "Ana Test");
+    assert_eq!(me.body["roles"], json!(["customer"]));
+    assert_eq!(me.body["session_kind"], "customer");
+
+    let user = user_for(&e, "google", "sub-ana")
+        .await
+        .expect("google identity");
+    assert_eq!(user_for(&e, "email", "ana@example.com").await, Some(user));
+
+    // Exactly one registration event, ids only.
+    let rows: Vec<(Value,)> = kit_db::sqlx::query_as(
+        "SELECT payload FROM kit_jobs.jobs WHERE kind = 'auth.customer_registered'",
+    )
+    .fetch_all(e.db.db().pool())
+    .await
+    .expect("jobs");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, json!({"user_id": user}));
+
+    // Signing in again (same sub) reaches the same account and emits nothing new.
+    let mut again = Client::default();
+    let a = login(&e, &mut again, "sub-ana", "ana@example.com").await;
+    assert_signed_in(&a);
+    assert_eq!(a.location(), "/panel/login/done", "no next, no parameter");
+    let me2 = again.get(&e, "/api/v1/me").await;
+    assert_eq!(me2.body["user"]["id"], me.body["user"]["id"]);
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) FROM kit_jobs.jobs WHERE kind = 'auth.customer_registered'"
+        )
+        .await,
+        1
+    );
+
+    // The same address with an e-mail code lands in the same account, not a second one.
+    let mut otp = Client::with_csrf(&e).await;
+    let r = otp
+        .call(
+            &e.app,
+            "POST",
+            "/api/v1/auth/otp/request",
+            Some(json!({"email": "ana@example.com"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let code = e
+        .sender
+        .last_code(&Identifier::Email("ana@example.com".into()))
+        .expect("code");
+    let v = otp
+        .call(
+            &e.app,
+            "POST",
+            "/api/v1/auth/otp/verify",
+            Some(json!({"email": "ana@example.com", "code": code})),
+        )
+        .await;
+    assert_eq!(v.body["user"]["id"], me.body["user"]["id"]);
+}
+
+#[tokio::test]
+async fn unsafe_next_values_are_dropped() {
+    let e = env().await;
+    for (i, next) in [
+        "//evil.example",
+        "https://evil.example/x",
+        "/\\evil.example",
+        "panel",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut c = Client::default();
+        let enc = kit_egress::Url::parse_with_params("http://x/", [("next", next)]).expect("url");
+        let (flow, _) = start(
+            &e,
+            &mut c,
+            &format!("/api/v1/auth/google/start?{}", enc.query().expect("q")),
+        )
+        .await;
+        let token = sign(
+            google_keys::KEY1_PKCS8_B64,
+            KID1,
+            "RS256",
+            &claims(
+                &flow.nonce,
+                &format!("sub-next-{i}"),
+                &format!("n{i}@example.com"),
+            ),
+        );
+        let code = code_for(&flow, &token, &e);
+        let a = c
+            .get(
+                &e,
+                &format!(
+                    "/api/v1/auth/google/callback?code={code}&state={}",
+                    flow.state
+                ),
+            )
+            .await;
+        assert_signed_in(&a);
+        assert_eq!(a.location(), "/panel/login/done", "{next}");
+    }
+}
+
+#[tokio::test]
+async fn state_is_single_use_and_bound_to_the_starting_browser() {
+    let e = env().await;
+    let mut c = Client::default();
+    let (flow, _) = start(&e, &mut c, "/api/v1/auth/google/start").await;
+    let token = sign(
+        google_keys::KEY1_PKCS8_B64,
+        KID1,
+        "RS256",
+        &claims(&flow.nonce, "sub-1", "one@example.com"),
+    );
+    let code = code_for(&flow, &token, &e);
+    let url = format!(
+        "/api/v1/auth/google/callback?code={code}&state={}",
+        flow.state
+    );
+    let cookie = c.cookies["g_login"].clone();
+
+    // Login CSRF: the attacker's state and code in another browser (no or a wrong cookie).
+    let mut victim = Client::default();
+    assert_refused(&victim.get(&e, &url).await, "google_state_invalid");
+    victim
+        .cookies
+        .insert("g_login".into(), "not-the-cookie".into());
+    assert_refused(&victim.get(&e, &url).await, "google_state_invalid");
+    assert_eq!(e.idp.token_calls.load(SeqCst), 0, "Google was never asked");
+
+    // A made-up state.
+    assert_refused(
+        &c.get(&e, "/api/v1/auth/google/callback?code=abc&state=forged")
+            .await,
+        "google_state_invalid",
+    );
+    // No state at all.
+    c.cookies.insert("g_login".into(), cookie.clone());
+    assert_refused(
+        &c.get(&e, "/api/v1/auth/google/callback?code=abc").await,
+        "google_state_invalid",
+    );
+
+    // The legitimate browser still completes (the failed tries did not burn the state).
+    c.cookies.insert("g_login".into(), cookie.clone());
+    assert_signed_in(&c.get(&e, &url).await);
+    assert_eq!(e.idp.token_calls.load(SeqCst), 1);
+
+    // Replay with the cookie restored: refused before any call to Google.
+    let mut replay = Client::default();
+    replay.cookies.insert("g_login".into(), cookie);
+    assert_refused(&replay.get(&e, &url).await, "google_state_invalid");
+    assert_eq!(e.idp.token_calls.load(SeqCst), 1, "no second exchange");
+    assert_eq!(count(&e, "SELECT count(*) FROM auth.sessions").await, 1);
+}
+
+#[tokio::test]
+async fn expired_state_and_denied_consent() {
+    let e = env().await;
+    let mut c = Client::default();
+    let (flow, _) = start(&e, &mut c, "/api/v1/auth/google/start").await;
+    kit_db::sqlx::query("UPDATE auth.google_logins SET expires_at = now() - interval '1 second'")
+        .execute(e.db.db().pool())
+        .await
+        .expect("expire");
+    let a = c
+        .get(
+            &e,
+            &format!("/api/v1/auth/google/callback?code=x&state={}", flow.state),
+        )
+        .await;
+    assert_refused(&a, "google_state_invalid");
+
+    // The user pressed «cancel» at Google; the state is spent either way.
+    let mut c = Client::default();
+    let (flow, _) = start(&e, &mut c, "/api/v1/auth/google/start").await;
+    let url = format!(
+        "/api/v1/auth/google/callback?error=access_denied&state={}",
+        flow.state
+    );
+    let cookie = c.cookies["g_login"].clone();
+    assert_refused(&c.get(&e, &url).await, "google_denied");
+    c.cookies.insert("g_login".into(), cookie);
+    assert_refused(&c.get(&e, &url).await, "google_state_invalid");
+    assert_eq!(e.idp.token_calls.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn bad_tokens_never_sign_anyone_in() {
+    let e = env().await;
+    e.idp.serve_key(KID2, google_keys::KEY2_N_B64URL);
+    type Mutate = fn(&mut Value);
+    // (name, key used to sign, kid, alg, claim edit, expected error code)
+    let cases: Vec<(&str, &str, &str, &str, Mutate, &str)> = vec![
+        (
+            "signed with someone else's key",
+            google_keys::KEY2_PKCS8_B64,
+            KID1,
+            "RS256",
+            |_| {},
+            "google_failed",
+        ),
+        (
+            "unknown kid",
+            google_keys::KEY1_PKCS8_B64,
+            "kid-none",
+            "RS256",
+            |_| {},
+            "google_failed",
+        ),
+        (
+            "alg none",
+            google_keys::KEY1_PKCS8_B64,
+            KID1,
+            "none",
+            |_| {},
+            "google_failed",
+        ),
+        (
+            "alg HS256",
+            google_keys::KEY1_PKCS8_B64,
+            KID1,
+            "HS256",
+            |_| {},
+            "google_failed",
+        ),
+        (
+            "wrong aud",
+            google_keys::KEY1_PKCS8_B64,
+            KID1,
+            "RS256",
+            |c| c["aud"] = json!("other-client"),
+            "google_failed",
+        ),
+        (
+            "aud list without us",
+            google_keys::KEY1_PKCS8_B64,
+            KID1,
+            "RS256",
+            |c| c["aud"] = json!(["a", "b"]),
+            "google_failed",
+        ),
+        (
+            "aud list, azp missing",
+            google_keys::KEY1_PKCS8_B64,
+            KID1,
+            "RS256",
+            |c| {
+                c["aud"] = json!([CLIENT_ID, "other"]);
+                c.as_object_mut().expect("obj").remove("azp");
+            },
+            "google_failed",
+        ),
+        (
+            "wrong azp",
+            google_keys::KEY1_PKCS8_B64,
+            KID1,
+            "RS256",
+            |c| c["azp"] = json!("other-client"),
+            "google_failed",
+        ),
+        (
+            "wrong iss",
+            google_keys::KEY1_PKCS8_B64,
+            KID1,
+            "RS256",
+            |c| c["iss"] = json!("https://evil.example"),
+            "google_failed",
+        ),
+        (
+            "look-alike iss",
+            google_keys::KEY1_PKCS8_B64,
+            KID1,
+            "RS256",
+            |c| c["iss"] = json!("https://accounts.google.com.evil.example"),
+            "google_failed",
+        ),
+        (
+            "expired",
+            google_keys::KEY1_PKCS8_B64,
+            KID1,
+            "RS256",
+            |c| c["exp"] = json!(now() - 3600),
+            "google_failed",
+        ),
+        (
+            "expired beyond skew",
+            google_keys::KEY1_PKCS8_B64,
+            KID1,
+            "RS256",
+            |c| c["exp"] = json!(now() - 120),
+            "google_failed",
+        ),
+        (
+            "issued in the future",
+            google_keys::KEY1_PKCS8_B64,
+            KID1,
+            "RS256",
+            |c| c["iat"] = json!(now() + 3600),
+            "google_failed",
+        ),
+        (
+            "wrong nonce",
+            google_keys::KEY1_PKCS8_B64,
+            KID1,
+            "RS256",
+            |c| c["nonce"] = json!("another-nonce"),
+            "google_failed",
+        ),
+        (
+            "no nonce",
+            google_keys::KEY1_PKCS8_B64,
+            KID1,
+            "RS256",
+            |c| {
+                c.as_object_mut().expect("obj").remove("nonce");
+            },
+            "google_failed",
+        ),
+        (
+            "e-mail not verified",
+            google_keys::KEY1_PKCS8_B64,
+            KID1,
+            "RS256",
+            |c| c["email_verified"] = json!(false),
+            "google_email_unverified",
+        ),
+        (
+            "e-mail verification missing",
+            google_keys::KEY1_PKCS8_B64,
+            KID1,
+            "RS256",
+            |c| {
+                c.as_object_mut().expect("obj").remove("email_verified");
+            },
+            "google_email_unverified",
+        ),
+        (
+            "no sub",
+            google_keys::KEY1_PKCS8_B64,
+            KID1,
+            "RS256",
+            |c| {
+                c.as_object_mut().expect("obj").remove("sub");
+            },
+            "google_failed",
+        ),
+    ];
+    for (name, key, kid, alg, edit, want) in cases {
+        let mut c = Client::default();
+        let (flow, _) = start(&e, &mut c, "/api/v1/auth/google/start").await;
+        let mut cl = claims(&flow.nonce, "sub-bad", "bad@example.com");
+        edit(&mut cl);
+        let code = code_for(&flow, &sign(key, kid, alg, &cl), &e);
+        let a = c
+            .get(
+                &e,
+                &format!(
+                    "/api/v1/auth/google/callback?code={code}&state={}",
+                    flow.state
+                ),
+            )
+            .await;
+        assert_eq!(a.status, StatusCode::FOUND, "{name}");
+        assert_eq!(a.location(), format!("/panel/login?error={want}"), "{name}");
+        assert!(
+            !a.set_cookies().iter().any(|c| c.starts_with("sessionid=")),
+            "{name}"
+        );
+    }
+    assert_eq!(count(&e, "SELECT count(*) FROM auth.identities").await, 0);
+    assert_eq!(count(&e, "SELECT count(*) FROM auth.users").await, 0);
+
+    // A token that is not a JWT at all, and a tampered payload.
+    for token in ["not-a-jwt", "a.b.c", ""] {
+        let mut c = Client::default();
+        let (flow, _) = start(&e, &mut c, "/api/v1/auth/google/start").await;
+        let code = code_for(&flow, token, &e);
+        let a = c
+            .get(
+                &e,
+                &format!(
+                    "/api/v1/auth/google/callback?code={code}&state={}",
+                    flow.state
+                ),
+            )
+            .await;
+        assert_refused(&a, "google_failed");
+    }
+    let mut c = Client::default();
+    let (flow, _) = start(&e, &mut c, "/api/v1/auth/google/start").await;
+    let good = sign(
+        google_keys::KEY1_PKCS8_B64,
+        KID1,
+        "RS256",
+        &claims(&flow.nonce, "sub-x", "x@example.com"),
+    );
+    let mut parts: Vec<String> = good.split('.').map(str::to_owned).collect();
+    parts[1] = URL_SAFE_NO_PAD.encode(
+        serde_json::to_vec(&claims(&flow.nonce, "sub-admin", "x@example.com")).expect("json"),
+    );
+    let code = code_for(&flow, &parts.join("."), &e);
+    let a = c
+        .get(
+            &e,
+            &format!(
+                "/api/v1/auth/google/callback?code={code}&state={}",
+                flow.state
+            ),
+        )
+        .await;
+    assert_refused(&a, "google_failed");
+    assert_eq!(count(&e, "SELECT count(*) FROM auth.users").await, 0);
+}
+
+#[tokio::test]
+async fn token_endpoint_failures_and_wrong_pkce_are_refused() {
+    let e = env().await;
+    // Google refuses the code (or the verifier does not match).
+    let mut c = Client::default();
+    let (flow, _) = start(&e, &mut c, "/api/v1/auth/google/start").await;
+    let a = c
+        .get(
+            &e,
+            &format!(
+                "/api/v1/auth/google/callback?code=unregistered&state={}",
+                flow.state
+            ),
+        )
+        .await;
+    assert_refused(&a, "google_failed");
+
+    let mut c = Client::default();
+    let (flow, _) = start(&e, &mut c, "/api/v1/auth/google/start").await;
+    let token = sign(
+        google_keys::KEY1_PKCS8_B64,
+        KID1,
+        "RS256",
+        &claims(&flow.nonce, "s", "p@example.com"),
+    );
+    // Registered against another challenge: the verifier we send cannot match it.
+    e.idp.register("code-pkce", &token, "some-other-challenge");
+    let a = c
+        .get(
+            &e,
+            &format!(
+                "/api/v1/auth/google/callback?code=code-pkce&state={}",
+                flow.state
+            ),
+        )
+        .await;
+    assert_refused(&a, "google_failed");
+
+    // Google unreachable.
+    e.idp.state.lock().expect("lock").token_down = true;
+    let mut c = Client::default();
+    let (flow, _) = start(&e, &mut c, "/api/v1/auth/google/start").await;
+    let a = c
+        .get(
+            &e,
+            &format!("/api/v1/auth/google/callback?code=x&state={}", flow.state),
+        )
+        .await;
+    assert_refused(&a, "google_failed");
+    assert_eq!(count(&e, "SELECT count(*) FROM auth.users").await, 0);
+}
+
+#[tokio::test]
+async fn jwks_is_cached_and_rotation_refetches_at_most_once_per_interval() {
+    let e = env_with(Opts {
+        // Wide enough that a loaded test machine stays inside it between the first fetch and
+        // the throttled step.
+        refetch_secs: Some(4),
+        ..Opts::default()
+    })
+    .await;
+    let mut c1 = Client::default();
+    assert_signed_in(&login(&e, &mut c1, "sub-a", "a@example.com").await);
+    let mut c2 = Client::default();
+    assert_signed_in(&login(&e, &mut c2, "sub-b", "b@example.com").await);
+    assert_eq!(
+        e.idp.jwks_calls.load(SeqCst),
+        1,
+        "second sign-in used the cache"
+    );
+
+    async fn with_kid(e: &Env, kid: &str, key: &str, sub: &str) -> Answer {
+        let mut c = Client::default();
+        let (flow, _) = start(e, &mut c, "/api/v1/auth/google/start").await;
+        let token = sign(
+            key,
+            kid,
+            "RS256",
+            &claims(&flow.nonce, sub, &format!("{sub}@example.com")),
+        );
+        let code = code_for(&flow, &token, e);
+        c.get(
+            e,
+            &format!(
+                "/api/v1/auth/google/callback?code={code}&state={}",
+                flow.state
+            ),
+        )
+        .await
+    }
+
+    // Google rotates, but an unknown kid right after a fetch does not hit Google again.
+    e.idp.serve_key(KID2, google_keys::KEY2_N_B64URL);
+    let a = with_kid(&e, KID2, google_keys::KEY2_PKCS8_B64, "sub-c").await;
+    assert_refused(&a, "google_failed");
+    assert_eq!(e.idp.jwks_calls.load(SeqCst), 1, "refetch is throttled");
+
+    // After the interval the new kid triggers one refetch and the token is accepted.
+    tokio::time::sleep(std::time::Duration::from_millis(4100)).await;
+    let a = with_kid(&e, KID2, google_keys::KEY2_PKCS8_B64, "sub-d").await;
+    assert_signed_in(&a);
+    assert_eq!(e.idp.jwks_calls.load(SeqCst), 2);
+    // Both keys are cached now.
+    assert_signed_in(&with_kid(&e, KID1, google_keys::KEY1_PKCS8_B64, "sub-e").await);
+    assert_eq!(e.idp.jwks_calls.load(SeqCst), 2);
+
+    // A kid nobody published: refused, and spamming them costs Google at most one call per
+    // interval (two bogus tokens back to back make no more than one extra fetch).
+    tokio::time::sleep(std::time::Duration::from_millis(4100)).await;
+    let before = e.idp.jwks_calls.load(SeqCst);
+    for sub in ["sub-f", "sub-g"] {
+        let a = with_kid(&e, "kid-never-published", google_keys::KEY1_PKCS8_B64, sub).await;
+        assert_refused(&a, "google_failed");
+    }
+    assert_eq!(e.idp.jwks_calls.load(SeqCst), before + 1);
+}
+
+#[tokio::test]
+async fn jwks_outage_fails_closed_without_a_cache() {
+    let e = env().await;
+    e.idp.state.lock().expect("lock").jwks_down = true;
+    let mut c = Client::default();
+    assert_refused(
+        &login(&e, &mut c, "sub-a", "a@example.com").await,
+        "google_failed",
+    );
+    assert_eq!(count(&e, "SELECT count(*) FROM auth.users").await, 0);
+}
+
+#[tokio::test]
+async fn an_existing_email_is_never_linked_silently() {
+    let e = env().await;
+    let existing = customer(&e, "ana@example.com", "active").await;
+    let mut c = Client::default();
+    // A brand-new Google sub that carries the e-mail of an existing customer.
+    let a = login(&e, &mut c, "sub-intruder", "Ana@example.com").await;
+    assert_refused(&a, "google_account_exists");
+    assert_eq!(user_for(&e, "google", "sub-intruder").await, None);
+    assert_eq!(count(&e, "SELECT count(*) FROM auth.users").await, 1);
+
+    // The same goes for a blocked account (nothing about its state is revealed).
+    let _blocked = customer(&e, "blocked@example.com", "blocked").await;
+    let a = login(&e, &mut Client::default(), "sub-b", "blocked@example.com").await;
+    assert_refused(&a, "google_account_exists");
+
+    // The safe path: sign in the usual way, then link from the profile.
+    let mut s = Client::default();
+    open_session(&e, &mut s, existing, "customer").await;
+    let st = s.get(&e, "/api/v1/me/google").await;
+    assert_eq!(
+        st.body,
+        json!({"enabled": true, "linked": false, "can_unlink": false})
+    );
+    let (flow, _) = start(
+        &e,
+        &mut s,
+        "/api/v1/auth/google/link?next=/panel/profile%3Ftab%3Dsecurity",
+    )
+    .await;
+    let token = sign(
+        google_keys::KEY1_PKCS8_B64,
+        KID1,
+        "RS256",
+        &claims(&flow.nonce, "sub-ana", "ana@gmail.example"),
+    );
+    let code = code_for(&flow, &token, &e);
+    let a = s
+        .get(
+            &e,
+            &format!(
+                "/api/v1/auth/google/callback?code={code}&state={}",
+                flow.state
+            ),
+        )
+        .await;
+    assert_eq!(a.status, StatusCode::FOUND);
+    assert_eq!(a.location(), "/panel/profile?tab=security&google=linked");
+    assert_eq!(user_for(&e, "google", "sub-ana").await, Some(existing));
+    // Linking added no e-mail identity and emitted no registration.
+    assert_eq!(user_for(&e, "email", "ana@gmail.example").await, None);
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) FROM kit_jobs.jobs WHERE kind = 'auth.customer_registered'"
+        )
+        .await,
+        0
+    );
+    let st = s.get(&e, "/api/v1/me/google").await;
+    assert_eq!(
+        st.body,
+        json!({"enabled": true, "linked": true, "can_unlink": true})
+    );
+
+    // From now on Google signs in to that account.
+    let mut g = Client::default();
+    let a = login(&e, &mut g, "sub-ana", "ana@gmail.example").await;
+    assert_signed_in(&a);
+    let me = g.get(&e, "/api/v1/me").await;
+    assert_eq!(me.body["user"]["id"], existing.to_string());
+}
+
+#[tokio::test]
+async fn link_rules() {
+    let e = env().await;
+    let ana = customer(&e, "ana@example.com", "active").await;
+    let bob = customer(&e, "bob@example.com", "active").await;
+    let mut a_s = Client::default();
+    open_session(&e, &mut a_s, ana, "customer").await;
+    let mut b_s = Client::default();
+    open_session(&e, &mut b_s, bob, "customer").await;
+
+    async fn link(e: &Env, s: &mut Client, sub: &str) -> Answer {
+        let (flow, _) = start(e, s, "/api/v1/auth/google/link").await;
+        let token = sign(
+            google_keys::KEY1_PKCS8_B64,
+            KID1,
+            "RS256",
+            &claims(&flow.nonce, sub, "g@gmail.example"),
+        );
+        let code = code_for(&flow, &token, e);
+        s.get(
+            e,
+            &format!(
+                "/api/v1/auth/google/callback?code={code}&state={}",
+                flow.state
+            ),
+        )
+        .await
+    }
+
+    let a = link(&e, &mut a_s, "sub-ana").await;
+    assert_eq!(a.location(), "/panel/profile?google=linked");
+    // Linking the same Google account again is a no-op success.
+    let a = link(&e, &mut a_s, "sub-ana").await;
+    assert_eq!(a.location(), "/panel/profile?google=linked");
+    // Another customer cannot take a Google account that is already linked.
+    let a = link(&e, &mut b_s, "sub-ana").await;
+    assert_eq!(a.location(), "/panel/profile?google_error=google_in_use");
+    assert_eq!(user_for(&e, "google", "sub-ana").await, Some(ana));
+    // One Google account per customer: a different sub needs an unlink first.
+    let a = link(&e, &mut a_s, "sub-other").await;
+    assert_eq!(
+        a.location(),
+        "/panel/profile?google_error=google_already_linked"
+    );
+
+    // The link must finish in the session that started it.
+    let (flow, _) = start(&e, &mut b_s, "/api/v1/auth/google/link").await;
+    let token = sign(
+        google_keys::KEY1_PKCS8_B64,
+        KID1,
+        "RS256",
+        &claims(&flow.nonce, "sub-bob", "bob@gmail.example"),
+    );
+    let code = code_for(&flow, &token, &e);
+    let url = format!(
+        "/api/v1/auth/google/callback?code={code}&state={}",
+        flow.state
+    );
+    let mut other = Client::default();
+    open_session(&e, &mut other, ana, "customer").await;
+    other
+        .cookies
+        .insert("g_login".into(), b_s.cookies["g_login"].clone());
+    let a = other.get(&e, &url).await;
+    assert_eq!(
+        a.location(),
+        "/panel/profile?google_error=google_state_invalid"
+    );
+    // ... nor without any session (signed out in between).
+    let mut anon = Client::default();
+    anon.cookies
+        .insert("g_login".into(), b_s.cookies["g_login"].clone());
+    let a = anon.get(&e, &url).await;
+    assert_eq!(a.status, StatusCode::FOUND);
+    assert_eq!(user_for(&e, "google", "sub-bob").await, None);
+    // Anonymous visitors cannot start a link at all.
+    let a = Client::default().get(&e, "/api/v1/auth/google/link").await;
+    assert_eq!(a.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn staff_never_sign_in_or_link_through_google() {
+    let e = env().await;
+    let staff = mod_auth::create_staff(
+        &e.auth,
+        "boss@example.com",
+        "correct horse battery",
+        &["owner"],
+    )
+    .await
+    .expect("staff")
+    .user_id;
+
+    // A Google account with the staff member's e-mail does not become that account or a copy.
+    let a = login(&e, &mut Client::default(), "sub-boss", "boss@example.com").await;
+    assert_refused(&a, "google_account_exists");
+    assert_eq!(user_for(&e, "google", "sub-boss").await, None);
+
+    // Even a Google identity that somehow exists on a staff user cannot open a session.
+    kit_db::sqlx::query(
+        "INSERT INTO auth.identities (id, user_id, kind, value, verified_at) VALUES ($1, $2, 'google', 'sub-boss2', now())",
+    )
+    .bind(kit_db::new_id())
+    .bind(staff)
+    .execute(e.db.db().pool())
+    .await
+    .expect("identity");
+    let a = login(&e, &mut Client::default(), "sub-boss2", "boss@example.com").await;
+    assert_refused(&a, "staff_not_allowed");
+
+    // A staff session cannot start a link, and a customer who also holds a staff role cannot
+    // finish one.
+    let mut s = Client::default();
+    open_session(&e, &mut s, staff, "staff").await;
+    let a = s.get(&e, "/api/v1/auth/google/link").await;
+    assert_eq!(a.status, StatusCode::FORBIDDEN);
+    assert_eq!(a.body["error"]["code"], "customer_session_required");
+    let a = s.get(&e, "/api/v1/me/google").await;
+    assert_eq!(a.status, StatusCode::FORBIDDEN);
+
+    let hybrid = customer(&e, "hybrid@example.com", "active").await;
+    kit_db::sqlx::query(
+        "INSERT INTO auth.user_roles (user_id, role_id) SELECT $1, id FROM auth.roles WHERE name = 'owner'",
+    )
+    .bind(hybrid)
+    .execute(e.db.db().pool())
+    .await
+    .expect("staff role");
+    let mut h = Client::default();
+    open_session(&e, &mut h, hybrid, "customer").await;
+    let (flow, _) = start(&e, &mut h, "/api/v1/auth/google/link").await;
+    let token = sign(
+        google_keys::KEY1_PKCS8_B64,
+        KID1,
+        "RS256",
+        &claims(&flow.nonce, "sub-hybrid", "h@gmail.example"),
+    );
+    let code = code_for(&flow, &token, &e);
+    let a = h
+        .get(
+            &e,
+            &format!(
+                "/api/v1/auth/google/callback?code={code}&state={}",
+                flow.state
+            ),
+        )
+        .await;
+    assert_eq!(
+        a.location(),
+        "/panel/profile?google_error=staff_not_allowed"
+    );
+    assert_eq!(user_for(&e, "google", "sub-hybrid").await, None);
+}
+
+#[tokio::test]
+async fn blocked_accounts_get_no_session() {
+    let e = env().await;
+    let id = customer(&e, "gone@example.com", "blocked").await;
+    kit_db::sqlx::query(
+        "INSERT INTO auth.identities (id, user_id, kind, value, verified_at) VALUES ($1, $2, 'google', 'sub-gone', now())",
+    )
+    .bind(kit_db::new_id())
+    .bind(id)
+    .execute(e.db.db().pool())
+    .await
+    .expect("identity");
+    let a = login(&e, &mut Client::default(), "sub-gone", "gone@example.com").await;
+    assert_refused(&a, "account_blocked");
+}
+
+#[tokio::test]
+async fn the_only_sign_in_method_cannot_be_unlinked() {
+    // E-mail codes are available: a Google-created account has an e-mail identity, so unlinking
+    // is allowed and the account keeps working with codes.
+    let e = env().await;
+    let mut c = Client::default();
+    assert_signed_in(&login(&e, &mut c, "sub-ana", "ana@example.com").await);
+    let st = c.get(&e, "/api/v1/me/google").await;
+    assert_eq!(
+        st.body,
+        json!({"enabled": true, "linked": true, "can_unlink": true})
+    );
+
+    // Remove the e-mail identity: Google is now the only method.
+    kit_db::sqlx::query("DELETE FROM auth.identities WHERE kind = 'email'")
+        .execute(e.db.db().pool())
+        .await
+        .expect("delete");
+    let st = c.get(&e, "/api/v1/me/google").await;
+    assert_eq!(st.body["can_unlink"], false);
+    let a = c.call(&e.app, "DELETE", "/api/v1/me/google", None).await;
+    assert_eq!(a.status, StatusCode::CONFLICT);
+    assert_eq!(a.body["error"]["code"], "last_sign_in_method");
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) FROM auth.identities WHERE kind = 'google'"
+        )
+        .await,
+        1
+    );
+
+    // An identity whose channel is switched off does not count as a way to sign in.
+    let user = user_for(&e, "google", "sub-ana").await.expect("user");
+    kit_db::sqlx::query(
+        "INSERT INTO auth.identities (id, user_id, kind, value, verified_at) VALUES ($1, $2, 'phone', '+989121234567', now())",
+    )
+    .bind(kit_db::new_id())
+    .bind(user)
+    .execute(e.db.db().pool())
+    .await
+    .expect("phone");
+    let only_email = env_with(Opts {
+        channels: vec!["email"],
+        ..Opts::default()
+    })
+    .await;
+    let mut c2 = Client::default();
+    assert_signed_in(&login(&only_email, &mut c2, "sub-x", "x@example.com").await);
+    kit_db::sqlx::query(
+        "UPDATE auth.identities SET kind = 'phone', value = '+989129999999' WHERE kind = 'email'",
+    )
+    .execute(only_email.db.db().pool())
+    .await
+    .expect("swap");
+    let a = c2
+        .call(&only_email.app, "DELETE", "/api/v1/me/google", None)
+        .await;
+    assert_eq!(
+        a.status,
+        StatusCode::CONFLICT,
+        "phone does not work without the SMS channel"
+    );
+
+    // With a method that works, unlinking succeeds and Google sign-in then stops matching.
+    let a = c.call(&e.app, "DELETE", "/api/v1/me/google", None).await;
+    assert_eq!(
+        a.status,
+        StatusCode::NO_CONTENT,
+        "phone + SMS channel is a way in"
+    );
+    assert_eq!(user_for(&e, "google", "sub-ana").await, None);
+    let a = c.call(&e.app, "DELETE", "/api/v1/me/google", None).await;
+    assert_eq!(a.status, StatusCode::NOT_FOUND, "nothing left to unlink");
+
+    // Unlink needs the CSRF header like every unsafe call.
+    let user2 = customer(&e, "z@example.com", "active").await;
+    let mut z = Client::default();
+    open_session(&e, &mut z, user2, "customer").await;
+    z.cookies.remove("csrftoken");
+    let a = z.call(&e.app, "DELETE", "/api/v1/me/google", None).await;
+    assert_eq!(a.status, StatusCode::FORBIDDEN);
+    assert_eq!(a.body["error"]["code"], "csrf_failed");
+}
+
+#[tokio::test]
+async fn telegram_counts_as_another_method_only_when_configured() {
+    for (telegram, want) in [
+        (true, StatusCode::NO_CONTENT),
+        (false, StatusCode::CONFLICT),
+    ] {
+        let e = env_with(Opts {
+            telegram,
+            ..Opts::default()
+        })
+        .await;
+        let mut c = Client::default();
+        assert_signed_in(&login(&e, &mut c, "sub-t", "t@example.com").await);
+        let user = user_for(&e, "google", "sub-t").await.expect("user");
+        kit_db::sqlx::query("DELETE FROM auth.identities WHERE kind = 'email'")
+            .execute(e.db.db().pool())
+            .await
+            .expect("delete");
+        kit_db::sqlx::query(
+            "INSERT INTO auth.identities (id, user_id, kind, value, verified_at) VALUES ($1, $2, 'telegram', '42', now())",
+        )
+        .bind(kit_db::new_id())
+        .bind(user)
+        .execute(e.db.db().pool())
+        .await
+        .expect("telegram");
+        let a = c.call(&e.app, "DELETE", "/api/v1/me/google", None).await;
+        assert_eq!(a.status, want, "telegram configured: {telegram}");
+    }
+}

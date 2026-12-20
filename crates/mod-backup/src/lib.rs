@@ -1,0 +1,204 @@
+//! Daily encrypted database backup to Telegram (decisions §70). Off unless configured.
+//!
+//! * **Job** `backup.run`, scheduled once a day at `BACKUP_HOUR_UTC`. Runs `pg_dump
+//!   --format=custom` as a child process (timeout, connection from `PG*` variables built from
+//!   `DATABASE_URL`, never the password on a command line), streams it through gzip and
+//!   [age](https://age-encryption.org) into a 0600 temp file (deleted afterwards), splits the
+//!   encrypted file into parts (default 20 MB, never above 45 MB) and sends each with `sendDocument` through
+//!   kit-egress, with retries.
+//! * **Key**: the server only knows the age *public* key (`BACKUP_AGE_RECIPIENT`); the private
+//!   key stays with the owner, offline.
+//! * **Records**: `backup.runs` (when, size, parts, sha256, status, error code) and the staff
+//!   read endpoint `GET /api/v1/admin/backups` (`settings.manage`, not an MCP tool).
+//! * Captions carry the date, the part number and the sha256 of the whole encrypted file; logs
+//!   carry sizes and codes. No token, chat id, dump content or tool output is ever logged.
+
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
+mod admin;
+mod config;
+mod core;
+mod dump;
+mod model;
+mod pipeline;
+mod telegram;
+
+use std::{path::PathBuf, sync::Arc, time::Duration};
+
+use axum::extract::FromRef;
+use kit_api::{Access, ErrorSpec, Method, Route};
+use kit_db::{Db, Migration, ModuleMigrations};
+
+pub use config::{
+    BackupSettings, DEFAULT_HOUR_UTC, DEFAULT_PART_MB, DEFAULT_TIMEOUT_SECS, DbTarget,
+};
+pub use core::{BackupError, RunReport};
+pub use dump::{DumpError, Dumper, PgDump};
+pub use model::{BackupList, BackupRun};
+pub use pipeline::MAX_PART_BYTES;
+pub use telegram::{Document, DocumentSink, SendError, TELEGRAM_BASE_URL, TelegramBackup};
+
+pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
+    schema: "backup",
+    items: &[Migration {
+        version: 1,
+        name: "init",
+        sql: include_str!("../migrations/0001_init.sql"),
+    }],
+};
+
+/// The scheduled job kind.
+pub const BACKUP_JOB: &str = "backup.run";
+
+/// Sends per part before the run fails (the job itself is retried by kit-jobs on top).
+const SEND_ATTEMPTS: u32 = 4;
+const SEND_RETRY_BASE: Duration = Duration::from_secs(3);
+
+#[derive(Clone)]
+pub(crate) struct Active {
+    pub dumper: Arc<dyn Dumper>,
+    pub sink: Arc<dyn DocumentSink>,
+    pub recipient: age::x25519::Recipient,
+    pub instance: String,
+    pub tmp_dir: PathBuf,
+    pub part_bytes: u64,
+    pub attempts: u32,
+    pub retry_base: Duration,
+    pub hour_utc: u8,
+}
+
+pub(crate) struct Inner {
+    pub db: Db,
+    pub active: Option<Active>,
+}
+
+/// Module state. [`Backup::new`] is the off state: the job completes as a no-op.
+#[derive(Clone)]
+pub struct Backup(pub(crate) Arc<Inner>);
+
+impl Backup {
+    /// Backup off.
+    pub fn new(db: Db) -> Self {
+        Backup(Arc::new(Inner { db, active: None }))
+    }
+
+    /// Production wiring. `settings = None` is the off state. `database_url` is the app's
+    /// `DATABASE_URL`; calls to Telegram go through `egress`.
+    pub fn from_settings(
+        db: Db,
+        settings: Option<BackupSettings>,
+        database_url: &str,
+        egress: Arc<kit_egress::Egress>,
+    ) -> Result<Self, String> {
+        let Some(s) = settings else {
+            return Ok(Backup::new(db));
+        };
+        let target = DbTarget::from_url(database_url)?;
+        let timeout = Duration::from_secs(s.timeout_secs);
+        let dumper = Arc::new(PgDump::new(s.pg_dump, target, timeout));
+        let sink = Arc::new(TelegramBackup::new(
+            egress,
+            s.bot_token,
+            s.chat_id,
+            TELEGRAM_BASE_URL,
+        ));
+        Ok(Backup::new(db)
+            .with_parts(
+                dumper,
+                sink,
+                s.recipient,
+                s.instance,
+                core::tmp_dir(s.tmp_dir.as_deref()),
+                s.hour_utc,
+            )
+            .with_limits(s.part_bytes, SEND_ATTEMPTS, SEND_RETRY_BASE))
+    }
+
+    /// Turns the backup on with explicit parts (tests use a fake dumper and a recording sink).
+    #[must_use]
+    pub fn with_parts(
+        self,
+        dumper: Arc<dyn Dumper>,
+        sink: Arc<dyn DocumentSink>,
+        recipient: age::x25519::Recipient,
+        instance: impl Into<String>,
+        tmp_dir: PathBuf,
+        hour_utc: u8,
+    ) -> Self {
+        Backup(Arc::new(Inner {
+            db: self.0.db.clone(),
+            active: Some(Active {
+                dumper,
+                sink,
+                recipient,
+                instance: instance.into(),
+                tmp_dir,
+                part_bytes: pipeline::DEFAULT_PART_BYTES,
+                attempts: SEND_ATTEMPTS,
+                retry_base: SEND_RETRY_BASE,
+                hour_utc,
+            }),
+        }))
+    }
+
+    /// Part size and retry timing (tests use tiny parts and no waiting).
+    #[must_use]
+    pub fn with_limits(self, part_bytes: u64, attempts: u32, retry_base: Duration) -> Self {
+        let active = self.0.active.clone().map(|mut a| {
+            a.part_bytes = part_bytes.clamp(1, MAX_PART_BYTES);
+            a.attempts = attempts;
+            a.retry_base = retry_base;
+            a
+        });
+        Backup(Arc::new(Inner {
+            db: self.0.db.clone(),
+            active,
+        }))
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.0.active.is_some()
+    }
+
+    pub fn hour_utc(&self) -> Option<u8> {
+        self.0.active.as_ref().map(|a| a.hour_utc)
+    }
+
+    /// Cron expression (UTC) of the daily job; `None` when the backup is off, so nothing is
+    /// scheduled.
+    pub fn cron(&self) -> Option<String> {
+        self.hour_utc().map(|h| format!("0 {h} * * *"))
+    }
+
+    pub fn db(&self) -> &Db {
+        &self.0.db
+    }
+}
+
+const LIST_ERRORS: &[ErrorSpec] = &[];
+
+/// The module's routes. Register last in the app-server list (the TS generator numbers clashing
+/// type names in route order).
+pub fn routes<S>() -> Vec<Route<S>>
+where
+    Backup: FromRef<S>,
+    S: Clone + Send + Sync + 'static,
+{
+    use axum::routing::get;
+    vec![
+        Route::new(
+            Method::Get,
+            "/api/v1/admin/backups",
+            "adminListBackups",
+            Access::Perm("settings.manage"),
+            get(admin::list::<S>),
+        )
+        .doc(
+            "admin-backups",
+            "Database backup runs (when, size, parts, sha256, status), newest first, and whether the daily backup is on",
+        )
+        .returns::<BackupList>(200, model::list_example)
+        .errors(LIST_ERRORS)
+        .no_mcp(),
+    ]
+}
