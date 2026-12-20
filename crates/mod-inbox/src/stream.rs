@@ -1,0 +1,372 @@
+//! Realtime badge: `GET /notifications/stream` (SSE) and the Postgres `LISTEN/NOTIFY` fan-in
+//! behind it (decisions §35).
+//!
+//! * Every inbox write runs `pg_notify('inbox_changed', payload)` in its own transaction
+//!   ([`notify`]): `u:<user uuid>` for one user's personal notifications, `b` for a broadcast
+//!   change (it may touch everyone's count). Postgres delivers it only after the commit.
+//! * One listener task per process ([`Inbox::start_listener`]) turns notifications into
+//!   [`Signal`]s on a `tokio::sync::broadcast` channel; each SSE connection filters for its
+//!   user, debounces, recomputes its count with the same query as `unread-count` and sends an
+//!   event only when `(count, latest_at)` changed.
+//! * The stream never carries message bodies: the client refetches the list.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::future::Future;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use axum::{
+    extract::{FromRef, State},
+    http::{HeaderName, HeaderValue, StatusCode},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
+};
+use chrono::{DateTime, Utc};
+use futures_util::stream::{self, Stream};
+use kit_db::Uuid;
+use kit_http::ApiError;
+use sqlx::{PgConnection, postgres::PgListener};
+use tokio::sync::{broadcast, watch};
+
+use crate::Inbox;
+use crate::api::{Caller, Viewer};
+use crate::model::{InboxStreamEvent, UnreadCount};
+
+/// The Postgres channel the inbox writes announce on.
+pub(crate) const CHANNEL: &str = "inbox_changed";
+/// The `type` of the one event kind the stream carries.
+pub(crate) const UNREAD_EVENT: &str = "notifications.unread";
+/// Concurrent streams one user may hold open; the next one answers 429.
+pub(crate) const MAX_STREAMS_PER_USER: usize = 5;
+/// After the first relevant signal, wait this long (collecting more) before recomputing.
+const DEBOUNCE: Duration = Duration::from_millis(500);
+/// Comment line sent while idle, so proxies and the CDN keep the connection open.
+const KEEP_ALIVE: Duration = Duration::from_secs(25);
+/// Reconnect delay the browser's `EventSource` uses (sent as `retry:`).
+const CLIENT_RETRY: Duration = Duration::from_secs(5);
+const CHANNEL_CAPACITY: usize = 256;
+
+/// What changed, as announced by a writer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Signal {
+    /// One user's personal notifications.
+    User(Uuid),
+    /// Possibly everyone (a broadcast changed, or the listener lost its connection).
+    All,
+}
+
+impl Signal {
+    pub(crate) fn payload(self) -> String {
+        match self {
+            Signal::User(u) => format!("u:{u}"),
+            Signal::All => "b".to_owned(),
+        }
+    }
+
+    /// Unknown or malformed payloads count as `All`: a spurious recompute is harmless.
+    pub(crate) fn parse(payload: &str) -> Signal {
+        payload
+            .strip_prefix("u:")
+            .and_then(|u| Uuid::parse_str(u).ok())
+            .map_or(Signal::All, Signal::User)
+    }
+
+    fn concerns(self, user: Uuid) -> bool {
+        match self {
+            Signal::All => true,
+            Signal::User(u) => u == user,
+        }
+    }
+}
+
+/// Announces a change inside the writer's transaction (delivered on commit).
+pub(crate) async fn notify(conn: &mut PgConnection, signal: Signal) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(CHANNEL)
+        .bind(signal.payload())
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Per-process state of the stream: the signal channel and the open-stream counts.
+pub(crate) struct Hub {
+    tx: broadcast::Sender<Signal>,
+    open: Mutex<HashMap<Uuid, usize>>,
+    /// `true` once the process is shutting down: every stream ends so graceful shutdown completes.
+    closed: watch::Sender<bool>,
+}
+
+impl Hub {
+    pub(crate) fn new() -> Hub {
+        Hub {
+            tx: broadcast::channel(CHANNEL_CAPACITY).0,
+            open: Mutex::new(HashMap::new()),
+            closed: watch::channel(false).0,
+        }
+    }
+
+    fn send(&self, signal: Signal) {
+        // No receivers (nobody streaming) is not an error.
+        let _ = self.tx.send(signal);
+    }
+
+    /// Reserves a stream slot for `user`; `None` when they already hold the maximum.
+    fn acquire(self: &Arc<Self>, user: Uuid) -> Option<Slot> {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = open.entry(user).or_insert(0);
+        if *n >= MAX_STREAMS_PER_USER {
+            return None;
+        }
+        *n += 1;
+        Some(Slot {
+            hub: Arc::clone(self),
+            user,
+        })
+    }
+
+    #[cfg(test)]
+    fn open_for(&self, user: Uuid) -> usize {
+        let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        open.get(&user).copied().unwrap_or(0)
+    }
+}
+
+/// A reserved stream slot, released when the connection (the response body) is dropped.
+struct Slot {
+    hub: Arc<Hub>,
+    user: Uuid,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut open = self.hub.open.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = open.get_mut(&self.user) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                open.remove(&self.user);
+            }
+        }
+    }
+}
+
+impl Inbox {
+    /// Starts this process's `LISTEN inbox_changed` task and returns once the first `LISTEN` is
+    /// registered (so a write made afterwards is seen). The task reconnects with backoff and
+    /// treats every reconnect as "everything may have changed". When `shutdown` completes it
+    /// stops and ends all open streams.
+    ///
+    /// Without it the stream still works but only sends its initial event.
+    pub async fn start_listener<F>(&self, shutdown: F) -> tokio::task::JoinHandle<()>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let first = connect(self.db().pool()).await;
+        if let Err(e) = &first {
+            tracing::warn!(error = %e, "inbox listener could not connect; retrying");
+        }
+        let hub = Arc::clone(&self.hub);
+        let pool = self.db().pool().clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = listen_loop(&pool, &hub, first.ok()) => {}
+                () = shutdown => {}
+            }
+            hub.closed.send_replace(true);
+            tracing::info!("inbox listener stopped");
+        })
+    }
+}
+
+async fn connect(pool: &sqlx::PgPool) -> Result<PgListener, sqlx::Error> {
+    let mut l = PgListener::connect_with(pool).await?;
+    l.listen(CHANNEL).await?;
+    Ok(l)
+}
+
+async fn listen_loop(pool: &sqlx::PgPool, hub: &Hub, mut current: Option<PgListener>) {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        let mut listener = match current.take() {
+            Some(l) => l,
+            None => match connect(pool).await {
+                Ok(l) => {
+                    tracing::info!("inbox listener reconnected");
+                    // Notifications sent while we were away are lost.
+                    hub.send(Signal::All);
+                    l
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "inbox listener reconnect failed");
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(30));
+                    continue;
+                }
+            },
+        };
+        delay = Duration::from_secs(1);
+        loop {
+            match listener.try_recv().await {
+                Ok(Some(n)) => hub.send(Signal::parse(n.payload())),
+                // The connection dropped; sqlx has reconnected it, but anything sent in the gap
+                // is gone.
+                Ok(None) => hub.send(Signal::All),
+                Err(e) => {
+                    tracing::warn!(error = %e, "inbox listener lost its connection");
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(delay).await;
+    }
+}
+
+/// One connection's state.
+struct Conn {
+    inbox: Inbox,
+    viewer: Viewer,
+    rx: broadcast::Receiver<Signal>,
+    closed: watch::Receiver<bool>,
+    last: Option<(i64, Option<DateTime<Utc>>)>,
+    _slot: Slot,
+}
+
+impl Conn {
+    /// The next event to send, or `None` when the stream ends (server shutdown).
+    async fn next_event(&mut self) -> Option<Event> {
+        loop {
+            if self.last.is_some() {
+                self.wait_for_change().await?;
+            }
+            let count = match self.viewer.unread(self.inbox.db().pool()).await {
+                Ok(c) => c,
+                Err(_) => {
+                    // Already logged; keep the stream and wait for the next signal. Without a
+                    // first value there is nothing to wait for: end it so the client retries.
+                    self.last.as_ref()?;
+                    continue;
+                }
+            };
+            let key = (count.count, count.latest_at);
+            if self.last == Some(key) {
+                continue;
+            }
+            let first = self.last.is_none();
+            self.last = Some(key);
+            return Some(unread_event(count, first));
+        }
+    }
+
+    /// Waits for a signal that concerns this user, then debounces. `None` on shutdown.
+    async fn wait_for_change(&mut self) -> Option<()> {
+        loop {
+            let got = tokio::select! {
+                r = self.rx.recv() => r,
+                _ = self.closed.wait_for(|c| *c) => return None,
+            };
+            match got {
+                Ok(s) if !s.concerns(self.viewer.user) => {}
+                // Relevant, or we fell behind and may have missed one: recompute.
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => break,
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+        tokio::time::sleep(DEBOUNCE).await;
+        // Everything announced so far is covered by the recompute that follows; anything
+        // announced after this point stays queued and triggers the next round.
+        while self.rx.try_recv().is_ok() {}
+        Some(())
+    }
+}
+
+fn unread_event(count: UnreadCount, first: bool) -> Event {
+    let body = InboxStreamEvent::unread(count);
+    let mut e = Event::default()
+        .event(UNREAD_EVENT)
+        .json_data(&body)
+        .unwrap_or_else(|_| Event::default().comment("encode error"));
+    if first {
+        e = e.retry(CLIENT_RETRY);
+    }
+    e
+}
+
+fn events(conn: Conn) -> impl Stream<Item = Result<Event, Infallible>> {
+    stream::unfold(conn, |mut c| async move {
+        let ev = c.next_event().await?;
+        Some((Ok(ev), c))
+    })
+}
+
+pub(crate) async fn stream<S>(State(s): State<S>, caller: Caller) -> Result<Response, ApiError>
+where
+    Inbox: FromRef<S>,
+    S: Clone + Send + Sync + 'static,
+{
+    let inbox = Inbox::from_ref(&s);
+    let viewer = Viewer::load(&inbox, &caller).await?;
+    let slot = inbox.hub.acquire(viewer.user).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many open notification streams",
+        )
+        .retry_after(CLIENT_RETRY.as_secs())
+    })?;
+    // Subscribe before the first count is read, so a change in between is not lost.
+    let conn = Conn {
+        rx: inbox.hub.tx.subscribe(),
+        closed: inbox.hub.closed.subscribe(),
+        inbox,
+        viewer,
+        last: None,
+        _slot: slot,
+    };
+    let sse = Sse::new(events(conn)).keep_alive(KeepAlive::new().interval(KEEP_ALIVE).text("ping"));
+    let mut resp = sse.into_response();
+    // nginx must not buffer the stream (the proxy_buffering directive does the same per location).
+    resp.headers_mut().insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payload_round_trips() {
+        let u = Uuid::from_u128(9);
+        assert_eq!(Signal::parse(&Signal::User(u).payload()), Signal::User(u));
+        assert_eq!(Signal::parse(&Signal::All.payload()), Signal::All);
+        assert_eq!(Signal::parse("u:not-a-uuid"), Signal::All);
+        assert_eq!(Signal::parse(""), Signal::All);
+    }
+
+    #[test]
+    fn signals_filter_by_user() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        assert!(Signal::User(a).concerns(a));
+        assert!(!Signal::User(a).concerns(b));
+        assert!(Signal::All.concerns(b));
+    }
+
+    #[test]
+    fn slots_are_capped_and_released() {
+        let hub = Arc::new(Hub::new());
+        let u = Uuid::from_u128(1);
+        let slots: Vec<_> = (0..MAX_STREAMS_PER_USER)
+            .map(|_| hub.acquire(u).expect("slot"))
+            .collect();
+        assert!(hub.acquire(u).is_none());
+        assert!(hub.acquire(Uuid::from_u128(2)).is_some());
+        drop(slots);
+        assert_eq!(hub.open_for(u), 0);
+        assert!(hub.acquire(u).is_some());
+    }
+}
