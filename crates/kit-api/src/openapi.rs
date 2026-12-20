@@ -134,9 +134,17 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
 
         let mut schemas: Map<String, Value> =
             generator.take_definitions(true).into_iter().collect();
+        // Keep the component's own keys (description, ...); replace only its value set.
         for (name, schema) in &self.overrides {
-            if schemas.contains_key(*name) {
-                schemas.insert((*name).to_string(), schema.clone());
+            if let Some(Value::Object(existing)) = schemas.get_mut(*name) {
+                for k in ["oneOf", "anyOf", "const"] {
+                    existing.remove(k);
+                }
+                if let Value::Object(new) = schema {
+                    for (k, v) in new {
+                        existing.insert(k.clone(), v.clone());
+                    }
+                }
             }
         }
         let codes: Vec<&str> = self.error_codes().into_iter().collect();

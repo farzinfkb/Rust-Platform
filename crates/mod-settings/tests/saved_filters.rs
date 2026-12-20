@@ -14,21 +14,24 @@ use http_body_util::BodyExt;
 use kit_api::{Api, Principal};
 use kit_db::{Uuid, testing::TestDb};
 use mod_settings::Settings;
+
+mod support;
 use serde_json::{Value, json};
+use support::Toy;
 use tower::ServiceExt;
 
 const URL: &str = "/api/v1/admin/saved-filters";
 
 struct Env {
     _t: TestDb,
-    state: Settings,
+    state: Settings<Toy>,
 }
 
 impl Env {
     async fn new() -> Env {
         kit_http::i18n::register(mod_settings::MESSAGES);
         let t = TestDb::new(&[&mod_settings::MIGRATIONS]).await;
-        let state = Settings::new(t.db().clone());
+        let state = Settings::new(t.db().clone(), Toy, support::lists());
         Env { _t: t, state }
     }
 
@@ -41,8 +44,8 @@ impl Env {
                 .collect::<BTreeSet<_>>(),
             ..Default::default()
         };
-        Api::<Settings>::new()
-            .module(mod_settings::routes())
+        Api::<Settings<Toy>>::new()
+            .module(mod_settings::routes::<Settings<Toy>, Toy>())
             .router()
             .layer(middleware::from_fn(move |mut req: Request, next: Next| {
                 let p = principal.clone();

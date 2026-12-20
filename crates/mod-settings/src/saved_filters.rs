@@ -30,48 +30,42 @@ const MAX_NAME_CHARS: usize = 60;
 const MAX_QUERY_BYTES: usize = 4096;
 const MAX_KEY_CHARS: usize = 40;
 
-/// The lists a filter can belong to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum SavedList {
-    Tickets,
-    Customers,
-    Products,
-    Orders,
-    Invoices,
-}
+/// A list a filter can belong to: a key of the app's [`SavedLists`] registry.
+///
+/// Documented as the component `SavedList` (a string); an app that registers its lists with
+/// `Api::key_component` turns it into a closed enum of the registered keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct SavedList(pub &'static str);
 
-impl SavedList {
-    pub(crate) fn parse(s: &str) -> Option<SavedList> {
-        Some(match s {
-            "tickets" => SavedList::Tickets,
-            "customers" => SavedList::Customers,
-            "products" => SavedList::Products,
-            "orders" => SavedList::Orders,
-            "invoices" => SavedList::Invoices,
-            _ => return None,
+impl JsonSchema for SavedList {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "SavedList".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "The lists a filter can belong to.",
+            "type": "string"
         })
     }
+}
 
-    pub(crate) fn key(self) -> &'static str {
-        match self {
-            SavedList::Tickets => "tickets",
-            SavedList::Customers => "customers",
-            SavedList::Products => "products",
-            SavedList::Orders => "orders",
-            SavedList::Invoices => "invoices",
-        }
-    }
-
+/// What the app registers per list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavedListMeta {
     /// The permission that lets staff open the list (and so see shared filters of it).
-    pub(crate) fn view_permission(self) -> &'static str {
-        match self {
-            SavedList::Tickets => "tickets.view",
-            SavedList::Customers => "users.view",
-            SavedList::Products => "catalog.view",
-            SavedList::Orders => "orders.view",
-            SavedList::Invoices => "invoices.view",
-        }
+    pub view_permission: &'static str,
+}
+
+/// The lists saved filters may belong to, filled by the app at startup.
+pub type SavedLists = kit_api::KeyRegistry<SavedListMeta>;
+
+impl SavedListMeta {
+    /// An empty registry under the component name `SavedList`.
+    #[must_use]
+    pub fn registry() -> SavedLists {
+        kit_api::KeyRegistry::new("SavedList")
     }
 }
 
@@ -132,16 +126,21 @@ pub struct SavedFilterQuery {
 
 // ------------------------------------------------------------------ validation
 
-fn list_from(raw: Option<&str>) -> Result<SavedList, ApiError> {
+fn list_from(lists: &SavedLists, raw: Option<&str>) -> Result<SavedList, ApiError> {
     match raw {
         None => Err(ApiError::validation().field("list", "setting_required")),
-        Some(s) => SavedList::parse(s)
+        Some(s) => lists
+            .key(s)
+            .map(SavedList)
             .ok_or_else(|| ApiError::validation().field("list", "saved_filter_list_invalid")),
     }
 }
 
-fn require_view(caller: &Caller, list: SavedList) -> Result<(), ApiError> {
-    if caller.has(list.view_permission()) {
+fn require_view(lists: &SavedLists, caller: &Caller, list: SavedList) -> Result<(), ApiError> {
+    if lists
+        .get(list.0)
+        .is_some_and(|m| caller.has(m.view_permission))
+    {
         Ok(())
     } else {
         Err(ApiError::new(
@@ -230,13 +229,14 @@ const COLS: &str = "id, owner_id, list, name, query, shared, created_at, updated
 impl Row {
     fn view(
         self,
+        lists: &SavedLists,
         me: Uuid,
         names: &std::collections::HashMap<Uuid, String>,
     ) -> Option<SavedFilter> {
         let query: BTreeMap<String, FilterValue> = serde_json::from_value(self.query).ok()?;
         Some(SavedFilter {
             id: self.id,
-            list: SavedList::parse(&self.list)?,
+            list: SavedList(lists.key(&self.list)?),
             name: self.name,
             query,
             shared: self.shared,
@@ -249,9 +249,10 @@ impl Row {
     }
 }
 
-async fn one_view(s: &Settings, row: Row, me: Uuid) -> Result<SavedFilter, ApiError> {
+async fn one_view<C>(s: &Settings<C>, row: Row, me: Uuid) -> Result<SavedFilter, ApiError> {
     let names = staff_names(s, vec![row.owner_id]).await;
-    row.view(me, &names).ok_or_else(ApiError::internal)
+    row.view(s.lists(), me, &names)
+        .ok_or_else(ApiError::internal)
 }
 
 fn parse_id(s: &str) -> Result<Uuid, ApiError> {
@@ -260,25 +261,26 @@ fn parse_id(s: &str) -> Result<Uuid, ApiError> {
 
 // ------------------------------------------------------------------ handlers
 
-pub(crate) async fn list<S>(
+pub(crate) async fn list<S, C>(
     State(state): State<S>,
     caller: Caller,
     Qs(q): Qs<SavedFilterQuery>,
 ) -> Result<Json<Vec<SavedFilter>>, ApiError>
 where
-    Settings: FromRef<S>,
+    C: crate::SettingsCatalog,
+    Settings<C>: FromRef<S>,
     S: Clone + Send + Sync + 'static,
 {
-    let s = Settings::from_ref(&state);
+    let s = Settings::<C>::from_ref(&state);
     let me = caller.user()?;
-    let list = list_from(q.list.as_deref())?;
-    require_view(&caller, list)?;
+    let list = list_from(s.lists(), q.list.as_deref())?;
+    require_view(s.lists(), &caller, list)?;
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLS} FROM settings.saved_filters
           WHERE list = $1 AND (owner_id = $2 OR shared)
           ORDER BY (owner_id = $2) DESC, lower(name), id"
     )))
-    .bind(list.key())
+    .bind(list.0)
     .bind(me)
     .fetch_all(s.db().pool())
     .await
@@ -286,24 +288,25 @@ where
     let names = staff_names(&s, rows.iter().map(|r| r.owner_id).collect()).await;
     Ok(Json(
         rows.into_iter()
-            .filter_map(|r| r.view(me, &names))
+            .filter_map(|r| r.view(s.lists(), me, &names))
             .collect(),
     ))
 }
 
-pub(crate) async fn create<S>(
+pub(crate) async fn create<S, C>(
     State(state): State<S>,
     caller: Caller,
     JsonBody(body): JsonBody<SavedFilterCreate>,
 ) -> Result<(StatusCode, Json<SavedFilter>), ApiError>
 where
-    Settings: FromRef<S>,
+    C: crate::SettingsCatalog,
+    Settings<C>: FromRef<S>,
     S: Clone + Send + Sync + 'static,
 {
-    let s = Settings::from_ref(&state);
+    let s = Settings::<C>::from_ref(&state);
     let me = caller.user()?;
-    let list = list_from(Some(&body.list))?;
-    require_view(&caller, list)?;
+    let list = list_from(s.lists(), Some(&body.list))?;
+    require_view(s.lists(), &caller, list)?;
     let name = clean_name(&body.name)?;
     let query = clean_query(&body.query)?;
     let stored = serde_json::to_value(&query).map_err(|_| ApiError::internal())?;
@@ -311,7 +314,7 @@ where
     let mut tx = s.db().pool().begin().await.map_err(db_err)?;
     // Serialises one person's creations in one list, so the cap holds under concurrent calls.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("settings.saved_filters:{me}:{}", list.key()))
+        .bind(format!("settings.saved_filters:{me}:{}", list.0))
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
@@ -319,7 +322,7 @@ where
         "SELECT count(*) FROM settings.saved_filters WHERE owner_id = $1 AND list = $2",
     )
     .bind(me)
-    .bind(list.key())
+    .bind(list.0)
     .fetch_one(&mut *tx)
     .await
     .map_err(db_err)?;
@@ -332,7 +335,7 @@ where
     )))
     .bind(kit_db::new_id())
     .bind(me)
-    .bind(list.key())
+    .bind(list.0)
     .bind(&name)
     .bind(&stored)
     .bind(body.shared)
@@ -343,17 +346,18 @@ where
     Ok((StatusCode::CREATED, Json(one_view(&s, row, me).await?)))
 }
 
-pub(crate) async fn update<S>(
+pub(crate) async fn update<S, C>(
     State(state): State<S>,
     caller: Caller,
     Path(id): Path<String>,
     JsonBody(body): JsonBody<SavedFilterUpdate>,
 ) -> Result<Json<SavedFilter>, ApiError>
 where
-    Settings: FromRef<S>,
+    C: crate::SettingsCatalog,
+    Settings<C>: FromRef<S>,
     S: Clone + Send + Sync + 'static,
 {
-    let s = Settings::from_ref(&state);
+    let s = Settings::<C>::from_ref(&state);
     let me = caller.user()?;
     let id = parse_id(&id)?;
     // Someone else's filter (shared or not) is a 404: only the owner edits.
@@ -366,8 +370,12 @@ where
     .await
     .map_err(db_err)?
     .ok_or_else(ApiError::not_found)?;
-    let list = SavedList::parse(&current.list).ok_or_else(ApiError::internal)?;
-    require_view(&caller, list)?;
+    let list = SavedList(
+        s.lists()
+            .key(&current.list)
+            .ok_or_else(ApiError::internal)?,
+    );
+    require_view(s.lists(), &caller, list)?;
     let name = match &body.name {
         Some(n) => clean_name(n)?,
         None => current.name.clone(),
@@ -393,16 +401,17 @@ where
     Ok(Json(one_view(&s, row, me).await?))
 }
 
-pub(crate) async fn delete<S>(
+pub(crate) async fn delete<S, C>(
     State(state): State<S>,
     caller: Caller,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError>
 where
-    Settings: FromRef<S>,
+    C: crate::SettingsCatalog,
+    Settings<C>: FromRef<S>,
     S: Clone + Send + Sync + 'static,
 {
-    let s = Settings::from_ref(&state);
+    let s = Settings::<C>::from_ref(&state);
     let me = caller.user()?;
     let id = parse_id(&id)?;
     let n = sqlx::query("DELETE FROM settings.saved_filters WHERE id = $1 AND owner_id = $2")

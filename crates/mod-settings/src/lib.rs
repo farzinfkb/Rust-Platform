@@ -1,52 +1,42 @@
-//! Typed site settings (parity SEO-17/18/20, CRM-12; decisions §42). **Never secrets.**
+//! Site settings engine (decisions §42 of the source app; platform decisions §9). **Never secrets.**
 //!
-//! * Three groups, each its own typed struct with validation and an empty default (nothing is
-//!   invented): `brand` (names, tagline, logo and favicon media ids), `contact` (support e-mail
-//!   and phone, address, hours, up to 12 https social links) and `commerce` (maintenance, orders
-//!   paused, announcement bar, wallet top-up bounds, optional display currency per locale).
-//! * Storage: one row per group in `settings.groups` (`key`, `value` jsonb, `version`,
-//!   `updated_at`, `updated_by`) and `settings.audit` (group, actor, before, after, at).
-//! * Public: `GET /api/v1/settings/public` (cacheable, `ETag` from the versions and the resolved
-//!   logo and favicon URLs, 304).
+//! * The app supplies a [`SettingsCatalog`]: its groups, their typed documents, validation and
+//!   the admin and public views. This module stores one JSON document per group in
+//!   `settings.groups` (`key`, `value`, `version`, `updated_at`, `updated_by`), keeps the change
+//!   trail in `settings.audit` and serves the routes.
+//! * Public: `GET /api/v1/settings/public` (cacheable, the catalog's `ETag`, 304).
 //! * Staff: `settings.view` reads all groups with versions and the audit trail;
 //!   `settings.manage` replaces one group with `If-Match` (428 absent, 412 stale), audited, and
 //!   queues the outbox event [`CHANGED_EVENT`] `settings.changed` `{group}`.
-//! * [`SettingsService`] implements [`ports::settings::SettingsPort`] for other modules.
-//!   TODO(follow-up): orders and wallet do not read it yet (maintenance, orders paused, top-up
-//!   bounds are stored and served but not enforced).
+//! * Per-staff saved list filters over the lists the app registers ([`SavedLists`]).
+//! * [`read_group`] lets the app implement read ports (`ports::settings`) over its documents.
 //! * Logs carry group keys and actor ids only, never setting values.
 
 mod audit_source;
 pub use audit_source::AuditService;
 mod admin;
+mod catalog;
 mod core;
 mod messages;
 mod model;
-mod port;
 mod public;
 mod saved_filters;
 mod util;
-mod validate;
 
 use std::sync::Arc;
 
 use axum::extract::FromRef;
 use kit_api::{Access, ErrorSpec, Method, Route};
 use kit_db::{Db, Migration, ModuleMigrations};
-use ports::media::MediaLookupPort;
-use ports::rates::RatePort;
 use ports::users::UserDirectoryPort;
 
+pub use catalog::{GroupDoc, GroupDocs, PublicView, SettingsCatalog};
+pub use core::read_group;
 pub use messages::MESSAGES;
-pub use model::{
-    AdminSiteSettings, LocaleCurrencies, LocalizedText, PublicCommerce, PublicSiteSettings,
-    SiteAuditEntry, SiteAuditQuery, SiteBrand, SiteBrandOut, SiteBrandView, SiteCommerce,
-    SiteCommerceView, SiteContact, SiteContactView, SiteGroup, SiteGroupBody, SiteNotice,
-    SocialKind, SocialLink,
-};
-pub use port::SettingsService;
+pub use model::{SiteAuditEntry, SiteAuditQuery};
 pub use saved_filters::{
     FilterValue, SavedFilter, SavedFilterCreate, SavedFilterQuery, SavedFilterUpdate, SavedList,
+    SavedListMeta, SavedLists,
 };
 
 /// Outbox event after a group changed: `{group}` (the key only, no values, no actor), dedupe
@@ -67,65 +57,78 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             sql: include_str!("../migrations/0002_saved_filters.sql"),
         },
     ],
-    baseline: None,
+    // New databases skip the source app's group keys, seeded rows and list CHECKs.
+    baseline: Some(kit_db::Baseline {
+        upto: 2,
+        sql: include_str!("../migrations/baseline_0002.sql"),
+    }),
 };
 
 /// Permissions this module checks.
 pub const PERMISSIONS: &[&str] = &["settings.view", "settings.manage"];
 
-/// Module state: the database and the optional staff-name lookup.
-#[derive(Clone)]
-pub struct Settings(
-    Arc<Db>,
-    Option<Arc<dyn UserDirectoryPort>>,
-    Option<Arc<dyn MediaLookupPort>>,
-    Option<Arc<dyn RatePort>>,
-);
+/// Module state: the database, the app's catalog, its saved-filter lists and the optional
+/// staff-name lookup.
+pub struct Settings<C>(Arc<Inner<C>>);
 
-impl Settings {
-    pub fn new(db: Db) -> Self {
-        Settings(Arc::new(db), None, None, None)
+struct Inner<C> {
+    db: Db,
+    catalog: C,
+    lists: SavedLists,
+    users: Option<Arc<dyn UserDirectoryPort>>,
+}
+
+impl<C> Clone for Settings<C> {
+    fn clone(&self) -> Self {
+        Settings(Arc::clone(&self.0))
+    }
+}
+
+impl<C: SettingsCatalog> Settings<C> {
+    /// `lists` are the lists saved filters may belong to; pass the same registry to
+    /// `Api::key_component` when the app documents them as a closed enum.
+    pub fn new(db: Db, catalog: C, lists: SavedLists) -> Self {
+        Settings(Arc::new(Inner {
+            db,
+            catalog,
+            lists,
+            users: None,
+        }))
     }
 
+    pub(crate) fn keys(&self) -> Vec<&'static str> {
+        C::groups().iter().map(|g| C::key(*g)).collect()
+    }
+}
+
+impl<C> Settings<C> {
     /// Adds the lookup that fills `actor_name` (audit) and `updated_by_name` (groups) in staff
-    /// views. Without it those fields are simply absent.
+    /// views. Without it those fields are simply absent. Call before cloning.
+    ///
+    /// # Panics
+    /// When the state was already cloned.
     #[must_use]
     pub fn with_user_directory(mut self, users: Arc<dyn UserDirectoryPort>) -> Self {
-        self.1 = Some(users);
-        self
-    }
-
-    /// Adds the media lookup: `logo_url` / `favicon_url` are derived from the brand's media ids,
-    /// and a `PUT` of the brand checks that those ids are ready public images. Without it the
-    /// URLs are absent and the ids are stored unchecked.
-    #[must_use]
-    pub fn with_media(mut self, media: Arc<dyn MediaLookupPort>) -> Self {
-        self.2 = Some(media);
-        self
-    }
-
-    /// Adds the pricing rate lookup that decides which display currencies may be saved in
-    /// `locale_currencies` (decisions §92). Without it only `IRR` is accepted.
-    #[must_use]
-    pub fn with_rates(mut self, rates: Arc<dyn RatePort>) -> Self {
-        self.3 = Some(rates);
+        #[allow(clippy::expect_used)]
+        let inner = Arc::get_mut(&mut self.0).expect("with_user_directory before cloning");
+        inner.users = Some(users);
         self
     }
 
     pub fn db(&self) -> &Db {
-        &self.0
+        &self.0.db
     }
 
-    pub(crate) fn media(&self) -> Option<&dyn MediaLookupPort> {
-        self.2.as_deref()
+    pub fn catalog(&self) -> &C {
+        &self.0.catalog
     }
 
-    pub(crate) fn rates(&self) -> Option<&dyn RatePort> {
-        self.3.as_deref()
+    pub(crate) fn lists(&self) -> &SavedLists {
+        &self.0.lists
     }
 
     pub(crate) fn users(&self) -> Option<&dyn UserDirectoryPort> {
-        self.1.as_deref()
+        self.0.users.as_deref()
     }
 }
 
@@ -148,9 +151,10 @@ const AUDIT_ERRORS: &[ErrorSpec] = &[err(404, "not_found"), err(422, "validation
 
 /// The module's routes. Register last in the app-server list (the TS generator numbers clashing
 /// type names in route order).
-pub fn routes<S>() -> Vec<Route<S>>
+pub fn routes<S, C>() -> Vec<Route<S>>
 where
-    Settings: FromRef<S>,
+    C: SettingsCatalog,
+    Settings<C>: FromRef<S>,
     S: Clone + Send + Sync + 'static,
 {
     use axum::routing::{delete, post};
@@ -161,25 +165,25 @@ where
             "/api/v1/settings/public",
             "getPublicSiteSettings",
             Access::Public,
-            get(public::get::<S>),
+            get(public::get::<S, C>),
         )
         .doc(
             "settings",
             "Brand, contact and the public commerce switches (maintenance, orders paused, announcement); cacheable, ETag from the versions, 304 on If-None-Match",
         )
-        .returns::<PublicSiteSettings>(200, model::public_example),
+        .returns::<C::Public>(200, C::public_example),
         Route::new(
             Method::Get,
             "/api/v1/admin/settings",
             "adminGetSiteSettings",
             Access::Perm("settings.view"),
-            get(admin::get_all::<S>),
+            get(admin::get_all::<S, C>),
         )
         .doc(
             "admin-settings",
             "Every settings group with its version (send it as If-Match when saving)",
         )
-        .returns::<AdminSiteSettings>(200, model::admin_example)
+        .returns::<C::Admin>(200, C::admin_example)
         .errors(GET_ERRORS),
         // Registered before `{group}`: the literal path wins either way, this keeps it readable.
         Route::new(
@@ -187,28 +191,28 @@ where
             "/api/v1/admin/settings/audit",
             "adminListSiteSettingsAudit",
             Access::Perm("settings.view"),
-            get(admin::audit::<S>),
+            get(admin::audit::<S, C>),
         )
         .doc(
             "admin-settings",
             "Settings change trail (group, actor, before and after); filters group, actor_id",
         )
-        .query::<SiteAuditQuery>()
-        .returns::<kit_api::Page<SiteAuditEntry>>(200, model::audit_example)
+        .query::<SiteAuditQuery<C::Group>>()
+        .returns::<kit_api::Page<SiteAuditEntry<C::Group>>>(200, C::audit_example)
         .errors(AUDIT_ERRORS),
         Route::new(
             Method::Put,
             "/api/v1/admin/settings/{group}",
             "adminPutSiteSettingsGroup",
             Access::Perm("settings.manage"),
-            put(admin::put_group::<S>),
+            put(admin::put_group::<S, C>),
         )
         .doc(
             "admin-settings",
             "Replace one group (brand, contact or commerce) with its whole document; If-Match carries the group version; audited, queues settings.changed. The answer is every group, ETag is the new version",
         )
-        .body::<SiteGroupBody>()
-        .returns::<AdminSiteSettings>(200, model::admin_example)
+        .body::<C::Body>()
+        .returns::<C::Admin>(200, C::admin_example)
         .errors(PUT_ERRORS)
         .if_match()
         .dangerous(true),
@@ -218,7 +222,7 @@ where
             "/api/v1/admin/saved-filters",
             "adminListSavedFilters",
             Access::Perm("admin.access"),
-            get(saved_filters::list::<S>),
+            get(saved_filters::list::<S, C>),
         )
         .doc(
             "admin-saved-filters",
@@ -233,7 +237,7 @@ where
             "/api/v1/admin/saved-filters",
             "adminCreateSavedFilter",
             Access::Perm("admin.access"),
-            post(saved_filters::create::<S>),
+            post(saved_filters::create::<S, C>),
         )
         .doc(
             "admin-saved-filters",
@@ -248,7 +252,7 @@ where
             "/api/v1/admin/saved-filters/{id}",
             "adminUpdateSavedFilter",
             Access::Perm("admin.access"),
-            put(saved_filters::update::<S>),
+            put(saved_filters::update::<S, C>),
         )
         .doc(
             "admin-saved-filters",
@@ -263,7 +267,7 @@ where
             "/api/v1/admin/saved-filters/{id}",
             "adminDeleteSavedFilter",
             Access::Perm("admin.access"),
-            delete(saved_filters::delete::<S>),
+            delete(saved_filters::delete::<S, C>),
         )
         .doc("admin-saved-filters", "Delete one of your own saved filters")
         .no_content()

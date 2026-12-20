@@ -2252,7 +2252,6 @@ dependencies = [
  "kit-db",
  "kit-http",
  "kit-jobs",
- "kit-money",
  "ports",
  "schemars 1.2.3",
  "serde",
