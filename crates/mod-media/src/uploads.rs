@@ -1,0 +1,347 @@
+//! Customer endpoints: request an upload, confirm it, read a file.
+
+use std::collections::BTreeMap;
+
+use axum::{
+    Json,
+    extract::{FromRef, Path, State},
+    response::Response,
+};
+use chrono::{DateTime, Duration, Utc};
+use kit_db::new_id;
+use kit_http::{ApiError, JsonBody};
+
+use crate::core::{DOWNLOAD_TTL_SECS, Row, fetch, retire};
+use crate::model::{MediaStatus, MediaView, UploadRequest, UploadTicket};
+use crate::purpose::{Visibility, normalize_mime};
+use crate::store::ObjectHead;
+use crate::util::{
+    Caller, created, db_err, forbidden, parse_id, port_err, storage_err, unprocessable,
+};
+use crate::{Media, core};
+
+/// Presigned upload validity.
+const UPLOAD_TTL_SECS: i64 = 600;
+/// Upload slots one user may request per hour (all purposes).
+pub(crate) const UPLOADS_PER_HOUR: i64 = 60;
+const MAX_FILENAME_CHARS: usize = 255;
+
+/// The file name as display text: control characters and path separators become `_`.
+fn clean_filename(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .map(|c| {
+            if c.is_control() || c == '/' || c == '\\' {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+pub(crate) async fn create<S>(
+    State(state): State<S>,
+    caller: Caller,
+    JsonBody(body): JsonBody<UploadRequest>,
+) -> Result<Response, ApiError>
+where
+    Media: FromRef<S>,
+    S: Clone + Send + Sync + 'static,
+{
+    let media = Media::from_ref(&state);
+    let user = caller.user()?;
+    let storage = media.storage()?;
+    let rules = body.purpose.rules();
+    if let Some(perm) = rules.upload_perm
+        && !caller.has(perm)
+    {
+        return Err(forbidden());
+    }
+
+    let mut e = ApiError::validation();
+    let mut bad = false;
+    let filename = clean_filename(&body.filename);
+    match filename.chars().count() {
+        0 => {
+            e = e.field("filename", "field_required");
+            bad = true;
+        }
+        n if n > MAX_FILENAME_CHARS => {
+            e = e.field("filename", "field_too_long");
+            bad = true;
+        }
+        _ => {}
+    }
+    let mime = normalize_mime(&body.content_type);
+    let ext = rules.extension(&mime);
+    if ext.is_none() {
+        e = e.field("content_type", "media_type_not_allowed");
+        bad = true;
+    }
+    if body.size <= 0 {
+        e = e.field("size", "field_invalid");
+        bad = true;
+    } else if body.size.unsigned_abs() > rules.max_size {
+        e = e.field("size", "media_too_large");
+        bad = true;
+    }
+    let ext = match ext {
+        Some(ext) if !bad => ext,
+        _ => return Err(e),
+    };
+
+    let id = new_id();
+    let now = Utc::now();
+    let key = format!(
+        "{}/{}/{id}.{ext}",
+        body.purpose.as_str(),
+        now.format("%Y/%m")
+    );
+    let expires_at = now + Duration::seconds(UPLOAD_TTL_SECS);
+
+    let mut tx = media.db().pool().begin().await.map_err(db_err)?;
+    // Serializes one user's slot requests so the hourly count cannot be raced past.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 62))")
+        .bind(user.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    let (recent, oldest): (i64, Option<DateTime<Utc>>) = sqlx::query_as(
+        "SELECT count(*), min(created_at) FROM media.media
+          WHERE owner_id = $1 AND created_at > now() - interval '1 hour'",
+    )
+    .bind(user)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    if recent >= UPLOADS_PER_HOUR {
+        let wait = oldest.map_or(3600, |t| {
+            (t + Duration::hours(1) - now).num_seconds().max(1)
+        });
+        return Err(ApiError::new(
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many uploads; try again later.",
+        )
+        .retry_after(u64::try_from(wait).unwrap_or(3600)));
+    }
+    sqlx::query(
+        "INSERT INTO media.media
+             (id, owner_id, purpose, visibility, object_key, content_type, filename, size, upload_expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+    )
+    .bind(id)
+    .bind(user)
+    .bind(body.purpose.as_str())
+    .bind(rules.visibility.as_str())
+    .bind(&key)
+    .bind(&mime)
+    .bind(&filename)
+    .bind(body.size)
+    .bind(expires_at)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
+
+    let url = storage.config.presign(
+        false,
+        "PUT",
+        rules.visibility,
+        &key,
+        &[
+            ("content-type", mime.as_str()),
+            ("content-length", &body.size.to_string()),
+        ],
+        u32::try_from(UPLOAD_TTL_SECS).unwrap_or(600),
+    );
+    Ok(created(
+        &format!("/api/v1/media/{id}"),
+        UploadTicket {
+            id,
+            status: MediaStatus::Pending,
+            method: "PUT".into(),
+            url,
+            headers: BTreeMap::from([("Content-Type".to_owned(), mime)]),
+            expires_at,
+        },
+    ))
+}
+
+/// The uploader confirms; the server checks what storage actually holds.
+pub(crate) async fn complete<S>(
+    State(state): State<S>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> Result<Json<MediaView>, ApiError>
+where
+    Media: FromRef<S>,
+    S: Clone + Send + Sync + 'static,
+{
+    let media = Media::from_ref(&state);
+    let user = caller.user()?;
+    let id = parse_id(&id)?;
+    let storage = media.storage()?;
+    let mut conn = media.db().pool().acquire().await.map_err(db_err)?;
+    let row = fetch(&mut conn, id)
+        .await
+        .map_err(db_err)?
+        .filter(|r| r.owner_id == user)
+        .ok_or_else(ApiError::not_found)?;
+    if row.status()? == MediaStatus::Ready {
+        return Ok(Json(public_or_none_view(&media, &row)?));
+    }
+    let visibility = row.visibility()?;
+    let head = storage
+        .store
+        .head(visibility, &row.object_key)
+        .await
+        .map_err(storage_err)?
+        .ok_or_else(|| {
+            ApiError::new(
+                axum::http::StatusCode::CONFLICT,
+                "media_not_uploaded",
+                "media_not_uploaded",
+            )
+        })?;
+    if let Some(code) = mismatch(&row, &head) {
+        // Whatever is in storage is not what was announced: remove it, free the slot.
+        let mut tx = media.db().pool().begin().await.map_err(db_err)?;
+        retire(&mut tx, id, Some(user)).await.map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        return Err(unprocessable(code));
+    }
+    let mut tx = media.db().pool().begin().await.map_err(db_err)?;
+    let updated: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE media.media SET status = 'ready', ready_at = now()
+          WHERE id = $1 AND status = 'pending' RETURNING {}",
+        core::COLS
+    )))
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    // A public image of a site purpose gets AVIF/WebP renditions from a job (SEO-14).
+    if let Some(r) = &updated
+        && media.variants_enabled()
+        && let Ok(p) = r.purpose()
+        && crate::variants::eligible(p, &r.content_type)
+    {
+        crate::variants::enqueue(&mut tx, id, p, None)
+            .await
+            .map_err(db_err)?;
+    }
+    tx.commit().await.map_err(db_err)?;
+    // Lost a race with a concurrent complete or delete: show the current state.
+    let row = match updated {
+        Some(r) => r,
+        None => fetch(&mut conn, id)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(ApiError::not_found)?,
+    };
+    Ok(Json(public_or_none_view(&media, &row)?))
+}
+
+/// `media_size_mismatch` / `media_type_mismatch` when the stored object is not the announced one.
+fn mismatch(row: &Row, head: &ObjectHead) -> Option<&'static str> {
+    if i64::try_from(head.size).ok() != Some(row.size) {
+        return Some("media_size_mismatch");
+    }
+    let stored = head.content_type.as_deref().map(normalize_mime);
+    if stored.as_deref() != Some(row.content_type.as_str()) {
+        return Some("media_type_mismatch");
+    }
+    None
+}
+
+/// The view of the uploader's own row right after upload: the permanent URL of a ready public
+/// object, no URL otherwise (private files are fetched through `GET /media/{id}`).
+fn public_or_none_view(media: &Media, row: &Row) -> Result<MediaView, ApiError> {
+    let url = match (row.visibility()?, row.status()?, media.storage()) {
+        (Visibility::Public, MediaStatus::Ready, Ok(s)) => {
+            Some(s.config.public_url(&row.object_key))
+        }
+        _ => None,
+    };
+    row.view(url, None)
+}
+
+pub(crate) async fn get_one<S>(
+    State(state): State<S>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> Result<Json<MediaView>, ApiError>
+where
+    Media: FromRef<S>,
+    S: Clone + Send + Sync + 'static,
+{
+    let media = Media::from_ref(&state);
+    let user = caller.user()?;
+    let id = parse_id(&id)?;
+    let storage = media.storage()?;
+    let mut conn = media.db().pool().acquire().await.map_err(db_err)?;
+    let row = fetch(&mut conn, id)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(ApiError::not_found)?;
+    let purpose = row.purpose()?;
+    let owner = row.owner_id == user;
+    let ready = row.status()? == MediaStatus::Ready;
+    match row.visibility()? {
+        Visibility::Public => {
+            // An unfinished upload is the uploader's business (and the library's).
+            if !ready && !owner && !caller.has("media.manage") {
+                return Err(ApiError::not_found());
+            }
+            let url = ready.then(|| storage.config.public_url(&row.object_key));
+            let mut view = row.view(url, None)?;
+            if ready {
+                view.variants = crate::variants::load(&mut conn, &storage.config, &[id])
+                    .await
+                    .map_err(db_err)?
+                    .remove(&id)
+                    .unwrap_or_default();
+            }
+            Ok(Json(view))
+        }
+        Visibility::Private => {
+            let mut allowed = owner
+                || purpose
+                    .rules()
+                    .view_perm
+                    .is_some_and(|perm| caller.has(perm));
+            if !allowed && ready {
+                for port in media.access_ports(purpose) {
+                    if port
+                        .can_view(&mut conn, user, id, row.owner_id)
+                        .await
+                        .map_err(port_err)?
+                    {
+                        allowed = true;
+                        break;
+                    }
+                }
+            }
+            // Others never learn that the file exists. Staff permission does not show
+            // unfinished uploads.
+            if !allowed || (!ready && !owner) {
+                return Err(ApiError::not_found());
+            }
+            if !ready {
+                return Ok(Json(row.view(None, None)?));
+            }
+            let url = storage.config.presign(
+                false,
+                "GET",
+                Visibility::Private,
+                &row.object_key,
+                &[],
+                DOWNLOAD_TTL_SECS,
+            );
+            let expires = Utc::now() + Duration::seconds(i64::from(DOWNLOAD_TTL_SECS));
+            Ok(Json(row.view(Some(url), Some(expires))?))
+        }
+    }
+}

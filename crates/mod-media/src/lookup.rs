@@ -1,0 +1,234 @@
+//! [`ports::media::MediaLookupPort`]: lets other modules attach their caller's finished uploads.
+
+use std::collections::HashMap;
+
+use async_trait::async_trait;
+use ports::media::{MediaLookupPort, PublicMedia, PublicMediaVariant};
+use ports::{PgConnection, PortError, Uuid};
+
+use crate::config::MediaConfig;
+
+/// Reads `media.media` only; works whether or not storage is configured (without storage no
+/// upload ever becomes `ready`, so nothing is attachable). [`MediaLookup::with_config`] adds the
+/// public base URL that `public_urls` needs; without it that method answers an empty map.
+#[derive(Debug, Clone, Default)]
+pub struct MediaLookup {
+    config: Option<MediaConfig>,
+}
+
+impl MediaLookup {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Lets `public_urls` build permanent URLs from the storage configuration.
+    #[must_use]
+    pub fn with_config(mut self, config: MediaConfig) -> Self {
+        self.config = Some(config);
+        self
+    }
+}
+
+#[async_trait]
+impl MediaLookupPort for MediaLookup {
+    async fn attachable(
+        &self,
+        conn: &mut PgConnection,
+        owner: Uuid,
+        purpose: &str,
+        ids: &[Uuid],
+    ) -> Result<Vec<Uuid>, PortError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        sqlx::query_scalar(
+            "SELECT id FROM media.media
+             WHERE id = ANY($1) AND owner_id = $2 AND purpose = $3 AND status = 'ready'",
+        )
+        .bind(ids)
+        .bind(owner)
+        .bind(purpose)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| PortError(e.to_string()))
+    }
+
+    async fn ready_of_purpose(
+        &self,
+        conn: &mut PgConnection,
+        purpose: &str,
+        id: Uuid,
+    ) -> Result<bool, PortError> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM media.media
+             WHERE id = $1 AND purpose = $2 AND status = 'ready')",
+        )
+        .bind(id)
+        .bind(purpose)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| PortError(e.to_string()))
+    }
+
+    async fn retire_owned(
+        &self,
+        conn: &mut PgConnection,
+        owner: Uuid,
+        purpose: &str,
+        id: Uuid,
+    ) -> Result<bool, PortError> {
+        let mine: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM media.media
+             WHERE id = $1 AND owner_id = $2 AND purpose = $3 AND status <> 'deleted'
+             FOR UPDATE",
+        )
+        .bind(id)
+        .bind(owner)
+        .bind(purpose)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| PortError(e.to_string()))?;
+        if mine.is_none() {
+            return Ok(false);
+        }
+        crate::core::retire(conn, id, None)
+            .await
+            .map_err(|e| PortError(e.to_string()))
+    }
+
+    async fn public_urls(
+        &self,
+        conn: &mut PgConnection,
+        ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, String>, PortError> {
+        let Some(config) = &self.config else {
+            return Ok(HashMap::new());
+        };
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT id, object_key FROM media.media
+             WHERE id = ANY($1) AND status = 'ready' AND visibility = 'public'",
+        )
+        .bind(ids)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| PortError(e.to_string()))?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, key)| (id, config.public_url(&key)))
+            .collect())
+    }
+
+    async fn public_media(
+        &self,
+        conn: &mut PgConnection,
+        ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, PublicMedia>, PortError> {
+        let Some(config) = &self.config else {
+            return Ok(HashMap::new());
+        };
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows: Vec<(Uuid, String, String, Option<i32>, Option<i32>)> = sqlx::query_as(
+            "SELECT id, object_key, content_type, width, height FROM media.media
+             WHERE id = ANY($1) AND status = 'ready' AND visibility = 'public'",
+        )
+        .bind(ids)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| PortError(e.to_string()))?;
+        // The pixel size is known once the variant job decoded the image (SEO-14).
+        Ok(rows
+            .into_iter()
+            .map(|(id, key, ct, w, h)| {
+                (
+                    id,
+                    PublicMedia {
+                        url: config.public_url(&key),
+                        content_type: Some(ct),
+                        width: w.and_then(|w| u32::try_from(w).ok()),
+                        height: h.and_then(|h| u32::try_from(h).ok()),
+                        variants: Vec::new(),
+                    },
+                )
+            })
+            .collect())
+    }
+
+    async fn public_media_by_urls(
+        &self,
+        conn: &mut PgConnection,
+        urls: &[String],
+    ) -> Result<HashMap<String, (Uuid, PublicMedia)>, PortError> {
+        let Some(config) = &self.config else {
+            return Ok(HashMap::new());
+        };
+        // `<public base>/<object key>` exactly; anything else (external, legacy, with a query or
+        // fragment) is not ours.
+        let prefix = config.public_url("");
+        let mut by_key: HashMap<&str, Vec<&String>> = HashMap::new();
+        for url in urls {
+            if let Some(key) = url.strip_prefix(&prefix)
+                && !key.is_empty()
+                && !key.contains(['?', '#'])
+            {
+                by_key.entry(key).or_default().push(url);
+            }
+        }
+        if by_key.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let keys: Vec<&str> = by_key.keys().copied().collect();
+        // Site content only, like `GET /public/media/{id}`: an avatar URL pasted into a product
+        // gets no size or id here.
+        let site: Vec<&str> = crate::purpose::Purpose::ALL
+            .iter()
+            .filter(|p| p.is_site_asset())
+            .map(|p| p.as_str())
+            .collect();
+        let rows: Vec<(Uuid, String, String, Option<i32>, Option<i32>)> = sqlx::query_as(
+            "SELECT id, object_key, content_type, width, height FROM media.media
+             WHERE object_key = ANY($1) AND status = 'ready' AND visibility = 'public'
+               AND purpose = ANY($2)",
+        )
+        .bind(&keys)
+        .bind(&site)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| PortError(e.to_string()))?;
+        let ids: Vec<Uuid> = rows.iter().map(|r| r.0).collect();
+        let mut variants = crate::variants::load(conn, config, &ids)
+            .await
+            .map_err(|e| PortError(e.to_string()))?;
+        let mut out = HashMap::new();
+        for (id, key, ct, w, h) in rows {
+            let variants: Vec<PublicMediaVariant> = variants
+                .remove(&id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|v| PublicMediaVariant {
+                    format: v.format.as_str().to_owned(),
+                    content_type: v.content_type,
+                    width: v.width,
+                    height: v.height,
+                    size: v.size,
+                    url: v.url,
+                })
+                .collect();
+            let media = PublicMedia {
+                url: config.public_url(&key),
+                content_type: Some(ct),
+                width: w.and_then(|w| u32::try_from(w).ok()),
+                height: h.and_then(|h| u32::try_from(h).ok()),
+                variants,
+            };
+            for url in by_key.get(key.as_str()).into_iter().flatten() {
+                out.insert((*url).clone(), (id, media.clone()));
+            }
+        }
+        Ok(out)
+    }
+}

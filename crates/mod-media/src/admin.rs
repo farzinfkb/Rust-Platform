@@ -1,0 +1,115 @@
+//! Staff library (`media.manage`): list and delete.
+
+use axum::{
+    Json,
+    extract::{FromRef, Path, State},
+    http::StatusCode,
+};
+use kit_api::{Page, PageQuery};
+use kit_http::ApiError;
+
+use crate::Media;
+use crate::core::{COLS, Row, retire};
+use crate::model::{MediaQuery, MediaStatus, MediaView};
+use crate::purpose::Visibility;
+use crate::util::{Caller, Qs, db_err, parse_id};
+
+pub(crate) async fn list<S>(
+    State(state): State<S>,
+    Qs(q): Qs<MediaQuery>,
+) -> Result<Json<Page<MediaView>>, ApiError>
+where
+    Media: FromRef<S>,
+    S: Clone + Send + Sync + 'static,
+{
+    let media = Media::from_ref(&state);
+    let page = PageQuery {
+        page: q.page.page,
+        page_size: q.page.page_size,
+    };
+    let purpose = q.purpose.map(|p| p.as_str());
+    let status = q.status.map(MediaStatus::as_str);
+    // Deleted rows only when asked for.
+    const FILTER: &str =
+        "($1::text IS NULL OR purpose = $1) AND ($2::uuid IS NULL OR owner_id = $2)
+        AND (($3::text IS NULL AND status <> 'deleted') OR status = $3)";
+    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM media.media WHERE {FILTER}"
+    )))
+    .bind(purpose)
+    .bind(q.owner_id)
+    .bind(status)
+    .fetch_one(media.db().pool())
+    .await
+    .map_err(db_err)?;
+    if page.is_past_end(count) {
+        return Err(ApiError::not_found());
+    }
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLS} FROM media.media WHERE {FILTER}
+          ORDER BY created_at DESC, id DESC LIMIT $4 OFFSET $5"
+    )))
+    .bind(purpose)
+    .bind(q.owner_id)
+    .bind(status)
+    .bind(page.limit())
+    .bind(page.offset())
+    .fetch_all(media.db().pool())
+    .await
+    .map_err(db_err)?;
+    let ready_public: Vec<kit_db::Uuid> = rows
+        .iter()
+        .filter(|r| {
+            r.status == MediaStatus::Ready.as_str() && r.visibility == Visibility::Public.as_str()
+        })
+        .map(|r| r.id)
+        .collect();
+    let mut variants = match media.storage() {
+        Ok(s) => {
+            let mut conn = media.db().pool().acquire().await.map_err(db_err)?;
+            crate::variants::load(&mut conn, &s.config, &ready_public)
+                .await
+                .map_err(db_err)?
+        }
+        Err(_) => std::collections::HashMap::new(),
+    };
+    let results = rows
+        .iter()
+        .map(|r| {
+            // Permanent URLs only; private files are read through `GET /media/{id}`.
+            let url = match (r.visibility()?, r.status()?, media.storage()) {
+                (Visibility::Public, MediaStatus::Ready, Ok(s)) => {
+                    Some(s.config.public_url(&r.object_key))
+                }
+                _ => None,
+            };
+            let mut view = r.view(url, None)?;
+            view.variants = variants.remove(&r.id).unwrap_or_default();
+            Ok::<_, ApiError>(view)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Json(Page::new(results, count)))
+}
+
+pub(crate) async fn delete_one<S>(
+    State(state): State<S>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError>
+where
+    Media: FromRef<S>,
+    S: Clone + Send + Sync + 'static,
+{
+    let media = Media::from_ref(&state);
+    let actor = caller.user()?;
+    let id = parse_id(&id)?;
+    // Without storage the object could not be removed; refuse instead of orphaning it.
+    media.storage()?;
+    let mut tx = media.db().pool().begin().await.map_err(db_err)?;
+    if !retire(&mut tx, id, Some(actor)).await.map_err(db_err)? {
+        return Err(ApiError::not_found());
+    }
+    tx.commit().await.map_err(db_err)?;
+    tracing::info!(media_id = %id, "media deleted by staff");
+    Ok(StatusCode::NO_CONTENT)
+}
