@@ -13,7 +13,7 @@ use kit_http::{ApiError, JsonBody};
 
 use crate::core::{DOWNLOAD_TTL_SECS, Row, fetch, retire};
 use crate::model::{MediaStatus, MediaView, UploadRequest, UploadTicket};
-use crate::purpose::{Visibility, normalize_mime};
+use crate::purpose::{MediaPurpose, Visibility, normalize_mime};
 use crate::store::ObjectHead;
 use crate::util::{
     Caller, created, db_err, forbidden, parse_id, port_err, storage_err, unprocessable,
@@ -40,16 +40,17 @@ fn clean_filename(raw: &str) -> String {
         .collect()
 }
 
-pub(crate) async fn create<S>(
+pub(crate) async fn create<S, P>(
     State(state): State<S>,
     caller: Caller,
-    JsonBody(body): JsonBody<UploadRequest>,
+    JsonBody(body): JsonBody<UploadRequest<P>>,
 ) -> Result<Response, ApiError>
 where
-    Media: FromRef<S>,
+    P: MediaPurpose,
+    Media<P>: FromRef<S>,
     S: Clone + Send + Sync + 'static,
 {
-    let media = Media::from_ref(&state);
+    let media = Media::<P>::from_ref(&state);
     let user = caller.user()?;
     let storage = media.storage()?;
     let rules = body.purpose.rules();
@@ -170,16 +171,17 @@ where
 }
 
 /// The uploader confirms; the server checks what storage actually holds.
-pub(crate) async fn complete<S>(
+pub(crate) async fn complete<S, P>(
     State(state): State<S>,
     caller: Caller,
     Path(id): Path<String>,
-) -> Result<Json<MediaView>, ApiError>
+) -> Result<Json<MediaView<P>>, ApiError>
 where
-    Media: FromRef<S>,
+    P: MediaPurpose,
+    Media<P>: FromRef<S>,
     S: Clone + Send + Sync + 'static,
 {
-    let media = Media::from_ref(&state);
+    let media = Media::<P>::from_ref(&state);
     let user = caller.user()?;
     let id = parse_id(&id)?;
     let storage = media.storage()?;
@@ -225,7 +227,7 @@ where
     // A public image of a site purpose gets AVIF/WebP renditions from a job (SEO-14).
     if let Some(r) = &updated
         && media.variants_enabled()
-        && let Ok(p) = r.purpose()
+        && let Ok(p) = r.purpose::<P>()
         && crate::variants::eligible(p, &r.content_type)
     {
         crate::variants::enqueue(&mut tx, id, p, None)
@@ -258,7 +260,10 @@ fn mismatch(row: &Row, head: &ObjectHead) -> Option<&'static str> {
 
 /// The view of the uploader's own row right after upload: the permanent URL of a ready public
 /// object, no URL otherwise (private files are fetched through `GET /media/{id}`).
-fn public_or_none_view(media: &Media, row: &Row) -> Result<MediaView, ApiError> {
+fn public_or_none_view<P: MediaPurpose>(
+    media: &Media<P>,
+    row: &Row,
+) -> Result<MediaView<P>, ApiError> {
     let url = match (row.visibility()?, row.status()?, media.storage()) {
         (Visibility::Public, MediaStatus::Ready, Ok(s)) => {
             Some(s.config.public_url(&row.object_key))
@@ -268,16 +273,17 @@ fn public_or_none_view(media: &Media, row: &Row) -> Result<MediaView, ApiError> 
     row.view(url, None)
 }
 
-pub(crate) async fn get_one<S>(
+pub(crate) async fn get_one<S, P>(
     State(state): State<S>,
     caller: Caller,
     Path(id): Path<String>,
-) -> Result<Json<MediaView>, ApiError>
+) -> Result<Json<MediaView<P>>, ApiError>
 where
-    Media: FromRef<S>,
+    P: MediaPurpose,
+    Media<P>: FromRef<S>,
     S: Clone + Send + Sync + 'static,
 {
-    let media = Media::from_ref(&state);
+    let media = Media::<P>::from_ref(&state);
     let user = caller.user()?;
     let id = parse_id(&id)?;
     let storage = media.storage()?;
@@ -286,7 +292,7 @@ where
         .await
         .map_err(db_err)?
         .ok_or_else(ApiError::not_found)?;
-    let purpose = row.purpose()?;
+    let purpose: P = row.purpose()?;
     let owner = row.owner_id == user;
     let ready = row.status()? == MediaStatus::Ready;
     match row.visibility()? {

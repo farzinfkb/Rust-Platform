@@ -11,23 +11,24 @@ use kit_http::ApiError;
 use crate::Media;
 use crate::core::{COLS, Row, retire};
 use crate::model::{MediaQuery, MediaStatus, MediaView};
-use crate::purpose::Visibility;
+use crate::purpose::{MediaPurpose, Visibility};
 use crate::util::{Caller, Qs, db_err, parse_id};
 
-pub(crate) async fn list<S>(
+pub(crate) async fn list<S, P>(
     State(state): State<S>,
-    Qs(q): Qs<MediaQuery>,
-) -> Result<Json<Page<MediaView>>, ApiError>
+    Qs(q): Qs<MediaQuery<P>>,
+) -> Result<Json<Page<MediaView<P>>>, ApiError>
 where
-    Media: FromRef<S>,
+    P: MediaPurpose,
+    Media<P>: FromRef<S>,
     S: Clone + Send + Sync + 'static,
 {
-    let media = Media::from_ref(&state);
+    let media = Media::<P>::from_ref(&state);
     let page = PageQuery {
         page: q.page.page,
         page_size: q.page.page_size,
     };
-    let purpose = q.purpose.map(|p| p.as_str());
+    let purpose = q.purpose.map(MediaPurpose::as_str);
     let status = q.status.map(MediaStatus::as_str);
     // Deleted rows only when asked for.
     const FILTER: &str =
@@ -91,16 +92,17 @@ where
     Ok(Json(Page::new(results, count)))
 }
 
-pub(crate) async fn delete_one<S>(
+pub(crate) async fn delete_one<S, P>(
     State(state): State<S>,
     caller: Caller,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError>
 where
-    Media: FromRef<S>,
+    P: MediaPurpose,
+    Media<P>: FromRef<S>,
     S: Clone + Send + Sync + 'static,
 {
-    let media = Media::from_ref(&state);
+    let media = Media::<P>::from_ref(&state);
     let actor = caller.user()?;
     let id = parse_id(&id)?;
     // Without storage the object could not be removed; refuse instead of orphaning it.

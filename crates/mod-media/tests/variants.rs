@@ -19,12 +19,17 @@ use http_body_util::BodyExt;
 use kit_api::{Api, Principal};
 use kit_db::{Uuid, testing::TestDb};
 use mod_media::{
-    EncodedVariant, ImageCrateTranscoder, ImageTranscoder, Media, MediaConfig, ObjectHead,
-    ObjectStore, StoreError, TranscodeError, Transcoded, VariantFormat, VariantsOutcome,
-    Visibility,
+    EncodedVariant, ImageCrateTranscoder, ImageTranscoder, MediaConfig, ObjectHead, ObjectStore,
+    StoreError, TranscodeError, Transcoded, VariantFormat, VariantsOutcome, Visibility,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
+
+#[path = "support/purpose.rs"]
+mod purpose;
+use purpose::Purpose;
+
+type Media = mod_media::Media<Purpose>;
 
 const ALICE: u128 = 1;
 const EDITOR: u128 = 3;
@@ -210,7 +215,7 @@ impl Env {
 
     fn router(&self, p: Option<Principal>) -> Router {
         Api::<Media>::new()
-            .module(mod_media::routes())
+            .module(mod_media::routes::<_, Purpose>())
             .router()
             .layer(middleware::from_fn(move |mut req: Request, next: Next| {
                 let p = p.clone();
@@ -1074,7 +1079,7 @@ async fn lookup_by_urls_returns_ready_public_objects_with_size_and_variants() {
     asked.extend(urls.iter().cloned());
     asked.push(urls[0].clone()); // duplicate
 
-    let lookup = mod_media::MediaLookup::new().with_config(config());
+    let lookup = mod_media::MediaLookup::<Purpose>::new().with_config(config());
     let mut conn = e.t.db().pool().acquire().await.unwrap();
     let found = lookup
         .public_media_by_urls(&mut conn, &asked)
@@ -1110,7 +1115,7 @@ async fn lookup_by_urls_returns_ready_public_objects_with_size_and_variants() {
     assert!(m.variants.is_empty());
 
     // No storage configuration, or nothing asked: nothing found.
-    let bare = mod_media::MediaLookup::new();
+    let bare = mod_media::MediaLookup::<Purpose>::new();
     assert!(
         bare.public_media_by_urls(&mut conn, &asked)
             .await

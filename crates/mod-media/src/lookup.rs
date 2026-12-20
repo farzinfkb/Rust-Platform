@@ -1,22 +1,50 @@
 //! [`ports::media::MediaLookupPort`]: lets other modules attach their caller's finished uploads.
 
 use std::collections::HashMap;
+use std::marker::PhantomData;
 
 use async_trait::async_trait;
 use ports::media::{MediaLookupPort, PublicMedia, PublicMediaVariant};
 use ports::{PgConnection, PortError, Uuid};
 
+use crate::MediaPurpose;
 use crate::config::MediaConfig;
 
 /// Reads `media.media` only; works whether or not storage is configured (without storage no
 /// upload ever becomes `ready`, so nothing is attachable). [`MediaLookup::with_config`] adds the
 /// public base URL that `public_urls` needs; without it that method answers an empty map.
-#[derive(Debug, Clone, Default)]
-pub struct MediaLookup {
+pub struct MediaLookup<P> {
     config: Option<MediaConfig>,
+    purposes: PhantomData<fn() -> P>,
 }
 
-impl MediaLookup {
+impl<P> std::fmt::Debug for MediaLookup<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaLookup")
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+impl<P> Clone for MediaLookup<P> {
+    fn clone(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            purposes: PhantomData,
+        }
+    }
+}
+
+impl<P> Default for MediaLookup<P> {
+    fn default() -> Self {
+        Self {
+            config: None,
+            purposes: PhantomData,
+        }
+    }
+}
+
+impl<P> MediaLookup<P> {
     pub fn new() -> Self {
         Self::default()
     }
@@ -30,7 +58,7 @@ impl MediaLookup {
 }
 
 #[async_trait]
-impl MediaLookupPort for MediaLookup {
+impl<P: MediaPurpose> MediaLookupPort for MediaLookup<P> {
     async fn attachable(
         &self,
         conn: &mut PgConnection,
@@ -184,7 +212,7 @@ impl MediaLookupPort for MediaLookup {
         let keys: Vec<&str> = by_key.keys().copied().collect();
         // Site content only, like `GET /public/media/{id}`: an avatar URL pasted into a product
         // gets no size or id here.
-        let site: Vec<&str> = crate::purpose::Purpose::ALL
+        let site: Vec<&str> = P::all()
             .iter()
             .filter(|p| p.is_site_asset())
             .map(|p| p.as_str())

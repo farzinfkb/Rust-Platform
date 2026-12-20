@@ -3,26 +3,53 @@
 //! existing purge job. Other uploads of the customer (ticket attachments, order files) stay: other
 //! people's records point at them.
 
+use std::marker::PhantomData;
+
 use async_trait::async_trait;
 use ports::account::AccountDataPort;
 use ports::{PgConnection, PortError, Uuid};
 
-/// Purposes whose files are personal to the uploader and have no other reader.
-const PERSONAL_PURPOSES: &[&str] = &["kyc_document", "avatar"];
+use crate::MediaPurpose;
 
-/// Stateless: works inside the caller's connection.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct AccountDataService;
+/// Stateless: works inside the caller's connection. Retires the files of the purposes the app
+/// marks [`MediaPurpose::personal`].
+#[derive(Debug)]
+pub struct AccountDataService<P>(PhantomData<fn() -> P>);
+
+impl<P> AccountDataService<P> {
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<P> Default for AccountDataService<P> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<P> Clone for AccountDataService<P> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<P> Copy for AccountDataService<P> {}
 
 #[async_trait]
-impl AccountDataPort for AccountDataService {
+impl<P: MediaPurpose> AccountDataPort for AccountDataService<P> {
     async fn anonymise(&self, conn: &mut PgConnection, user: Uuid) -> Result<(), PortError> {
+        let personal: Vec<&str> = P::all()
+            .iter()
+            .filter(|p| p.personal())
+            .map(|p| p.as_str())
+            .collect();
         let ids: Vec<Uuid> = sqlx::query_scalar(
             "SELECT id FROM media.media
               WHERE owner_id = $1 AND purpose = ANY($2) AND status <> 'deleted' ORDER BY id",
         )
         .bind(user)
-        .bind(PERSONAL_PURPOSES)
+        .bind(&personal)
         .fetch_all(&mut *conn)
         .await?;
         for id in ids {

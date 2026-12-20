@@ -19,11 +19,6 @@ pub const MAX_SOURCE_SIDE: u32 = 8000;
 pub const MAX_SOURCE_PIXELS: u64 = 40_000_000;
 /// Memory the decoder may allocate.
 const MAX_ALLOC: u64 = 512 * 1024 * 1024;
-/// Target widths; only those narrower than the source are made, plus the source's own width.
-pub const TARGET_WIDTHS: [u32; 3] = [480, 960, 1600];
-/// Target widths of product images (decisions §122): square app-icon logos shown as small cards
-/// (112 css px, so 128 and 256 cover 1x and 2x) and a 560 css px gallery (512 and 1024).
-pub const CATALOG_TARGET_WIDTHS: [u32; 4] = [128, 256, 512, 1024];
 /// AVIF encoder speed (1 slowest, 10 fastest) and quality (1 worst, 100 best).
 const AVIF_SPEED: u8 = 7;
 const AVIF_QUALITY: u8 = 60;
@@ -314,7 +309,7 @@ mod tests {
     #[test]
     fn a_small_image_only_gets_its_own_width() {
         let t = ImageCrateTranscoder
-            .transcode(&png(64, 32, true), "image/png", &TARGET_WIDTHS)
+            .transcode(&png(64, 32, true), "image/png", crate::DEFAULT_WIDTHS)
             .unwrap();
         assert!(t.variants.iter().all(|v| v.width == 64 && v.height == 32));
         assert_eq!(t.variants.len(), 2);
@@ -324,15 +319,15 @@ mod tests {
     fn refuses_bad_and_oversized_input() {
         let tc = ImageCrateTranscoder;
         assert_eq!(
-            tc.transcode(b"not an image", "image/png", &TARGET_WIDTHS),
+            tc.transcode(b"not an image", "image/png", crate::DEFAULT_WIDTHS),
             Err(TranscodeError::Undecodable)
         );
         assert_eq!(
-            tc.transcode(&png(8, 8, false), "image/gif", &TARGET_WIDTHS),
+            tc.transcode(&png(8, 8, false), "image/gif", crate::DEFAULT_WIDTHS),
             Err(TranscodeError::Unsupported)
         );
         assert_eq!(
-            tc.transcode(&png(8, 8, false), "image/avif", &TARGET_WIDTHS),
+            tc.transcode(&png(8, 8, false), "image/avif", crate::DEFAULT_WIDTHS),
             Err(TranscodeError::Unsupported)
         );
         // Too wide (cheap to build: one row).
@@ -340,14 +335,14 @@ mod tests {
             tc.transcode(
                 &png(MAX_SOURCE_SIDE + 1, 1, false),
                 "image/png",
-                &TARGET_WIDTHS
+                crate::DEFAULT_WIDTHS
             ),
             Err(TranscodeError::TooLarge)
         );
         // A truncated PNG is undecodable, not a panic.
         let full = png(300, 300, false);
         assert_eq!(
-            tc.transcode(&full[..full.len() / 2], "image/png", &TARGET_WIDTHS),
+            tc.transcode(&full[..full.len() / 2], "image/png", crate::DEFAULT_WIDTHS),
             Err(TranscodeError::Undecodable)
         );
     }

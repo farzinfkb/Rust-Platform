@@ -15,13 +15,19 @@ use axum::{
 use http_body_util::BodyExt;
 use kit_api::{Api, Principal};
 use kit_db::{Uuid, testing::TestDb};
-use mod_media::{Media, MediaConfig, ObjectHead, ObjectStore, Purpose, StoreError, Visibility};
+use mod_media::{MediaConfig, ObjectHead, ObjectStore, StoreError, Visibility};
 use ports::{
     PgConnection, PortError,
     media::{MediaAccessPort, MediaLookupPort},
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
+
+#[path = "support/purpose.rs"]
+mod purpose;
+use purpose::Purpose;
+
+type Media = mod_media::Media<Purpose>;
 
 const ALICE: u128 = 1;
 const BOB: u128 = 2;
@@ -144,7 +150,7 @@ impl Env {
 
     fn router(&self, principal: Option<Principal>) -> Router {
         Api::<Media>::new()
-            .module(mod_media::routes())
+            .module(mod_media::routes::<_, Purpose>())
             .router()
             .layer(middleware::from_fn(move |mut req: Request, next: Next| {
                 let p = principal.clone();
@@ -713,7 +719,7 @@ async fn the_lookup_port_tells_a_product_video_from_other_files() {
     let pending = v["id"].as_str().unwrap().to_owned();
 
     let id = |s: &str| Uuid::parse_str(s).unwrap();
-    let lookup = mod_media::MediaLookup::new().with_config(config());
+    let lookup = mod_media::MediaLookup::<Purpose>::new().with_config(config());
     let mut conn = e.t.db().pool().acquire().await.unwrap();
     for (name, want) in [
         (&video, true),
@@ -1256,7 +1262,7 @@ async fn public_urls_resolve_ready_public_objects_only() {
         uid(9999),
     ];
     let mut conn = e.t.db().pool().acquire().await.unwrap();
-    let lookup = mod_media::MediaLookup::new().with_config(config());
+    let lookup = mod_media::MediaLookup::<Purpose>::new().with_config(config());
     let urls = lookup.public_urls(&mut conn, &ids).await.unwrap();
     let (_, key) = key_of(&e, &public).await;
     assert_eq!(urls.len(), 1, "{urls:?}");
@@ -1266,7 +1272,7 @@ async fn public_urls_resolve_ready_public_objects_only() {
     );
 
     // Without the storage configuration, or with no ids, nothing resolves.
-    let bare = mod_media::MediaLookup::new();
+    let bare = mod_media::MediaLookup::<Purpose>::new();
     assert!(bare.public_urls(&mut conn, &ids).await.unwrap().is_empty());
     assert!(lookup.public_urls(&mut conn, &[]).await.unwrap().is_empty());
 }
@@ -1298,7 +1304,7 @@ async fn brand_image_rules_and_public_media_metadata() {
 
     let ico = upload_ready(&e, &staff, "brand_image", "image/x-icon", 300).await;
     let mut conn = e.t.db().pool().acquire().await.unwrap();
-    let lookup = mod_media::MediaLookup::new().with_config(config());
+    let lookup = mod_media::MediaLookup::<Purpose>::new().with_config(config());
     let id = Uuid::parse_str(&ico).unwrap();
     let found = lookup.public_media(&mut conn, &[id]).await.unwrap();
     let (_, key) = key_of(&e, &ico).await;
@@ -1311,7 +1317,7 @@ async fn brand_image_rules_and_public_media_metadata() {
     assert_eq!(m.content_type.as_deref(), Some("image/x-icon"));
     // Images are not decoded, so no size is reported.
     assert_eq!((m.width, m.height), (None, None));
-    let bare = mod_media::MediaLookup::new();
+    let bare = mod_media::MediaLookup::<Purpose>::new();
     assert!(
         bare.public_media(&mut conn, &[id])
             .await
@@ -1331,7 +1337,7 @@ async fn retire_owned_touches_only_the_owners_upload_of_that_purpose() {
         Uuid::parse_str(&ticket).unwrap(),
         Uuid::parse_str(&bobs).unwrap(),
     );
-    let lookup = mod_media::MediaLookup::new();
+    let lookup = mod_media::MediaLookup::<Purpose>::new();
     let mut conn = e.t.db().pool().acquire().await.unwrap();
     let alice = uid(ALICE);
     // Another purpose, someone else's and unknown ids: untouched.
@@ -1376,4 +1382,74 @@ async fn retire_owned_touches_only_the_owners_upload_of_that_purpose() {
         1
     );
     assert!(e.state.purge(mine).await.unwrap());
+}
+
+// ------------------------------------------------------------------ app catalog
+
+#[test]
+fn the_test_catalog_passes_the_module_checks() {
+    assert_eq!(mod_media::check_purposes::<Purpose>(), Ok(()));
+}
+
+/// Account erasure retires exactly the purposes the app marks personal, of that user only, and
+/// queues their objects' removal; other files stay.
+#[tokio::test]
+async fn account_erasure_retires_only_the_users_personal_files() {
+    use mod_media::AccountDataService;
+    use ports::account::AccountDataPort;
+
+    let e = Env::new().await;
+    let avatar = upload_ready(&e, &e.alice(), "avatar", "image/png", 10).await;
+    let kyc = upload_ready(&e, &e.alice(), "kyc_document", "application/pdf", 10).await;
+    let ticket = upload_ready(&e, &e.alice(), "ticket_attachment", "text/plain", 10).await;
+    let bobs = upload_ready(&e, &e.bob(), "avatar", "image/png", 10).await;
+
+    let mut tx = e.t.db().pool().begin().await.unwrap();
+    AccountDataService::<Purpose>::new()
+        .anonymise(&mut tx, uid(ALICE))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let status = |id: String| {
+        let pool = e.t.db().pool().clone();
+        async move {
+            kit_db::sqlx::query_scalar::<_, String>("SELECT status FROM media.media WHERE id = $1")
+                .bind(Uuid::parse_str(&id).unwrap())
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(status(avatar).await, "deleted");
+    assert_eq!(status(kyc).await, "deleted");
+    assert_eq!(status(ticket).await, "ready");
+    assert_eq!(status(bobs).await, "ready");
+    let purges: i64 =
+        kit_db::sqlx::query_scalar("SELECT count(*) FROM kit_jobs.jobs WHERE kind = $1")
+            .bind(mod_media::PURGE_JOB)
+            .fetch_one(e.t.db().pool())
+            .await
+            .unwrap();
+    assert_eq!(purges, 2);
+}
+
+/// Without the CHECK constraint the database accepts any text; the app's enum is the gate.
+#[tokio::test]
+async fn purposes_outside_the_apps_catalog_are_refused() {
+    let e = Env::new().await;
+    let (st, _) = post(
+        &e.editor(),
+        "/api/v1/media/uploads",
+        req("not_a_purpose", "a.png", "image/png", 10),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    let constraint: Option<String> = kit_db::sqlx::query_scalar(
+        "SELECT conname::text FROM pg_constraint WHERE conname = 'media_purpose_check'",
+    )
+    .fetch_optional(e.t.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(constraint, None);
 }

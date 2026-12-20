@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::purpose::{Purpose, Visibility};
+use crate::purpose::{MediaPurpose, Visibility};
 
 /// Where a media row stands. Only `ready` rows have a usable URL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -43,8 +43,10 @@ impl MediaStatus {
 
 /// Ask for an upload slot.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct UploadRequest {
-    pub purpose: Purpose,
+#[serde(bound = "P: MediaPurpose")]
+#[schemars(rename = "UploadRequest", bound = "P: MediaPurpose")]
+pub struct UploadRequest<P> {
+    pub purpose: P,
     /// The user's file name, kept for display only (1..=255 characters); the stored object key
     /// never contains it.
     pub filename: String,
@@ -71,9 +73,11 @@ pub struct UploadTicket {
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct MediaView {
+#[serde(bound = "P: MediaPurpose")]
+#[schemars(rename = "MediaView", bound = "P: MediaPurpose")]
+pub struct MediaView<P> {
     pub id: Uuid,
-    pub purpose: Purpose,
+    pub purpose: P,
     pub visibility: Visibility,
     pub status: MediaStatus,
     /// The uploader's file name (display only).
@@ -140,10 +144,12 @@ pub struct VariantsQueued {
 
 /// Staff library filters. Without `status`, deleted rows are hidden.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct MediaQuery {
+#[serde(bound = "P: MediaPurpose")]
+#[schemars(rename = "MediaQuery", bound = "P: MediaPurpose")]
+pub struct MediaQuery<P> {
     #[serde(flatten)]
     pub page: kit_api::PageQuery,
-    pub purpose: Option<Purpose>,
+    pub purpose: Option<P>,
     pub owner_id: Option<Uuid>,
     pub status: Option<MediaStatus>,
 }

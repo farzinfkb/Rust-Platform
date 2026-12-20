@@ -35,6 +35,8 @@ mod model;
 mod purpose;
 mod sigv4;
 mod store;
+#[cfg(test)]
+mod toy;
 mod transcode;
 mod uploads;
 mod util;
@@ -50,18 +52,21 @@ use ports::media::MediaAccessPort;
 pub use account::AccountDataService;
 pub use config::MediaConfig;
 pub use core::{CLEANUP_JOB, PURGE_JOB};
-pub use import::{ImportedImage, check_catalog_image, sniff_png_or_webp};
+pub use import::{ImportedImage, check_image_file, sniff_png_or_webp};
 pub use lookup::MediaLookup;
 pub use messages::MESSAGES;
 pub use model::{
     MediaQuery, MediaStatus, MediaVariant, MediaView, PublicMediaView, UploadRequest, UploadTicket,
     VariantsQueued,
 };
-pub use purpose::{Purpose, Rules, Visibility, normalize_mime};
+pub use purpose::{
+    ATTACHMENTS, AVATARS, BRAND_IMAGES, DEFAULT_WIDTHS, DOCUMENTS, IMAGES, MIB, MediaPurpose,
+    Rules, VIDEOS, Visibility, check_purposes, normalize_mime,
+};
 pub use store::{ObjectHead, ObjectStore, S3Store, StoreError};
 pub use transcode::{
     EncodedVariant, ImageCrateTranscoder, ImageTranscoder, MAX_SOURCE_PIXELS, MAX_SOURCE_SIDE,
-    TARGET_WIDTHS, TranscodeError, Transcoded, VariantFormat,
+    TranscodeError, Transcoded, VariantFormat,
 };
 pub use variants::{VARIANTS_JOB, VARIANTS_SWEEP_JOB, VariantsOutcome};
 
@@ -104,11 +109,16 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             name: "catalog_icon_sizes",
             sql: include_str!("../migrations/0007_catalog_icon_sizes.sql"),
         },
+        Migration {
+            version: 8,
+            name: "purpose_free",
+            sql: include_str!("../migrations/0008_purpose_free.sql"),
+        },
     ],
 };
 
-/// Permissions this module declares. The upload permissions of the purposes (`cms.edit`,
-/// `catalog.edit`, `training.manage`, `settings.manage`) belong to their own modules.
+/// Permissions this module declares. The upload and view permissions of the purposes belong to
+/// the modules that own them.
 pub const PERMISSIONS: &[&str] = &["media.manage"];
 
 #[derive(Clone)]
@@ -118,18 +128,19 @@ struct Storage {
 }
 
 #[derive(Clone)]
-struct Inner {
+struct Inner<P> {
     db: Db,
     storage: Option<Storage>,
-    access: Vec<(Purpose, Arc<dyn MediaAccessPort>)>,
+    access: Vec<(P, Arc<dyn MediaAccessPort>)>,
     transcoder: Option<Arc<dyn ImageTranscoder>>,
 }
 
-/// Module state: the database, the storage (when configured) and the extra read-access rules.
+/// Module state over the app's purposes `P`: the database, the storage (when configured) and the
+/// extra read-access rules.
 #[derive(Clone)]
-pub struct Media(Arc<Inner>);
+pub struct Media<P: MediaPurpose>(Arc<Inner<P>>);
 
-impl Media {
+impl<P: MediaPurpose> Media<P> {
     /// A disabled module (no storage). Add storage with [`Media::with_storage`].
     pub fn new(db: Db) -> Self {
         Media(Arc::new(Inner {
@@ -151,7 +162,7 @@ impl Media {
     /// Lets `port` allow more people than the uploader and staff to read private objects of
     /// `purpose` (e.g. the participants of a ticket).
     #[must_use]
-    pub fn with_access(mut self, purpose: Purpose, port: Arc<dyn MediaAccessPort>) -> Self {
+    pub fn with_access(mut self, purpose: P, port: Arc<dyn MediaAccessPort>) -> Self {
         Arc::make_mut(&mut self.0).access.push((purpose, port));
         self
     }
@@ -171,7 +182,7 @@ impl Media {
 
     pub(crate) fn access_ports(
         &self,
-        purpose: Purpose,
+        purpose: P,
     ) -> impl Iterator<Item = &Arc<dyn MediaAccessPort>> {
         self.0
             .access
@@ -210,9 +221,10 @@ const PUBLIC_GET_ERRORS: &[ErrorSpec] = &[err(404, "not_found"), err(503, "media
 const DELETE_ERRORS: &[ErrorSpec] = &[err(404, "not_found"), err(503, "media_unavailable")];
 
 /// The module's routes.
-pub fn routes<S>() -> Vec<Route<S>>
+pub fn routes<S, P>() -> Vec<Route<S>>
 where
-    Media: FromRef<S>,
+    P: MediaPurpose,
+    Media<P>: FromRef<S>,
     S: Clone + Send + Sync + 'static,
 {
     use axum::routing::{delete, get, post};
@@ -222,13 +234,13 @@ where
             "/api/v1/media/uploads",
             "createMediaUpload",
             Access::Authenticated,
-            post(uploads::create::<S>),
+            post(uploads::create::<S, P>),
         )
         .doc(
             "media",
-            "Ask for a presigned upload (PUT) for a purpose: cms_image, catalog_image and brand_image need cms.edit / catalog.edit / settings.manage, catalog_video needs catalog.edit, training_video needs training.manage, ticket_attachment, avatar and kyc_document any signed-in user (kyc_document is private: the uploader and staff with kyc.review read it), chat_attachment needs admin.access (private: the uploader and the chat channel's members read it)",
+            P::upload_doc(),
         )
-        .body::<UploadRequest>()
+        .body::<UploadRequest<P>>()
         .returns::<UploadTicket>(201, model::upload_example)
         .errors(UPLOAD_ERRORS)
         .no_mcp(),
@@ -237,13 +249,13 @@ where
             "/api/v1/media/{id}/complete",
             "completeMediaUpload",
             Access::Authenticated,
-            post(uploads::complete::<S>),
+            post(uploads::complete::<S, P>),
         )
         .doc(
             "media",
             "Confirm the upload (the server checks the stored object's size and type); idempotent",
         )
-        .returns::<MediaView>(200, model::media_example)
+        .returns::<MediaView<P>>(200, model::media_example)
         .errors(COMPLETE_ERRORS)
         .no_mcp(),
         Route::new(
@@ -251,13 +263,13 @@ where
             "/api/v1/media/{id}",
             "getMedia",
             Access::Authenticated,
-            get(uploads::get_one::<S>),
+            get(uploads::get_one::<S, P>),
         )
         .doc(
             "media",
             "A file's metadata and URL: permanent for public files, a short-lived presigned URL for private ones (uploader, permitted staff)",
         )
-        .returns::<MediaView>(200, model::media_example)
+        .returns::<MediaView<P>>(200, model::media_example)
         .errors(GET_ERRORS)
         .no_mcp(),
         Route::new(
@@ -265,21 +277,21 @@ where
             "/api/v1/admin/media",
             "adminListMedia",
             Access::Perm("media.manage"),
-            get(admin::list::<S>),
+            get(admin::list::<S, P>),
         )
         .doc(
             "admin-media",
             "The media library; filters purpose, owner_id, status (deleted rows are hidden unless asked for)",
         )
-        .query::<MediaQuery>()
-        .returns::<kit_api::Page<MediaView>>(200, model::media_page_example)
+        .query::<MediaQuery<P>>()
+        .returns::<kit_api::Page<MediaView<P>>>(200, model::media_page_example)
         .errors(LIST_ERRORS),
         Route::new(
             Method::Delete,
             "/api/v1/admin/media/{id}",
             "adminDeleteMedia",
             Access::Perm("media.manage"),
-            delete(admin::delete_one::<S>),
+            delete(admin::delete_one::<S, P>),
         )
         .doc(
             "admin-media",
@@ -293,7 +305,7 @@ where
             "/api/v1/admin/media/{id}/variants",
             "adminRebuildMediaVariants",
             Access::Perm("media.manage"),
-            post(variants::rebuild::<S>),
+            post(variants::rebuild::<S, P>),
         )
         .doc(
             "admin-media",
@@ -306,11 +318,11 @@ where
             "/api/v1/public/media/{id}",
             "getPublicMedia",
             Access::Public,
-            get(variants::public_get::<S>),
+            get(variants::public_get::<S, P>),
         )
         .doc(
             "media",
-            "A public site image (CMS, catalog or brand upload) with its permanent URL, pixel size and AVIF/WebP renditions, no sign-in; 404 for anything else; ETag, Cache-Control",
+            P::public_doc(),
         )
         .returns::<PublicMediaView>(200, model::public_media_example)
         .errors(PUBLIC_GET_ERRORS)

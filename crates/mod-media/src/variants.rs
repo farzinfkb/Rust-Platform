@@ -1,7 +1,7 @@
 //! AVIF and WebP renditions of public images (SEO-14, decisions §83).
 //!
 //! * `POST /media/{id}/complete` queues [`VARIANTS_JOB`] for a ready, public, decodable image of
-//!   a site purpose (CMS, catalog, brand). A sweep ([`VARIANTS_SWEEP_JOB`]) queues the same for
+//!   a site purpose (`MediaPurpose::is_site_asset`). A sweep ([`VARIANTS_SWEEP_JOB`]) queues the same for
 //!   uploads that were never looked at (images from before this feature, a lost job).
 //! * The job reads the original from storage, decodes it (limits first), encodes AVIF and
 //!   WebP at a few widths on a blocking thread and writes the renditions next to the original
@@ -30,11 +30,8 @@ use crate::Media;
 use crate::config::MediaConfig;
 use crate::core::{MediaJobError, Row, fetch};
 use crate::model::{MediaStatus, MediaVariant, PublicMediaView, VariantsQueued};
-use crate::purpose::{Purpose, Visibility};
-use crate::transcode::{
-    CATALOG_TARGET_WIDTHS, ImageTranscoder, TARGET_WIDTHS, TranscodeError, VariantFormat,
-    can_decode,
-};
+use crate::purpose::{MediaPurpose, Visibility};
+use crate::transcode::{ImageTranscoder, TranscodeError, VariantFormat, can_decode};
 use crate::util::{Caller, db_err, parse_id};
 
 /// Job kind: make the renditions of one upload. Payload `{media_id}`.
@@ -65,15 +62,7 @@ pub enum VariantsOutcome {
 }
 
 /// Does this upload get renditions?
-/// The rendition widths of a purpose: product images get small icon sizes (§122).
-pub(crate) fn target_widths(purpose: Purpose) -> &'static [u32] {
-    match purpose {
-        Purpose::CatalogImage => &CATALOG_TARGET_WIDTHS,
-        _ => &TARGET_WIDTHS,
-    }
-}
-
-pub(crate) fn eligible(purpose: Purpose, content_type: &str) -> bool {
+pub(crate) fn eligible<P: MediaPurpose>(purpose: P, content_type: &str) -> bool {
     purpose.is_site_asset() && can_decode(content_type)
 }
 
@@ -91,7 +80,7 @@ fn variant_key(object_key: &str, width: u32, format: VariantFormat) -> String {
 pub(crate) async fn enqueue(
     conn: &mut PgConnection,
     id: Uuid,
-    purpose: Purpose,
+    purpose: impl MediaPurpose,
     nonce: Option<i64>,
 ) -> Result<bool, sqlx::Error> {
     let key = match nonce {
@@ -107,8 +96,8 @@ pub(crate) async fn enqueue(
 }
 
 /// `media.variants:<id>:w128-256-512-1024`: one job per image and set of widths.
-pub(crate) fn dedupe_key(id: Uuid, purpose: Purpose) -> String {
-    let widths: Vec<String> = target_widths(purpose).iter().map(u32::to_string).collect();
+pub(crate) fn dedupe_key(id: Uuid, purpose: impl MediaPurpose) -> String {
+    let widths: Vec<String> = purpose.widths().iter().map(u32::to_string).collect();
     format!("{VARIANTS_JOB}:{id}:w{}", widths.join("-"))
 }
 
@@ -159,7 +148,7 @@ pub(crate) async fn load(
     Ok(out)
 }
 
-impl Media {
+impl<P: MediaPurpose> Media<P> {
     /// Renditions come from this transcoder (production: [`crate::ImageCrateTranscoder`]).
     /// Without one no job is queued and every `variants` list stays empty.
     #[must_use]
@@ -193,8 +182,7 @@ impl Media {
         if state.is_some() {
             return Ok(VariantsOutcome::Skipped);
         }
-        let purpose =
-            Purpose::parse(&purpose).ok_or_else(|| MediaJobError("unknown purpose".into()))?;
+        let purpose = P::parse(&purpose).ok_or_else(|| MediaJobError("unknown purpose".into()))?;
         if !eligible(purpose, &content_type) {
             self.set_state(id, "skipped").await?;
             return Ok(VariantsOutcome::Skipped);
@@ -214,7 +202,7 @@ impl Media {
             .acquire()
             .await
             .map_err(|e| MediaJobError(format!("encode slot: {e}")))?;
-        let widths = target_widths(purpose);
+        let widths = purpose.widths();
         let result = tokio::task::spawn_blocking(move || tc.transcode(&src, &ct, widths))
             .await
             .map_err(|e| MediaJobError(format!("transcode task: {e}")));
@@ -332,7 +320,7 @@ impl Media {
             if queued >= SWEEP_BATCH.unsigned_abs() {
                 break;
             }
-            if let Some(p) = Purpose::parse(&purpose).filter(|p| eligible(*p, &ct)) {
+            if let Some(p) = P::parse(&purpose).filter(|p| eligible(*p, &ct)) {
                 // Counts only jobs really added; one already waiting for this image is not.
                 if enqueue(&mut tx, id, p, None).await? {
                     queued += 1;
@@ -352,16 +340,17 @@ impl Media {
 
 /// `GET /public/media/{id}`: a public site image with its renditions, no sign-in. Anything
 /// else (private, avatar, unfinished, deleted, unknown) is 404.
-pub(crate) async fn public_get<S>(
+pub(crate) async fn public_get<S, P>(
     State(state): State<S>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError>
 where
-    Media: FromRef<S>,
+    P: MediaPurpose,
+    Media<P>: FromRef<S>,
     S: Clone + Send + Sync + 'static,
 {
-    let media = Media::from_ref(&state);
+    let media = Media::<P>::from_ref(&state);
     let id = parse_id(&id)?;
     let storage = media.storage()?;
     let mut conn = media.db().pool().acquire().await.map_err(db_err)?;
@@ -371,7 +360,7 @@ where
         .filter(|r| {
             r.status == MediaStatus::Ready.as_str()
                 && r.visibility == Visibility::Public.as_str()
-                && Purpose::parse(&r.purpose).is_some_and(Purpose::is_site_asset)
+                && P::parse(&r.purpose).is_some_and(P::is_site_asset)
         })
         .ok_or_else(ApiError::not_found)?;
     let variants = load(&mut conn, &storage.config, &[id])
@@ -433,16 +422,17 @@ fn cached_json<T: serde::Serialize>(headers: &HeaderMap, body: &T) -> Result<Res
 
 /// `POST /admin/media/{id}/variants`: forgets what was made and queues a rebuild. For images
 /// from before the feature, and after a change of encoder settings.
-pub(crate) async fn rebuild<S>(
+pub(crate) async fn rebuild<S, P>(
     State(state): State<S>,
     caller: Caller,
     Path(id): Path<String>,
 ) -> Result<(StatusCode, Json<VariantsQueued>), ApiError>
 where
-    Media: FromRef<S>,
+    P: MediaPurpose,
+    Media<P>: FromRef<S>,
     S: Clone + Send + Sync + 'static,
 {
-    let media = Media::from_ref(&state);
+    let media = Media::<P>::from_ref(&state);
     let actor = caller.user()?;
     let id = parse_id(&id)?;
     media.storage()?;
@@ -454,7 +444,7 @@ where
         .ok_or_else(ApiError::not_found)?;
     let ok = media.0.transcoder.is_some()
         && row.visibility == Visibility::Public.as_str()
-        && Purpose::parse(&row.purpose).is_some_and(|p| eligible(p, &row.content_type));
+        && P::parse(&row.purpose).is_some_and(|p| eligible(p, &row.content_type));
     if !ok {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -467,7 +457,7 @@ where
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-    let purpose = Purpose::parse(&row.purpose).ok_or_else(ApiError::not_found)?;
+    let purpose = P::parse(&row.purpose).ok_or_else(ApiError::not_found)?;
     enqueue(&mut tx, id, purpose, Some(Utc::now().timestamp_micros()))
         .await
         .map_err(db_err)?;
@@ -479,23 +469,27 @@ where
 #[cfg(test)]
 mod widths_tests {
     use super::*;
+    use crate::toy::Toy;
 
+    /// The key format is shared with jobs already queued by earlier releases: it must not change.
     #[test]
-    fn product_images_get_icon_sizes_and_other_site_images_the_default() {
-        assert_eq!(target_widths(Purpose::CatalogImage), &[128, 256, 512, 1024]);
-        assert_eq!(target_widths(Purpose::CmsImage), &TARGET_WIDTHS);
-    }
-
-    #[test]
-    fn the_dedupe_key_names_the_widths() {
+    fn the_dedupe_key_names_the_purposes_widths() {
         let id = Uuid::nil();
         assert_eq!(
-            dedupe_key(id, Purpose::CatalogImage),
+            dedupe_key(id, Toy::Logo),
             format!("media.variants:{id}:w128-256-512-1024")
         );
         assert_eq!(
-            dedupe_key(id, Purpose::CmsImage),
+            dedupe_key(id, Toy::Banner),
             format!("media.variants:{id}:w480-960-1600")
         );
+    }
+
+    #[test]
+    fn only_decodable_site_images_get_renditions() {
+        assert!(eligible(Toy::Logo, "image/png"));
+        assert!(!eligible(Toy::Logo, "application/pdf"));
+        assert!(!eligible(Toy::Clip, "video/mp4"));
+        assert!(!eligible(Toy::Passport, "image/png"));
     }
 }

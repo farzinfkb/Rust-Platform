@@ -7,7 +7,7 @@ use sqlx::PgConnection;
 
 use crate::Media;
 use crate::model::{MediaStatus, MediaView};
-use crate::purpose::{Purpose, Visibility};
+use crate::purpose::{MediaPurpose, Visibility};
 
 /// Job kind: remove a deleted row's object from storage. Payload `{media_id}`.
 pub const PURGE_JOB: &str = "media.purge";
@@ -40,8 +40,8 @@ pub(crate) struct Row {
 }
 
 impl Row {
-    pub fn purpose(&self) -> Result<Purpose, ApiError> {
-        Purpose::parse(&self.purpose).ok_or_else(corrupt)
+    pub fn purpose<P: MediaPurpose>(&self) -> Result<P, ApiError> {
+        P::parse(&self.purpose).ok_or_else(corrupt)
     }
 
     pub fn visibility(&self) -> Result<Visibility, ApiError> {
@@ -53,11 +53,11 @@ impl Row {
     }
 
     /// The view; `url` is filled by the caller (permanent, presigned or none).
-    pub fn view(
+    pub fn view<P: MediaPurpose>(
         &self,
         url: Option<String>,
         url_expires_at: Option<DateTime<Utc>>,
-    ) -> Result<MediaView, ApiError> {
+    ) -> Result<MediaView<P>, ApiError> {
         Ok(MediaView {
             id: self.id,
             purpose: self.purpose()?,
@@ -140,7 +140,7 @@ impl From<sqlx::Error> for MediaJobError {
     }
 }
 
-impl Media {
+impl<P: MediaPurpose> Media<P> {
     /// [`PURGE_JOB`]: deletes the object of a deleted row from storage (a missing object is
     /// fine) and stamps `purged_at`. Rows that are live, unknown or already purged are skipped,
     /// so replays are harmless.
