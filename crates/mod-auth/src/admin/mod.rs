@@ -51,7 +51,6 @@ pub(crate) const ROLES_MANAGE: &str = "roles.manage";
 /// What the panel's catalogue shows for this module's permissions.
 pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("admin.access", "Open the admin panel"),
-    ("reseller.access", "Open the reseller area"),
     (USERS_VIEW, "View customer accounts"),
     (
         USERS_MANAGE,

@@ -45,7 +45,7 @@ use kit_db::{Db, Migration, ModuleMigrations};
 pub use account::{CUSTOMER_REGISTERED, TELEGRAM_LINKED, TELEGRAM_UNLINKED};
 pub use admin::{CONTACT_CHANGED_BY_STAFF, ContactNotices};
 pub use api_tokens::{
-    ApiToken, ApiTokenCreate, ApiTokenCreated, ApiTokenList, NOT_DELEGABLE, TokenInfo,
+    AUTH_NOT_DELEGABLE, ApiToken, ApiTokenCreate, ApiTokenCreated, ApiTokenList, TokenInfo,
 };
 pub use contact::CONTACT_CHANGED;
 pub use deletion::{
@@ -219,6 +219,10 @@ pub(crate) struct Inner {
     pub webauthn: Option<webauthn_rs::Webauthn>,
     /// Telegram support channel (decisions §115); off when `None`.
     pub support: Option<telegram::SupportHook>,
+    /// Catalogue descriptions of the app's permissions (auth's own are built in).
+    pub permission_descriptions: Vec<(&'static str, &'static str)>,
+    /// Permissions an API token may never carry, on top of [`AUTH_NOT_DELEGABLE`].
+    pub not_delegable: Vec<&'static str>,
 }
 
 /// Shared module state; put it in the app state and implement `FromRef`.
@@ -243,7 +247,47 @@ impl Auth {
             media: None,
             webauthn: None,
             support: None,
+            permission_descriptions: Vec::new(),
+            not_delegable: Vec::new(),
         })))
+    }
+
+    /// Descriptions the permission catalogue shows for the app's permissions (auth's own are
+    /// built in). Call while building the state, before cloning.
+    pub fn with_permission_descriptions(
+        mut self,
+        descriptions: &[(&'static str, &'static str)],
+    ) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.0) {
+            inner
+                .permission_descriptions
+                .extend_from_slice(descriptions);
+        }
+        self
+    }
+
+    /// Permissions an API token may never carry, on top of [`AUTH_NOT_DELEGABLE`]: areas that are
+    /// personal or customer-facing rather than staff work (security: a token that could carry
+    /// them would act as the person). Call while building the state, before cloning.
+    pub fn with_not_delegable(mut self, perms: &[&'static str]) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.0) {
+            inner.not_delegable.extend_from_slice(perms);
+        }
+        self
+    }
+
+    /// Whether an API token may never carry `perm`.
+    pub(crate) fn not_delegable(&self, perm: &str) -> bool {
+        AUTH_NOT_DELEGABLE.contains(&perm) || self.0.not_delegable.contains(&perm)
+    }
+
+    /// The catalogue description of `perm`: auth's own first, then the app's.
+    pub(crate) fn permission_description(&self, perm: &str) -> Option<&'static str> {
+        admin::DESCRIPTIONS
+            .iter()
+            .chain(self.0.permission_descriptions.iter())
+            .find(|(k, _)| *k == perm)
+            .map(|(_, d)| *d)
     }
 
     /// Locks the phone and e-mail of a user at KYC level 2 against self-service changes (403
@@ -320,7 +364,6 @@ impl Auth {
 /// Permissions this module checks or grants in the panel.
 pub const PERMISSIONS: &[&str] = &[
     "admin.access",
-    "reseller.access",
     "users.view",
     "users.manage",
     // Replace a customer's phone or e-mail (decisions §64); in no seeded role.

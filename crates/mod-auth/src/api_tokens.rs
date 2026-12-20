@@ -41,11 +41,12 @@ const MAX_DAYS: i64 = 365;
 /// Most live (not revoked, not expired) tokens one account may hold.
 const MAX_LIVE: i64 = 25;
 const MAX_SCOPES: usize = 200;
-/// Permissions that gate routes acting on the owner's **own identity** (decisions §41.1): HR
-/// self-service (clock, leave, tasks: `admin.access`), the reseller area (`reseller.access`) and
-/// lesson progress (`training.view`). A token never carries them: creation answers 422
-/// `scope_not_delegable`, and [`authenticate`] drops them from any stored row.
-pub const NOT_DELEGABLE: &[&str] = &["admin.access", "reseller.access", "training.view"];
+/// Auth's own permissions that gate routes acting on the owner's **own identity** (decisions
+/// §41.1 of the source app): `admin.access` (staff self-service). The app adds its own with
+/// [`crate::Auth::with_not_delegable`] (for example a customer-facing area or personal
+/// progress). A token never carries them: creation answers 422 `scope_not_delegable`, and
+/// [`authenticate`] drops them from any stored row.
+pub const AUTH_NOT_DELEGABLE: &[&str] = &["admin.access"];
 /// `last_used_at` is written at most this often per token.
 const TOUCH_EVERY: Duration = Duration::minutes(1);
 
@@ -223,7 +224,7 @@ pub(crate) async fn authenticate(
     let (_, current) = crate::session::permissions(auth, user_id, "staff").await?;
     let permissions: BTreeSet<String> = scopes
         .into_iter()
-        .filter(|s| current.contains(s) && !NOT_DELEGABLE.contains(&s.as_str()))
+        .filter(|s| current.contains(s) && !auth.not_delegable(s))
         .collect();
     if permissions.is_empty() {
         return Ok(None);
@@ -387,7 +388,7 @@ where
     if scopes.iter().any(|p| !known.contains(p)) {
         return Err(ApiError::validation().field("scopes", "permission_unknown"));
     }
-    if scopes.iter().any(|p| NOT_DELEGABLE.contains(&p.as_str())) {
+    if scopes.iter().any(|p| auth.not_delegable(p)) {
         return Err(ApiError::validation().field("scopes", "scope_not_delegable"));
     }
     // Anti-escalation: only what the caller holds right now (their session's permissions).

@@ -64,7 +64,10 @@ async fn env() -> Env {
         client_ip_header: "x-real-ip".into(),
         telegram: None,
     };
-    let auth = Auth::new(db.db().clone(), cfg, Arc::new(MemorySender::default())).expect("auth");
+    // The source app's identity-bound areas, as it registers them.
+    let auth = Auth::new(db.db().clone(), cfg, Arc::new(MemorySender::default()))
+        .expect("auth")
+        .with_not_delegable(&["reseller.access", "training.view"]);
     kit_http::i18n::register(mod_auth::MESSAGES);
     let app = Api::<Auth>::new()
         .module(mod_auth::routes())
@@ -1117,7 +1120,7 @@ async fn a_token_is_refused_on_signed_in_user_routes() {
 async fn identity_bound_scopes_are_not_delegable_and_dropped_if_stored() {
     let e = env().await;
     let (_, s) = e.staff_session("o@example.com", &["owner"]).await;
-    for p in mod_auth::NOT_DELEGABLE {
+    for p in ["admin.access", "reseller.access", "training.view"] {
         let (st, v, _) = e
             .call(
                 "POST",

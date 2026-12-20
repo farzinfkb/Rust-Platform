@@ -124,8 +124,9 @@ async fn env_build(
         client_ip_header: "x-real-ip".into(),
         telegram: None,
     };
-    let mut auth =
-        Auth::new(db.db().clone(), cfg, Arc::new(MemorySender::default())).expect("auth");
+    let mut auth = Auth::new(db.db().clone(), cfg, Arc::new(MemorySender::default()))
+        .expect("auth")
+        .with_permission_descriptions(&[("reseller.access", "Open the reseller area")]);
     if let Some(k) = kyc {
         auth = auth.with_kyc(k);
     }

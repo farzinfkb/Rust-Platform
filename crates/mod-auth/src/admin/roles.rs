@@ -245,10 +245,7 @@ where
         .into_iter()
         .map(|n| PermissionView {
             module: n.split('.').next().unwrap_or_default().to_owned(),
-            description: super::DESCRIPTIONS
-                .iter()
-                .find(|(k, _)| k == n)
-                .map(|(_, d)| (*d).to_owned()),
+            description: auth.permission_description(n).map(str::to_owned),
             name: n.clone(),
         })
         .collect();
