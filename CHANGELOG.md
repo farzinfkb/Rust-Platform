@@ -3,6 +3,21 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
+## v0.2.2 — 2026-12-20
+
+New crate `mod-media`, moved from the web shop `6cee7d64` and made generic over the app's
+upload purposes (contract: `docs/contracts/v0.2.x-media-inbox-notify.md`, rev 3). Migrations
+0001–0007 are byte-identical to the source; 0008 drops the `media_purpose_check` constraint.
+Additive for the platform; for the source app, its switch patch:
+
+- the `Purpose` enum moves to the app and implements `MediaPurpose` (rules, site assets,
+  rendition widths, personal purposes, the two route descriptions);
+- `Media` → `Media<P>`, `routes()` → `routes::<S, P>()`, `MediaLookup` → `MediaLookup<P>`,
+  `AccountDataService` → `AccountDataService::<P>::new()`;
+- `check_catalog_image(file, bytes)` → `check_image_file(purpose, file, bytes)`,
+  `import_catalog_image(owner, ..)` → `import_image(purpose, owner, ..)`;
+- `TARGET_WIDTHS` / `CATALOG_TARGET_WIDTHS` → `DEFAULT_WIDTHS` and the purpose's `widths()`.
+
 ## v0.2.1 — 2026-12-20
 
 - `mod-auth`: `with_not_delegable`, `with_permission_descriptions`, `with_kyc`,

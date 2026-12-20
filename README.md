@@ -21,12 +21,13 @@ plan: [`docs/decisions.md`](docs/decisions.md). Changes per release: [`CHANGELOG
 | `mod-audit` | Unified staff audit trail over pluggable sources |
 | `mod-settings` | Versioned settings groups over an app-supplied catalog, saved filters |
 | `mod-backup` | Database backups and restore checks |
+| `mod-media` | Uploads to S3-compatible storage over app-supplied purposes, image renditions |
 
 ## Using it
 
 ```toml
 [dependencies]
-kit-api = { git = "https://github.com/farzinfkb/Rust-Platform", tag = "v0.2.1" }
+kit-api = { git = "https://github.com/farzinfkb/Rust-Platform", tag = "v0.2.2" }
 ```
 
 Pin every platform crate to the same tag. New projects start from [`template/`](template/).
