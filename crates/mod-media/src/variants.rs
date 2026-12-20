@@ -95,10 +95,22 @@ pub(crate) async fn enqueue(
     Ok(added.is_some())
 }
 
-/// `media.variants:<id>:w128-256-512-1024`: one job per image and set of widths.
+/// Version of the rules that decide which renditions are made. Part of the dedupe key: bump it
+/// whenever the output changes, and ship a migration that clears `variants_state` of the images
+/// to redo (a finished job keeps its key until retention, so the old key would block them).
+///
+/// * v1 (no suffix): a rendition not smaller than the original was dropped, per format.
+/// * v2: every rendition is kept, so both formats have the same widths.
+pub const RENDITION_POLICY: &str = "v2";
+
+/// `media.variants:<id>:w128-256-512-1024:v2`: one job per image, set of widths and rendition
+/// policy.
 pub(crate) fn dedupe_key(id: Uuid, purpose: impl MediaPurpose) -> String {
     let widths: Vec<String> = purpose.widths().iter().map(u32::to_string).collect();
-    format!("{VARIANTS_JOB}:{id}:w{}", widths.join("-"))
+    format!(
+        "{VARIANTS_JOB}:{id}:w{}:{RENDITION_POLICY}",
+        widths.join("-")
+    )
 }
 
 #[derive(sqlx::FromRow)]
@@ -169,14 +181,14 @@ impl<P: MediaPurpose> Media<P> {
         let (Some(storage), Some(transcoder)) = (&self.0.storage, &self.0.transcoder) else {
             return Ok(VariantsOutcome::Skipped);
         };
-        let row: Option<(String, String, String, i64, Option<String>)> = sqlx::query_as(
-            "SELECT purpose, content_type, object_key, size, variants_state FROM media.media
+        let row: Option<(String, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT purpose, content_type, object_key, variants_state FROM media.media
               WHERE id = $1 AND status = 'ready' AND visibility = 'public'",
         )
         .bind(id)
         .fetch_optional(self.db().pool())
         .await?;
-        let Some((purpose, content_type, key, size, state)) = row else {
+        let Some((purpose, content_type, key, state)) = row else {
             return Ok(VariantsOutcome::Gone);
         };
         if state.is_some() {
@@ -220,13 +232,10 @@ impl<P: MediaPurpose> Media<P> {
                 return Ok(VariantsOutcome::Skipped);
             }
         };
-        let original = usize::try_from(size).unwrap_or(usize::MAX);
+        // Every rendition is kept, also one larger than the original: each format must offer the
+        // same widths, or a browser without one format picks from a shorter srcset (policy v2).
         let mut stored: Vec<(String, VariantFormat, u32, u32, i64)> = Vec::new();
         for v in transcoded.variants {
-            // A rendition that is not smaller than the original adds nothing.
-            if v.bytes.len() >= original {
-                continue;
-            }
             let vkey = variant_key(&key, v.width, v.format);
             let len = i64::try_from(v.bytes.len()).unwrap_or(i64::MAX);
             storage
@@ -471,17 +480,18 @@ mod widths_tests {
     use super::*;
     use crate::toy::Toy;
 
-    /// The key format is shared with jobs already queued by earlier releases: it must not change.
+    /// The key format is shared with jobs already queued: it changes only with the widths or a new
+    /// [`RENDITION_POLICY`].
     #[test]
     fn the_dedupe_key_names_the_purposes_widths() {
         let id = Uuid::nil();
         assert_eq!(
             dedupe_key(id, Toy::Logo),
-            format!("media.variants:{id}:w128-256-512-1024")
+            format!("media.variants:{id}:w128-256-512-1024:v2")
         );
         assert_eq!(
             dedupe_key(id, Toy::Banner),
-            format!("media.variants:{id}:w480-960-1600")
+            format!("media.variants:{id}:w480-960-1600:v2")
         );
     }
 

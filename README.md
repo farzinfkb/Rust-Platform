@@ -28,7 +28,7 @@ plan: [`docs/decisions.md`](docs/decisions.md). Changes per release: [`CHANGELOG
 
 ```toml
 [dependencies]
-kit-api = { git = "https://github.com/farzinfkb/Rust-Platform", tag = "v0.2.3" }
+kit-api = { git = "https://github.com/farzinfkb/Rust-Platform", tag = "v0.2.4" }
 ```
 
 Pin every platform crate to the same tag. New projects start from [`template/`](template/).

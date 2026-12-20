@@ -510,34 +510,100 @@ async fn the_job_stores_renditions_next_to_the_original_and_the_views_list_them(
     );
 }
 
+/// Width set of one format in `media.variants`.
+async fn widths_of(e: &Env, id: &str, format: &str) -> Vec<i32> {
+    kit_db::sqlx::query_scalar(
+        "SELECT width FROM media.variants WHERE media_id = $1 AND format = $2 ORDER BY width",
+    )
+    .bind(Uuid::parse_str(id).unwrap())
+    .bind(format)
+    .fetch_all(e.t.db().pool())
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
-async fn a_rendition_not_smaller_than_the_original_is_dropped() {
-    let e = Env::new(Some(fake(vec![
-        (VariantFormat::Avif, 1000, 99),
-        (VariantFormat::Webp, 1000, 100), // equal: dropped
-        (VariantFormat::Webp, 480, 5000), // bigger: dropped
-    ])))
-    .await;
+async fn every_rendition_is_kept_so_both_formats_have_the_same_widths() {
+    // Rendition policy v2: a small, well-compressed original (100 bytes) is smaller than most of
+    // its WebP renditions; they are kept anyway, at every width and at the native width.
+    let mut out = Vec::new();
+    for w in [128, 256, 512] {
+        out.push((VariantFormat::Avif, w, 60));
+        out.push((VariantFormat::Webp, w, 100 + w as usize)); // never smaller than the original
+    }
+    let e = Env::new(Some(fake(out))).await;
     let id = e
-        .upload(&e.editor(), "catalog_image", "image/jpeg", vec![1; 100])
+        .upload(&e.editor(), "catalog_image", "image/png", vec![1; 100])
         .await;
     assert_eq!(
         e.state.make_variants(id.parse().unwrap()).await.unwrap(),
-        VariantsOutcome::Done { kept: 1 }
+        VariantsOutcome::Done { kept: 6 }
     );
-    assert_eq!(e.count("SELECT count(*) FROM media.variants").await, 1);
-    // None worth keeping still records the size and the state.
+    let avif = widths_of(&e, &id, "avif").await;
+    assert_eq!(avif, vec![128, 256, 512]);
+    assert_eq!(widths_of(&e, &id, "webp").await, avif);
+    // The public view lists both formats at every width.
+    let (_, v, _) = call(&e.alice(), "GET", &format!("/api/v1/media/{id}"), None).await;
+    assert_eq!(v["variants"].as_array().unwrap().len(), 6, "{v}");
+
+    // One rendition bigger than the original is still stored.
     let e2 = Env::new(Some(fake(vec![(VariantFormat::Webp, 1000, 5000)]))).await;
     let id2 = e2
         .upload(&e2.editor(), "cms_image", "image/png", vec![1; 100])
         .await;
     assert_eq!(
         e2.state.make_variants(id2.parse().unwrap()).await.unwrap(),
-        VariantsOutcome::Done { kept: 0 }
+        VariantsOutcome::Done { kept: 1 }
     );
     let (_, v, _) = call(&e2.alice(), "GET", &format!("/api/v1/media/{id2}"), None).await;
     assert_eq!(v["width"], 1000);
-    assert!(v.get("variants").is_none(), "{v}");
+}
+
+#[tokio::test]
+async fn migration_9_queues_every_processed_image_again() {
+    let e = Env::new(Some(fake(vec![(VariantFormat::Webp, 128, 10)]))).await;
+    let done = e
+        .upload(&e.editor(), "catalog_image", "image/png", vec![1; 100])
+        .await;
+    e.state.make_variants(done.parse().unwrap()).await.unwrap();
+    // Done with no rendition left (v1 could drop them all) is redone as well.
+    let empty = e
+        .upload(&e.editor(), "cms_image", "image/png", vec![1; 100])
+        .await;
+    let skipped = e
+        .upload(&e.editor(), "cms_image", "image/png", vec![1; 100])
+        .await;
+    let pool = e.t.db().pool();
+    for (id, state) in [(&empty, "done"), (&skipped, "skipped")] {
+        kit_db::sqlx::query("UPDATE media.media SET variants_state = $2 WHERE id = $1")
+            .bind(Uuid::parse_str(id).unwrap())
+            .bind(state)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    let mut tx = pool.begin().await.unwrap();
+    kit_db::sqlx::query("SET LOCAL search_path = media")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    kit_db::sqlx::raw_sql(include_str!("../migrations/0009_rendition_policy_v2.sql"))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let state = |id: String| async move {
+        kit_db::sqlx::query_scalar::<_, Option<String>>(
+            "SELECT variants_state FROM media.media WHERE id = $1",
+        )
+        .bind(Uuid::parse_str(&id).unwrap())
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(state(done.clone()).await, None);
+    assert_eq!(state(empty.clone()).await, None);
+    assert_eq!(state(skipped.clone()).await.as_deref(), Some("skipped"));
 }
 
 #[tokio::test]
@@ -978,7 +1044,7 @@ async fn the_sweep_queues_old_unprocessed_images_once() {
 }
 
 #[tokio::test]
-async fn a_finished_job_with_the_old_key_does_not_block_requeuing_new_widths() {
+async fn a_finished_job_with_an_old_key_does_not_block_requeuing() {
     // Decisions §124: migration 0007 set product images back to NULL while their finished jobs
     // (key `media.variants:<id>`) were still in kit_jobs.jobs, and the sweep stalled.
     let e = Env::new(Some(fake(vec![]))).await;
@@ -999,6 +1065,15 @@ async fn a_finished_job_with_the_old_key_does_not_block_requeuing_new_widths() {
     .execute(pool)
     .await
     .unwrap();
+    // The v1 key (widths, no policy suffix) of the run before rendition policy v2.
+    kit_db::sqlx::query(
+        "INSERT INTO kit_jobs.jobs (id, queue, kind, payload, run_at, max_attempts, dedupe_key, status)
+         VALUES (gen_random_uuid(), 'default', 'media.variants', '{}', now(), 5, $1, 'done')",
+    )
+    .bind(format!("media.variants:{uuid}:w128-256-512-1024"))
+    .execute(pool)
+    .await
+    .unwrap();
     kit_db::sqlx::query(
         "UPDATE media.media SET ready_at = now() - interval '1 hour', variants_state = NULL
           WHERE id = $1",
@@ -1014,7 +1089,7 @@ async fn a_finished_job_with_the_old_key_does_not_block_requeuing_new_widths() {
     .fetch_one(pool)
     .await
     .unwrap();
-    assert_eq!(key, format!("media.variants:{uuid}:w128-256-512-1024"));
+    assert_eq!(key, format!("media.variants:{uuid}:w128-256-512-1024:v2"));
 }
 
 // ------------------------------------------------------------------ lookup by URL

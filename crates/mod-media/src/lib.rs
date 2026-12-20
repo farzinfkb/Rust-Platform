@@ -68,7 +68,7 @@ pub use transcode::{
     EncodedVariant, ImageCrateTranscoder, ImageTranscoder, MAX_SOURCE_PIXELS, MAX_SOURCE_SIDE,
     TranscodeError, Transcoded, VariantFormat,
 };
-pub use variants::{VARIANTS_JOB, VARIANTS_SWEEP_JOB, VariantsOutcome};
+pub use variants::{RENDITION_POLICY, VARIANTS_JOB, VARIANTS_SWEEP_JOB, VariantsOutcome};
 
 pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
     schema: "media",
@@ -113,6 +113,11 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             version: 8,
             name: "purpose_free",
             sql: include_str!("../migrations/0008_purpose_free.sql"),
+        },
+        Migration {
+            version: 9,
+            name: "rendition_policy_v2",
+            sql: include_str!("../migrations/0009_rendition_policy_v2.sql"),
         },
     ],
 };
