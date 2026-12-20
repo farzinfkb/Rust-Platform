@@ -3,6 +3,9 @@
 //! Managed marketing e-mail campaigns (NOT-13, decisions §100): consent filtering, the count
 //! preview, the test mail, send and cancel, the one-click unsubscribe and permissions.
 
+#[path = "support/catalog.rs"]
+mod shop;
+
 use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -19,7 +22,7 @@ use http_body_util::BodyExt;
 use kit_api::{Api, Principal};
 use kit_db::{Uuid, testing::TestDb};
 use mod_notify::{
-    CampaignDeps, CustomerMail, MailSink, Notify, NotifyError, Providers, RunConfig,
+    CampaignDeps, CustomerMail, MailSink, Notify, NotifyError, Providers, RunConfig, SignerLabels,
     UnsubscribeSigner,
 };
 use ports::{
@@ -29,6 +32,11 @@ use ports::{
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
+
+const LABELS: SignerLabels = SignerLabels {
+    key: b"test.notify.unsubscribe.key.v1",
+    mac: b"test.notify.unsubscribe.mac.v1",
+};
 
 const STAFF: u128 = 100;
 const BASE: &str = "https://app.test";
@@ -160,7 +168,7 @@ impl Env {
     }
 
     fn notify(&self) -> Notify {
-        Notify::new(self.t.db().clone())
+        Notify::new(self.t.db().clone(), &shop::CATALOG)
             .with_user_directory(Arc::new(Dir))
             .with_providers(Providers {
                 email: true,
@@ -169,7 +177,7 @@ impl Env {
             })
             .with_campaigns(
                 CampaignDeps::new(
-                    UnsubscribeSigner::derive(b"test key 0123456789abcdef"),
+                    UnsubscribeSigner::derive(b"test key 0123456789abcdef", LABELS),
                     BASE,
                 )
                 .with_sink(self.sink.clone())
@@ -458,6 +466,7 @@ async fn marketing_consent_is_off_by_default_and_opt_in() {
     assert!(
         !mod_notify::is_enabled(
             env.t.db().pool(),
+            &shop::CATALOG,
             uid(1),
             mod_notify::CAT_MARKETING,
             mod_notify::DeliveryChannel::Email

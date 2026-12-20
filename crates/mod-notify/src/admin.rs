@@ -73,9 +73,14 @@ fn view(entry: &Entry, row: Option<Row>) -> TemplateView {
 }
 
 /// The catalog entry of a path, or 404 (the catalog is fixed in code).
-fn entry_of(event: &str, channel: &str, locale: &str) -> Result<&'static Entry, ApiError> {
+fn entry_of(
+    n: &Notify,
+    event: &str,
+    channel: &str,
+    locale: &str,
+) -> Result<&'static Entry, ApiError> {
     Channel::parse(channel)
-        .and_then(|c| catalog::find(event, c, locale))
+        .and_then(|c| n.catalog().find(event, c, locale))
         .ok_or_else(ApiError::not_found)
 }
 
@@ -160,8 +165,9 @@ where
         .into_iter()
         .map(|r| ((r.event.clone(), r.channel.clone(), r.locale.clone()), r))
         .collect();
-    let results: Vec<TemplateView> = catalog::CATALOG
-        .iter()
+    let results: Vec<TemplateView> = n
+        .catalog()
+        .all()
         .map(|e| {
             let key = (
                 e.event.to_owned(),
@@ -184,7 +190,7 @@ where
     S: Clone + Send + Sync + 'static,
 {
     let n = Notify::from_ref(&state);
-    let entry = entry_of(&event, &channel, &locale)?;
+    let entry = entry_of(&n, &event, &channel, &locale)?;
     let mut conn = n.db().pool().acquire().await.map_err(db_err)?;
     let row = load_row(&mut conn, entry, false).await.map_err(db_err)?;
     let v = view(entry, row);
@@ -253,7 +259,7 @@ where
 {
     let n = Notify::from_ref(&state);
     let actor = caller.user()?;
-    let entry = entry_of(&event, &channel, &locale)?;
+    let entry = entry_of(&n, &event, &channel, &locale)?;
     let expected = if_match(&headers)?;
     let checked =
         catalog::validate(entry, body.subject.as_deref(), &body.body).map_err(issues_to_error)?;
@@ -362,7 +368,7 @@ where
 {
     let n = Notify::from_ref(&state);
     let actor = caller.user()?;
-    let entry = entry_of(&event, &channel, &locale)?;
+    let entry = entry_of(&n, &event, &channel, &locale)?;
     let expected = if_match(&headers)?;
     let mut tx = n.db().pool().begin().await.map_err(db_err)?;
     match load_row(&mut tx, entry, true).await.map_err(db_err)? {
@@ -398,7 +404,7 @@ where
 }
 
 pub(crate) async fn preview<S>(
-    State(_): State<S>,
+    State(state): State<S>,
     Path((event, channel, locale)): Path<(String, String, String)>,
     JsonBody(body): JsonBody<PreviewBody>,
 ) -> Result<Json<TemplatePreview>, ApiError>
@@ -406,7 +412,8 @@ where
     Notify: FromRef<S>,
     S: Clone + Send + Sync + 'static,
 {
-    let entry = entry_of(&event, &channel, &locale)?;
+    let n = Notify::from_ref(&state);
+    let entry = entry_of(&n, &event, &channel, &locale)?;
     let checked =
         catalog::validate(entry, body.subject.as_deref(), &body.body).map_err(issues_to_error)?;
     let samples = entry.samples();

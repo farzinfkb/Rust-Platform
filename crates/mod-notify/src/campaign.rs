@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::customer_mail::{CustomerMail, html_shell};
+use crate::mail::{CustomerMail, html_shell};
 use crate::markdown;
 use crate::smtp::escape_html;
 

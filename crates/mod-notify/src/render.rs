@@ -4,7 +4,7 @@
 
 use sqlx::PgPool;
 
-use crate::catalog::{self, Channel, Entry};
+use crate::catalog::{self, Channel, Entry, NotifyCatalog};
 
 /// A stored override as the renderer sees it.
 #[derive(Debug, Clone)]
@@ -75,25 +75,44 @@ impl Overrides {
     /// error: callers use catalog keys).
     pub fn render(
         &self,
+        catalog: &NotifyCatalog,
         event: &str,
         channel: Channel,
         locale: &str,
         values: &[(&str, &str)],
     ) -> Option<Rendered> {
-        let entry = catalog::find(event, channel, locale)?;
+        Some(self.render_entry(catalog.find(event, channel, locale)?, values))
+    }
+
+    /// [`Overrides::render`] for one of the module's own messages (the login code).
+    pub(crate) fn render_own(
+        &self,
+        event: &str,
+        channel: Channel,
+        locale: &str,
+        values: &[(&str, &str)],
+    ) -> Option<Rendered> {
+        Some(self.render_entry(catalog::find_own(event, channel, locale)?, values))
+    }
+
+    fn render_entry(&self, entry: &Entry, values: &[(&str, &str)]) -> Rendered {
+        let event = entry.event;
         let custom = self.0.iter().find(|o| {
-            o.enabled && o.event == event && o.channel == channel.key() && o.locale == locale
+            o.enabled
+                && o.event == event
+                && o.channel == entry.channel.key()
+                && o.locale == entry.locale
         });
         if let Some(o) = custom {
             match render_override(entry, o, values) {
-                Some(r) => return Some(r),
+                Some(r) => return r,
                 None => tracing::warn!(
                     event,
                     "template override does not render; using the default"
                 ),
             }
         }
-        Some(render_default(entry, values))
+        render_default(entry, values)
     }
 }
 
@@ -137,7 +156,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use crate::catalog::{AUTH_OTP, TICKETS_CREATED};
+    use crate::catalog::AUTH_OTP;
 
     fn ov(
         event: &str,
@@ -161,7 +180,7 @@ mod tests {
     #[test]
     fn default_when_no_override_and_override_when_present() {
         let none = Overrides::none();
-        let d = none.render(AUTH_OTP, Channel::Email, "en", V).unwrap();
+        let d = none.render_own(AUTH_OTP, Channel::Email, "en", V).unwrap();
         assert_eq!(d.subject.as_deref(), Some("B sign-in code"));
         assert!(d.body.starts_with("Your B sign-in code:\n\n123456"));
         let o = Overrides::from_rows(vec![ov(
@@ -171,20 +190,20 @@ mod tests {
             Some("Hello {{brand}}"),
             "Code {{code}} for {{valid_minutes}}m",
         )]);
-        let r = o.render(AUTH_OTP, Channel::Email, "en", V).unwrap();
+        let r = o.render_own(AUTH_OTP, Channel::Email, "en", V).unwrap();
         assert_eq!(r.subject.as_deref(), Some("Hello B"));
         assert_eq!(r.body, "Code 123456 for 2m");
         // Another locale keeps its default.
         assert_eq!(
-            o.render(AUTH_OTP, Channel::Email, "fa", V).unwrap(),
-            none.render(AUTH_OTP, Channel::Email, "fa", V).unwrap()
+            o.render_own(AUTH_OTP, Channel::Email, "fa", V).unwrap(),
+            none.render_own(AUTH_OTP, Channel::Email, "fa", V).unwrap()
         );
     }
 
     #[test]
     fn disabled_or_broken_overrides_fall_back() {
         let none = Overrides::none()
-            .render(AUTH_OTP, Channel::Email, "en", V)
+            .render_own(AUTH_OTP, Channel::Email, "en", V)
             .unwrap();
         let mut disabled = ov(AUTH_OTP, "email", "en", Some("s"), "{{code}}");
         disabled.enabled = false;
@@ -198,7 +217,7 @@ mod tests {
         ];
         for o in std::iter::once(disabled).chain(broken) {
             let r = Overrides::from_rows(vec![o.clone()])
-                .render(AUTH_OTP, Channel::Email, "en", V)
+                .render_own(AUTH_OTP, Channel::Email, "en", V)
                 .unwrap();
             assert_eq!(r, none, "{o:?}");
         }
@@ -214,7 +233,7 @@ mod tests {
             "{{code}}\n\n",
         )]);
         let r = o
-            .render(
+            .render_own(
                 AUTH_OTP,
                 Channel::Email,
                 "en",
@@ -231,14 +250,25 @@ mod tests {
 
     #[test]
     fn unknown_key_is_none() {
+        static EMPTY: NotifyCatalog = NotifyCatalog {
+            entries: &[],
+            categories: &[],
+            category_of: |_| None,
+        };
+        let none = Overrides::none();
         assert!(
-            Overrides::none()
-                .render("nope", Channel::Email, "fa", &[])
+            none.render(&EMPTY, "nope", Channel::Email, "fa", &[])
                 .is_none()
         );
+        assert!(none.render_own("nope", Channel::Email, "fa", &[]).is_none());
+        // The login code is the module's own entry, found through any catalog.
         assert!(
-            Overrides::none()
-                .render(TICKETS_CREATED, Channel::Email, "fa", &[])
+            none.render(&EMPTY, AUTH_OTP, Channel::Email, "fa", V)
+                .is_some()
+        );
+        // Telegram has no login-code entry.
+        assert!(
+            none.render_own(AUTH_OTP, Channel::Telegram, "fa", V)
                 .is_none()
         );
     }

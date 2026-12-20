@@ -427,7 +427,7 @@ impl Smtp {
     pub fn build_marketing_message(
         &self,
         to_email: &str,
-        mail: &crate::customer_mail::CustomerMail,
+        mail: &crate::mail::CustomerMail,
         unsubscribe_url: &str,
     ) -> Result<Message, NotifyError> {
         if !crate::markdown::safe_url(unsubscribe_url) {
@@ -496,11 +496,11 @@ impl Smtp {
 }
 
 #[async_trait::async_trait]
-impl crate::customer_mail::MailSink for Smtp {
+impl crate::mail::MailSink for Smtp {
     async fn send_mail(
         &self,
         to_email: &str,
-        mail: &crate::customer_mail::CustomerMail,
+        mail: &crate::mail::CustomerMail,
     ) -> Result<(), NotifyError> {
         let to: Mailbox = to_email.parse().map_err(|_| NotifyError::BadRecipient)?;
         let mut message =
@@ -514,7 +514,7 @@ impl crate::customer_mail::MailSink for Smtp {
     async fn send_marketing(
         &self,
         to_email: &str,
-        mail: &crate::customer_mail::CustomerMail,
+        mail: &crate::mail::CustomerMail,
         unsubscribe_url: &str,
     ) -> Result<(), NotifyError> {
         let mut message = self.build_marketing_message(to_email, mail, unsubscribe_url)?;
@@ -595,7 +595,8 @@ fn fa_digits(n: u32) -> String {
         .collect()
 }
 
-pub(crate) fn escape_html(s: &str) -> String {
+/// HTML-escapes text for a mail body or attribute (`&`, `<`, `>`, `"`, `'`).
+pub fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -642,7 +643,7 @@ pub fn render_otp_with(
         ];
         // The catalog always has both locales; the fallback only guards a future catalog edit.
         let r = overrides
-            .render(AUTH_OTP, Channel::Email, loc, &values)
+            .render_own(AUTH_OTP, Channel::Email, loc, &values)
             .unwrap_or(crate::render::Rendered {
                 subject: Some(String::new()),
                 body: String::new(),
@@ -863,10 +864,7 @@ mod tests {
             .expect("message");
         let raw = String::from_utf8(msg.formatted()).expect("utf8");
         let head = raw.split("\r\n\r\n").next().expect("head").to_owned();
-        assert!(
-            head.contains("From: Acme <no-reply@example.com>"),
-            "{head}"
-        );
+        assert!(head.contains("From: Acme <no-reply@example.com>"), "{head}");
         assert!(head.contains("To: User@Example.org"), "{head}");
         assert!(head.contains("Subject: "), "{head}");
         assert!(head.contains("MIME-Version: 1.0"), "{head}");
@@ -882,7 +880,7 @@ mod tests {
 
     #[test]
     fn marketing_message_has_one_click_unsubscribe_headers() {
-        let mail = crate::customer_mail::CustomerMail {
+        let mail = crate::mail::CustomerMail {
             subject: "Offers".into(),
             text: "hello".into(),
             html: "<p>hello</p>".into(),

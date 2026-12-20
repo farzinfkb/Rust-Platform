@@ -1,5 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/catalog.rs"]
+mod shop;
+
 use std::collections::BTreeSet;
 
 use axum::{
@@ -13,8 +16,9 @@ use axum::{
 use http_body_util::BodyExt;
 use kit_api::{Api, Principal};
 use kit_db::{Uuid, testing::TestDb};
-use mod_notify::{AUTH_OTP, Channel, INVENTORY_LOW_STOCK, Notify, Overrides, render_otp_with};
+use mod_notify::{AUTH_OTP, Channel, Notify, Overrides, render_otp_with};
 use serde_json::{Value, json};
+use shop::{CATALOG, INVENTORY_LOW_STOCK};
 use tower::ServiceExt;
 
 const VIEWER: u128 = 100;
@@ -40,7 +44,7 @@ impl Env {
         kit_http::i18n::register(mod_notify::MESSAGES);
         let t = TestDb::new(&[&mod_notify::MIGRATIONS]).await;
         kit_jobs::migrate(t.db().pool()).await.expect("kit_jobs");
-        let state = Notify::new(t.db().clone());
+        let state = Notify::new(t.db().clone(), &CATALOG);
         Env { t, state }
     }
 
@@ -526,9 +530,15 @@ async fn delete_restores_default_audits_and_versions_never_repeat() {
     ];
     let o = Overrides::load(pool, INVENTORY_LOW_STOCK, Channel::Telegram).await;
     assert_eq!(
-        o.render(INVENTORY_LOW_STOCK, Channel::Telegram, "fa", &vals)
-            .unwrap()
-            .body,
+        o.render(
+            &CATALOG,
+            INVENTORY_LOW_STOCK,
+            Channel::Telegram,
+            "fa",
+            &vals
+        )
+        .unwrap()
+        .body,
         "again 3"
     );
     assert_eq!(
@@ -537,7 +547,13 @@ async fn delete_restores_default_audits_and_versions_never_repeat() {
     );
     let o = Overrides::load(pool, INVENTORY_LOW_STOCK, Channel::Telegram).await;
     let d = o
-        .render(INVENTORY_LOW_STOCK, Channel::Telegram, "fa", &vals)
+        .render(
+            &CATALOG,
+            INVENTORY_LOW_STOCK,
+            Channel::Telegram,
+            "fa",
+            &vals,
+        )
         .unwrap()
         .body;
     assert_eq!(d, "⚠️ موجودی کم\nتنوع v: 3 عدد باقی مانده\nL");
@@ -1047,7 +1063,7 @@ async fn catalog_descriptions_follow_the_request_locale() {
 
 #[test]
 fn every_description_has_all_three_languages() {
-    for e in mod_notify::CATALOG {
+    for e in CATALOG.all() {
         for t in std::iter::once(&e.description).chain(e.vars.iter().map(|v| &v.description)) {
             assert!(!t.fa.is_empty() && !t.en.is_empty() && !t.ar.is_empty());
             assert!(t.fa != t.en && t.ar != t.en, "{}: {}", e.event, t.en);

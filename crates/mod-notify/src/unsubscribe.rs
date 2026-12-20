@@ -29,22 +29,30 @@ use serde_json::{Value, json};
 use sha2::Sha256;
 
 use crate::Notify;
+use crate::mail::escape_html;
 use crate::preferences::{CAT_MARKETING, DeliveryChannel};
-use crate::smtp::escape_html;
 use crate::util::db_err;
 
 type HmacSha256 = Hmac<Sha256>;
 
-const KEY_LABEL: &[u8] = b"acme.notify.unsubscribe.key.v1";
-const MAC_LABEL: &[u8] = b"acme.notify.unsubscribe.mac.v1";
 const PREFIX: &str = "u1.";
 /// Longer than any token we sign (3 + 43 + 1 + 43), so junk is refused before it is decoded.
 const MAX_TOKEN_LEN: usize = 128;
+
+/// The two domain-separation labels of an app's tokens: `key` derives the signing key from the
+/// server secret, `mac` prefixes every signed payload. Use two different, app-specific byte
+/// strings and never change them: a new label invalidates every link already mailed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignerLabels {
+    pub key: &'static [u8],
+    pub mac: &'static [u8],
+}
 
 /// Signs and verifies unsubscribe tokens.
 #[derive(Clone)]
 pub struct UnsubscribeSigner {
     key: [u8; 32],
+    mac_label: &'static [u8],
 }
 
 impl std::fmt::Debug for UnsubscribeSigner {
@@ -55,21 +63,22 @@ impl std::fmt::Debug for UnsubscribeSigner {
 
 impl UnsubscribeSigner {
     /// Derives the signing key from a server secret (never used directly, so the secret's other
-    /// uses cannot be turned into valid tokens).
-    pub fn derive(master: &[u8]) -> Self {
+    /// uses cannot be turned into valid tokens): `HMAC-SHA256(master, labels.key)`.
+    pub fn derive(master: &[u8], labels: SignerLabels) -> Self {
         let mut mac = HmacSha256::new_from_slice(master).unwrap_or_else(|_| {
             // HMAC accepts any key length; this branch cannot be reached.
-            HmacSha256::new_from_slice(KEY_LABEL).expect("fixed key")
+            HmacSha256::new_from_slice(labels.key).expect("fixed key")
         });
-        mac.update(KEY_LABEL);
+        mac.update(labels.key);
         UnsubscribeSigner {
             key: mac.finalize().into_bytes().into(),
+            mac_label: labels.mac,
         }
     }
 
     fn mac(&self, payload: &[u8; 32]) -> HmacSha256 {
         let mut m = HmacSha256::new_from_slice(&self.key).expect("any key length is accepted");
-        m.update(MAC_LABEL);
+        m.update(self.mac_label);
         m.update(payload);
         m
     }
@@ -302,15 +311,62 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
+    const LABELS: SignerLabels = SignerLabels {
+        key: b"test.notify.unsubscribe.key.v1",
+        mac: b"test.notify.unsubscribe.mac.v1",
+    };
+
+    /// The token layout, rebuilt by hand: `u1.` + base64url(user || campaign) + `.` +
+    /// base64url(HMAC(HMAC(master, key label), mac label || payload)). Apps rely on it: links
+    /// already mailed must keep verifying after an upgrade.
+    #[test]
+    fn the_token_is_the_documented_hmac_construction() {
+        let master = b"fixture-master-key-0123456789abcdef";
+        let user = Uuid::parse_str("0190f2a4-7b1c-7d3e-8f00-123456789abc").unwrap();
+        let campaign = Uuid::parse_str("0190f2a4-7b1c-7d3e-8f00-cba987654321").unwrap();
+        let mut k = HmacSha256::new_from_slice(master).unwrap();
+        k.update(LABELS.key);
+        let key = k.finalize().into_bytes();
+        let mut payload = Vec::from(*user.as_bytes());
+        payload.extend_from_slice(campaign.as_bytes());
+        let mut m = HmacSha256::new_from_slice(&key).unwrap();
+        m.update(LABELS.mac);
+        m.update(&payload);
+        let expected = format!(
+            "u1.{}.{}",
+            URL_SAFE_NO_PAD.encode(&payload),
+            URL_SAFE_NO_PAD.encode(m.finalize().into_bytes())
+        );
+        let s = UnsubscribeSigner::derive(master, LABELS);
+        assert_eq!(s.sign(user, campaign), expected);
+        assert_eq!(s.verify(&expected), Some((user, campaign)));
+        // Each label matters: swapping either refuses the token.
+        for labels in [
+            SignerLabels {
+                key: b"other",
+                ..LABELS
+            },
+            SignerLabels {
+                mac: b"other",
+                ..LABELS
+            },
+        ] {
+            assert_eq!(
+                UnsubscribeSigner::derive(master, labels).verify(&expected),
+                None
+            );
+        }
+    }
+
     #[test]
     fn token_round_trip_and_tampering() {
-        let s = UnsubscribeSigner::derive(b"test master key 0123456789abcdef");
+        let s = UnsubscribeSigner::derive(b"test master key 0123456789abcdef", LABELS);
         let (u, c) = (Uuid::from_u128(7), Uuid::from_u128(9));
         let t = s.sign(u, c);
         assert!(t.len() <= MAX_TOKEN_LEN, "{}", t.len());
         assert_eq!(s.verify(&t), Some((u, c)));
         // Another key refuses it.
-        let other = UnsubscribeSigner::derive(b"another master key 0123456789ab");
+        let other = UnsubscribeSigner::derive(b"another master key 0123456789ab", LABELS);
         assert_eq!(other.verify(&t), None);
         // Every single-character change is refused (payload, mac, prefix, separators).
         for i in 0..t.len() {

@@ -21,11 +21,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 
 use crate::Notify;
-use crate::catalog::{
-    AUTH_OTP, CONTACT_CHANGED_BY_STAFF, FX_DONE, FX_FAILED, FX_PAID, KYC_REJECTED, KYC_VERIFIED,
-    ORDER_COMPLETED, ORDER_EXPIRY_REMINDER, ORDER_IN_PROGRESS, ORDER_PAID, ORDER_REFUNDED,
-    REFERRAL_REWARDED, TICKETS_REPLIED, Text,
-};
+use crate::catalog::{NotifyCatalog, Text};
 use crate::util::{Caller, db_err};
 
 /// Where a message can be delivered to a customer.
@@ -60,8 +56,8 @@ impl DeliveryChannel {
 
     /// Default of an unlocked category that is on by default: the channels that exist today are
     /// on, the rest opt in. A category that is opt-in everywhere ([`CategoryDef::opt_in`]) is off.
-    fn default_enabled(self, category: &str) -> bool {
-        if self::category(category).is_some_and(|c| c.opt_in) {
+    fn default_enabled(self, def: &CategoryDef) -> bool {
+        if def.opt_in {
             return false;
         }
         matches!(self, DeliveryChannel::InApp | DeliveryChannel::Email)
@@ -78,111 +74,12 @@ pub struct CategoryDef {
     pub opt_in: bool,
 }
 
+/// Account security (login codes, contact changes): the module's login-code mail uses it. Every
+/// app catalog has it, locked.
 pub const CAT_SECURITY: &str = "security";
-pub const CAT_PAYMENT: &str = "payment";
-pub const CAT_KYC: &str = "kyc";
-pub const CAT_ORDERS: &str = "orders";
-pub const CAT_TICKETS: &str = "tickets";
-pub const CAT_REFERRAL: &str = "referral";
-/// Promotional e-mail (campaigns, decisions §100): the only category that is off by default.
+/// Promotional e-mail (campaigns, decisions §100): the audience is who switched it on. Every app
+/// catalog has it, opt-in and not locked.
 pub const CAT_MARKETING: &str = "marketing";
-
-pub static CATEGORIES: &[CategoryDef] = &[
-    CategoryDef {
-        key: CAT_SECURITY,
-        locked: true,
-        description: Text {
-            fa: "امنیت حساب: کد ورود و تغییر اطلاعات تماس",
-            en: "Account security: sign-in codes and contact changes",
-            ar: "أمان الحساب: رموز الدخول وتغيير بيانات الاتصال",
-        },
-        opt_in: false,
-    },
-    CategoryDef {
-        key: CAT_PAYMENT,
-        locked: true,
-        description: Text {
-            fa: "پرداخت و پول: تأیید پرداخت، شارژ کیف پول، بازگشت وجه و درخواست‌های ارزی",
-            en: "Payments and money: payment receipts, wallet top-ups, refunds and currency requests",
-            ar: "المدفوعات والأموال: إيصالات الدفع وشحن المحفظة والاسترداد وطلبات العملات",
-        },
-        opt_in: false,
-    },
-    CategoryDef {
-        key: CAT_KYC,
-        locked: true,
-        description: Text {
-            fa: "احراز هویت: نتیجهٔ بررسی مدارک",
-            en: "Identity verification: the outcome of your review",
-            ar: "التحقق من الهوية: نتيجة المراجعة",
-        },
-        opt_in: false,
-    },
-    CategoryDef {
-        key: CAT_ORDERS,
-        locked: false,
-        description: Text {
-            fa: "سفارش‌ها: در حال انجام، تکمیل‌شده، تحویل و یادآوری انقضا",
-            en: "Orders: in progress, completed, delivery and expiry reminders",
-            ar: "الطلبات: قيد التنفيذ والمكتملة والتسليم وتذكير الانتهاء",
-        },
-        opt_in: false,
-    },
-    CategoryDef {
-        key: CAT_TICKETS,
-        locked: false,
-        description: Text {
-            fa: "پشتیبانی: پاسخ به تیکت‌ها",
-            en: "Support: replies to your tickets",
-            ar: "الدعم: الردود على تذاكرك",
-        },
-        opt_in: false,
-    },
-    CategoryDef {
-        key: CAT_REFERRAL,
-        locked: false,
-        description: Text {
-            fa: "دعوت دوستان و هدیه‌ها: پاداش دعوت و کد هدیه",
-            en: "Referrals and gifts: invite rewards and welcome vouchers",
-            ar: "الدعوات والهدايا: مكافآت الدعوة وقسائم الترحيب",
-        },
-        opt_in: false,
-    },
-    CategoryDef {
-        key: CAT_MARKETING,
-        locked: false,
-        description: Text {
-            fa: "پیشنهادها و خبرهای تبلیغاتی (به‌طور پیش‌فرض خاموش است)",
-            en: "Offers and promotional news (off unless you switch it on)",
-            ar: "العروض والأخبار الترويجية (متوقفة ما لم تفعّلها)",
-        },
-        opt_in: true,
-    },
-];
-
-pub fn category(key: &str) -> Option<&'static CategoryDef> {
-    CATEGORIES.iter().find(|c| c.key == key)
-}
-
-/// The category of an outbox event kind or template event key; `None` for staff-only and
-/// internal events (never customer messages).
-pub fn category_of_event(kind: &str) -> Option<&'static str> {
-    Some(match kind {
-        AUTH_OTP | CONTACT_CHANGED_BY_STAFF => CAT_SECURITY,
-        ORDER_PAID | ORDER_REFUNDED | "payments.succeeded" | FX_PAID | FX_DONE | FX_FAILED => {
-            CAT_PAYMENT
-        }
-        KYC_VERIFIED | KYC_REJECTED => CAT_KYC,
-        "orders.order_status_changed"
-        | "orders.delivery_updated"
-        | ORDER_IN_PROGRESS
-        | ORDER_COMPLETED
-        | ORDER_EXPIRY_REMINDER => CAT_ORDERS,
-        TICKETS_REPLIED => CAT_TICKETS,
-        REFERRAL_REWARDED | "vouchers.welcome_granted" => CAT_REFERRAL,
-        _ => return None,
-    })
-}
 
 /// Which delivery channels have a configured provider. In-app always has one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -216,11 +113,12 @@ pub enum Decision {
 /// Whether `user` wants `category` on `channel` (locked categories always do).
 pub async fn is_enabled(
     pool: &PgPool,
+    catalog: &NotifyCatalog,
     user: Uuid,
     category: &str,
     channel: DeliveryChannel,
 ) -> Result<bool, sqlx::Error> {
-    let Some(def) = self::category(category) else {
+    let Some(def) = catalog.category(category) else {
         // Not a customer category: nothing to opt out of.
         return Ok(true);
     };
@@ -236,13 +134,14 @@ pub async fn is_enabled(
     .bind(channel.key())
     .fetch_optional(pool)
     .await?;
-    Ok(row.map_or_else(|| channel.default_enabled(category), |r| r.0))
+    Ok(row.map_or_else(|| channel.default_enabled(def), |r| r.0))
 }
 
 /// The dispatcher's question before a customer message: a channel without a provider is skipped
 /// first (no preference read), then the user's choice decides.
 pub async fn decide(
     pool: &PgPool,
+    catalog: &NotifyCatalog,
     user: Uuid,
     category: &str,
     channel: DeliveryChannel,
@@ -251,11 +150,13 @@ pub async fn decide(
     if !provider_configured {
         return Ok(Decision::NoProvider);
     }
-    Ok(if is_enabled(pool, user, category, channel).await? {
-        Decision::Send
-    } else {
-        Decision::Disabled
-    })
+    Ok(
+        if is_enabled(pool, catalog, user, category, channel).await? {
+            Decision::Send
+        } else {
+            Decision::Disabled
+        },
+    )
 }
 
 /// Claims `(dedupe_key, channel)` for delivery: `true` the first time, `false` for a replay.
@@ -413,7 +314,9 @@ async fn build_matrix(n: &Notify, user: Uuid) -> Result<PreferenceMatrix, ApiErr
                 available: providers.has(*c),
             })
             .collect(),
-        categories: CATEGORIES
+        categories: n
+            .catalog()
+            .categories
             .iter()
             .map(|def| PreferenceCategory {
                 category: def.key.to_owned(),
@@ -427,7 +330,7 @@ async fn build_matrix(n: &Notify, user: Uuid) -> Result<PreferenceMatrix, ApiErr
                             || chosen
                                 .get(&(def.key.to_owned(), *c))
                                 .copied()
-                                .unwrap_or_else(|| c.default_enabled(def.key)),
+                                .unwrap_or_else(|| c.default_enabled(def)),
                         locked: def.locked,
                         available: providers.has(*c),
                     })
@@ -468,7 +371,7 @@ where
     // Validate everything first so a refused change applies nothing; the last entry per cell wins.
     let mut changes: BTreeMap<(&'static str, DeliveryChannel), bool> = BTreeMap::new();
     for c in &body.preferences {
-        let Some(def) = category(&c.category) else {
+        let Some(def) = n.catalog().category(&c.category) else {
             return Err(ApiError::validation().field("preferences", "field_invalid"));
         };
         if c.channel == DeliveryChannel::Telegram && !linked {

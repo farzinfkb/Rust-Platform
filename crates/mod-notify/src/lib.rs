@@ -3,8 +3,9 @@
 //! them as they are.
 //!
 //! * Adapters: Kavenegar SMS, Telegram, SMTP e-mail (login codes).
-//! * Templates: the code owns the default text of every customisable message ([`CATALOG`]:
-//!   event x channel x locale). Staff may store an override in `notify.templates`; at render time
+//! * Templates: the code owns the default text of every customisable message (event x channel x
+//!   locale): the module's login-code mail ([`OWN_ENTRIES`]) and the app's messages in its
+//!   [`NotifyCatalog`], with its preference categories. Staff may store an override in `notify.templates`; at render time
 //!   an enabled override replaces the default, deleting it restores the default. Templates are
 //!   plain text with `{{name}}` placeholders from a per-entry allow-list; nothing else is
 //!   interpreted. A login-code template must contain `{{code}}` and may not use it in the subject.
@@ -26,8 +27,8 @@ mod campaign;
 mod campaign_admin;
 mod campaign_run;
 mod catalog;
-mod customer_mail;
 mod kavenegar;
+mod mail;
 mod mail_failover;
 mod markdown;
 mod messages;
@@ -53,16 +54,11 @@ pub use campaign::{
 };
 pub use campaign_run::{CAMPAIGNS_JOB, MAX_AUDIENCE, RunConfig, TickReport};
 pub use catalog::{
-    AUTH_OTP, CATALOG, CONTACT_CHANGED_BY_STAFF, Channel, Entry, FX_DONE, FX_FAILED, FX_PAID,
-    INVENTORY_LOW_STOCK, KYC_REJECTED, KYC_VERIFIED, MAX_BODY_CHARS, MAX_SUBJECT_CHARS,
-    MAX_TELEGRAM_BODY_CHARS, ORDER_COMPLETED, ORDER_EXPIRY_REMINDER, ORDER_IN_PROGRESS, ORDER_PAID,
-    ORDER_REFUNDED, REFERRAL_REWARDED, TICKETS_CREATED, TICKETS_REPLIED, Text, Var,
-};
-pub use customer_mail::{
-    CustomerMail, CustomerMailer, MailOutcome, MailSink, render_contact_notice_mail,
-    render_expiry_mail, render_fx_mail, render_kyc_mail, render_order_mail,
+    AUTH_OTP, Channel, Entry, MAX_BODY_CHARS, MAX_SUBJECT_CHARS, MAX_TELEGRAM_BODY_CHARS,
+    NotifyCatalog, OWN_ENTRIES, Text, Var, check_catalog, text, var,
 };
 pub use kavenegar::{DEFAULT_BASE_URL, Kavenegar, KavenegarConfig};
+pub use mail::{CustomerMail, MailSink, escape_html, html_shell, text_to_html};
 pub use mail_failover::{
     DEFAULT_BREAKER_COOLDOWN, DEFAULT_BREAKER_THRESHOLD, FailoverPolicy, Lane,
     MailTransportSnapshot, MailTransportStats,
@@ -73,9 +69,9 @@ pub use model::{
     TemplateOverride, TemplatePreview, TemplateText, TemplateVariable, TemplateView,
 };
 pub use preferences::{
-    CAT_MARKETING, CATEGORIES, CategoryDef, ChannelInfo, Decision, DeliveryChannel,
+    CAT_MARKETING, CAT_SECURITY, CategoryDef, ChannelInfo, Decision, DeliveryChannel,
     PreferenceCategory, PreferenceCell, PreferenceChange, PreferenceMatrix, PreferencesPatch,
-    Providers, category_of_event, claim_delivery, decide, is_enabled, release_delivery,
+    Providers, claim_delivery, decide, is_enabled, release_delivery,
 };
 pub use render::{Overrides, Rendered, StoredOverride};
 pub use smtp::{
@@ -83,7 +79,7 @@ pub use smtp::{
     render_otp, render_otp_with,
 };
 pub use telegram::{DEFAULT_TELEGRAM_BASE_URL, Telegram, TelegramConfig};
-pub use unsubscribe::{UnsubscribeResult, UnsubscribeSigner};
+pub use unsubscribe::{SignerLabels, UnsubscribeResult, UnsubscribeSigner};
 
 /// Outbox event after a template was created, changed or deleted: `{event, channel, locale,
 /// action}` (no text, no actor), dedupe `notify.template_changed:<audit id>`.
@@ -121,14 +117,15 @@ pub const PERMISSIONS: &[&str] = &[
     "campaigns.send",
 ];
 
-/// Module state: the database (template overrides and their audit) and the optional staff-name
-/// lookup.
+/// Module state: the database (template overrides and their audit), the app's catalog and the
+/// optional staff-name lookup.
 #[derive(Clone)]
 pub struct Notify(
     Arc<Db>,
     Option<Arc<dyn UserDirectoryPort>>,
     Providers,
     Option<Arc<CampaignDeps>>,
+    &'static NotifyCatalog,
 );
 
 /// What marketing campaigns need besides the database and the user directory (decisions §100).
@@ -177,8 +174,15 @@ impl CampaignDeps {
 }
 
 impl Notify {
-    pub fn new(db: Db) -> Self {
-        Notify(Arc::new(db), None, Providers::default(), None)
+    /// `catalog`: the app's messages and preference categories (check it with
+    /// [`check_catalog`] in a test).
+    pub fn new(db: Db, catalog: &'static NotifyCatalog) -> Self {
+        Notify(Arc::new(db), None, Providers::default(), None, catalog)
+    }
+
+    /// The app's catalog this module serves.
+    pub fn catalog(&self) -> &'static NotifyCatalog {
+        self.4
     }
 
     /// Adds the lookup that fills `actor_name` in the audit trail. Without it the field is
