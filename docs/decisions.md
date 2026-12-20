@@ -109,3 +109,20 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - Split: **v0.2.0** = mod-auth, mod-audit, mod-settings, mod-backup (the shop bot phase 0);
   **v0.2.x** = mod-media, mod-notify, mod-inbox. Registry APIs are sent to the web shop for
   review before each copy; the freeze starts at the copy.
+
+## 10. v0.2.0 notes (2026-12-20)
+
+- Source: the web shop `1c760d3` (mod-auth, mod-audit, mod-settings, mod-backup).
+- Byte identity beats neutral docs: doc texts of moved modules stay verbatim; only examples are
+  overridable (`Api::example_text`). The `/me` example default is neutral.
+- No new ports: the existing `SettingsPort`, `MailSenderPort` and `KycPort` cover the needs rev 2
+  wanted new ports for. A full permission registry is deferred; v0.2.0 ships descriptions and
+  non-delegable scopes as app input.
+- Fresh-database equivalence is checked on catalog snapshots and row counts
+  (`kit_db::testing::baseline_diff`), not `pg_dump` text.
+- A breaking release is gated on consumers as they will be: `scripts/check` applies each
+  consumer's switch patch (kept in `.dev/consumer-patches/`, never in the consumer's repo).
+- the shop bot uses the web shop's `mod-wallet` (pinned at `7865fe4`), whose `ModuleMigrations`
+  literal cannot build against v0.2.0 kits. the shop bot moves to v0.2.0 once the web shop's
+  switch is merged (pin `mod-wallet` at that commit) or once `mod-wallet` moves here; until then
+  the v0.2.0 gate runs without the shop bot (`PLATFORM_CONSUMERS`), and the shop bot stays on its pins.

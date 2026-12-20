@@ -3,6 +3,43 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
+## v0.2.0 — 2026-12-20
+
+Base modules `mod-auth`, `mod-audit`, `mod-settings`, `mod-backup`, moved from the web shop
+`1c760d3` and made generic (contract: `docs/contracts/v0.2.0-registries.md`, rev 3). Migration
+files are byte-identical to the source, so existing databases migrate with no checksum change.
+
+Additive:
+
+- `kit-api`: `KeyRegistry<M>`, `Api::key_component` (publishes a registry as a closed enum
+  component), `Api::example_text` (replaces an example string across the document).
+- `kit-db`: `Baseline` for fresh schemas, `ModuleMigrations::new`,
+  `testing::baseline_diff` (baseline vs history equivalence).
+- `mod-auth`: `Auth::with_permission_descriptions`, `Auth::with_not_delegable`, `DefaultRole`,
+  `apply_default_roles`.
+- `mod-settings`: `SettingsCatalog`, `GroupDoc(s)`, `PublicView`, `read_group`, `SavedLists`.
+
+**Breaking — what consumers change:**
+
+- `kit_db::migrate::ModuleMigrations` has a new field `baseline`: add `baseline: None,` to each
+  struct literal, or use `ModuleMigrations::new(schema, items)`.
+- `mod_settings::Settings` is now `Settings<C: SettingsCatalog>`: `Settings::new(db, catalog,
+  lists)`, `routes::<State, C>()`. The shop group types (`SiteGroup`, `SiteBrand`, …), their
+  validation, the typed accessors and `SettingsService` move to the app; implement
+  `SettingsPort` / `MailSenderPort` with `read_group`.
+- Saved-filter lists are a registry: pass `SavedLists` to `Settings::new` and call
+  `Api::key_component(&lists)` to keep the `SavedList` enum.
+- `mod_auth::NOT_DELEGABLE` → `AUTH_NOT_DELEGABLE` (`admin.access` only); add app scopes with
+  `Auth::with_not_delegable`.
+- `reseller.access` is no longer in `mod_auth::PERMISSIONS`; the app lists it.
+- Fresh databases: auth seeds only `owner` and `customer` (call `apply_default_roles` for the
+  rest, also in test setup); settings has no group-key CHECKs and no seeded group rows (reads
+  fall back to defaults; rows are created on first save). Existing databases are unchanged.
+- `/me` OpenAPI example uses `Example App`; restore yours with `Api::example_text`.
+
+`scripts/check` applies a consumer's pending switch patch from `.dev/consumer-patches/` and
+rewires git dependencies on platform crates to the checkout.
+
 ## v0.1.0 — 2026-12-20
 
 First release: the kits and `ports`, moved from the web shop

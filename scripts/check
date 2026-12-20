@@ -8,8 +8,10 @@
 #
 # Consumers are built and tested against THIS checkout, in a copy of their committed HEAD under
 # .dev/consumers/ (the consumer's clone and its uncommitted work are never touched):
-#   * a consumer that depends on platform crates by git (this repo, or the interim source
-#     the web shop) gets a [patch] of those sources to this checkout;
+#   * a consumer's pending switch patch, .dev/consumer-patches/<name>.patch, is applied first
+#     (a breaking release is gated on consumers as they will be after switching);
+#   * a consumer that depends on platform crates by git gets them from this checkout (this
+#     repo's URL: rewritten to paths; the interim source the web shop: a [patch]);
 #   * a consumer that still carries its own copies of platform crates gets them replaced by ours.
 # Consumer list: PLATFORM_CONSUMERS (space-separated name=path), default below. A consumer whose
 # path is missing or has no Cargo.toml is reported and skipped.
@@ -82,17 +84,35 @@ for entry in $CONSUMERS; do
   if ! compgen -G "crates/*/Cargo.toml" >/dev/null; then
     echo "   SKIPPED (no crates committed yet)"; cd "$ROOT"; continue
   fi
-  patched=0
+  # A consumer's pending switch to this release (its own patch, kept outside its repo) is
+  # applied to the copy: a breaking release is gated on the consumers as they will be.
+  cpatch="$ROOT/.dev/consumer-patches/$name.patch"
+  if [[ -f "$cpatch" ]]; then
+    # The copy lives inside this repo: stop git from finding it, or apply skips every path.
+    GIT_CEILING_DIRECTORIES="$work" git apply --whitespace=nowarn "$cpatch"
+    echo "   applied switch patch $cpatch"
+  fi
+  # Git dependencies on platform crates point at this checkout. This repo's own URL is
+  # rewritten to paths (a [patch] would still fetch the pinned tag, which does not exist before
+  # the tag is pushed); the interim source gets a [patch], which also reaches crates that come
+  # from it transitively (pinned revisions exist there).
+  rewired=0
+  crates_re=$(cd "$ROOT" && platform_crates | paste -sd'|' -)
+  while IFS= read -r f; do
+    perl -pi -e 's{^(\s*)('"$crates_re"')(\s*=\s*\{\s*)git\s*=\s*"\Q'"$REPO_URL"'\E(?:\.git)?"\s*,\s*(?:tag|rev|branch)\s*=\s*"[^"]*"}{$1$2$3path = "'"$ROOT"'/crates/$2"}' "$f"
+    rewired=1
+  done < <(grep -rlF "$REPO_URL" --include=Cargo.toml .)
   for url in "${PATCH_URLS[@]}"; do
+    [[ "${url%.git}" == "$REPO_URL" ]] && continue
     grep -rqF "${url%.git}" --include=Cargo.toml . || continue
     {
       echo; echo "[patch.\"$url\"]"
       for c in $(cd "$ROOT" && platform_crates); do echo "$c = { path = \"$ROOT/crates/$c\" }"; done
     } >> Cargo.toml
-    patched=1
+    rewired=1
   done
-  if [[ $patched == 1 ]]; then
-    echo "   mode: [patch] of git sources to this checkout"
+  if [[ $rewired == 1 ]]; then
+    echo "   mode: git dependencies on platform crates point at this checkout"
   else
     replaced=0
     for c in $(cd "$ROOT" && platform_crates); do

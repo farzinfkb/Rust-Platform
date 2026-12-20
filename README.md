@@ -3,7 +3,7 @@
 Shared Rust kits and generic domain modules for several projects. Architecture and the release
 plan: [`docs/decisions.md`](docs/decisions.md). Changes per release: [`CHANGELOG.md`](CHANGELOG.md).
 
-## Crates (v0.1.0)
+## Crates (v0.2.0)
 
 | Crate | What it is |
 |---|---|
@@ -17,12 +17,16 @@ plan: [`docs/decisions.md`](docs/decisions.md). Changes per release: [`CHANGELOG
 | `kit-money` | Integer minor-unit money with currency |
 | `kit-tsgen` | OpenAPI → TypeScript generator (wasm32-safe) |
 | `ports` | Traits and DTOs that modules talk through, one file per domain |
+| `mod-auth` | Accounts, sessions, roles and permissions, API tokens, account deletion |
+| `mod-audit` | Unified staff audit trail over pluggable sources |
+| `mod-settings` | Versioned settings groups over an app-supplied catalog, saved filters |
+| `mod-backup` | Database backups and restore checks |
 
 ## Using it
 
 ```toml
 [dependencies]
-kit-api = { git = "https://github.com/farzinfkb/Rust-Platform", tag = "v0.1.0" }
+kit-api = { git = "https://github.com/farzinfkb/Rust-Platform", tag = "v0.2.0" }
 ```
 
 Pin every platform crate to the same tag. New projects start from [`template/`](template/).
