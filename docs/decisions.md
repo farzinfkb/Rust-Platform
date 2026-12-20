@@ -133,3 +133,17 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   contract, copy, freeze in the shop bot, switch patch). the shop bot keeps them brand-free and inside
   the module rules (own crate and schema, ports and IDs only, forward-only migrations) so the
   move needs no rewrite.
+
+## 12. v0.2.2–v0.2.5 notes (2026-12-20)
+
+- App input is a `static` value the app builds (purposes, inbox catalog, notify catalog), not a
+  trait with associated items; each module ships a `check_*` function the app runs in a test.
+- A consumer's urgent fix to a module that already moved goes out first as its own patch release
+  from a branch off the last tag; the planned module takes the next number (v0.2.4 was the
+  mod-media rendition fix, mod-notify became v0.2.5).
+- A job dedupe key that encodes output rules carries a policy version (`:v2`); changing the rules
+  bumps it together with a migration that re-queues the affected rows.
+- Shared secrets' domain-separation labels belong to the app (they name it); the module pins the
+  construction with a hand-built test and the app pins its old tokens with a fixture test.
+- Test suites of moved modules run against a test copy of the source app's catalog, checked
+  against the source text string by string; brand-bearing samples become neutral (`Acme`).

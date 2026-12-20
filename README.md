@@ -23,12 +23,13 @@ plan: [`docs/decisions.md`](docs/decisions.md). Changes per release: [`CHANGELOG
 | `mod-backup` | Database backups and restore checks |
 | `mod-media` | Uploads to S3-compatible storage over app-supplied purposes, image renditions |
 | `mod-inbox` | In-app notifications and staff broadcasts over app-supplied kinds and audiences, live unread count |
+| `mod-notify` | Customer messages over an app catalog: editable templates, per-user channel preferences, SMTP, Telegram and SMS providers, marketing campaigns with one-click unsubscribe |
 
 ## Using it
 
 ```toml
 [dependencies]
-kit-api = { git = "https://github.com/farzinfkb/Rust-Platform", tag = "v0.2.4" }
+kit-api = { git = "https://github.com/farzinfkb/Rust-Platform", tag = "v0.2.5" }
 ```
 
 Pin every platform crate to the same tag. New projects start from [`template/`](template/).

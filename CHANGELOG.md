@@ -3,6 +3,22 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
+## v0.2.5 — 2026-12-20
+
+New crate `mod-notify` (outbound notifications), copied from the source app and made generic.
+New for the platform, so additive; the source app's switch is breaking for it only:
+
+- `Notify::new(db, &'static NotifyCatalog)`: the app hands in its messages (`Entry` list),
+  preference categories (`CategoryDef` list, which must contain locked `security` and opt-in
+  `marketing`) and the event → category map. Check it with `check_catalog` in a test.
+- `decide`, `is_enabled` and `Overrides::render` take the catalog; `category_of_event` is a
+  catalog method. The shop's event consts, `CATALOG`, `CATEGORIES` and the other category keys
+  are gone from the module.
+- `UnsubscribeSigner::derive(master, SignerLabels)`: pass the labels your links were signed with.
+- `CustomerMailer`, `MailOutcome` and the `render_*_mail` functions left the module; the
+  module keeps `CustomerMail`, `MailSink`, `escape_html`, `html_shell` and `text_to_html`.
+- The login-code `brand` sample in the template preview is `Acme`.
+
 ## v0.2.4 — 2026-12-20
 
 `mod-media` fix (the web shop request): rendition policy v2. Before, a rendition not smaller than
