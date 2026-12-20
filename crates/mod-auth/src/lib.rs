@@ -67,7 +67,7 @@ pub use me::AVATAR_RETIRE_JOB;
 pub use messages::MESSAGES;
 pub use model::*;
 pub use ratelimit::hit as rate_limit_hit;
-pub use roles::RoleService;
+pub use roles::{DefaultRole, RoleService, apply_default_roles};
 pub use sender::{MemorySender, OtpSender};
 pub use session::{CSRF_COOKIE, SESSION_COOKIE, SessionInfo, csrf_layer, session_layer};
 pub use staff::{StaffCreated, create_staff};
@@ -148,7 +148,11 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             sql: include_str!("../migrations/0014_webauthn.sql"),
         },
     ],
-    baseline: None,
+    // New databases get today's schema with only the module's own roles (owner, customer).
+    baseline: Some(kit_db::Baseline {
+        upto: 14,
+        sql: include_str!("../migrations/baseline_0014.sql"),
+    }),
 };
 
 /// OTP policy.

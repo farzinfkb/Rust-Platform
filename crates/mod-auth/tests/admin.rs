@@ -3,6 +3,9 @@
 //! Fixtures are inserted with SQL (fast, no password hashing); staff creation through the API is
 //! then checked end to end with the real password + TOTP sign-in.
 
+#[path = "support/source_roles.rs"]
+mod source_roles;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -101,7 +104,7 @@ async fn env_build(
     kyc: Option<Arc<dyn ports::kyc::KycPort>>,
     media: Option<Arc<FakeMedia>>,
 ) -> Env {
-    let db = TestDb::new(&[&mod_auth::MIGRATIONS]).await;
+    let db = source_roles::test_db().await;
     kit_jobs::migrate(db.db().pool()).await.expect("kit_jobs");
     let cfg = AuthConfig {
         server_key: [7u8; 32],

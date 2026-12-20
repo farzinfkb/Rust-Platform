@@ -1,6 +1,9 @@
 //! Staff API tokens (decisions §41, AUTH-27). Fixtures are inserted with SQL; the token endpoints
 //! themselves are exercised through the real router, layers included.
 
+#[path = "support/source_roles.rs"]
+mod source_roles;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -42,7 +45,7 @@ struct Env {
 }
 
 async fn env() -> Env {
-    let db = TestDb::new(&[&mod_auth::MIGRATIONS]).await;
+    let db = source_roles::test_db().await;
     let cfg = AuthConfig {
         server_key: [7u8; 32],
         production: false,

@@ -2,6 +2,9 @@
 //! webauthn-authenticator-rs: it signs real attestations and assertions, so every check of
 //! webauthn-rs runs for real. Requests go through the real router, layers included.
 
+#[path = "support/source_roles.rs"]
+mod source_roles;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -36,7 +39,7 @@ async fn env() -> Env {
 }
 
 async fn env_with(passkeys: bool) -> Env {
-    let db = TestDb::new(&[&mod_auth::MIGRATIONS]).await;
+    let db = source_roles::test_db().await;
     let cfg = AuthConfig {
         server_key: [7u8; 32],
         production: false,

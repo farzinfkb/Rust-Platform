@@ -69,3 +69,44 @@ impl RolePort for RoleService {
         Ok(done.rows_affected() == 1)
     }
 }
+
+/// A role the app wants on a new installation (see [`apply_default_roles`]).
+#[derive(Debug, Clone, Copy)]
+pub struct DefaultRole {
+    /// Fixed id, so every installation (and a database migrated from older seeds) agrees.
+    pub id: Uuid,
+    pub name: &'static str,
+    /// Staff roles apply to staff sessions; others to customer sessions.
+    pub staff: bool,
+    pub perms: &'static [&'static str],
+    /// Built-in roles cannot be renamed or deleted (decisions §37 of the source app).
+    pub built_in: bool,
+}
+
+/// Creates the app's default roles that do not exist yet, matched by id or name. An existing
+/// role is never changed, so what the owner edited (or a role they made under the same name)
+/// stays as it is. A role the owner deleted comes back on the next call (its id and name are
+/// free again), so an app that runs this at every start treats its default roles as permanent;
+/// built-in roles cannot be deleted anyway.
+///
+/// Security notes: never grants `all_perms`; only `owner` (seeded by the module) has it.
+pub async fn apply_default_roles(
+    db: &kit_db::Db,
+    roles: &[DefaultRole],
+) -> Result<(), kit_db::sqlx::Error> {
+    for r in roles {
+        let perms: Vec<&str> = r.perms.to_vec();
+        kit_db::sqlx::query(
+            "INSERT INTO auth.roles (id, name, staff, perms, built_in) VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(r.id)
+        .bind(r.name)
+        .bind(r.staff)
+        .bind(&perms)
+        .bind(r.built_in)
+        .execute(db.pool())
+        .await?;
+    }
+    Ok(())
+}

@@ -1,3 +1,6 @@
+#[path = "support/source_roles.rs"]
+mod source_roles;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -10,14 +13,13 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use kit_api::Api;
-use kit_db::testing::TestDb;
 use mod_auth::{AppMeta, Auth, AuthConfig, Branding, Identifier, MemorySender, OtpPolicy};
 use ports::{PgConnection, PortError, kyc::KycPort};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
 struct Env {
-    _db: TestDb,
+    _db: kit_db::testing::TestDb,
     auth: Auth,
     app: Router,
     sender: Arc<MemorySender>,
@@ -145,7 +147,7 @@ async fn env_build(
     kyc: Option<Arc<FakeKyc>>,
     media: Option<Arc<FakeMedia>>,
 ) -> Env {
-    let db = TestDb::new(&[&mod_auth::MIGRATIONS]).await;
+    let db = source_roles::test_db().await;
     let sender = Arc::new(MemorySender::default());
     let cfg = AuthConfig {
         server_key: [7u8; 32],

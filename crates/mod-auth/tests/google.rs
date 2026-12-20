@@ -1,6 +1,9 @@
 //! Google sign-in (AUTH-05, decisions §63) against a local fake IdP: our own RSA keys, a JWKS
 //! and token endpoint served through the injectable `GoogleHttp` seam, no network.
 
+#[path = "support/source_roles.rs"]
+mod source_roles;
+
 #[path = "support/google_keys.rs"]
 mod google_keys;
 
@@ -208,7 +211,7 @@ impl Default for Opts {
 }
 
 async fn env_with(o: Opts) -> Env {
-    let db = TestDb::new(&[&mod_auth::MIGRATIONS]).await;
+    let db = source_roles::test_db().await;
     let sender = Arc::new(MemorySender::default());
     let cfg = AuthConfig {
         server_key: [7u8; 32],

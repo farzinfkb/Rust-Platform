@@ -2,6 +2,9 @@
 //! the support port, the sign-in payload untouched, groups and non-text ignored, answers by outcome.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/source_roles.rs"]
+mod source_roles;
+
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -16,7 +19,6 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use kit_api::Api;
-use kit_db::testing::TestDb;
 use mod_auth::{AppMeta, Auth, AuthConfig, Branding, MemorySender, OtpPolicy};
 use ports::{
     PgConnection, PortError,
@@ -48,13 +50,13 @@ impl SupportChannelPort for FakePort {
 }
 
 struct Env {
-    _db: TestDb,
+    _db: kit_db::testing::TestDb,
     app: Router,
     port: Arc<FakePort>,
 }
 
 async fn env(support: bool) -> Env {
-    let db = TestDb::new(&[&mod_auth::MIGRATIONS]).await;
+    let db = source_roles::test_db().await;
     let cfg = AuthConfig {
         server_key: [7u8; 32],
         production: false,

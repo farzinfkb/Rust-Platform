@@ -1,5 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+
 //! `UserDirectoryPort::search_ids` against the real auth schema (staff order search, §81).
+
+#[path = "support/source_roles.rs"]
+mod source_roles;
 
 use kit_db::{Uuid, sqlx, testing::TestDb};
 use mod_auth::UserDirectoryService;
@@ -39,7 +43,7 @@ async fn find_in(db: &TestDb, needle: &str) -> Vec<Uuid> {
 
 #[tokio::test]
 async fn search_matches_name_email_and_phone_in_any_notation_and_nothing_else() {
-    let db = TestDb::new(&[&mod_auth::MIGRATIONS]).await;
+    let db = source_roles::test_db().await;
     let ali = user(
         &db,
         Some("Ali Rezaei"),

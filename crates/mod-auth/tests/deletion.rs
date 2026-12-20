@@ -6,6 +6,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::type_complexity)]
 
+#[path = "support/source_roles.rs"]
+mod source_roles;
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{
     Arc, Mutex,
@@ -93,7 +96,7 @@ struct Env {
 }
 
 async fn env() -> Env {
-    let db = TestDb::new(&[&mod_auth::MIGRATIONS]).await;
+    let db = source_roles::test_db().await;
     kit_jobs::migrate(db.db().pool()).await.expect("kit_jobs");
     let cfg = AuthConfig {
         server_key: [7u8; 32],
