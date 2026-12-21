@@ -34,7 +34,7 @@ REPO_URL="https://github.com/farzinfkb/Rust-Platform"
 PATCH_URLS=("$REPO_URL" "https://github.com/example/web-shop.git")
 
 # Crates that must also build for the browser/edge (decisions.md §5).
-WASM_CRATES=(kit-tsgen kit-money)
+WASM_CRATES=(kit-tsgen kit-money kit-crypto)
 
 DEFAULT_CONSUMERS="web-shop=$HOME/Desktop/web-shop shop-bot=$HOME/Desktop/shop-bot"
 CONSUMERS=${PLATFORM_CONSUMERS:-$DEFAULT_CONSUMERS}

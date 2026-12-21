@@ -9,6 +9,7 @@ plan: [`docs/decisions.md`](docs/decisions.md). Changes per release: [`CHANGELOG
 |---|---|
 | `kit-api` | Route table → axum router with access checks, OpenAPI 3.1, MCP action catalog |
 | `kit-db` | Postgres pool, per-module forward-only migrations, UUIDv7, test harness (`testing`) |
+| `kit-crypto` | Keys, sealing (ChaCha20-Poly1305), HKDF/HMAC derivation, MACs, constant-time compare |
 | `kit-egress` | Outbound HTTP through a configurable egress (relay/proxy) |
 | `kit-http` | Contract error envelope, i18n messages, JSON body, CSV |
 | `kit-jobs` | Durable Postgres jobs, worker, scheduler, retention |
@@ -29,7 +30,7 @@ plan: [`docs/decisions.md`](docs/decisions.md). Changes per release: [`CHANGELOG
 
 ```toml
 [dependencies]
-kit-api = { git = "https://github.com/farzinfkb/Rust-Platform", tag = "v0.2.6" }
+kit-api = { git = "https://github.com/farzinfkb/Rust-Platform", tag = "v0.2.7" }
 ```
 
 Pin every platform crate to the same tag. New projects start from [`template/`](template/).

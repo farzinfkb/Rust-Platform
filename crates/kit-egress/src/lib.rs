@@ -25,12 +25,14 @@
 
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
+mod body;
 mod breaker;
 mod config;
 mod egress;
 mod rules;
 mod secret;
 
+pub use body::{BodyError, ResponseExt};
 pub use config::{
     BreakerConfig, ConfigError, DIRECT, DefaultRule, EgressConfig, RelayConfig, RuleConfig,
 };

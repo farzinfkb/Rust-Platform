@@ -154,3 +154,15 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   the social app's. Social's requests (reviews, freezes, copies, releases) are taken only when
   nothing from those three is pending; a ready Social freeze waits behind their work.
 - So the shop bot's v0.3.0 goes before any Social module; Social's #1–#3 land in later releases.
+
+## 14. Shared crypto and rate limits (2026-12-22, the web shop audit)
+
+- One construction for secrets at rest: ChaCha20-Poly1305 with a random 96-bit nonce, stored as
+  `nonce || ciphertext || tag`, with `aad` naming the row. Modules use `kit-crypto` instead of
+  their own `crypto.rs`. New purpose keys come from `Key::derive` (HKDF); `derive_hmac` exists only
+  so keys already derived as `HMAC(master, label)` stay the same.
+- Known-answer tests for crypto come from an independent implementation (RFC vectors plus values
+  computed outside the crate), never from the crate's own output.
+- Rate-limit counters stay in the calling module's own schema (`schema.rate_limits`); the kit holds
+  the SQL. Table names reach SQL text only after `check_table` (lower-case `schema.table`).
+

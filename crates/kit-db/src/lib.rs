@@ -8,6 +8,7 @@ mod error;
 mod id;
 pub mod jalali;
 mod migrate;
+pub mod ratelimit;
 pub mod report_range;
 #[cfg(feature = "testing")]
 pub mod testing;

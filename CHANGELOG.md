@@ -3,6 +3,21 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
+## v0.2.7 — 2026-12-22
+
+Additive only.
+
+- New crate `kit-crypto`: `Key` (32 bytes, wiped on drop, hidden from `Debug`), `Key::derive(label)`
+  (HKDF-SHA256, no salt, label as info) and `Key::derive_hmac(label)` (the older
+  `HMAC-SHA256(key, label)` derivation, for keys that already exist), `seal`/`open`
+  (ChaCha20-Poly1305, `nonce || ciphertext || tag`, bound to `aad`; byte-compatible with what
+  modules store today), `mac` (HMAC-SHA256) and `ct_eq`. Builds for wasm32 with
+  `--no-default-features` (no `seal` there: it needs OS randomness).
+- `kit_db::ratelimit::{hit, prune, Decision}`: a fixed-window counter on a `schema.rate_limits`
+  table the module owns (shape in the module docs). `retry_after` is whole seconds, rounded up.
+- `kit_egress::{ResponseExt, BodyError}`: `response.bytes_capped(max)` refuses an announced
+  `Content-Length` over `max` and stops reading as soon as a streamed body passes it.
+
 ## v0.2.6 — 2026-12-22
 
 Additive only; every new trait method has a default, so existing implementations and fakes build.

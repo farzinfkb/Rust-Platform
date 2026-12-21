@@ -2200,6 +2200,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "kit-crypto"
+version = "0.2.6"
+dependencies = [
+ "chacha20poly1305",
+ "getrandom 0.3.4",
+ "hkdf 0.12.4",
+ "hmac 0.12.1",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "kit-db"
 version = "0.2.6"
 dependencies = [
@@ -2216,6 +2230,7 @@ dependencies = [
 name = "kit-egress"
 version = "0.2.6"
 dependencies = [
+ "bytes",
  "reqwest",
  "serde",
  "thiserror 2.0.21",

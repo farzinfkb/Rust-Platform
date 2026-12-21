@@ -1,0 +1,25 @@
+[package]
+name = "kit-crypto"
+description = "Keys, sealing (ChaCha20-Poly1305), key derivation (HKDF-SHA256), HMAC-SHA256 and constant-time compare"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = ["rng"]
+# Sealing needs fresh nonces from the OS. Without it (wasm32 builds) only open, derive and mac exist.
+rng = ["dep:getrandom"]
+
+[dependencies]
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+hkdf = "0.12"
+hmac = "0.12"
+sha2 = { version = "0.10", default-features = false }
+subtle = { version = "2", default-features = false }
+zeroize = { version = "1", features = ["zeroize_derive"] }
+thiserror = "2"
+getrandom = { version = "0.3", optional = true }
+
+[lints]
+workspace = true
