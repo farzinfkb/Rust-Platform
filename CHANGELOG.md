@@ -3,6 +3,20 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
+## v0.2.6 — 2026-12-22
+
+Additive only; every new trait method has a default, so existing implementations and fakes build.
+
+- `ports::vouchers::VoucherPort::preview`: what `reserve` would answer, without reserving (checkout
+  quotes). Default: `reserve` in a rolled-back savepoint (writes nothing, but its row locks last
+  until the caller's transaction ends); implementations should override it.
+- `ports::stock::StockPort::reserve_many(conn, &[(variant, order)], ttl)`: one item per pair,
+  stopping at the first shortage (`OutOfStockAt { index }`). Default: `reserve` per pair.
+- `ports::rates::{ActiveRatesPort, Rate, RATE_CHANGED_JOB}`: every active rate at once, and the
+  shared `pricing.rate_changed` job kind.
+- `mod_audit::HttpLog::shutdown(timeout)`: stops new records and waits for the queued ones to be
+  written; call it at process shutdown so a batch queued at SIGTERM is not lost.
+
 ## v0.2.5 — 2026-12-20
 
 New crate `mod-notify` (outbound notifications), copied from the source app and made generic.

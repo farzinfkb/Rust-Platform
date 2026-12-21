@@ -15,5 +15,9 @@ chrono = { version = "0.4", features = ["serde"] }
 kit-db = { path = "../kit-db" }
 kit-money = { path = "../kit-money" }
 
+[dev-dependencies]
+kit-db = { path = "../kit-db", features = ["testing"] }
+tokio.workspace = true
+
 [lints]
 workspace = true

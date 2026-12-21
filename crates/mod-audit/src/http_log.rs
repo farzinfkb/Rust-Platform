@@ -3,20 +3,25 @@
 //! The middleware (in app-server, which knows the session types) builds one [`HttpRecord`] per
 //! call and hands it to [`HttpLog::record`]. That is a bounded `try_send`: it never waits, never
 //! fails the request and never touches the database. One background task drains the channel and
-//! inserts in batches. When the queue is full the record is dropped and counted.
+//! inserts in batches. When the queue is full the record is dropped and counted. On shutdown,
+//! [`HttpLog::shutdown`] stops new records and waits for the queued ones to be written.
 
 use std::{
     net::IpAddr,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use chrono::{DateTime, Utc};
 use kit_db::{Db, Uuid, sqlx};
 use ports::audit::AuditCursor;
-use tokio::sync::mpsc;
+use tokio::{
+    sync::{Notify, mpsc, mpsc::error::TrySendError},
+    task::JoinHandle,
+};
 
 /// Records the queue holds before new ones are dropped.
 pub const QUEUE_CAPACITY: usize = 4096;
@@ -68,6 +73,8 @@ pub struct HttpLog {
     dropped: Arc<AtomicU64>,
     failed: Arc<AtomicU64>,
     ip_header: Arc<str>,
+    stop: Arc<Notify>,
+    writer: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl HttpLog {
@@ -80,6 +87,8 @@ impl HttpLog {
                 dropped: Arc::new(AtomicU64::new(0)),
                 failed: Arc::new(AtomicU64::new(0)),
                 ip_header: Arc::from(ip_header),
+                stop: Arc::new(Notify::new()),
+                writer: Arc::new(Mutex::new(None)),
             },
             rx,
         )
@@ -92,26 +101,70 @@ impl HttpLog {
         log
     }
 
-    /// Starts the task that drains `rx` into `audit.http_log` until every handle is dropped.
+    /// Starts the task that drains `rx` into `audit.http_log` until every handle is dropped or
+    /// [`HttpLog::shutdown`] is called.
     pub fn spawn_writer(&self, db: Db, mut rx: mpsc::Receiver<HttpRecord>) {
         let failed = self.failed.clone();
-        tokio::spawn(async move {
+        let stop = self.stop.clone();
+        let task = tokio::spawn(async move {
             let mut batch = Vec::with_capacity(BATCH_SIZE);
-            while rx.recv_many(&mut batch, BATCH_SIZE).await > 0 {
-                if let Err(e) = insert(&db, &batch).await {
+            let write = async |batch: &mut Vec<HttpRecord>| {
+                if let Err(e) = insert(&db, batch).await {
                     let n = batch.len() as u64;
                     failed.fetch_add(n, Ordering::Relaxed);
                     tracing::error!(error = %e, rows = n, "http log batch not written");
                 }
                 batch.clear();
+            };
+            loop {
+                tokio::select! {
+                    // `recv_many` is cancel safe: a record is either in `batch` or still queued.
+                    n = rx.recv_many(&mut batch, BATCH_SIZE) => {
+                        if n == 0 {
+                            return;
+                        }
+                        write(&mut batch).await;
+                    }
+                    () = stop.notified() => break,
+                }
+            }
+            // Shutdown: refuse new records, then write everything already queued.
+            rx.close();
+            while rx.recv_many(&mut batch, BATCH_SIZE).await > 0 {
+                write(&mut batch).await;
             }
         });
+        *self.writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
+    }
+
+    /// Stops accepting records and waits, at most `timeout`, until the records queued so far are
+    /// written. Call once at process shutdown, after the server stopped taking requests. Records
+    /// offered afterwards are dropped and counted. Without a writer (see [`HttpLog::channel`]) it
+    /// returns at once.
+    pub async fn shutdown(&self, timeout: Duration) {
+        let task = self.writer.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(task) = task else {
+            return;
+        };
+        self.stop.notify_one();
+        match tokio::time::timeout(timeout, task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::error!(error = %e, "http log writer failed"),
+            Err(_) => tracing::warn!(
+                timeout_ms = timeout.as_millis() as u64,
+                "http log not flushed before the shutdown timeout"
+            ),
+        }
     }
 
     /// Queues a record. Never blocks and never fails: a full queue drops the record and counts it.
     pub fn record(&self, rec: HttpRecord) {
-        if self.tx.try_send(rec).is_err() {
+        if let Err(e) = self.tx.try_send(rec) {
             let n = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            if matches!(e, TrySendError::Closed(_)) {
+                // After shutdown: counted, not logged per record.
+                return;
+            }
             // First drop, then every thousandth: a flood must not become a log flood.
             if n == 1 || n.is_multiple_of(1000) {
                 tracing::warn!(dropped_total = n, "http log queue full; record dropped");

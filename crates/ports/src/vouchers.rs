@@ -45,6 +45,36 @@ pub trait VoucherPort: Send + Sync {
         has_paid_orders: bool,
     ) -> Result<Result<VoucherDiscount, VoucherRefusal>, PortError>;
 
+    /// The answer [`VoucherPort::reserve`] would give for these lines, without reserving: for a
+    /// checkout quote, which must not hold a reservation. Writes nothing.
+    ///
+    /// Default: `reserve` for a throwaway invoice inside a savepoint that is rolled back. Nothing
+    /// stays written, but row locks taken by `reserve` last until the caller's transaction ends;
+    /// implementations should override it with a read-only check.
+    async fn preview(
+        &self,
+        conn: &mut PgConnection,
+        code: &str,
+        user: Uuid,
+        lines: &[VoucherLine],
+        has_paid_orders: bool,
+    ) -> Result<Result<VoucherDiscount, VoucherRefusal>, PortError> {
+        use kit_db::sqlx::Connection;
+        let mut savepoint = conn.begin().await?;
+        let answer = self
+            .reserve(
+                &mut savepoint,
+                code,
+                user,
+                kit_db::new_id(),
+                lines,
+                has_paid_orders,
+            )
+            .await;
+        savepoint.rollback().await?;
+        answer
+    }
+
     /// Turns the invoice's reservation into a redemption (the invoice was paid). Idempotent,
     /// and redeems even a lapsed reservation: the customer paid the discounted price.
     async fn redeem(&self, conn: &mut PgConnection, invoice: Uuid) -> Result<(), PortError>;

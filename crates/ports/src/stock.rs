@@ -12,6 +12,13 @@ use crate::{PgConnection, PortError, Uuid};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutOfStock;
 
+/// [`StockPort::reserve_many`] stopped at this item: no unreserved one is left. `index` points
+/// into the input slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutOfStockAt {
+    pub index: usize,
+}
+
 /// The result of a warranty replacement: the new delivered value (a secret: seal it at once, never
 /// log it) and the ids of the items involved.
 pub struct Replacement {
@@ -57,6 +64,24 @@ pub trait StockPort: Send + Sync {
         order: Uuid,
         ttl: Duration,
     ) -> Result<Result<(), OutOfStock>, PortError>;
+
+    /// Reserves one item for each `(variant, order)` pair, in order, until `ttl` from now, inside
+    /// the caller's transaction (what [`StockPort::reserve`] does per pair). Stops at the first
+    /// pair that is out of stock; the caller must then roll its transaction back, as for
+    /// `reserve`. Default: `reserve` per pair; implementations may do it in fewer statements.
+    async fn reserve_many(
+        &self,
+        conn: &mut PgConnection,
+        items: &[(Uuid, Uuid)],
+        ttl: Duration,
+    ) -> Result<Result<(), OutOfStockAt>, PortError> {
+        for (index, &(variant, order)) in items.iter().enumerate() {
+            if self.reserve(conn, variant, order, ttl).await?.is_err() {
+                return Ok(Err(OutOfStockAt { index }));
+            }
+        }
+        Ok(Ok(()))
+    }
 
     /// Gives the orders' still-reserved items back to the shelf (the invoice expired).
     /// Idempotent; delivered items stay delivered.

@@ -292,3 +292,46 @@ async fn the_table_is_append_only() {
         assert!(err.to_string().contains("append-only"), "{sql}: {err}");
     }
 }
+
+#[tokio::test]
+async fn shutdown_writes_every_queued_record_and_refuses_later_ones() {
+    let db = TestDb::new(&[&mod_audit::MIGRATIONS]).await;
+    let log = HttpLog::start(db.db().clone(), "x-real-ip");
+    let who = new_id();
+    for i in 0..450 {
+        log.record(rec(
+            who,
+            "staff",
+            "POST",
+            &format!("/api/v1/x/{i}"),
+            200,
+            "2026-12-01T10:00:00Z",
+        ));
+    }
+    log.shutdown(Duration::from_secs(10)).await;
+    // No waiting: every queued record is in the table once shutdown returns.
+    let have: i64 = sqlx::query_scalar("SELECT count(*) FROM audit.http_log")
+        .fetch_one(db.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(have, 450);
+    assert_eq!(log.dropped(), 0);
+
+    log.record(rec(
+        who,
+        "staff",
+        "POST",
+        "/api/v1/late",
+        200,
+        "2026-12-01T10:00:00Z",
+    ));
+    assert_eq!(log.dropped(), 1);
+    // A second call, from another clone, returns at once.
+    log.clone().shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn shutdown_without_a_writer_returns_at_once() {
+    let (log, _rx) = HttpLog::channel(4, "x-real-ip");
+    log.shutdown(Duration::from_secs(1)).await;
+}

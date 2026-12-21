@@ -49,3 +49,22 @@ pub trait RateSnapshotPort: Send + Sync {
         currency: Currency,
     ) -> Result<Option<RateSnapshot>, PortError>;
 }
+
+/// Job kind enqueued (by the pricing module, through the outbox) when an active rate changes,
+/// for modules that keep prices derived from rates.
+pub const RATE_CHANGED_JOB: &str = "pricing.rate_changed";
+
+/// One currency's active rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rate {
+    pub currency: Currency,
+    /// Rials for one whole unit of the currency.
+    pub rials_per_unit: i64,
+}
+
+/// Every active rate at once, for modules that price many items (the catalog). Read-only.
+#[async_trait]
+pub trait ActiveRatesPort: Send + Sync {
+    /// The active rate of every currency that has one, ordered by currency code.
+    async fn active_rates(&self, conn: &mut PgConnection) -> Result<Vec<Rate>, PortError>;
+}
