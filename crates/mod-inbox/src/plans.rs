@@ -51,6 +51,8 @@ pub async fn insert_plans<C: InboxCatalog>(
     if plans.is_empty() {
         return Ok(false);
     }
+    // In one order everywhere: two calls with the same keys would otherwise wait for each other.
+    plans.sort_by(|a, b| a.dedupe_key.cmp(&b.dedupe_key));
     let (mut ids, mut users, mut kinds) = (Vec::new(), Vec::new(), Vec::new());
     let (mut params, mut links, mut keys) = (Vec::new(), Vec::new(), Vec::new());
     for n in plans {

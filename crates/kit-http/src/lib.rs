@@ -4,11 +4,13 @@
 //! `{"error":{"code","message","fields","details"}}`, the last two only when set.
 
 mod body;
+mod client;
 pub mod csv;
 mod extract;
 pub mod i18n;
 
 pub use body::JsonBody;
+pub use client::client_ip;
 pub use extract::{Path, Query};
 
 use std::{collections::BTreeMap, fmt};

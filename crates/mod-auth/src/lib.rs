@@ -231,6 +231,16 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             name: "users_recent",
             sql: include_str!("../migrations/0026_users_recent.sql"),
         },
+        Migration {
+            version: 27,
+            name: "admin_audit_action",
+            sql: include_str!("../migrations/0027_admin_audit_action.sql"),
+        },
+        Migration {
+            version: 28,
+            name: "rate_limits_prefix",
+            sql: include_str!("../migrations/0028_rate_limits_prefix.sql"),
+        },
     ],
     // New databases get today's schema with only the module's own roles (owner, customer).
     baseline: Some(kit_db::Baseline {
@@ -253,7 +263,7 @@ pub struct OtpPolicy {
     /// and entries from all others are counted apart, so a stranger cannot use up the owner's.
     pub max_attempts: i32,
     /// Code requests allowed for one identifier per one-hour window from one network (IPv4 `/24`,
-    /// IPv6 `/48`); from all networks the account never had a session from, three times as many
+    /// IPv6 `/48`); from all networks but those the account's stored sessions were last used from, three times as many
     /// together.
     pub per_identifier_per_hour: i64,
     /// Code requests allowed from one client IP per one-hour window. Code checks get their own

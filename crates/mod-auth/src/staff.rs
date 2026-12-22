@@ -23,6 +23,7 @@ use chrono::{DateTime, Utc};
 use kit_db::{Uuid, sqlx::PgConnection};
 use kit_http::{ApiError, JsonBody};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 use tokio::sync::Semaphore;
 
@@ -64,22 +65,35 @@ pub(crate) fn hash_password(password: &str) -> Result<String, String> {
 /// Longest wait for a free hashing slot, seconds; also what the 429 tells the client to wait.
 const HASH_WAIT: u64 = 5;
 
-/// Runs one password check on a blocking thread, as many at a time as there are processor cores. A
+/// Checks or hashes one password on a blocking thread, as many at a time as there are processor cores. A
 /// check takes 19 MiB and a full core, and anyone may start one: without a limit a burst of sign-ins
 /// takes the memory and the blocking threads of the whole process. 429 when no slot frees in time.
-async fn hashing(check: impl FnOnce() -> bool + Send + 'static) -> Result<bool, ApiError> {
+async fn hashing<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ApiError> {
     static SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
         let cores = std::thread::available_parallelism().map_or(2, usize::from);
         Arc::new(Semaphore::new(cores))
     });
-    run_in_slot(&SLOTS, std::time::Duration::from_secs(HASH_WAIT), check).await
+    run_in_slot(&SLOTS, std::time::Duration::from_secs(HASH_WAIT), work).await
 }
 
-async fn run_in_slot(
+/// [`hash_password`] in one of the slots of [`hashing`]. Call it before opening a transaction.
+pub(crate) async fn hash_in_slot(password: &str) -> Result<String, ApiError> {
+    let password = password.to_owned();
+    hashing(move || hash_password(&password))
+        .await?
+        .map_err(|e| {
+            tracing::error!(error = %e, "password hashing failed");
+            ApiError::internal()
+        })
+}
+
+async fn run_in_slot<T: Send + 'static>(
     slots: &Arc<Semaphore>,
     wait: std::time::Duration,
-    check: impl FnOnce() -> bool + Send + 'static,
-) -> Result<bool, ApiError> {
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ApiError> {
     let slot = tokio::time::timeout(wait, slots.clone().acquire_owned())
         .await
         .map_err(|_| ratelimit::limited(HASH_WAIT))?
@@ -87,9 +101,9 @@ async fn run_in_slot(
     // The slot moves along: a client that hangs up does not free it before the work is done.
     let done = tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        check()
+        work()
     });
-    Ok(done.await.unwrap_or(false))
+    done.await.map_err(|_| ApiError::internal())
 }
 
 fn verify_password(hash: &str, password: &str) -> bool {
@@ -117,6 +131,10 @@ fn factor_key(user: Uuid) -> String {
     format!("staff-2fa:{user}")
 }
 
+const CLEAR_THROTTLE: &str = "DELETE FROM auth.rate_limits
+      WHERE key COLLATE \"C\" IN ($1, $2)
+         OR (key COLLATE \"C\" > $1 || ':' AND key COLLATE \"C\" < $1 || ';')";
+
 /// Clears every sign-in limit of a staff account (recovery by an operator); whether there was one.
 pub(crate) async fn clear_throttle(
     auth: &Auth,
@@ -124,14 +142,72 @@ pub(crate) async fn clear_throttle(
     user: Uuid,
     email: &str,
 ) -> Result<bool, kit_db::sqlx::Error> {
-    kit_db::sqlx::query(
-        "DELETE FROM auth.rate_limits WHERE key IN ($1, $2) OR starts_with(key, $1 || ':')",
+    // `;` follows `:`, so the range holds every key that starts with `$1:`, and an index serves it.
+    kit_db::sqlx::query(CLEAR_THROTTLE)
+        .bind(email_throttle_key(auth, email))
+        .bind(factor_key(user))
+        .execute(conn)
+        .await
+        .map(|r| r.rows_affected() > 0)
+}
+
+/// [`clear_throttle`] and the timed lock of older versions, for the panel; whether sign-in had
+/// counted against the account.
+pub(crate) async fn unlock(
+    auth: &Auth,
+    conn: &mut PgConnection,
+    user: Uuid,
+) -> Result<bool, ApiError> {
+    let (email, locked): (String, bool) = kit_db::sqlx::query_as(
+        "SELECT email, COALESCE(locked_until > now(), false) FROM auth.staff_credentials
+          WHERE user_id = $1 FOR UPDATE",
     )
-    .bind(email_throttle_key(auth, email))
-    .bind(factor_key(user))
-    .execute(conn)
+    .bind(user)
+    .fetch_one(&mut *conn)
     .await
-    .map(|r| r.rows_affected() > 0)
+    .map_err(session::db_err)?;
+    kit_db::sqlx::query(
+        "UPDATE auth.staff_credentials SET failed_count = 0, locked_until = NULL WHERE user_id = $1",
+    )
+    .bind(user)
+    .execute(&mut *conn)
+    .await
+    .map_err(session::db_err)?;
+    let throttled = clear_throttle(auth, conn, user, &email)
+        .await
+        .map_err(session::db_err)?;
+    Ok(locked || throttled)
+}
+
+/// The staff accounts among `staff` (id, e-mail) that a limit over all networks refuses now: too
+/// many failed second factors, or too many wrong passwords.
+pub(crate) async fn refused(
+    auth: &Auth,
+    staff: &[(Uuid, &str)],
+) -> Result<HashSet<Uuid>, ApiError> {
+    let emails: Vec<String> = staff
+        .iter()
+        .map(|(_, email)| email_throttle_key(auth, email))
+        .collect();
+    let factors: Vec<String> = staff.iter().map(|(id, _)| factor_key(*id)).collect();
+    let ids: Vec<Uuid> = kit_db::sqlx::query_scalar(
+        "SELECT s.id FROM unnest($1::uuid[], $2::text[], $3::text[]) AS s (id, email_key, factor_key)
+          WHERE EXISTS (SELECT 1 FROM auth.rate_limits r WHERE r.key = s.email_key AND r.count >= $4
+                           AND r.window_start > now() - $5 * interval '1 second')
+             OR EXISTS (SELECT 1 FROM auth.rate_limits r WHERE r.key = s.factor_key AND r.count >= $6
+                           AND r.window_start > now() - $7 * interval '1 second')",
+    )
+    .bind(staff.iter().map(|(id, _)| *id).collect::<Vec<_>>())
+    .bind(emails)
+    .bind(factors)
+    .bind(EMAIL_LIMIT)
+    .bind(EMAIL_WINDOW)
+    .bind(i64::from(FACTOR_LIMIT))
+    .bind(i64::try_from(FACTOR_WINDOW.as_secs()).unwrap_or(i64::MAX))
+    .fetch_all(auth.db().pool())
+    .await
+    .map_err(session::db_err)?;
+    Ok(ids.into_iter().collect())
 }
 
 /// Forgets the failed second factors of `user`: after a good one, and when the factor is replaced.
@@ -320,7 +396,11 @@ where
         EMAIL_NET_LIMIT,
     )
     .await?;
-    if !ratelimit::known_network(&auth, &headers, "email", &email).await? {
+    let known = {
+        let mut conn = auth.db().pool().acquire().await.map_err(session::db_err)?;
+        ratelimit::known_network(&auth, &mut conn, &headers, "email", &email).await?
+    };
+    if !known {
         ratelimit::hit(auth.db(), &by_email, EMAIL_WINDOW, EMAIL_LIMIT).await?;
     }
 
@@ -509,9 +589,10 @@ impl CreateError {
 }
 
 fn db_text(e: kit_db::sqlx::Error) -> CreateError {
-    match e.as_database_error().and_then(|d| d.code()).as_deref() {
-        Some("23505") => CreateError::EmailTaken,
-        _ => CreateError::Db(e.to_string()),
+    if kit_db::is_unique_violation(&e) {
+        CreateError::EmailTaken
+    } else {
+        CreateError::Db(e.to_string())
     }
 }
 
@@ -544,26 +625,17 @@ pub(crate) fn new_totp(
 }
 
 /// Inserts user + e-mail identity + credentials + roles inside the caller's transaction.
-/// The caller commits. Roles are looked up by name; an unknown one fails the whole insert.
+/// The caller commits, and has checked the password ([`password_acceptable`]) and hashed it before
+/// the transaction. Roles are looked up by name; an unknown one fails the whole insert.
 pub(crate) async fn insert_staff(
     auth: &Auth,
     conn: &mut kit_db::sqlx::PgConnection,
     email: &str,
     display_name: Option<&str>,
-    password: &str,
+    password_hash: &str,
     roles: &[&str],
 ) -> Result<StaffCreated, CreateError> {
     let email = crate::normalize_email(email).ok_or(CreateError::Email)?;
-    if !password_acceptable(password) {
-        return Err(CreateError::Password);
-    }
-    let hash = {
-        let p = password.to_string();
-        tokio::task::spawn_blocking(move || hash_password(&p))
-            .await
-            .map_err(|e| CreateError::Db(e.to_string()))?
-            .map_err(CreateError::Db)?
-    };
     let user_id = kit_db::new_id();
     let (sealed, otpauth_uri) =
         new_totp(auth, user_id, &email).map_err(|e| CreateError::Db(e.to_string()))?;
@@ -587,7 +659,7 @@ pub(crate) async fn insert_staff(
     )
     .bind(user_id)
     .bind(&email)
-    .bind(hash)
+    .bind(password_hash)
     .bind(sealed)
     .execute(&mut *conn)
     .await
@@ -624,8 +696,16 @@ pub async fn create_staff(
     password: &str,
     roles: &[&str],
 ) -> Result<StaffCreated, String> {
+    if !password_acceptable(password) {
+        return Err(CreateError::Password.text());
+    }
+    let hash = hash_in_slot(password).await.map_err(|e| e.message)?;
     let mut tx = auth.db().pool().begin().await.map_err(|e| e.to_string())?;
-    let created = insert_staff(auth, &mut tx, email, None, password, roles)
+    // First, as in every admin write: the panel may be creating the same account.
+    crate::admin::lock_owner_roles(&mut tx)
+        .await
+        .map_err(|e| e.message)?;
+    let created = insert_staff(auth, &mut tx, email, None, &hash, roles)
         .await
         .map_err(CreateError::text)?;
     crate::emergency::audit_cli(
@@ -669,5 +749,53 @@ mod tests {
         release.send(()).expect("still running");
         let long = std::time::Duration::from_secs(20);
         assert!(run_in_slot(&slots, long, || true).await.expect("free"));
+    }
+
+    #[tokio::test]
+    async fn lifting_the_limits_reads_only_the_keys_of_the_account() {
+        let t = kit_db::testing::TestDb::new(&[&crate::MIGRATIONS]).await;
+        let pool = t.db().pool();
+        for sql in [
+            "INSERT INTO auth.rate_limits (key, window_start, count)
+             SELECT 'staff-email:' || md5(n::text) || ':' || n % 7, now(), 1
+               FROM generate_series(1, 20000) n",
+            "INSERT INTO auth.rate_limits (key, window_start, count) VALUES
+               ('a', now(), 1), ('a:', now(), 1), ('a:net', now(), 1), ('a:\u{e9}', now(), 1),
+               ('ab', now(), 1), ('a;', now(), 1), ('f', now(), 1)",
+            "ANALYZE auth.rate_limits",
+        ] {
+            kit_db::sqlx::query(sql).execute(pool).await.expect("rows");
+        }
+        let mut tx = pool.begin().await.expect("tx");
+        kit_db::sqlx::query("SET LOCAL plan_cache_mode = force_generic_plan")
+            .execute(&mut *tx)
+            .await
+            .expect("setting");
+        let explain = format!("EXPLAIN {CLEAR_THROTTLE}");
+        let plan: Vec<String> = kit_db::sqlx::query_scalar(kit_db::sqlx::AssertSqlSafe(explain))
+            .bind("a")
+            .bind("f")
+            .fetch_all(&mut *tx)
+            .await
+            .expect("plan");
+        let plan = plan.join("\n");
+        assert!(plan.contains("rate_limits_prefix"), "{plan}");
+        assert!(!plan.contains("Seq Scan"), "{plan}");
+        kit_db::sqlx::query(CLEAR_THROTTLE)
+            .bind("a")
+            .bind("f")
+            .execute(&mut *tx)
+            .await
+            .expect("delete");
+        let left: Vec<String> = kit_db::sqlx::query_scalar(
+            "SELECT key FROM auth.rate_limits WHERE length(key) < 9 ORDER BY key COLLATE \"C\"",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .expect("left");
+        // `a:` alone is no key of ours.
+        assert_eq!(left, ["a:", "a;", "ab"]);
+        drop(tx);
+        t.cleanup().await;
     }
 }

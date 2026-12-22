@@ -14,7 +14,7 @@ use kit_http::{ApiError, Path};
 use serde_json::json;
 
 use super::users::{Target, guard_staff, lock_target};
-use super::{Caller, audit, parse_id, self_denied};
+use super::{Caller, STAFF_MANAGE, audit, parse_id, self_denied};
 use crate::api_tokens::{ApiTokenList, list_for, revoke_one};
 use crate::{Auth, session::db_err};
 
@@ -61,7 +61,7 @@ where
     if id == caller.user {
         return Err(self_denied());
     }
-    let mut tx = auth.db().pool().begin().await.map_err(db_err)?;
+    let (mut tx, caller) = caller.begin(&auth, STAFF_MANAGE, Some(id)).await?;
     let t = lock_target(&mut tx, id).await?;
     guard_staff(&auth, &mut tx, &caller, id, &t).await?;
     match revoke_one(&mut tx, id, token_id).await? {

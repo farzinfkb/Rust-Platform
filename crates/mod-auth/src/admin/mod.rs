@@ -10,7 +10,8 @@
 //!   (unless they hold every permission).
 //! - The last active holder of an all-permissions role cannot be demoted, blocked or disabled.
 //! - Staff accounts whose permissions the caller lacks cannot be disabled, re-enrolled or have
-//!   their sessions ended or roles given or taken by that caller.
+//!   their sessions ended or roles given or taken by that caller, nor lose permissions through an edit
+//!   of a role they hold.
 //! - Every change writes `auth.admin_audit` in the same transaction: ids, names, counts, masked
 //!   contact values and the reason a staff member typed. The table is append-only (a trigger).
 
@@ -108,19 +109,12 @@ pub(crate) fn last_owner() -> ApiError {
     )
 }
 
-pub(crate) fn is_unique_violation(e: &kit_db::sqlx::Error) -> bool {
-    has_code(e, "23505")
-}
+pub(crate) use kit_db::is_unique_violation;
 
 /// A row that others still refer to, or that refers to one that is gone.
 pub(crate) fn is_foreign_key_violation(e: &kit_db::sqlx::Error) -> bool {
-    has_code(e, "23503")
-}
-
-fn has_code(e: &kit_db::sqlx::Error, code: &str) -> bool {
     e.as_database_error()
-        .and_then(|d| d.code())
-        .is_some_and(|c| c == code)
+        .is_some_and(|d| d.is_foreign_key_violation())
 }
 
 /// 422 for a text with a NUL character: valid JSON, but Postgres cannot store or compare it.
@@ -143,6 +137,14 @@ pub(crate) fn parse_id(s: &str) -> Result<Uuid, ApiError> {
 pub(crate) struct Caller {
     pub user: Uuid,
     pub perms: BTreeSet<String>,
+    credential: Option<Credential>,
+}
+
+/// What the request was signed in with.
+#[derive(Clone, Copy)]
+enum Credential {
+    Session(Uuid),
+    Token(Uuid),
 }
 
 impl Caller {
@@ -163,6 +165,57 @@ impl Caller {
     pub(crate) fn holds_all(&self, auth: &Auth) -> bool {
         let known = &auth.config().known_permissions;
         !known.is_empty() && known.iter().all(|p| self.perms.contains(p))
+    }
+
+    /// Starts the transaction of an admin write. The session layer looked at the caller before the
+    /// body arrived, and an owner may have disabled or demoted them since: this locks the caller and
+    /// looks again, so a change made here is one the caller may still make when it commits. Returns
+    /// the caller with what is left of their permissions; use that one from here on.
+    ///
+    /// Admin writes run one after the other (the lock on the owner roles), and the caller and
+    /// `target` are locked in the order of their ids, so two staff members acting on each other
+    /// cannot deadlock.
+    ///
+    /// 401 when the account, session or token is no longer good, 403 without `needed`.
+    pub(crate) async fn begin(
+        &self,
+        auth: &Auth,
+        needed: &str,
+        target: Option<Uuid>,
+    ) -> Result<(Tx, Caller), ApiError> {
+        let mut tx = auth.db().pool().begin().await.map_err(db_err)?;
+        lock_owner_roles(&mut tx).await?;
+        let ids: Vec<Uuid> = std::iter::once(self.user).chain(target).collect();
+        let locked: Vec<(Uuid, String)> = kit_db::sqlx::query_as(
+            "SELECT id, status FROM auth.users WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let active = locked
+            .iter()
+            .any(|(id, status)| *id == self.user && status == "active");
+        let kind = match self.credential {
+            Some(Credential::Session(id)) => {
+                crate::session::open_kind(auth, &mut tx, self.user, id).await?
+            }
+            Some(Credential::Token(id)) => crate::api_tokens::is_live(&mut tx, self.user, id)
+                .await?
+                .then(|| "staff".to_owned()),
+            None => None,
+        };
+        let Some(kind) = kind.filter(|_| active) else {
+            return Err(crate::session::signed_out());
+        };
+        let (_, current) = crate::session::permissions_in(auth, &mut tx, self.user, &kind).await?;
+        let caller = Caller {
+            user: self.user,
+            perms: self.perms.intersection(&current).cloned().collect(),
+            credential: self.credential,
+        };
+        caller.require_any(&[needed])?;
+        Ok((tx, caller))
     }
 
     /// 403 `escalation_denied` unless every permission in `needed` is the caller's.
@@ -193,6 +246,14 @@ impl<S: Send + Sync> FromRequestParts<S> for Caller {
         Ok(Caller {
             user,
             perms: p.map(|p| p.permissions.clone()).unwrap_or_default(),
+            credential: match (
+                parts.extensions.get::<crate::TokenInfo>(),
+                parts.extensions.get::<crate::SessionInfo>(),
+            ) {
+                (Some(t), _) => Some(Credential::Token(t.id)),
+                (None, Some(s)) => Some(Credential::Session(s.id)),
+                (None, None) => None,
+            },
         })
     }
 }
@@ -200,6 +261,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Caller {
 // ---- shared database helpers --------------------------------------------------------------
 
 type Conn = kit_db::sqlx::PgConnection;
+type Tx = kit_db::sqlx::Transaction<'static, kit_db::sqlx::Postgres>;
 
 /// One audit row, written in the caller's transaction. `detail` holds names, counts, masked values
 /// and the reason of the change: never a contact value or a secret. It cannot be erased later.
@@ -227,7 +289,8 @@ pub(crate) async fn audit(
     Ok(())
 }
 
-/// Serializes every change that can remove an all-permissions holder (row locks on those roles).
+/// Serializes admin writes, above all the changes that can remove an all-permissions holder (row
+/// locks on those roles). Always the first lock of a transaction.
 pub(crate) async fn lock_owner_roles(conn: &mut Conn) -> Result<(), ApiError> {
     kit_db::sqlx::query("SELECT id FROM auth.roles WHERE all_perms FOR UPDATE")
         .fetch_all(&mut *conn)
@@ -265,7 +328,8 @@ pub(crate) async fn is_owner(conn: &mut Conn, user: Uuid) -> Result<bool, ApiErr
 /// sessions (every caller: block, disable, TOTP reset and "sign out everywhere" ends the tokens too).
 pub(crate) async fn end_sessions(conn: &mut Conn, user: Uuid) -> Result<u64, ApiError> {
     let n = kit_db::sqlx::query(
-        "UPDATE auth.sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
+        "UPDATE auth.sessions SET revoked_at = now()
+          WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now()",
     )
     .bind(user)
     .execute(&mut *conn)
@@ -633,7 +697,7 @@ where
             .errors(SESSIONS_ERRORS),
         Route::new(Method::Post, "/api/v1/admin/users/{id}/unblock", "adminUnblockUser", Access::Perm(USERS_MANAGE), post(users::unblock::<S>))
             .doc("admin-users", "Unblock an account (staff accounts also need staff.manage)")
-            .describe("Needs users.manage; a staff account also needs staff.manage and every permission it holds (403 escalation_denied), and its sign-in lock is cleared too. Your own account is 403 self_action_denied and a deleted account 409 invalid_state. An account already active answers 204 unchanged; a change is audited as user.unblock.")
+            .describe("Needs users.manage; a staff account also needs staff.manage and every permission it holds (403 escalation_denied), and its sign-in limits are lifted too. Your own account is 403 self_action_denied and a deleted account 409 invalid_state. An account already active answers 204 unchanged; a change is audited as user.unblock.")
             .no_content()
             .errors(ACTION_ERRORS),
         Route::new(Method::Post, "/api/v1/admin/users/{id}/sessions/revoke", "adminRevokeUserSessions", Access::Perm(USERS_MANAGE), post(users::revoke_sessions::<S>))
@@ -674,7 +738,7 @@ where
         Route::new(Method::Get, "/api/v1/admin/staff", "adminListStaff", Access::Perm(STAFF_MANAGE), get(staff::list::<S>))
             .doc("admin-staff", "Staff accounts with roles, status and last sign-in")
             .query::<StaffListQuery>()
-            .describe("Needs staff.manage. Sorted by e-mail and paged (a page past the end is 404 not_found); each row has the roles, the status, whether sign-in is locked and the last staff sign-in.")
+            .describe("Needs staff.manage. Sorted by e-mail and paged (a page past the end is 404 not_found); each row has the roles, the status, whether sign-in is refused for now and the last staff sign-in.")
             .returns::<AdminStaffPage>(200, model::staff_page_example)
             .errors(LIST_ERRORS),
         Route::new(Method::Post, "/api/v1/admin/staff", "adminCreateStaff", Access::Perm(STAFF_MANAGE), post(staff::create::<S>))
@@ -690,7 +754,7 @@ where
             .errors(ACTION_ERRORS),
         Route::new(Method::Post, "/api/v1/admin/staff/{id}/enable", "adminEnableStaff", Access::Perm(STAFF_MANAGE), post(staff::enable::<S>))
             .doc("admin-staff", "Enable a staff account again and clear its sign-in lock")
-            .describe("Needs staff.manage, and the caller must hold every permission of the target (403 escalation_denied); yourself is 403 self_action_denied and a non-staff id is 404 not_found. Sets the account active and clears its failed sign-in count and lock; a deleted account is 409 invalid_state. An account already active answers 204 unchanged; a change is audited as staff.enable.")
+            .describe("Needs staff.manage, and the caller must hold every permission of the target (403 escalation_denied); yourself is 403 self_action_denied and a non-staff id is 404 not_found. Sets the account active and lifts its sign-in limits (`locked`), also for an account that is active already; a deleted account is 409 invalid_state. Enabling is audited as staff.enable, lifting the limits of an active account as staff.unlock.")
             .no_content()
             .errors(ACTION_ERRORS),
         Route::new(Method::Post, "/api/v1/admin/staff/{id}/totp/reset", "adminResetStaffTotp", Access::Perm(STAFF_MANAGE), post(staff::reset_totp::<S>))

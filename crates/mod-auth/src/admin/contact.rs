@@ -134,7 +134,7 @@ where
     )
     .await?;
 
-    let mut tx = auth.db().pool().begin().await.map_err(db_err)?;
+    let (mut tx, caller) = caller.begin(&auth, CONTACT_MANAGE, Some(target)).await?;
     let t = lock_target(&mut tx, target).await?;
     if t.is_staff {
         return Err(conflict(

@@ -81,10 +81,10 @@ pub trait InboxCatalog: Send + Sync + 'static {
 
     /// Every audience, in a stable order.
     fn audiences() -> &'static [Self::Audience];
-    /// The stored key of an audience (`[a-z0-9_]`, unique).
+    /// The stored key of an audience (`[a-z0-9_]`, unique). Broadcasts of an audience that is no
+    /// longer listed stay stored: nobody sees them, and the staff list leaves them out.
     fn audience_key(audience: Self::Audience) -> &'static str;
-    /// The audience stored as `key`; `None` when [`InboxCatalog::audiences`] has none. The staff
-    /// endpoints answer 500 for a broadcast with such a key.
+    /// The audience stored as `key`; `None` when [`InboxCatalog::audiences`] has none.
     fn parse_audience(key: &str) -> Option<Self::Audience> {
         Self::audiences()
             .iter()

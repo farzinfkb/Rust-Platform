@@ -4,7 +4,7 @@
 use axum::{
     Json,
     body::Bytes,
-    extract::{FromRef, State},
+    extract::{FromRef, State, rejection::BytesRejection},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -16,8 +16,8 @@ use serde_json::json;
 
 use super::{
     AdminSession, AdminSessionList, AdminUser, AdminUserPage, AdminUserSummary, BlockBody, Caller,
-    Conn, IdentityView, STAFF_MANAGE, UserListQuery, audit, conflict, denied, end_sessions,
-    is_owner, last_owner, lock_owner_roles, no_nul, other_active_owners, parse_id, permissions_of,
+    Conn, IdentityView, STAFF_MANAGE, USERS_MANAGE, UserListQuery, audit, conflict, denied,
+    end_sessions, is_owner, last_owner, no_nul, other_active_owners, parse_id, permissions_of,
     self_denied,
 };
 use crate::devices::Revoked;
@@ -299,8 +299,8 @@ pub(super) enum Outcome {
 }
 
 /// Block / unblock (customers) and disable / enable (staff): one code path, used by the single
-/// routes and by the bulk route. Idempotent. Runs in the caller's transaction,
-/// which the caller commits.
+/// routes and by the bulk route. Idempotent. Runs in the transaction of [`Caller::begin`], which
+/// the caller commits.
 pub(super) async fn change_status_in_tx(
     auth: &Auth,
     tx: &mut Conn,
@@ -312,7 +312,6 @@ pub(super) async fn change_status_in_tx(
         return Err(self_denied());
     }
     let change = edit.change;
-    lock_owner_roles(tx).await?;
     let t = lock_target(tx, id).await?;
     if edit.staff_endpoint && !t.is_staff {
         return Err(ApiError::not_found());
@@ -333,7 +332,14 @@ pub(super) async fn change_status_in_tx(
     } else {
         "active"
     };
+    // Also for an active account: the limits come from failed sign-ins, not from the status.
+    let unlocked =
+        change == Change::Unblock && t.is_staff && crate::staff::unlock(auth, tx, id).await?;
     if t.status == to {
+        if unlocked {
+            audit(tx, caller.user, "staff.unlock", "staff", id, json!({})).await?;
+            return Ok(Outcome::Changed);
+        }
         return Ok(Outcome::Unchanged);
     }
     if change == Change::Block && is_owner(tx, id).await? && other_active_owners(tx, id).await? == 0
@@ -352,14 +358,6 @@ pub(super) async fn change_status_in_tx(
         if let Some(r) = &edit.reason {
             detail["reason"] = json!(r);
         }
-    } else if t.is_staff {
-        kit_db::sqlx::query(
-            "UPDATE auth.staff_credentials SET failed_count = 0, locked_until = NULL WHERE user_id = $1",
-        )
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
     }
     let action = match (edit.staff_endpoint, change) {
         (true, Change::Block) => "staff.disable",
@@ -382,14 +380,19 @@ pub(super) async fn change_status(
     reason: Option<String>,
 ) -> Result<Response, ApiError> {
     let id = parse_id(raw_id)?;
-    let mut tx = auth.db().pool().begin().await.map_err(db_err)?;
+    let needed = if staff_endpoint {
+        STAFF_MANAGE
+    } else {
+        USERS_MANAGE
+    };
+    let (mut tx, caller) = caller.begin(auth, needed, Some(id)).await?;
     let edit = StatusEdit {
         change,
         staff_endpoint,
         customers_only: false,
         reason,
     };
-    change_status_in_tx(auth, &mut tx, caller, id, &edit).await?;
+    change_status_in_tx(auth, &mut tx, &caller, id, &edit).await?;
     tx.commit().await.map_err(db_err)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -421,12 +424,20 @@ pub(crate) async fn block<S>(
     State(s): State<S>,
     caller: Caller,
     Path(id): Path<String>,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, ApiError>
 where
     Auth: FromRef<S>,
     S: Clone + Send + Sync + 'static,
 {
+    let body = body.map_err(|e| match e.status() {
+        StatusCode::PAYLOAD_TOO_LARGE => ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "The request body is too large",
+        ),
+        _ => ApiError::validation().field("body", "field_invalid"),
+    })?;
     let reason = block_reason(&body)?;
     change_status(
         &Auth::from_ref(&s),
@@ -466,10 +477,10 @@ where
         is_staff: is_staff.ok_or_else(ApiError::not_found)?,
     };
     guard_staff(&auth, &mut conn, &caller, id, &t).await?;
-    let live = "user_id = $1 AND revoked_at IS NULL AND expires_at > now()";
+    let live = format!("s.user_id = $1 AND {}", crate::session::live(&auth));
     let rows: Vec<SessionRow> = kit_db::sqlx::query_as(kit_db::sqlx::AssertSqlSafe(format!(
         "SELECT id, created_at, last_seen_at, expires_at, kind, left(user_agent, 200), ip_prefix
-               FROM auth.sessions WHERE {live}
+               FROM auth.sessions s WHERE {live}
               ORDER BY created_at DESC, id DESC LIMIT 100"
     )))
     .bind(id)
@@ -477,7 +488,7 @@ where
     .await
     .map_err(db_err)?;
     let count: i64 = kit_db::sqlx::query_scalar(kit_db::sqlx::AssertSqlSafe(format!(
-        "SELECT count(*) FROM auth.sessions WHERE {live}"
+        "SELECT count(*) FROM auth.sessions s WHERE {live}"
     )))
     .bind(id)
     .fetch_one(&mut *conn)
@@ -535,7 +546,7 @@ where
     if id == caller.user {
         return Err(self_denied());
     }
-    let mut tx = auth.db().pool().begin().await.map_err(db_err)?;
+    let (mut tx, caller) = caller.begin(&auth, USERS_MANAGE, Some(id)).await?;
     let t = lock_target(&mut tx, id).await?;
     guard_staff(&auth, &mut tx, &caller, id, &t).await?;
     let revoked = end_sessions(&mut tx, id).await?;

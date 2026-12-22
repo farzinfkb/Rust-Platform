@@ -14,7 +14,7 @@ pub mod report_range;
 pub mod testing;
 
 pub use db::{DEFAULT_DATABASE_URL, Db, SessionTimeouts, database_url};
-pub use error::{Error, Result};
+pub use error::{Error, Result, is_unique_violation};
 pub use id::new_id;
 pub use migrate::{
     Baseline, MigrateOptions, Migration, ModuleMigrations, NO_TRANSACTION, migrate, migrate_with,

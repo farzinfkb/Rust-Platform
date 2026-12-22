@@ -374,3 +374,84 @@ async fn a_long_wait_for_the_migration_lock_is_logged_once() {
     assert_eq!(told.count(), 1, "{lines:?}");
     t.cleanup().await;
 }
+
+#[tokio::test]
+async fn a_timeout_below_a_millisecond_is_not_no_limit() {
+    let t = TestDb::new(&[]).await;
+    let limits = SessionTimeouts {
+        lock: Some(Duration::from_micros(300)),
+        statement: Some(Duration::from_micros(1_000_100)),
+        ..SessionTimeouts::NONE
+    };
+    let db = Db::connect_options_with(t.connect_options(), 1, limits)
+        .await
+        .unwrap();
+    assert_eq!(setting(&db, "lock_timeout").await, "1ms");
+    assert_eq!(setting(&db, "statement_timeout").await, "1001ms");
+    db.pool().close().await;
+    t.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_cancelled_migration_leaves_no_lock_behind() {
+    static SLOW: ModuleMigrations = ModuleMigrations::new(
+        "gamma",
+        &[Migration {
+            version: 1,
+            name: "slow",
+            sql: "SELECT pg_sleep(60);",
+        }],
+    );
+    let t = TestDb::new(&[]).await;
+    let db = Db::connect_options_with(t.connect_options(), 1, SessionTimeouts::NONE)
+        .await
+        .unwrap();
+    let locks = "SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database
+                  WHERE l.locktype = 'advisory' AND d.datname = current_database()";
+    let held = async || -> i64 {
+        sqlx::query_scalar(locks)
+            .fetch_one(t.db().pool())
+            .await
+            .unwrap()
+    };
+    let run = tokio::spawn({
+        let db = db.clone();
+        async move { migrate(&db, &[&SLOW]).await }
+    });
+    while held().await == 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    run.abort();
+    assert!(run.await.unwrap_err().is_cancelled());
+    // The pool's only connection is a new one: it neither holds the lock nor has the runner's
+    // settings. The server ends the old one when it next talks to it, here because it is told to.
+    let mine: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(mine, 0);
+    let ended = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                  WHERE datname = current_database() AND query LIKE '%pg_sleep(60)%'
+                    AND pid <> pg_backend_pid()";
+    sqlx::query(ended).execute(t.db().pool()).await.unwrap();
+    let started = Instant::now();
+    migrate(&db, &[&BASE]).await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10));
+    db.pool().close().await;
+    t.cleanup().await;
+}
+
+#[tokio::test]
+async fn tls_is_compiled_in() {
+    let t = TestDb::new(&[]).await;
+    let options = t
+        .connect_options()
+        .ssl_mode(sqlx::postgres::PgSslMode::Require);
+    // The server may not offer TLS; then that is the complaint, not a driver without it.
+    if let Err(e) = Db::connect_options_with(options, 1, SessionTimeouts::NONE).await {
+        assert!(e.to_string().contains("server does not support TLS"), "{e}");
+    }
+    t.cleanup().await;
+}

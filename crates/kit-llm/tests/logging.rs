@@ -81,6 +81,7 @@ async fn no_prompt_answer_or_key_reaches_logs_or_errors() {
             api_key: Secret::new("KEY-LEAK"),
             model: "m".to_owned(),
             effort: None,
+            token_field: kit_llm::TokenField::default(),
             timeout: Duration::from_secs(10),
             max_concurrent: 1,
         },

@@ -420,7 +420,7 @@ where
     let wa = engine(&auth)?;
     step_up_limit(&auth, who.user).await?;
     let mut tx = auth.db().pool().begin().await.map_err(session::db_err)?;
-    session::lock_open(&mut tx, who.user, who.session).await?;
+    session::lock_open(&auth, &mut tx, who.user, who.session).await?;
     let (sealed, last_step) = lock_credentials(&mut tx, who.user).await?;
     verify_code(&auth, &mut tx, who.user, &sealed, last_step, &body.code).await?;
     let email: String =
@@ -486,7 +486,7 @@ where
     let mut tx = auth.db().pool().begin().await.map_err(session::db_err)?;
     // The user row before the ceremony, as a block and a reset do. It also serializes the
     // registrations of one account, so the cap cannot be raced past.
-    session::lock_open(&mut tx, who.user, who.session).await?;
+    session::lock_open(&auth, &mut tx, who.user, who.session).await?;
     let stored = take_challenge(
         &mut tx,
         &body.challenge_id,
@@ -628,7 +628,7 @@ where
     let id: Uuid = id.parse().map_err(|_| ApiError::not_found())?;
     step_up_limit(&auth, who.user).await?;
     let mut tx = auth.db().pool().begin().await.map_err(session::db_err)?;
-    session::lock_open(&mut tx, who.user, who.session).await?;
+    session::lock_open(&auth, &mut tx, who.user, who.session).await?;
     let (sealed, last_step) = lock_credentials(&mut tx, who.user).await?;
     let own: Option<(Uuid,)> = kit_db::sqlx::query_as(
         "SELECT id FROM auth.webauthn_credentials WHERE id = $1 AND user_id = $2",

@@ -131,6 +131,9 @@ pub async fn enqueue<'e, E: PgExecutor<'e>>(
 
 /// Inserts many jobs with one statement; otherwise like [`enqueue`]. Returns how many were new: a
 /// job whose `dedupe_key` is taken, also by an earlier one of `jobs`, is left out.
+///
+/// The keys are inserted in sorted order, so two calls with the same keys wait for each other instead
+/// of deadlocking. Several calls in one transaction need an order of their own.
 pub async fn enqueue_many<'e, E: PgExecutor<'e>>(
     executor: E,
     jobs: &[Job],
@@ -147,8 +150,9 @@ pub async fn enqueue_many<'e, E: PgExecutor<'e>>(
                 COALESCE(j.run_at, now() + j.delay * interval '1 second', now()),
                 j.max_attempts, j.dedupe_key
          FROM unnest($1::uuid[], $2::text[], $3::text[], $4::jsonb[], $5::timestamptz[],
-                     $6::float8[], $7::int4[], $8::text[])
-              AS j (id, queue, kind, payload, run_at, delay, max_attempts, dedupe_key)
+                     $6::float8[], $7::int4[], $8::text[]) WITH ORDINALITY
+              AS j (id, queue, kind, payload, run_at, delay, max_attempts, dedupe_key, nth)
+         ORDER BY j.dedupe_key, j.nth
          ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING",
     )
     .bind(column(jobs, |_| Uuid::now_v7()))

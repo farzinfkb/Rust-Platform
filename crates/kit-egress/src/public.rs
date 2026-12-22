@@ -182,4 +182,23 @@ mod tests {
         assert!(public("https://example.com/"));
         assert!(public("https://[2606:4700:4700::1111]/"));
     }
+
+    #[tokio::test]
+    async fn only_the_public_addresses_of_a_name_are_used() {
+        let ask = |lookup: Lookup| async move {
+            PublicResolver(lookup)
+                .resolve("mixed.example".parse().unwrap())
+                .await
+                .map(|found| found.map(|a| a.ip().to_string()).collect::<Vec<_>>())
+        };
+        let mixed: Lookup = |_| {
+            let found = ["10.0.0.1:0", "1.1.1.1:0", "[::1]:0", "[2606:4700::1]:0"];
+            Box::pin(async move { Ok(found.iter().map(|a| a.parse().unwrap()).collect()) })
+        };
+        assert_eq!(ask(mixed).await.unwrap(), ["1.1.1.1", "2606:4700::1"]);
+        let private: Lookup = |_| Box::pin(async { Ok(vec!["10.0.0.1:0".parse().unwrap()]) });
+        assert!(ask(private).await.unwrap_err().is::<NotPublic>());
+        let nothing: Lookup = |_| Box::pin(async { Ok(Vec::new()) });
+        assert!(!ask(nothing).await.unwrap_err().is::<NotPublic>());
+    }
 }

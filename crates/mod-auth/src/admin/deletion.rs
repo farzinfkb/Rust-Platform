@@ -260,7 +260,7 @@ where
     let id = parse_id(&raw_id)?;
     let reason = clean_reason(&body.reason)?;
 
-    let mut tx = auth.db().pool().begin().await.map_err(db_err)?;
+    let (mut tx, caller) = caller.begin(&auth, DELETE_MANAGE, None).await?;
     let user = lock_pending(&mut tx, id).await?;
     if user == caller.user {
         return Err(self_denied());
@@ -316,7 +316,7 @@ where
     let id = parse_id(&raw_id)?;
     let reason = clean_reason(&body.reason)?;
 
-    let mut tx = auth.db().pool().begin().await.map_err(db_err)?;
+    let (mut tx, caller) = caller.begin(&auth, DELETE_MANAGE, None).await?;
     let user = lock_pending(&mut tx, id).await?;
     decide(&mut tx, id, "rejected", caller.user, &reason).await?;
     audit(

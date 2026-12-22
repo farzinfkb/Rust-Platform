@@ -99,6 +99,10 @@ impl Db {
     ///
     /// Getting a connection, here and later from the pool, takes at most 10 s; then it fails with
     /// `sqlx::Error::PoolTimedOut`. So a request that finds every connection busy waits that long.
+    ///
+    /// TLS follows `sslmode` in `url`. The default, `prefer`, encrypts when the server offers it but
+    /// does not check whose server it is, and falls back to plain text: for a database on another
+    /// machine use `verify-full`, with `sslrootcert` when its certificate comes from a CA of your own.
     pub async fn connect(url: &str, max_conns: u32) -> Result<Self> {
         Self::connect_with(url, max_conns, SessionTimeouts::NONE).await
     }

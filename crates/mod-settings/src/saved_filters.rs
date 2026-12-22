@@ -219,9 +219,7 @@ fn clean_query(v: &Value) -> Result<BTreeMap<String, FilterValue>, ApiError> {
 }
 
 fn name_taken(e: sqlx::Error) -> ApiError {
-    if let sqlx::Error::Database(d) = &e
-        && d.is_unique_violation()
-    {
+    if kit_db::is_unique_violation(&e) {
         return ApiError::new(
             StatusCode::CONFLICT,
             "saved_filter_name_taken",

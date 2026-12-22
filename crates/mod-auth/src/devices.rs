@@ -154,12 +154,13 @@ where
 {
     let auth = Auth::from_ref(&state);
     let me = current(&req)?;
-    let rows: Vec<SessionRow> = kit_db::sqlx::query_as(
-        "SELECT id, kind, user_agent, ip_prefix, created_at, last_seen_at FROM auth.sessions
-         WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now()
-         ORDER BY (id = $2) DESC, last_seen_at DESC
+    let rows: Vec<SessionRow> = kit_db::sqlx::query_as(kit_db::sqlx::AssertSqlSafe(format!(
+        "SELECT s.id, s.kind, s.user_agent, s.ip_prefix, s.created_at, s.last_seen_at
+           FROM auth.sessions s WHERE s.user_id = $1 AND {}
+         ORDER BY (s.id = $2) DESC, s.last_seen_at DESC
          LIMIT 100",
-    )
+        crate::session::live(&auth)
+    )))
     .bind(me.user_id)
     .bind(me.id)
     .fetch_all(auth.db().pool())
@@ -228,7 +229,7 @@ where
     let me = current(&req)?;
     let r = kit_db::sqlx::query(
         "UPDATE auth.sessions SET revoked_at = now()
-         WHERE user_id = $1 AND id <> $2 AND revoked_at IS NULL",
+         WHERE user_id = $1 AND id <> $2 AND revoked_at IS NULL AND expires_at > now()",
     )
     .bind(me.user_id)
     .bind(me.id)

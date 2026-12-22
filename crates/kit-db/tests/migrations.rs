@@ -327,3 +327,18 @@ async fn test_db_cleans_up_on_drop_and_cleanup() {
     t.cleanup().await;
     assert!(!exists(&n2).await);
 }
+
+#[tokio::test]
+async fn the_schemas_of_postgres_and_of_the_runner_are_refused() {
+    static SHARED: [ModuleMigrations; 4] = [
+        ModuleMigrations::new("public", &[]),
+        ModuleMigrations::new("information_schema", &[]),
+        ModuleMigrations::new("kit", &[]),
+        ModuleMigrations::new("pg_mine", &[]),
+    ];
+    let t = TestDb::new(&[]).await;
+    for m in &SHARED {
+        assert!(migrate(t.db(), &[m]).await.is_err(), "{}", m.schema);
+    }
+    t.cleanup().await;
+}

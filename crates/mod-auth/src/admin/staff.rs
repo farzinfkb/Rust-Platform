@@ -21,11 +21,11 @@ use serde_json::json;
 
 use super::users::{Change, change_status, guard_staff, lock_target};
 use super::{
-    AdminStaff, AdminStaffPage, Caller, StaffCreate, StaffEnrolment, StaffListQuery, audit,
-    conflict, end_sessions, parse_id, roles, self_denied,
+    AdminStaff, AdminStaffPage, Caller, STAFF_MANAGE, StaffCreate, StaffEnrolment, StaffListQuery,
+    audit, conflict, end_sessions, parse_id, roles, self_denied,
 };
 use crate::staff::{
-    CreateError, clear_factor_failures, insert_staff, new_totp, password_acceptable,
+    CreateError, clear_throttle, hash_in_slot, insert_staff, new_totp, password_acceptable,
 };
 use crate::{Auth, normalize_email, session::db_err};
 
@@ -74,6 +74,8 @@ where
     .fetch_all(auth.db().pool())
     .await
     .map_err(db_err)?;
+    let emails: Vec<(Uuid, &str)> = rows.iter().map(|r| (r.0, r.1.as_str())).collect();
+    let refused = crate::staff::refused(&auth, &emails).await?;
     let results = rows
         .into_iter()
         .map(
@@ -85,7 +87,7 @@ where
                     roles,
                     totp_enabled: true,
                     status,
-                    locked,
+                    locked: locked || refused.contains(&id),
                     created_at,
                     last_login_at,
                 }
@@ -133,7 +135,9 @@ where
         return Err(ApiError::validation().field("roles", "field_invalid"));
     }
 
-    let mut tx = auth.db().pool().begin().await.map_err(db_err)?;
+    // Before the transaction: it takes a while, and other admin writes wait for this one.
+    let hash = hash_in_slot(&body.password).await?;
+    let (mut tx, caller) = caller.begin(&auth, STAFF_MANAGE, None).await?;
     let found = roles::by_names(&mut tx, &names).await?;
     if found.len() != names.len() || found.iter().any(|r| !r.staff) {
         return Err(ApiError::validation().field("roles", "role_unknown"));
@@ -142,7 +146,7 @@ where
         caller.must_hold(&roles::effective(&auth, r))?;
     }
     let list: Vec<&str> = names.iter().map(String::as_str).collect();
-    let created = insert_staff(&auth, &mut tx, &email, name, &body.password, &list)
+    let created = insert_staff(&auth, &mut tx, &email, name, &hash, &list)
         .await
         .map_err(|e| match e {
             CreateError::EmailTaken => conflict("email_taken", "This e-mail is already in use"),
@@ -220,7 +224,7 @@ where
     if id == caller.user {
         return Err(self_denied());
     }
-    let mut tx = auth.db().pool().begin().await.map_err(db_err)?;
+    let (mut tx, caller) = caller.begin(&auth, STAFF_MANAGE, Some(id)).await?;
     let t = lock_target(&mut tx, id).await?;
     if !t.is_staff {
         return Err(ApiError::not_found());
@@ -247,7 +251,9 @@ where
     .map_err(db_err)?;
     let revoked = end_sessions(&mut tx, id).await?;
     let passkeys = crate::webauthn::remove_all(&mut tx, id).await?;
-    clear_factor_failures(&mut tx, id).await?;
+    clear_throttle(&auth, &mut tx, id, &email)
+        .await
+        .map_err(db_err)?;
     audit(
         &mut tx,
         caller.user,

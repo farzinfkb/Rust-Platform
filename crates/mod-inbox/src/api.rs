@@ -340,27 +340,31 @@ where
     .await
     .map_err(db_err)?;
     let mut b = b.ok_or_else(ApiError::not_found)?;
-    // A trigger keeps the broadcast's `read_count`.
-    sqlx::query(
-        "INSERT INTO inbox.broadcast_reads (broadcast_id, user_id) VALUES ($1, $2)
-         ON CONFLICT DO NOTHING",
-    )
-    .bind(id)
-    .bind(v.user)
-    .execute(&mut *tx)
-    .await
-    .map_err(db_err)?;
-    b.read_at = sqlx::query_scalar(
-        "SELECT read_at FROM inbox.broadcast_reads WHERE broadcast_id = $1 AND user_id = $2",
-    )
-    .bind(id)
-    .bind(v.user)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(db_err)?;
+    // Before the insert: its trigger counts in the row of the broadcast, which every reader shares, and
+    // holds it until the commit.
     stream::notify(&mut tx, Signal::User(v.user))
         .await
         .map_err(db_err)?;
+    let first: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "INSERT INTO inbox.broadcast_reads (broadcast_id, user_id) VALUES ($1, $2)
+         ON CONFLICT DO NOTHING RETURNING read_at",
+    )
+    .bind(id)
+    .bind(v.user)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    b.read_at = match first {
+        Some(at) => Some(at),
+        None => sqlx::query_scalar(
+            "SELECT read_at FROM inbox.broadcast_reads WHERE broadcast_id = $1 AND user_id = $2",
+        )
+        .bind(id)
+        .bind(v.user)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?,
+    };
     tx.commit().await.map_err(db_err)?;
     b.into_notification::<C>()
         .map(Json)
@@ -387,6 +391,10 @@ where
     .execute(&mut *tx)
     .await
     .map_err(db_err)?;
+    // Before the insert, as in `mark_read`.
+    stream::notify(&mut tx, Signal::User(v.user))
+        .await
+        .map_err(db_err)?;
     let broadcasts: Vec<Uuid> = sqlx::query_scalar(concat!(
         "INSERT INTO inbox.broadcast_reads (broadcast_id, user_id)
          SELECT b.id, $1 FROM inbox.broadcasts b WHERE ",
@@ -399,9 +407,6 @@ where
     .fetch_all(&mut *tx)
     .await
     .map_err(db_err)?;
-    stream::notify(&mut tx, Signal::User(v.user))
-        .await
-        .map_err(db_err)?;
     tx.commit().await.map_err(db_err)?;
     let personal = i64::try_from(personal.rows_affected()).unwrap_or(i64::MAX);
     let broadcasts = i64::try_from(broadcasts.len()).unwrap_or(i64::MAX);

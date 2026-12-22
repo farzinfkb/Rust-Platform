@@ -36,8 +36,9 @@ pub struct Pruned {
 /// Deletes the dead rows of this module. Schedule it once a day (with `kit_jobs`, for example); it
 /// is safe to run at any time, twice at once, and next to live traffic.
 ///
-/// It works in batches of 1,000 rows, each its own transaction, and at most 500 batches per table
-/// and run; what is left waits for the next run. A host whose own [`rate_limit_hit`] windows are
+/// It works in batches of 1,000 rows, each its own transaction, and deletes at most 500
+/// batches per table and run; what is left waits for the next run. Of the sessions it also reads, once
+/// per run and in the same steps, the last expired one of every user who stayed away: that one is kept. A host whose own [`rate_limit_hit`] windows are
 /// longer than 7 days must not schedule this, or those windows restart early.
 ///
 /// [`rate_limit_hit`]: crate::rate_limit_hit
@@ -73,7 +74,8 @@ pub async fn prune(auth: &Auth) -> Result<Pruned, sqlx::Error> {
 }
 
 /// Deletes the dead sessions, except the latest of every user. The kept ones stay in the range for
-/// ever, so the pages walk over them once instead of every batch starting at the oldest again.
+/// ever, so the pages walk over them once instead of every batch starting at the oldest again. A page
+/// is only read; nothing but the rows to delete is locked or written.
 async fn sessions(auth: &Auth) -> Result<u64, sqlx::Error> {
     let mut after = (DateTime::<Utc>::UNIX_EPOCH, Uuid::nil());
     let mut total = 0;
@@ -83,7 +85,7 @@ async fn sessions(auth: &Auth) -> Result<u64, sqlx::Error> {
                 "WITH page AS (
                    SELECT id, user_id, last_seen_at, expires_at FROM auth.sessions
                     WHERE expires_at < now() - interval '90 days' AND (expires_at, id) > ($1, $2)
-                    ORDER BY expires_at, id LIMIT $3 FOR UPDATE SKIP LOCKED),
+                    ORDER BY expires_at, id LIMIT $3),
                  gone AS (
                    DELETE FROM auth.sessions s USING page p
                     WHERE s.id = p.id

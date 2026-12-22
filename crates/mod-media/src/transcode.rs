@@ -9,9 +9,14 @@ use std::io::Cursor;
 
 use image::{
     DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageFormat, Limits,
-    codecs::{avif::AvifEncoder, webp::WebPEncoder},
+    codecs::{
+        avif::AvifEncoder,
+        png::PngDecoder,
+        webp::{WebPDecoder, WebPEncoder},
+    },
     imageops::FilterType,
 };
+use moxcms::{ColorProfile, DataColorSpace, Layout, TransformOptions};
 use serde::{Deserialize, Serialize};
 
 /// Widest and tallest source accepted, in pixels.
@@ -102,7 +107,8 @@ pub struct Transcoded {
 /// Why an image could not be transcoded. None of these is worth a retry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranscodeError {
-    /// A type that is not decoded here (AVIF, GIF, icons).
+    /// A type that is not decoded here (AVIF, GIF, icons), or an animated WebP or PNG: a rendition
+    /// would show its first frame only. The original is served.
     Unsupported,
     /// The bytes are not a valid JPEG, PNG or WebP image.
     Undecodable,
@@ -129,7 +135,8 @@ pub trait ImageTranscoder: Send + Sync {
 
 /// The `image` crate (pure Rust): JPEG, PNG and WebP in; AVIF (lossy, rav1e) and WebP
 /// (lossless: the crate has no lossy WebP encoder) out. The declared type must be one of the three;
-/// which one it really is comes from the bytes.
+/// which one it really is comes from the bytes. Colours of an RGB image with an embedded profile
+/// (Display P3, Adobe RGB) are converted to sRGB, because the renditions carry no profile.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ImageCrateTranscoder;
 
@@ -167,13 +174,70 @@ fn decode(src: &[u8], format: ImageFormat) -> Result<DynamicImage, TranscodeErro
     decoder
         .set_limits(limits)
         .map_err(|_| TranscodeError::TooLarge)?;
+    let profile = decoder.icc_profile().ok().flatten();
     // Browsers rotate a JPEG by its EXIF orientation; the renditions have no EXIF, so apply it.
     let orientation = decoder.orientation().ok();
     let mut img = DynamicImage::from_decoder(decoder).map_err(|_| TranscodeError::Undecodable)?;
     if let Some(o) = orientation {
         img.apply_orientation(o);
     }
-    Ok(img)
+    Ok(match profile {
+        Some(icc) => to_srgb(img, &icc),
+        None => img,
+    })
+}
+
+/// The image in sRGB. A profile that cannot be read, or that is not for RGB, is ignored, as browsers
+/// do.
+fn to_srgb(img: DynamicImage, icc: &[u8]) -> DynamicImage {
+    let Ok(profile) = ColorProfile::new_from_slice(icc) else {
+        return img;
+    };
+    if profile.color_space != DataColorSpace::Rgb {
+        return img;
+    }
+    let alpha = img.color().has_alpha();
+    let layout = if alpha { Layout::Rgba } else { Layout::Rgb };
+    let Ok(transform) = profile.create_transform_8bit(
+        layout,
+        &ColorProfile::new_srgb(),
+        layout,
+        TransformOptions::default(),
+    ) else {
+        return img;
+    };
+    let mut img = if alpha {
+        DynamicImage::ImageRgba8(img.into_rgba8())
+    } else {
+        DynamicImage::ImageRgb8(img.into_rgb8())
+    };
+    let pixels: &mut [u8] = match &mut img {
+        DynamicImage::ImageRgba8(i) => i,
+        DynamicImage::ImageRgb8(i) => i,
+        _ => return img,
+    };
+    // In pieces, so that a large picture is not held twice.
+    const PIECE: usize = 3 * 4 * 16 * 1024;
+    let mut out = vec![0; PIECE.min(pixels.len())];
+    for piece in pixels.chunks_mut(PIECE) {
+        let out = &mut out[..piece.len()];
+        // Fails only for lengths that do not fit the layout.
+        if transform.transform(piece, out).is_ok() {
+            piece.copy_from_slice(out);
+        }
+    }
+    img
+}
+
+/// Whether the file holds an animation.
+fn is_animated(src: &[u8], format: ImageFormat) -> bool {
+    match format {
+        ImageFormat::WebP => WebPDecoder::new(Cursor::new(src)).is_ok_and(|d| d.has_animation()),
+        ImageFormat::Png => PngDecoder::new(Cursor::new(src))
+            .and_then(|d| d.is_apng())
+            .unwrap_or(false),
+        _ => false,
+    }
 }
 
 fn encode(img: &DynamicImage, format: VariantFormat) -> Result<Vec<u8>, TranscodeError> {
@@ -211,7 +275,11 @@ impl ImageTranscoder for ImageCrateTranscoder {
         if !can_decode(content_type) {
             return Err(TranscodeError::Unsupported);
         }
-        render(&decode(src, detect(src)?)?, widths)
+        let format = detect(src)?;
+        if is_animated(src, format) {
+            return Err(TranscodeError::Unsupported);
+        }
+        render(&decode(src, format)?, widths)
     }
 }
 
@@ -420,6 +488,99 @@ mod tests {
         assert_eq!(
             tc.transcode(&full[..full.len() / 2], "image/png", crate::DEFAULT_WIDTHS),
             Err(TranscodeError::Undecodable)
+        );
+    }
+
+    #[test]
+    fn a_wide_gamut_picture_keeps_its_colours_in_srgb() {
+        let pixel = [200, 100, 50];
+        let rgb = image::RgbImage::from_pixel(8, 8, image::Rgb(pixel));
+        let encoded = |icc: Vec<u8>| {
+            let mut out = Vec::new();
+            let mut enc = image::codecs::png::PngEncoder::new(&mut out);
+            enc.set_icc_profile(icc).unwrap();
+            enc.write_image(rgb.as_raw(), 8, 8, ExtendedColorType::Rgb8)
+                .unwrap();
+            out
+        };
+        let webp = |src: &[u8]| {
+            let t = ImageCrateTranscoder
+                .transcode(src, "image/png", &[])
+                .unwrap();
+            let v = t
+                .variants
+                .into_iter()
+                .find(|v| v.format == VariantFormat::Webp);
+            image::load_from_memory(&v.unwrap().bytes)
+                .unwrap()
+                .to_rgb8()
+                .get_pixel(3, 3)
+                .0
+        };
+        // Computed apart from the crate: linear light, P3 to XYZ (D65) to sRGB, sRGB curve.
+        let p3 = webp(&encoded(ColorProfile::new_display_p3().encode().unwrap()));
+        for (got, want) in p3.iter().zip([215_u8, 93, 31]) {
+            assert!(got.abs_diff(want) <= 2, "{p3:?}");
+        }
+        // sRGB stays what it is, and a broken profile is no reason to refuse.
+        let same = webp(&encoded(ColorProfile::new_srgb().encode().unwrap()));
+        assert!(same.iter().zip(pixel).all(|(a, b)| a.abs_diff(b) <= 1));
+        assert_eq!(webp(&encoded(vec![1, 2, 3])), pixel);
+    }
+
+    #[test]
+    fn animations_get_no_renditions() {
+        // An animation chunk before the image data makes a PNG an APNG.
+        let still = png(8, 8, false);
+        let chunk = |name: &[u8; 4], data: &[u8]| {
+            let mut c = u32::try_from(data.len()).unwrap().to_be_bytes().to_vec();
+            c.extend_from_slice(name);
+            c.extend_from_slice(data);
+            let mut crc = u32::MAX;
+            for b in &c[4..] {
+                crc ^= u32::from(*b);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+                }
+            }
+            c.extend_from_slice(&(!crc).to_be_bytes());
+            c
+        };
+        let mut apng = still[..33].to_vec();
+        apng.extend(chunk(b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0]));
+        apng.extend_from_slice(&still[33..]);
+
+        // A WebP with the animation flag, an ANIM chunk and one frame.
+        let mut frame = Vec::new();
+        DynamicImage::ImageRgb8(image::RgbImage::new(8, 8))
+            .write_to(&mut Cursor::new(&mut frame), ImageFormat::WebP)
+            .unwrap();
+        let riff = |name: &[u8; 4], data: &[u8]| {
+            let mut c = name.to_vec();
+            c.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
+            c.extend_from_slice(data);
+            c.resize(c.len().next_multiple_of(2), 0);
+            c
+        };
+        let mut body = b"WEBP".to_vec();
+        body.extend(riff(b"VP8X", &[2, 0, 0, 0, 7, 0, 0, 7, 0, 0]));
+        body.extend(riff(b"ANIM", &[0; 6]));
+        let mut anmf = vec![0, 0, 0, 0, 0, 0, 7, 0, 0, 7, 0, 0, 100, 0, 0, 0];
+        anmf.extend_from_slice(&frame[12..]);
+        body.extend(riff(b"ANMF", &anmf));
+        let webp = riff(b"RIFF", &body);
+
+        for (src, ct) in [(apng, "image/png"), (webp, "image/webp")] {
+            assert_eq!(
+                ImageCrateTranscoder.transcode(&src, ct, &[]),
+                Err(TranscodeError::Unsupported),
+                "{ct}"
+            );
+        }
+        assert!(
+            ImageCrateTranscoder
+                .transcode(&still, "image/png", &[])
+                .is_ok()
         );
     }
 }

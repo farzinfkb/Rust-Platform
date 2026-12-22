@@ -93,7 +93,14 @@ pub fn to_gregorian(d: JalaliDate) -> Option<NaiveDate> {
 /// Gregorian to Jalali; `None` when out of range.
 pub fn from_gregorian(g: NaiveDate) -> Option<JalaliDate> {
     let mut jy = g.year() as i64 - 621;
-    let c = cal(jy)?;
+    let c = match cal(jy) {
+        Some(c) => c,
+        // The last supported year ends in the Gregorian year after the one it starts in.
+        None => {
+            jy -= 1;
+            cal(jy)?
+        }
+    };
     let first = NaiveDate::from_ymd_opt(c.gy as i32, 3, 1)? + Duration::days(c.march - 1);
     let mut k = (g - first).num_days();
     if k >= 0 {
@@ -112,11 +119,14 @@ pub fn from_gregorian(g: NaiveDate) -> Option<JalaliDate> {
             k += 1;
         }
     }
-    Some(JalaliDate {
+    let d = JalaliDate {
         year: jy as i32,
         month: (7 + k.div_euclid(30)) as u32,
         day: (k.rem_euclid(30) + 1) as u32,
-    })
+    };
+    // Days before the first supported year and after the last one end up outside its months.
+    let exists = cal(jy).is_some() && d.day <= month_len(d.year, d.month)?;
+    exists.then_some(d)
 }
 
 /// First day (as a Gregorian date) of the Jalali month after `(year, month)`. `None` for a month
@@ -222,5 +232,25 @@ mod tests {
         assert_eq!((is_leap(-62), is_leap(3178)), (None, None));
         assert_eq!((month_len(3178, 12), month_len(1405, 13)), (None, None));
         assert_eq!(month_len(3178, 1), Some(31));
+    }
+
+    #[test]
+    fn the_first_and_the_last_day_convert_both_ways_and_their_neighbours_do_not() {
+        for (year, month, day, outside) in [(-61, 1, 1, -1), (3177, 12, 29, 1)] {
+            let day = if month == 12 && is_leap(year) == Some(true) {
+                30
+            } else {
+                day
+            };
+            let d = JalaliDate { year, month, day };
+            let g = to_gregorian(d).unwrap();
+            assert_eq!(from_gregorian(g), Some(d));
+            assert_eq!(from_gregorian(g + Duration::days(outside)), None, "{d:?}");
+            // A whole year inwards, over the turn of the Gregorian year.
+            for n in 0..=366 {
+                let g = g - Duration::days(outside * n);
+                assert_eq!(from_gregorian(g).and_then(to_gregorian), Some(g), "{g}");
+            }
+        }
     }
 }

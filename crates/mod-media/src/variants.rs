@@ -48,10 +48,8 @@ const SWEEP_LOOK: i64 = 100;
 /// Runs without a result (five per job) after which the sweep gives an image up. Enough to outlast
 /// a few hours without storage.
 const MAX_TRIES: i32 = 25;
-/// One image load and encode at a time per process: an AVIF encode holds a full core for ~15 s
-/// (staging, 2400 px), and the job worker runs several jobs at once, so a sweep over many
-/// images would otherwise take every core from the API.
-static ENCODE_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+/// Pause before a job that found the encoder busy looks again.
+const BUSY_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
 /// Same short shared caching as the CMS public answers.
 const PUBLIC_CACHE: &str = "public, max-age=60, stale-while-revalidate=300";
 
@@ -63,6 +61,8 @@ pub enum VariantsOutcome {
         /// Number of renditions stored, counting each format and width.
         kept: usize,
     },
+    /// Another image is being encoded in this process: the same job is queued again for later.
+    Deferred,
     /// Nothing to do: no transcoder, not a public ready image of a site purpose, already done.
     Skipped,
     /// The file is gone: deleted meanwhile, or missing in storage (final until a rebuild).
@@ -105,6 +105,20 @@ pub(crate) async fn enqueue(
     Ok(added.is_some())
 }
 
+/// Queues the job again for an image whose turn has not come, under a key of its own: the job that asks
+/// is still running, so a key both could have would drop the image. A running job makes at most one
+/// waiting one, so they do not multiply.
+async fn enqueue_later(pool: &sqlx::PgPool, id: Uuid) -> Result<(), sqlx::Error> {
+    kit_jobs::enqueue(
+        pool,
+        kit_jobs::Job::new(VARIANTS_JOB, serde_json::json!({"media_id": id}))
+            .delay(BUSY_DELAY)
+            .dedupe_key(format!("{VARIANTS_JOB}:{id}:later:{}", kit_db::new_id())),
+    )
+    .await
+    .map(|_| ())
+}
+
 /// Version of the rules that decide which renditions are made. Part of the dedupe key: bump it
 /// whenever the output changes, and ship a migration that clears `variants_state` of the images
 /// to redo (a finished job keeps its key until retention, so the old key would block them).
@@ -113,9 +127,11 @@ pub(crate) async fn enqueue(
 /// * v2: every rendition is kept, so both formats have the same widths.
 /// * v3: no rendition is wider than [`crate::MAX_RENDITION_WIDTH`]. Renditions made before stay
 ///   valid, so no migration redoes them.
-pub const RENDITION_POLICY: &str = "v3";
+/// * v4: colours are converted to sRGB, and an animated image gets no renditions. Which stored images
+///   this concerns is not known, so no migration redoes them: the rebuild endpoint does.
+pub const RENDITION_POLICY: &str = "v4";
 
-/// `media.variants:<id>:w128-256-512-1024:v3`: one job per image, set of widths and rendition
+/// `media.variants:<id>:w128-256-512-1024:v4`: one job per image, set of widths and rendition
 /// policy.
 pub(crate) fn dedupe_key(id: Uuid, purpose: impl MediaPurpose) -> String {
     let widths: Vec<String> = purpose.widths().iter().map(u32::to_string).collect();
@@ -190,9 +206,19 @@ impl<P: MediaPurpose> Media<P> {
     /// skipped, storage keys are deterministic and a repeat overwrites the same objects.
     /// Storage and database errors are retried by the worker; an undecodable or missing file is
     /// final.
+    ///
+    /// One image at a time per process: an AVIF encode holds a full core for about 15 seconds (2400
+    /// pixels wide). A job that finds another one at work does not wait, it queues itself again
+    /// ([`VariantsOutcome::Deferred`]), so a backlog of images takes one place of the job worker and
+    /// leaves the others to other jobs.
     pub async fn make_variants(&self, id: Uuid) -> Result<VariantsOutcome, MediaJobError> {
         let (Some(storage), Some(transcoder)) = (&self.0.storage, &self.0.transcoder) else {
             return Ok(VariantsOutcome::Skipped);
+        };
+        // Before the source is loaded, too: it is held in memory.
+        let Ok(slot) = Arc::clone(&self.0.encode_slot).try_acquire_owned() else {
+            enqueue_later(self.db().pool(), id).await?;
+            return Ok(VariantsOutcome::Deferred);
         };
         // Counted before the work, so a run that takes the process down counts too.
         let row: Option<(String, String, String)> = sqlx::query_as(
@@ -213,11 +239,6 @@ impl<P: MediaPurpose> Media<P> {
             self.set_state(id, "skipped").await?;
             return Ok(VariantsOutcome::Skipped);
         }
-        // Before the source is loaded: waiting jobs would each hold a whole file in memory.
-        let slot = ENCODE_SLOT
-            .acquire()
-            .await
-            .map_err(|e| MediaJobError(format!("encode slot: {e}")))?;
         let src = storage
             .store
             .get(Visibility::Public, &key, purpose.rules().max_size)
@@ -249,7 +270,7 @@ impl<P: MediaPurpose> Media<P> {
                 Ok(VariantsOutcome::Failed)
             }
             Err(TranscodeError::Unsupported) => {
-                self.set_state(id, "skipped").await?;
+                self.drop_renditions(storage, id).await?;
                 Ok(VariantsOutcome::Skipped)
             }
         }
@@ -387,6 +408,38 @@ impl<P: MediaPurpose> Media<P> {
         Ok(VariantsOutcome::Done { kept: stored.len() })
     }
 
+    /// Marks an image that gets no renditions, and takes away those of an earlier run (made before an
+    /// animation was told apart).
+    async fn drop_renditions(&self, storage: &Storage, id: Uuid) -> Result<(), MediaJobError> {
+        let mut tx = self.db().pool().begin().await?;
+        sqlx::query("SELECT 1 FROM media.media WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        let old: Vec<String> = sqlx::query_scalar(
+            "DELETE FROM media.variants WHERE media_id = $1 RETURNING object_key",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE media.media
+                SET variants_state = 'skipped', variants_tries = 0,
+                    rendition_keys = NULLIF(ARRAY(
+                        SELECT unnest(rendition_keys) UNION SELECT unnest($2::text[])), '{}')
+              WHERE id = $1 AND variants_state IS NULL",
+        )
+        .bind(id)
+        .bind(&old)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if !old.is_empty() {
+            self.remove_stale(storage, id, old).await?;
+        }
+        Ok(())
+    }
+
     /// Removes rendition files that no run needs any more. During a rolling deploy another run with
     /// other widths may work on the same image, so the row stays locked while files go: that run
     /// either listed its files before (they are kept) or finds them no longer recorded and starts
@@ -497,10 +550,12 @@ impl<P: MediaPurpose> Media<P> {
         let mut queued = 0;
         let mut seen: Vec<Uuid> = Vec::new();
         let mut states: Vec<Option<&str>> = Vec::new();
+        let mut blocked: Vec<bool> = Vec::new();
         for (id, purpose, ct, tries) in rows {
             if queued == SWEEP_BATCH {
                 break;
             }
+            let mut fresh_next = false;
             let state = match P::parse(&purpose).filter(|p| eligible(*p, &ct)) {
                 None => Some("skipped"),
                 Some(_) if tries >= MAX_TRIES => {
@@ -511,21 +566,30 @@ impl<P: MediaPurpose> Media<P> {
                     // A job that already ran keeps its key while it is dead or not archived.
                     let nonce = (tries > 0).then(|| Utc::now().timestamp_micros());
                     // Counts only jobs really added; one already waiting for this image is not.
+                    // Its key may also belong to a dead job: the next look uses a fresh one.
                     if enqueue(&mut tx, id, p, nonce).await? {
                         queued += 1;
+                    } else {
+                        fresh_next = true;
                     }
                     None
                 }
             };
             seen.push(id);
             states.push(state);
+            blocked.push(fresh_next);
         }
         sqlx::query(
-            "UPDATE media.media m SET variants_state = s.state, variants_checked_at = now()
-               FROM unnest($1::uuid[], $2::text[]) AS s (id, state) WHERE m.id = s.id",
+            "UPDATE media.media m
+                SET variants_state = s.state, variants_checked_at = now(),
+                    variants_tries = CASE WHEN s.blocked THEN GREATEST(m.variants_tries, 1)
+                                          ELSE m.variants_tries END
+               FROM unnest($1::uuid[], $2::text[], $3::bool[]) AS s (id, state, blocked)
+              WHERE m.id = s.id",
         )
         .bind(&seen)
         .bind(&states)
+        .bind(&blocked)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -692,11 +756,11 @@ mod widths_tests {
         let id = Uuid::nil();
         assert_eq!(
             dedupe_key(id, Toy::Logo),
-            format!("media.variants:{id}:w128-256-512-1024:v3")
+            format!("media.variants:{id}:w128-256-512-1024:v4")
         );
         assert_eq!(
             dedupe_key(id, Toy::Banner),
-            format!("media.variants:{id}:w480-960-1600:v3")
+            format!("media.variants:{id}:w480-960-1600:v4")
         );
     }
 

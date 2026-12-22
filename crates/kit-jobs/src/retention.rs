@@ -21,14 +21,16 @@ pub async fn archive_done(pool: &PgPool, older_than: Duration) -> Result<u64, sq
 }
 
 async fn archive_batch(pool: &PgPool, older_than: Duration) -> Result<u64, sqlx::Error> {
+    // An array instead of a join, as in the worker's claim: a plan made without knowing the limit
+    // could read the whole table for every batch.
     let res = sqlx::query(
         "WITH moved AS (
              DELETE FROM kit_jobs.jobs
-             WHERE id IN (
+             WHERE id = ANY (ARRAY(
                  SELECT id FROM kit_jobs.jobs
                  WHERE status = 'done' AND updated_at < now() - $1::float8 * interval '1 second'
                  ORDER BY updated_at LIMIT $2 FOR UPDATE SKIP LOCKED
-             )
+             ))
              RETURNING id, queue, kind, payload, run_at, attempts, max_attempts, last_error,
                        status, locked_until, dedupe_key, created_at, updated_at
          )

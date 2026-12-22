@@ -68,11 +68,16 @@ const RUN_LOCK: i64 = 0x6b69_7462_616b_7570;
 /// How often a run makes sure that it still holds its lock.
 const LOCK_CHECK: Duration = Duration::from_secs(5);
 
-/// Returns once the session that holds the run lock is gone.
-async fn lock_lost(lock: &mut sqlx::PgConnection, every: Duration) {
+/// How long the database may take to answer that. Together less than the 35 seconds after which the server
+/// gives the lock of a holder it cannot reach to somebody else.
+const LOCK_ANSWER: Duration = Duration::from_secs(15);
+
+/// Returns once the session that holds the run lock is gone, or does not answer within `answer`.
+async fn lock_lost(lock: &mut sqlx::PgConnection, every: Duration, answer: Duration) {
     loop {
         tokio::time::sleep(every).await;
-        if kit_db::sqlx::Connection::ping(&mut *lock).await.is_err() {
+        let ping = kit_db::sqlx::Connection::ping(&mut *lock);
+        if !matches!(tokio::time::timeout(answer, ping).await, Ok(Ok(()))) {
             return;
         }
     }
@@ -139,8 +144,9 @@ impl Backup {
         };
         self.settle_interrupted(active).await;
         let result = self.run_active(active, &mut lock).await;
-        if let Err(e) = kit_db::sqlx::Connection::close(lock).await {
-            tracing::warn!(error = %e, "backup lock connection not closed cleanly");
+        let closed = tokio::time::timeout(LOCK_ANSWER, kit_db::sqlx::Connection::close(lock)).await;
+        if !matches!(closed, Ok(Ok(()))) {
+            tracing::warn!("backup lock connection not closed cleanly");
         }
         result.map(Some)
     }
@@ -247,7 +253,7 @@ impl Backup {
         // Dropping the run kills the dump and deletes the temp file.
         let outcome = tokio::select! {
             done = execute(a, id, started) => done,
-            () = lock_lost(lock, LOCK_CHECK) => {
+            () = lock_lost(lock, LOCK_CHECK, LOCK_ANSWER) => {
                 tracing::warn!("backup lock lost; the run stops");
                 Err(BackupError::Db)
             }
@@ -256,7 +262,7 @@ impl Backup {
             match &outcome {
                 Ok(r) => sqlx::query(
                     "UPDATE backup.runs SET status = 'ok', finished_at = now(), size_bytes = $2,
-                            parts = $3, sha256 = $4 WHERE id = $1",
+                            parts = $3, sha256 = $4 WHERE id = $1 AND status = 'running'",
                 )
                 .bind(id)
                 .bind(i64::try_from(r.size_bytes).unwrap_or(i64::MAX))
@@ -266,15 +272,19 @@ impl Backup {
                 .await,
                 Err(e) => sqlx::query(
                     "UPDATE backup.runs SET status = 'failed', finished_at = now(), error_code = $2
-                     WHERE id = $1",
+                     WHERE id = $1 AND status = 'running'",
                 )
                 .bind(id)
                 .bind(e.code())
                 .execute(pool)
                 .await,
             };
-        if recorded.is_err() {
-            tracing::error!("backup run record could not be updated");
+        match recorded {
+            Ok(r) if r.rows_affected() == 0 => {
+                tracing::warn!("another backup run has already settled the record of this one");
+            }
+            Ok(_) => {}
+            Err(_) => tracing::error!("backup run record could not be updated"),
         }
         match &outcome {
             Ok(r) => tracing::info!(
@@ -420,5 +430,25 @@ mod tests {
         // Gone with its connection.
         kit_db::sqlx::Connection::close(lock).await.unwrap();
         assert!(backup.lock_run().await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_lock_connection_that_goes_silent_counts_as_lost() {
+        let t = TestDb::new(&[]).await;
+        let proxy = kit_db::testing::SilentProxy::start(&t.connect_options()).await;
+        let through = proxy.route(t.connect_options());
+        let mut lock = <sqlx::PgConnection as kit_db::sqlx::Connection>::connect_with(&through)
+            .await
+            .unwrap();
+        let (every, answer) = (Duration::from_millis(50), Duration::from_millis(500));
+        let lost = lock_lost(&mut lock, every, answer);
+        tokio::pin!(lost);
+        let early = tokio::time::timeout(Duration::from_secs(1), &mut lost).await;
+        assert!(early.is_err(), "it answers");
+        proxy.silence();
+        tokio::time::timeout(Duration::from_secs(5), lost)
+            .await
+            .expect("noticed");
+        t.cleanup().await;
     }
 }

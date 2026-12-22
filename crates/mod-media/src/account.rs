@@ -2,12 +2,13 @@
 //! avatar of a deleted account are retired, and the files are removed from storage by the
 //! existing purge job. The names of all the user's deleted files are blanked: they can hold a
 //! person's name, and the rows stay. Other uploads of the customer (ticket attachments, order
-//! files) stay: other people's records point at them, and they keep their names.
+//! files) stay: other people's records point at them, and they keep their names. The export lists
+//! the user's files, without the private personal ones.
 
 use std::marker::PhantomData;
 
 use async_trait::async_trait;
-use ports::account::AccountDataPort;
+use ports::account::{AccountDataPort, EXPORT_MAX_ROWS, ExportSection, rows_section};
 use ports::{PgConnection, PortError, Uuid};
 
 use crate::MediaPurpose;
@@ -68,5 +69,38 @@ impl<P: MediaPurpose> AccountDataPort for AccountDataService<P> {
             .collect();
         kit_jobs::enqueue_many(conn, &jobs).await?;
         Ok(())
+    }
+
+    /// Section `uploads`: what the user uploaded and did not delete, newest first. Identity documents
+    /// (private files of a personal purpose) are left out, as the port asks.
+    async fn export(
+        &self,
+        conn: &mut PgConnection,
+        user: Uuid,
+    ) -> Result<Vec<ExportSection>, PortError> {
+        let personal: Vec<&str> = P::all()
+            .iter()
+            .filter(|p| p.personal())
+            .map(|p| p.as_str())
+            .collect();
+        let (rows, total): (serde_json::Value, i64) = sqlx::query_as(
+            "WITH own AS (
+                 SELECT id, purpose, filename, content_type, size, created_at FROM media.media
+                  WHERE owner_id = $1 AND status = 'ready'
+                    AND NOT (visibility = 'private' AND purpose = ANY($2)))
+             SELECT COALESCE((SELECT jsonb_agg(to_jsonb(o) ORDER BY o.created_at DESC, o.id DESC)
+                                FROM (SELECT * FROM own ORDER BY created_at DESC, id DESC LIMIT $3) o),
+                             '[]'),
+                    (SELECT count(*) FROM own)",
+        )
+        .bind(user)
+        .bind(&personal)
+        .bind(EXPORT_MAX_ROWS)
+        .fetch_one(conn)
+        .await?;
+        Ok(vec![ExportSection {
+            key: "uploads",
+            data: rows_section(rows, total),
+        }])
     }
 }

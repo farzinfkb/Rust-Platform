@@ -1459,3 +1459,21 @@ async fn two_sign_ins_of_one_account_keep_their_own_ceremonies() {
     let (st, v, _) = e.login_finish(&challenge, &id, cred).await;
     assert_eq!(st, StatusCode::OK, "{v}");
 }
+
+#[tokio::test]
+async fn step_up_codes_are_limited_per_account() {
+    let e = &env().await;
+    let a = e.staff("a@example.com").await;
+    let b = e.staff("b@example.com").await;
+    let (st, v, _) = e.begin_register(&a, &a.session).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let n = kit_db::sqlx::query("UPDATE auth.rate_limits SET count = 10 WHERE key = $1")
+        .bind(format!("staff-stepup:{}", a.id))
+        .execute(e.db.db().pool())
+        .await
+        .expect("fill");
+    assert_eq!(n.rows_affected(), 1);
+    let (st, v, _) = e.begin_register(&a, &a.session).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{v}");
+    assert_eq!(e.begin_register(&b, &b.session).await.0, StatusCode::OK);
+}

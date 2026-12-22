@@ -336,6 +336,11 @@ where
             }
             let url = ready.then(|| storage.config.public_url(&row.object_key));
             let mut view = row.view(url, None)?;
+            // Everybody may see the file; who uploaded it, and under which name, is not theirs to know.
+            if !owner && !caller.has("media.manage") {
+                view.filename = String::new();
+                view.owner_id = Uuid::nil();
+            }
             if ready {
                 view.variants = crate::variants::load(&mut conn, &storage.config, &[id])
                     .await

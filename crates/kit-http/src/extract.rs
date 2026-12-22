@@ -1,7 +1,7 @@
 //! `Query<T>` and `Path<T>`: like the axum extractors, but rejections use the error envelope.
 
 use axum::{
-    extract::{FromRequestParts, rejection::PathRejection},
+    extract::{FromRequestParts, path::ErrorKind, rejection::PathRejection},
     http::request::Parts,
 };
 use serde::de::DeserializeOwned;
@@ -43,8 +43,10 @@ where
 }
 
 /// The path parameters. A value that does not fit `T` (an id that is not a UUID) names nothing that
-/// exists: 404 `not_found`. A `T` that does not match the route's parameters is a programming error
-/// and answers 500 `internal_error`.
+/// exists: 404 `not_found`. A `T` with another number of
+/// parameters than the route, or of a type no parameter can have, is a programming error and answers 500
+/// `internal_error`. A struct whose field names differ from the route's cannot be told from a bad value:
+/// it answers 404 too, with the reason in the log at debug level.
 ///
 /// ```
 /// use kit_http::Path;
@@ -70,9 +72,19 @@ where
             .map(|axum::extract::Path(v)| Self(v))
             .map_err(|e| match e {
                 PathRejection::FailedToDeserializePathParams(e) if e.status().is_client_error() => {
+                    // The names of a struct only: any other text can repeat the value.
+                    let reason = match e.kind() {
+                        ErrorKind::Message(m) if m.starts_with("missing field") => m.as_str(),
+                        _ => "the value does not fit the type",
+                    };
+                    tracing::debug!(reason, "path parameters refused");
                     ApiError::not_found()
                 }
-                _ => ApiError::internal(),
+                e => {
+                    // Names the types and the number of parameters, never a value of the request.
+                    tracing::error!(error = %e, "the route's path does not fit its handler");
+                    ApiError::internal()
+                }
             })
     }
 }

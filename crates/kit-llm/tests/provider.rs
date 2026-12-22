@@ -91,6 +91,7 @@ fn llm(provider: Provider, base: String, model: &str, timeout: Duration, cap: us
             api_key: Secret::new("sk-test-key-123"),
             model: model.to_owned(),
             effort: (provider == Provider::Anthropic).then(|| "low".to_owned()),
+            token_field: kit_llm::TokenField::default(),
             timeout,
             max_concurrent: cap,
         },
@@ -248,6 +249,36 @@ async fn every_way_a_provider_refuses_is_a_refusal() {
         assert_eq!(out.stop_reason, want, "{answer}");
         assert_eq!(out.text, text, "{answer}");
         assert_eq!(out.usage.input_tokens, 5);
+    }
+}
+
+#[tokio::test]
+async fn an_answer_in_parts_is_joined_and_an_odd_one_is_refused() {
+    for (content, want) in [
+        (
+            json!([{"type": "text", "text": "a"}, {"type": "other"}, {"type": "text", "text": "b"}]),
+            Some("ab"),
+        ),
+        (json!(null), Some("")),
+        (json!(7), None),
+        (json!({"text": "a"}), None),
+    ] {
+        let answer =
+            json!({"choices": [{"message": {"content": content}, "finish_reason": "stop"}]});
+        let f = fake(Reply::Json(200, answer.to_string())).await;
+        let base = format!("http://{}", f.addr);
+        let c = llm(
+            Provider::OpenAiCompatible,
+            base,
+            "m",
+            Duration::from_secs(5),
+            1,
+        );
+        let got = c.complete(request()).await;
+        match want {
+            Some(text) => assert_eq!(got.unwrap().text, text, "{answer}"),
+            None => assert_eq!(got.unwrap_err(), LlmError::BadResponse, "{answer}"),
+        }
     }
 }
 

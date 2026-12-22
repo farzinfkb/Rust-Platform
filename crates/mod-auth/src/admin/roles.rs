@@ -23,8 +23,7 @@ use super::users::lock_target;
 use super::{
     Caller, Conn, PermissionPage, PermissionView, ROLES_MANAGE, RoleCreate, RoleGrant, RolePage,
     RolePatch, RoleView, STAFF_MANAGE, audit, conflict, declared, is_foreign_key_violation,
-    is_unique_violation, last_owner, lock_owner_roles, other_active_owners, parse_id,
-    permissions_of, self_denied,
+    is_unique_violation, last_owner, other_active_owners, parse_id, permissions_of, self_denied,
 };
 use crate::{Auth, session::db_err};
 
@@ -172,6 +171,30 @@ fn check_permissions(auth: &Auth, names: &[String]) -> Result<BTreeSet<String>, 
     Ok(out)
 }
 
+/// Refuses (403 `escalation_denied`) unless the caller holds every permission of every member of the
+/// role: taking permissions out of it demotes them all, and only somebody at least as strong may
+/// demote.
+async fn guard_members(
+    auth: &Auth,
+    conn: &mut Conn,
+    caller: &Caller,
+    role: Uuid,
+) -> Result<(), ApiError> {
+    let held: Vec<(bool, Vec<String>)> = kit_db::sqlx::query_as(
+        "SELECT r.all_perms, r.perms FROM auth.roles r
+          WHERE r.id IN (SELECT o.role_id FROM auth.user_roles m
+                           JOIN auth.user_roles o ON o.user_id = m.user_id WHERE m.role_id = $1)",
+    )
+    .bind(role)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    for (all, perms) in held {
+        caller.must_hold(&declared(auth, all, &perms))?;
+    }
+    Ok(())
+}
+
 /// Holders of this role other than the caller are fine; the caller being one is not (a role you
 /// belong to is not yours to widen, rename or delete) unless they hold every permission.
 async fn guard_own_role(
@@ -268,10 +291,10 @@ where
     let name = check_name(&body.name)?;
     let description = check_description(body.description.as_deref())?;
     let perms = check_permissions(&auth, &body.permissions)?;
-    caller.must_hold(&perms)?;
     let list: Vec<String> = perms.iter().cloned().collect();
     let id = kit_db::new_id();
-    let mut tx = auth.db().pool().begin().await.map_err(db_err)?;
+    let (mut tx, caller) = caller.begin(&auth, ROLES_MANAGE, None).await?;
+    caller.must_hold(&perms)?;
     kit_db::sqlx::query(
         "INSERT INTO auth.roles (id, name, staff, perms, description) VALUES ($1, $2, true, $3, $4)",
     )
@@ -330,7 +353,7 @@ where
         .map(|p| check_permissions(&auth, p))
         .transpose()?;
 
-    let mut tx = auth.db().pool().begin().await.map_err(db_err)?;
+    let (mut tx, caller) = caller.begin(&auth, ROLES_MANAGE, None).await?;
     let role = by_id(&mut tx, id, true).await?;
     if role.all_perms || !role.staff {
         return Err(immutable());
@@ -352,6 +375,9 @@ where
     let new_description = description.unwrap_or_else(|| role.description.clone());
     let before: BTreeSet<String> = role.perms.iter().cloned().collect();
     let new_perms = perms.unwrap_or_else(|| before.clone());
+    if !before.is_subset(&new_perms) {
+        guard_members(&auth, &mut tx, &caller, id).await?;
+    }
     let mut detail = serde_json::Map::new();
     if new_name != role.name {
         detail.insert("name_before".into(), json!(role.name));
@@ -407,7 +433,7 @@ where
 {
     let auth = Auth::from_ref(&s);
     let id = parse_id(&id)?;
-    let mut tx = auth.db().pool().begin().await.map_err(db_err)?;
+    let (mut tx, caller) = caller.begin(&auth, ROLES_MANAGE, None).await?;
     let role = by_id(&mut tx, id, true).await?;
     if role.built_in || role.all_perms || !role.staff {
         return Err(immutable());
@@ -475,8 +501,7 @@ where
     if id == caller.user {
         return Err(self_denied());
     }
-    let mut tx = auth.db().pool().begin().await.map_err(db_err)?;
-    lock_owner_roles(&mut tx).await?; // same lock order as revoke / block: no deadlocks
+    let (mut tx, caller) = caller.begin(&auth, ROLES_MANAGE, Some(id)).await?;
     let t = lock_target(&mut tx, id).await?;
     if !t.is_staff {
         return Err(conflict(
@@ -526,8 +551,7 @@ where
     if id == caller.user {
         return Err(self_denied());
     }
-    let mut tx = auth.db().pool().begin().await.map_err(db_err)?;
-    lock_owner_roles(&mut tx).await?;
+    let (mut tx, caller) = caller.begin(&auth, ROLES_MANAGE, Some(id)).await?;
     lock_target(&mut tx, id).await?;
     // Taking a role from someone stronger than the caller would let a junior admin demote them.
     caller.must_hold(&permissions_of(&auth, &mut tx, id).await?)?;

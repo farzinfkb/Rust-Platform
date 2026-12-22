@@ -100,6 +100,13 @@ impl Problems {
         t.to_owned()
     }
 
+    /// A time Postgres can store and the API can print: years 1 to 9999.
+    fn year(&mut self, field: &'static str, at: Option<DateTime<Utc>>) {
+        if at.is_some_and(|t| !kit_db::report_range::supported_year(&t)) {
+            self.0.push((field, "field_invalid"));
+        }
+    }
+
     /// An optional link under the catalog's prefix; empty counts as absent.
     fn link(&mut self, prefix: &str, s: Option<&str>) -> Option<String> {
         let t = s.map(str::trim).filter(|t| !t.is_empty())?;
@@ -147,10 +154,14 @@ where
         page: q.page,
         page_size: q.page_size,
     };
+    // A broadcast of an audience the app has given up must not take its page down with it.
+    let known: Vec<&str> = C::audiences().iter().map(|a| C::audience_key(*a)).collect();
     let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM inbox.broadcasts WHERE $1::bool IS NULL OR active = $1",
+        "SELECT count(*) FROM inbox.broadcasts
+          WHERE ($1::bool IS NULL OR active = $1) AND audience = ANY($2)",
     )
     .bind(q.active)
+    .bind(&known)
     .fetch_one(w.db().pool())
     .await
     .map_err(db_err)?;
@@ -158,12 +169,14 @@ where
         return Err(ApiError::not_found());
     }
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLS} FROM inbox.broadcasts b WHERE $1::bool IS NULL OR b.active = $1
+        "SELECT {COLS} FROM inbox.broadcasts b
+          WHERE ($1::bool IS NULL OR b.active = $1) AND b.audience = ANY($4)
          ORDER BY b.starts_at DESC, b.id DESC LIMIT $2 OFFSET $3"
     )))
     .bind(q.active)
     .bind(page.limit())
     .bind(page.offset())
+    .bind(&known)
     .fetch_all(w.db().pool())
     .await
     .map_err(db_err)?;
@@ -190,6 +203,8 @@ where
     let text = p.text("body", &body.body, MAX_BODY);
     let link = p.link(C::LINK_PREFIX, body.link.as_deref());
     let starts_at = body.starts_at.unwrap_or_else(Utc::now);
+    p.year("starts_at", Some(starts_at));
+    p.year("ends_at", body.ends_at);
     if body.ends_at.is_some_and(|e| e <= starts_at) {
         p.0.push(("ends_at", "field_invalid"));
     }
@@ -279,6 +294,11 @@ where
     };
     let active = body.active.unwrap_or(cur.active);
     let ends_at = body.ends_at.unwrap_or(cur.ends_at);
+    p.year("ends_at", ends_at);
+    if C::parse_audience(&audience).is_none() {
+        // Its audience is gone from the catalog: the answer could not name it.
+        p.0.push(("audience", "field_required"));
+    }
     if ends_at.is_some_and(|e| e <= cur.starts_at) {
         p.0.push(("ends_at", "field_invalid"));
     }

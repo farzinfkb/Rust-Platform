@@ -142,16 +142,21 @@ async fn begin(auth: &Auth, req: Request, link: bool) -> Result<Response, ApiErr
         crypto::new_token(),
     );
     let challenge = URL_SAFE_NO_PAD.encode(crypto::sha256(verifier.as_bytes()));
+    let id = kit_db::new_id();
+    let sealed = crypto::seal_verifier(&auth.config().server_key, id, &verifier).map_err(|e| {
+        tracing::error!(error = %e, "google sign-in could not be sealed");
+        ApiError::internal()
+    })?;
     kit_db::sqlx::query(
         "INSERT INTO auth.google_logins
             (id, state_hash, browser_hash, nonce_hash, verifier_sealed, purpose, user_id, next_path, expires_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
-    .bind(kit_db::new_id())
+    .bind(id)
     .bind(state_hash(auth, &state))
     .bind(crypto::sha256(browser.as_bytes()))
     .bind(nonce_hash(auth, &nonce))
-    .bind(crypto::seal(&auth.config().server_key, verifier.as_bytes()))
+    .bind(sealed)
     .bind(if link { "link" } else { "login" })
     .bind(user_id)
     .bind(next)
@@ -265,18 +270,18 @@ async fn flow(auth: &Auth, headers: &HeaderMap, q: CallbackQuery, ctx: &mut Ctx)
         .ok_or("google_state_invalid")?;
     let browser = session::cookie(headers, BROWSER_COOKIE).ok_or("google_state_invalid")?;
     // One statement claims the row: a second callback with the same state finds nothing.
-    type Claimed = (String, Option<Uuid>, Vec<u8>, Vec<u8>, Option<String>);
+    type Claimed = (Uuid, String, Option<Uuid>, Vec<u8>, Vec<u8>, Option<String>);
     let claimed: Option<Claimed> = kit_db::sqlx::query_as(
         "UPDATE auth.google_logins SET consumed_at = now()
          WHERE state_hash = $1 AND browser_hash = $2 AND consumed_at IS NULL AND expires_at > now()
-         RETURNING purpose, user_id, nonce_hash, verifier_sealed, next_path",
+         RETURNING id, purpose, user_id, nonce_hash, verifier_sealed, next_path",
     )
     .bind(state_hash(auth, state))
     .bind(crypto::sha256(browser.as_bytes()))
     .fetch_optional(auth.db().pool())
     .await
     .map_err(dbf)?;
-    let Some((purpose, link_user, nonce_digest, verifier_sealed, next)) = claimed else {
+    let Some((id, purpose, link_user, nonce_digest, verifier_sealed, next)) = claimed else {
         return Err("google_state_invalid");
     };
     ctx.claimed = true;
@@ -307,8 +312,7 @@ async fn flow(auth: &Auth, headers: &HeaderMap, q: CallbackQuery, ctx: &mut Ctx)
         None
     };
 
-    let verifier = crypto::unseal(&auth.config().server_key, &verifier_sealed)
-        .and_then(|v| String::from_utf8(v).ok())
+    let verifier = crypto::open_verifier(&auth.config().server_key, id, &verifier_sealed)
         .ok_or("google_failed")?;
     let reply = g
         .http
@@ -440,7 +444,7 @@ async fn open_session(
 async fn link(auth: &Auth, by: &SessionInfo, who: &Verified) -> Result<(), &'static str> {
     let user = by.user_id;
     let mut tx = auth.db().pool().begin().await.map_err(dbf)?;
-    session::lock_open(&mut tx, user, by.id)
+    session::lock_open(auth, &mut tx, user, by.id)
         .await
         .map_err(|e| {
             if e.status == StatusCode::UNAUTHORIZED {
@@ -568,7 +572,7 @@ where
     let who = session::customer(&req)?;
     let user = who.user_id;
     let mut tx = auth.db().pool().begin().await.map_err(session::db_err)?;
-    session::lock_open(&mut tx, user, who.id).await?;
+    session::lock_open(&auth, &mut tx, user, who.id).await?;
     let linked: bool = kit_db::sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM auth.identities WHERE user_id = $1 AND kind = 'google')",
     )

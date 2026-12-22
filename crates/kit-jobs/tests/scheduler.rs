@@ -162,3 +162,24 @@ async fn a_tick_that_could_not_be_enqueued_is_retried() {
     assert_eq!(run_at, at);
     db.drop_db().await;
 }
+
+#[tokio::test]
+async fn a_database_that_does_not_answer_does_not_hold_the_shutdown_up() {
+    let db = TestDb::new().await;
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE kit_jobs.jobs IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let s = Scheduler::new(db.pool.clone())
+        .every("tick", Duration::from_millis(100))
+        .unwrap();
+    let h = tokio::spawn(s.run(cancel.clone()));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    cancel.cancel();
+    let ended = tokio::time::timeout(Duration::from_secs(2), h).await;
+    ended.expect("ends at once").unwrap();
+    drop(tx);
+    db.drop_db().await;
+}

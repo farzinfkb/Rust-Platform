@@ -692,32 +692,48 @@ async fn audit_records_actions_without_addresses_or_texts() {
 }
 
 #[tokio::test]
-async fn an_unreachable_provider_uses_up_the_attempts_and_the_campaign_ends() {
+async fn a_provider_that_is_down_costs_nobody_the_mail_until_the_campaign_is_given_up() {
     let env = Env::new().await;
     env.seed_consent().await;
     let app = env.full();
     let (id, etag) = create(&app, json!({})).await;
     let r = send(&app, id, &etag, "k", None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    env.sink
-        .down
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    // One attempt per run stalls it: recipients x max_attempts runs are enough, with room.
-    for _ in 0..60 {
-        env.run().await;
-        if get(&app, id).await["status"] == "sent" {
-            break;
+    // More runs than all recipients have attempts together, for a refused login and a dead server.
+    for error in [NotifyError::Provider(535), NotifyError::Unreachable] {
+        *env.sink.error.lock().unwrap() = Some(error);
+        for _ in 0..20 {
+            assert_eq!(env.run().await.failed, 0);
         }
     }
+    assert_eq!(env.statuses().await, [("pending".to_owned(), 6)]);
+    let age = async |days: i32| {
+        sqlx::query("UPDATE notify.campaigns SET started_at = now() - make_interval(days => $1)")
+            .bind(days)
+            .execute(env.t.db().pool())
+            .await
+            .unwrap();
+    };
+    age(2).await;
+    assert_eq!(env.run().await.failed, 0);
+    // Old, but the provider took something lately.
+    age(4).await;
+    let one = "UPDATE notify.campaign_recipients SET status = $1
+                WHERE user_id = (SELECT min(user_id::text)::uuid FROM notify.campaign_recipients)";
+    for (status, failed) in [("sent", 0), ("pending", 6)] {
+        sqlx::query(one)
+            .bind(status)
+            .execute(env.t.db().pool())
+            .await
+            .unwrap();
+        assert_eq!(env.run().await.failed, failed);
+    }
     let c = get(&app, id).await;
-    assert_eq!(c["status"], "sent", "{c}");
-    let failed: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM notify.campaign_recipients WHERE status = 'failed'",
-    )
-    .fetch_one(env.t.db().pool())
-    .await
-    .unwrap();
-    assert!(failed > 0);
+    assert_eq!(
+        (&c["status"], &c["stats"]["failed"]),
+        (&json!("sent"), &json!(6)),
+        "{c}"
+    );
     assert_eq!(env.sent_count(), 0);
 }
 

@@ -31,13 +31,23 @@ const CHUNK: usize = 16 * 1024;
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// One text cell: formula-safe and quoted when it holds a comma, quote or line break.
+///
+/// A spreadsheet set to `;` or tabs splits the file in other places, and a quote in the middle of such a
+/// piece no longer protects it, so what follows a `;`, a tab or a line break is made safe as well.
 pub fn text(s: &str) -> String {
-    let mut t = s.to_owned();
     // Spreadsheets skip leading spaces before deciding that a cell is a formula.
-    if t.trim_start_matches(' ')
-        .starts_with(['=', '+', '-', '@', '\t', '\r', '\n'])
-    {
-        t.insert(0, '\'');
+    let formula = |rest: &str, start: &[char]| rest.trim_start_matches(' ').starts_with(start);
+    let mut t = String::with_capacity(s.len() + 2);
+    if formula(s, &['=', '+', '-', '@', '\t', '\r', '\n']) {
+        t.push('\'');
+    }
+    for (i, c) in s.char_indices() {
+        t.push(c);
+        if matches!(c, ';' | '\t' | '\r' | '\n')
+            && formula(&s[i + c.len_utf8()..], &['=', '+', '-', '@'])
+        {
+            t.push('\'');
+        }
     }
     if t.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", t.replace('"', "\"\""))
@@ -216,6 +226,11 @@ mod tests {
                 text(evil)
             );
         }
+        // The start of a cell for a spreadsheet that splits at another character.
+        assert_eq!(text("a;=1+1"), "a;'=1+1");
+        assert_eq!(text("a\t @x"), "a\t' @x");
+        assert_eq!(text("a\n-1"), "\"a\n'-1\"");
+        assert_eq!(text("a;b - c"), "a;b - c");
         assert_eq!(text("a,b"), "\"a,b\"");
         assert_eq!(text("say \"hi\""), "\"say \"\"hi\"\"\"");
     }

@@ -115,3 +115,10 @@ pub enum Error {
 
 /// Result of the database layer; the error defaults to [`enum@Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Whether a statement failed because a row with the same unique value exists (SQLSTATE 23505). Which
+/// value is in the constraint's name, `e.as_database_error()?.constraint()`.
+pub fn is_unique_violation(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .is_some_and(sqlx::error::DatabaseError::is_unique_violation)
+}

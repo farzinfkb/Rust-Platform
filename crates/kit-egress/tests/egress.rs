@@ -243,3 +243,18 @@ async fn a_tunnel_that_hangs_counts_for_the_destination_and_a_dead_relay_for_all
     let scopes: Vec<String> = e.health().into_iter().map(|h| h.scope).collect();
     assert_eq!(scopes, ["a@slow.example", "b"]);
 }
+
+#[tokio::test]
+async fn a_dead_route_opens_the_breaker_when_the_total_timeout_is_the_shorter_one() {
+    // The tunnel is never answered, so connecting hangs. Default connect timeout: 5 s.
+    let hang = spawn(Mode::Hang).await;
+    let cfg = format!(
+        "{}\n[default]\nroutes = [\"a\"]\ntimeout_ms = 300\n\n[breaker]\nfailure_threshold = 1\n",
+        relay("a", hang.addr, "alice", "pw-a"),
+    );
+    let e = egress(&cfg);
+    let r = e.get("https://slow.example/").unwrap().send().await;
+    assert_eq!(r.unwrap_err().kind(), ErrorKind::Connect);
+    let h = e.health();
+    assert!(h.len() == 1 && h[0].open, "{h:?}");
+}

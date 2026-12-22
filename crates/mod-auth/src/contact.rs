@@ -131,7 +131,7 @@ where
     .await?;
 
     let mut tx = auth.db().pool().begin().await.map_err(session::db_err)?;
-    session::lock_open(&mut tx, who.user_id, who.id).await?;
+    session::lock_open(&auth, &mut tx, who.user_id, who.id).await?;
     ensure_customer(&mut tx, who.user_id).await?;
     ensure_unlocked(&auth, &mut tx, who.user_id).await?;
     let mut tx = otp::consume(

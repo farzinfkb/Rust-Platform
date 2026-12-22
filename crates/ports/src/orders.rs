@@ -42,8 +42,8 @@ pub trait OrderLookupPort: Send + Sync {
         Ok(None)
     }
 
-    /// The order's owner, number and product slug, but only while its status is `completed`
-    ///. `None` otherwise. Default: none, so existing implementations keep working.
+    /// The order's owner, number and product slug, but only while its status is `completed`;
+    /// `None` otherwise. Default: none, so existing implementations keep working.
     async fn completed_facts(
         &self,
         _conn: &mut PgConnection,
@@ -162,11 +162,13 @@ pub fn date_text(at: chrono::DateTime<chrono::Utc>, locale: &str) -> String {
 pub fn days_text(n: i64, locale: &str) -> String {
     match locale {
         "en" => format!("{n} day{}", if n == 1 { "" } else { "s" }),
-        "ar" => match n {
-            1 => "يوم واحد".to_owned(),
-            2 => "يومان".to_owned(),
-            3..=10 => format!("{n} أيام"),
-            _ => format!("{n} يومًا"),
+        // The form follows the last two digits: 103 counts like 3, and 100 to 102 take the singular.
+        "ar" => match (n, n.rem_euclid(100)) {
+            (1, _) => "يوم واحد".to_owned(),
+            (2, _) => "يومان".to_owned(),
+            (_, 3..=10) => format!("{n} أيام"),
+            (0, _) | (_, 11..=99) => format!("{n} يومًا"),
+            _ => format!("{n} يوم"),
         },
         _ => format!("{n} روز"),
     }
@@ -384,7 +386,18 @@ mod tests {
         assert_eq!(days_text(1, "ar"), "يوم واحد");
         assert_eq!(days_text(2, "ar"), "يومان");
         assert_eq!(days_text(3, "ar"), "3 أيام");
-        assert_eq!(days_text(12, "ar"), "12 يومًا");
+        for (n, want) in [
+            (0, "0 يومًا"),
+            (10, "10 أيام"),
+            (12, "12 يومًا"),
+            (99, "99 يومًا"),
+            (100, "100 يوم"),
+            (102, "102 يوم"),
+            (103, "103 أيام"),
+            (111, "111 يومًا"),
+        ] {
+            assert_eq!(days_text(n, "ar"), want);
+        }
     }
 
     #[test]

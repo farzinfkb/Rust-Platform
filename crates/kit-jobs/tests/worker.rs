@@ -201,22 +201,23 @@ async fn stats_count_unfinished_jobs_per_kind_and_status() {
     db.drop_db().await;
 }
 
+/// Table rows and index entries read by finished statements.
+async fn read_so_far(pool: &sqlx::PgPool) -> i64 {
+    sqlx::query("SELECT pg_stat_force_next_flush()")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query_scalar(
+        "SELECT sum(pg_stat_get_tuples_returned(c.oid))::bigint FROM pg_class c
+          WHERE c.relnamespace = 'kit_jobs'::regnamespace AND c.relname LIKE 'jobs%'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn a_claim_does_not_read_the_whole_backlog() {
-    // Table rows and index entries read by finished statements.
-    async fn read_so_far(pool: &sqlx::PgPool) -> i64 {
-        sqlx::query("SELECT pg_stat_force_next_flush()")
-            .execute(pool)
-            .await
-            .unwrap();
-        sqlx::query_scalar(
-            "SELECT sum(pg_stat_get_tuples_returned(c.oid))::bigint FROM pg_class c
-              WHERE c.relnamespace = 'kit_jobs'::regnamespace AND c.relname LIKE 'jobs%'",
-        )
-        .fetch_one(pool)
-        .await
-        .unwrap()
-    }
     let db = TestDb::new().await;
     for sql in [
         "INSERT INTO kit_jobs.jobs (id, queue, kind, run_at, status)
@@ -263,5 +264,72 @@ async fn a_claim_does_not_read_the_whole_backlog() {
         assert!(read < 200, "{mode}: {read} of 20000 jobs read");
         pool.close().await;
     }
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn archiving_does_not_read_the_whole_table_per_batch() {
+    let db = TestDb::new().await;
+    for sql in [
+        "INSERT INTO kit_jobs.jobs (id, queue, kind, status, updated_at)
+         SELECT gen_random_uuid(), 'default', 'k', CASE WHEN n <= 1500 THEN 'done' ELSE 'queued' END,
+                now() - interval '60 days'
+           FROM generate_series(1, 30000) n",
+        "VACUUM ANALYZE kit_jobs.jobs",
+    ] {
+        sqlx::query(sql).execute(&db.pool).await.unwrap();
+    }
+    let options = (*db.pool.connect_options()).clone();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.options([("plan_cache_mode", "force_generic_plan")]))
+        .await
+        .unwrap();
+    let before = read_so_far(&pool).await;
+    let moved = kit_jobs::archive_done(&pool, Duration::from_secs(30 * 86_400)).await;
+    assert_eq!(moved.unwrap(), 1500);
+    let read = read_so_far(&pool).await - before;
+    assert!(read < 10_000, "{read} read for 1500 of 30000 jobs");
+    pool.close().await;
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_handler_stops_when_its_lease_cannot_be_renewed() {
+    struct Stopped(Arc<Mutex<bool>>);
+    impl Drop for Stopped {
+        fn drop(&mut self) {
+            *self.0.lock().unwrap() = true;
+        }
+    }
+    let db = TestDb::new().await;
+    enqueue(&db.pool, Job::new("k", json!({}))).await.unwrap();
+    let (started, stopped) = (Arc::new(Mutex::new(false)), Arc::new(Mutex::new(false)));
+    let (s1, s2) = (Arc::clone(&started), Arc::clone(&stopped));
+    let cancel = CancellationToken::new();
+    let w = fast_worker(&db.pool)
+        .lease(Duration::from_millis(600))
+        .register("k", move |_, _| {
+            let guard = Stopped(Arc::clone(&s2));
+            let started = Arc::clone(&s1);
+            async move {
+                *started.lock().unwrap() = true;
+                std::future::pending::<()>().await;
+                drop(guard);
+                Ok(())
+            }
+        });
+    // The renewal waits for this lock, as it would for a database that does not answer.
+    let mut tx = db.pool.begin().await.unwrap();
+    let h = tokio::spawn(w.run(cancel.clone()));
+    wait_for("the handler", || async { *started.lock().unwrap() }).await;
+    sqlx::query("SELECT 1 FROM kit_jobs.jobs FOR UPDATE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    wait_for("the handler to stop", || async { *stopped.lock().unwrap() }).await;
+    cancel.cancel();
+    drop(tx);
+    h.await.unwrap();
     db.drop_db().await;
 }

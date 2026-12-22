@@ -20,7 +20,7 @@ use std::fmt;
 
 use serde_json::{Map, Value};
 
-use refs::{inner_ref, percent_decoded, ref_type};
+use refs::{BadRef, bad_ref, percent_decoded, ref_type};
 
 const METHODS: [&str; 8] = [
     "get", "put", "post", "delete", "options", "head", "patch", "trace",
@@ -837,6 +837,9 @@ pub enum Error {
     /// A `$ref` that points inside a component's schema, such as
     /// `#/components/schemas/User/properties/name`.
     InnerRef(String),
+    /// A `$ref` to anything but an existing component of the same document
+    /// (`#/components/<section>/<name>`).
+    UnknownRef(String),
 }
 
 impl fmt::Display for Error {
@@ -855,6 +858,7 @@ impl fmt::Display for Error {
                     "`{r}` points inside a schema: give that part a name of its own"
                 )
             }
+            Error::UnknownRef(r) => write!(f, "`{r}` is no component of this document"),
         }
     }
 }
@@ -873,8 +877,10 @@ pub fn generate(doc: &Value) -> Result<String, Error> {
     if !version.starts_with("3.") {
         return Err(Error::UnsupportedVersion(version.to_string()));
     }
-    if let Some(r) = inner_ref(doc) {
-        return Err(Error::InnerRef(r.to_owned()));
+    match bad_ref(doc) {
+        None => {}
+        Some(BadRef::Inner(r)) => return Err(Error::InnerRef(r.to_owned())),
+        Some(BadRef::Unknown(r)) => return Err(Error::UnknownRef(r.to_owned())),
     }
     Ok(Gen::new(doc).dts())
 }
@@ -1109,15 +1115,17 @@ mod tests {
             "info": {"title": evil, "version": evil},
             "components": {"schemas": {
                 evil: {"type": "string", "description": "*/ export const pwned3 = 3;"},
-                "class": {"type": "string"},
-                "Ref": {"$ref": "#/x; export const pwned4 = 4; type y = components/schemas/Ref"}
+                "class": {"type": "string"}
             }}
         }))
         .expect("document");
         for line in out.split(['\n', '\r', '\u{2028}', '\u{2029}']) {
             assert!(!line.trim_start().starts_with("export const"), "{line}");
         }
-        assert!(!out.contains("pwned4"), "{out}");
+        assert_eq!(
+            ref_type("#/x; export const pwned4 = 4/schemas/Ref"),
+            "unknown"
+        );
         assert!(!out.contains("*/ export"), "{out}");
         assert!(!out.contains("export type class ="), "{out}");
     }

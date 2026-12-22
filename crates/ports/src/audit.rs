@@ -419,7 +419,8 @@ pub mod summary {
     /// A single Latin word passes even when it is a person's name (`Ali` looks like `Gold`): never
     /// use it on a field that may hold one.
     pub fn safe_token(s: &str) -> bool {
-        if crate::Uuid::parse_str(s).is_ok() {
+        // The hyphenated form only: without hyphens a uuid looks like any 128-bit key or hash.
+        if s.len() == 36 && crate::Uuid::parse_str(s).is_ok() {
             return true;
         }
         if s.is_empty() || s.chars().count() > MAX_TOKEN_CHARS {
@@ -523,7 +524,6 @@ pub mod summary {
     pub fn changed_keys(before: &Value, after: &Value) -> String {
         let mut keys: Vec<String> = Vec::new();
         collect(before, after, "", 0, &mut keys);
-        keys.retain(|k| k.chars().count() <= MAX_TOKEN_CHARS);
         keys.sort();
         keys.dedup();
         if keys.is_empty() {
@@ -587,6 +587,7 @@ pub mod summary {
             assert!(!safe_token("6037997312345678"));
             assert!(!safe_token("Ali Rezaei"));
             assert!(!safe_token(&"ab".repeat(20)));
+            assert!(!safe_token("5f4dcc3b5aa765d61d8327deb882cf99"));
             assert!(safe_token("0193a1d2-7a40-7c3e-9a2f-5f1d1a2b3c10"));
             assert!(safe_token("Gold"));
         }
@@ -729,6 +730,14 @@ pub mod summary {
             assert_eq!(
                 changed_keys(&one(id, 1), &one(id, 2)),
                 format!("changed=rates.{id}")
+            );
+            let (long, more) = (
+                json!({"exchange_rates": {id: 1}}),
+                json!({"exchange_rates": {id: 2}}),
+            );
+            assert_eq!(
+                changed_keys(&long, &more),
+                format!("changed=exchange_rates.{id}")
             );
             let phone = "0912-123-4567";
             assert_eq!(changed_keys(&one(phone, 1), &one(phone, 2)), "");

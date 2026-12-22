@@ -149,7 +149,11 @@ pub(crate) async fn issue(
         p.per_identifier_per_hour,
     )
     .await?;
-    if !ratelimit::known_network(auth, headers, id.kind(), id.value()).await? {
+    let known = {
+        let mut conn = auth.db().pool().acquire().await.map_err(session::db_err)?;
+        ratelimit::known_network(auth, &mut conn, headers, id.kind(), id.value()).await?
+    };
+    if !known {
         ratelimit::hit(
             auth.db(),
             &format!("otp-id:{sub}"),
@@ -245,7 +249,7 @@ where
 /// the owner may still move from Wi-Fi to mobile data in between.
 ///
 /// Wrong codes also count per identifier over a day; past the limit the answer is 429, for the right
-/// code too. A network the account has had a session from has its own count.
+/// code too. A network a stored session of the account was last used from has its own count.
 pub(crate) async fn consume(
     auth: &Auth,
     headers: &HeaderMap,
@@ -257,7 +261,7 @@ pub(crate) async fn consume(
 ) -> Result<kit_db::sqlx::Transaction<'static, kit_db::sqlx::Postgres>, ApiError> {
     let network = ratelimit::network_tag(auth, headers);
     let mut guesses = format!("otp-guess:{}", subject(auth, id));
-    if ratelimit::known_network(auth, headers, id.kind(), id.value()).await? {
+    if ratelimit::known_network(auth, &mut tx, headers, id.kind(), id.value()).await? {
         guesses = format!("{guesses}:{network}");
     }
     let open: Vec<(Uuid, Vec<u8>)> = kit_db::sqlx::query_as(

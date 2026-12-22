@@ -161,7 +161,7 @@ where
         let mut tx = auth.db().pool().begin().await.map_err(session::db_err)?;
         // An erasure may have ended this account since the session layer looked: nothing personal may
         // be written back onto it.
-        session::lock_open(&mut tx, info.user_id, info.id).await?;
+        session::lock_open(&auth, &mut tx, info.user_id, info.id).await?;
         // The avatar being replaced or removed; the lock above serialises two concurrent changes.
         let old_avatar: Option<Uuid> = if avatar.is_some() {
             kit_db::sqlx::query_scalar("SELECT avatar_media_id FROM auth.users WHERE id = $1")

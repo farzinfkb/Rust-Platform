@@ -1693,3 +1693,28 @@ async fn telegram_counts_as_another_method_only_when_configured() {
         assert_eq!(a.status, want, "telegram configured: {telegram}");
     }
 }
+
+#[tokio::test]
+async fn both_steps_are_limited_per_address() {
+    let e = env().await;
+    let fill = async |prefix: &str, count: i32| {
+        kit_db::sqlx::query("UPDATE auth.rate_limits SET count = $2 WHERE starts_with(key, $1)")
+            .bind(prefix)
+            .bind(count)
+            .execute(e.db.db().pool())
+            .await
+            .expect("fill")
+            .rows_affected()
+    };
+    let mut c = Client::default();
+    let (flow, _) = start(&e, &mut c, "/api/v1/auth/google/start").await;
+    assert_eq!(fill("google-start-ip:", 30).await, 1);
+    let a = c.get(&e, "/api/v1/auth/google/start").await;
+    assert_refused(&a, "rate_limited");
+    let forged = "/api/v1/auth/google/callback?code=x&state=forged";
+    assert_refused(&c.get(&e, forged).await, "google_state_invalid");
+    assert_eq!(fill("google-cb-ip:", 60).await, 1);
+    let url = format!("/api/v1/auth/google/callback?code=x&state={}", flow.state);
+    assert_refused(&c.get(&e, &url).await, "rate_limited");
+    assert_eq!(e.idp.token_calls.load(SeqCst), 0);
+}

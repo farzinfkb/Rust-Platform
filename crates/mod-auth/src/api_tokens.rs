@@ -283,6 +283,24 @@ pub(crate) async fn authenticate(
     )))
 }
 
+/// Whether this token of `user` still works, the account's own state aside.
+pub(crate) async fn is_live(
+    conn: &mut kit_db::sqlx::PgConnection,
+    user: Uuid,
+    token: Uuid,
+) -> Result<bool, ApiError> {
+    kit_db::sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM auth.api_tokens t
+           JOIN auth.staff_credentials c ON c.user_id = t.user_id
+          WHERE t.id = $1 AND t.user_id = $2 AND t.revoked_at IS NULL AND t.expires_at > now())",
+    )
+    .bind(token)
+    .bind(user)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)
+}
+
 /// Revokes every live token of `user` (called with the sessions: block, disable, TOTP reset,
 /// "sign out everywhere"). Returns how many.
 pub(crate) async fn revoke_all(
@@ -432,7 +450,7 @@ where
     let mut tx = auth.db().pool().begin().await.map_err(db_err)?;
     // Serializes creations per account so the cap below cannot be raced past, and refuses a session
     // that a block or "sign out everywhere" ended meanwhile: its token would outlive both.
-    crate::session::lock_open(&mut tx, who.user, who.session).await?;
+    crate::session::lock_open(&auth, &mut tx, who.user, who.session).await?;
     let live: i64 = kit_db::sqlx::query_scalar(
         "SELECT count(*) FROM auth.api_tokens
           WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now()",

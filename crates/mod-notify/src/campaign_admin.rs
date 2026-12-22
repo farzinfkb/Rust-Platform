@@ -31,7 +31,6 @@ use crate::{CAMPAIGNS_JOB, NotifyError};
 const TEST_MAILS_PER_HOUR: i64 = 10;
 /// How far ahead a send may be scheduled.
 const MAX_SCHEDULE_DAYS: i64 = 90;
-const MAX_KEY: usize = 128;
 
 #[derive(sqlx::FromRow)]
 struct Row {
@@ -596,17 +595,6 @@ fn mail_not_configured() -> ApiError {
     )
 }
 
-/// `Idempotency-Key`, required, 1 to 128 characters.
-fn required_key(headers: &HeaderMap) -> Result<String, ApiError> {
-    let Some(v) = headers.get("idempotency-key") else {
-        return Err(ApiError::validation().field("Idempotency-Key", "field_required"));
-    };
-    match v.to_str().map(str::trim) {
-        Ok(s) if !s.is_empty() && s.len() <= MAX_KEY => Ok(s.to_owned()),
-        _ => Err(ApiError::validation().field("Idempotency-Key", "field_invalid")),
-    }
-}
-
 /// Whether this request sends the campaign now: `false` when the same request already did.
 fn may_send(row: &Row, key: &str, version: i32) -> Result<bool, ApiError> {
     if row.send_key.as_deref() == Some(key) {
@@ -636,14 +624,14 @@ where
 {
     let n = Notify::from_ref(&s);
     let actor = caller.user()?;
-    let key = required_key(&headers)?;
+    let key = kit_api::idempotency::require_key(&headers)?;
     let version = if_match(&headers)?;
     // The body is optional: none (or an empty one) means "now".
     let wanted = if body.iter().all(u8::is_ascii_whitespace) {
         None
     } else {
         serde_json::from_slice::<MarketingSendBody>(&body)
-            .map_err(|_| ApiError::validation().field("body", "Invalid or missing fields"))?
+            .map_err(|_| ApiError::validation().field("body", "body_fields_invalid"))?
             .scheduled_at
     };
     let now = Utc::now();

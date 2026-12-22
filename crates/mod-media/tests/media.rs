@@ -1063,6 +1063,7 @@ async fn public_files_have_a_permanent_url_once_ready() {
     let (vis, key) = key_of(&e, &id).await;
     e.store.put(vis, &key, 300, "image/png");
     post(&a, &format!("{uri}/complete"), json!({})).await;
+    let mut names = Vec::new();
     for who in [e.alice(), e.bob(), e.librarian()] {
         let (st, v) = get(&who, &uri).await;
         assert_eq!(st, StatusCode::OK);
@@ -1070,8 +1071,14 @@ async fn public_files_have_a_permanent_url_once_ready() {
         assert!(v["url_expires_at"].is_null());
         assert_eq!(v["visibility"], "public");
         assert_eq!(v["purpose"], "avatar");
-        assert_eq!(v["filename"], "me.png");
+        names.push((
+            v["filename"].as_str().unwrap().to_owned(),
+            v["owner_id"] == uid(ALICE).to_string().as_str(),
+        ));
     }
+    let shown = ("me.png".to_owned(), true);
+    // A stranger sees the picture, not whose it is.
+    assert_eq!(names, [shown.clone(), (String::new(), false), shown]);
 }
 
 #[tokio::test]
@@ -2002,7 +2009,7 @@ async fn an_imported_image_is_a_ready_file_like_an_upload() {
         (Visibility::Public, made.object_key.as_str())
     );
     assert!(key.starts_with("catalog_image/") && key.ends_with(&format!("/{}.png", made.id)));
-    let (st, v) = get(&e.bob(), &format!("/api/v1/media/{}", made.id)).await;
+    let (st, v) = get(&e.librarian(), &format!("/api/v1/media/{}", made.id)).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["status"], "ready");
     assert_eq!(v["url"], format!("https://cdn.example.test/{key}"));
@@ -2111,4 +2118,27 @@ async fn migration_10_lets_the_sweep_requeue_waiting_images() {
             .await
             .unwrap();
     assert_eq!(others, 4);
+}
+
+#[tokio::test]
+async fn the_export_lists_own_files_without_identity_documents() {
+    use mod_media::AccountDataService;
+    use ports::account::AccountDataPort;
+
+    let e = Env::new().await;
+    let avatar = upload_ready(&e, &e.alice(), "avatar", "image/png", 10).await;
+    upload_ready(&e, &e.alice(), "kyc_document", "application/pdf", 10).await;
+    let ticket = upload_ready(&e, &e.alice(), "ticket_attachment", "text/plain", 10).await;
+    upload_ready(&e, &e.bob(), "avatar", "image/png", 10).await;
+    let mut conn = e.t.db().pool().acquire().await.unwrap();
+    let out = AccountDataService::<Purpose>::new()
+        .export(&mut conn, uid(ALICE))
+        .await
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].key, "uploads");
+    let text = out[0].data.to_string();
+    assert!(text.contains(&avatar) && text.contains(&ticket), "{text}");
+    assert_eq!(text.matches("content_type").count(), 2, "{text}");
+    assert!(!text.contains("object_key"), "{text}");
 }

@@ -206,7 +206,8 @@ impl Worker {
     }
 
     /// Lease length; running jobs renew it every `lease / 3`. A job whose lease expires (crashed
-    /// worker) is reclaimed.
+    /// worker) is reclaimed. A worker that cannot renew it, because the database does not answer, stops
+    /// the handler before the lease ends, so that two copies do not run at once.
     /// Values under 30 ms count as 30 ms.
     pub fn lease(mut self, d: Duration) -> Self {
         self.lease = d.max(MIN_LEASE);
@@ -341,12 +342,20 @@ impl Worker {
         let mut handle = AbortOnDrop(tokio::spawn(async move { handler(ctx, payload).await }));
         let mut beat = tokio::time::interval(self.lease / 3);
         beat.tick().await;
+        let mut lease_end = tokio::time::Instant::now() + self.lease;
         let outcome = loop {
             tokio::select! {
                 res = &mut handle.0 => break res,
                 _ = beat.tick() => {
-                    match self.renew(job.id, job.attempts).await {
-                        Ok(true) => {}
+                    let asked = tokio::time::Instant::now();
+                    let renewal = self.renew(job.id, job.attempts);
+                    let Ok(renewed) = tokio::time::timeout_at(lease_end, renewal).await else {
+                        // Without an answer another worker must be assumed to run it by now.
+                        tracing::warn!(job = %job.id, "kit-jobs lease ran out; handler stopped");
+                        return;
+                    };
+                    match renewed {
+                        Ok(true) => lease_end = asked + self.lease,
                         Ok(false) => {
                             // Reclaimed: another worker may already run it. Stop this copy
                             // (dropping `handle` aborts it) and leave the row alone.
@@ -355,6 +364,10 @@ impl Worker {
                         }
                         Err(e) => {
                             tracing::warn!(job = %job.id, error = %e, "kit-jobs lease renewal failed");
+                            if tokio::time::Instant::now() + self.lease / 3 > lease_end {
+                                tracing::warn!(job = %job.id, "kit-jobs lease ran out; handler stopped");
+                                return;
+                            }
                         }
                     }
                 }
@@ -468,15 +481,19 @@ impl Drop for AbortOnDrop {
 /// Reclaims jobs whose lease expired (worker crashed or stalled): back to `failed` (retry now), or
 /// `dead` when attempts are exhausted. Workers call this periodically; exposed for tests/admin.
 pub async fn reap_expired(pool: &PgPool) -> Result<u64, sqlx::Error> {
-    let res = sqlx::query(
+    let reclaimed: Vec<(Uuid, String, String)> = sqlx::query_as(
         "UPDATE kit_jobs.jobs
          SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'failed' END,
              last_error = 'lease expired', locked_until = NULL, run_at = now(), updated_at = now()
-         WHERE status = 'running' AND locked_until < now()",
+         WHERE status = 'running' AND locked_until < now()
+         RETURNING id, kind, status",
     )
-    .execute(pool)
+    .fetch_all(pool)
     .await?;
-    Ok(res.rows_affected())
+    for (job, kind, status) in &reclaimed {
+        tracing::warn!(%job, kind, status, "kit-jobs lease expired; job reclaimed");
+    }
+    Ok(reclaimed.len() as u64)
 }
 
 /// Job counts per kind and status (`queued`, `running`, `failed`, `dead`; finished jobs are not

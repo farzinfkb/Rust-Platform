@@ -66,7 +66,9 @@ pub(crate) fn numeric_code(len: usize) -> String {
     out
 }
 
-/// Seals a secret with ChaCha20-Poly1305 (output: nonce || ciphertext).
+/// Seals a secret the way versions before `kit-crypto` did (nonce || ciphertext, under the server key
+/// itself): only to test that [`open_totp`] still reads such rows.
+#[cfg(test)]
 #[allow(clippy::expect_used, reason = "fails only for messages of 256 GB")]
 pub(crate) fn seal(key: &[u8; 32], plain: &[u8]) -> Vec<u8> {
     let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
@@ -88,6 +90,29 @@ pub(crate) fn unseal(key: &[u8; 32], sealed: &[u8]) -> Option<Vec<u8>> {
     cipher
         .decrypt(Nonce::from_slice(&sealed[..12]), &sealed[12..])
         .ok()
+}
+
+/// The key and associated data of a sealed PKCE verifier; the data names the row.
+fn verifier_context(server_key: &[u8; 32], login: Uuid) -> (kit_crypto::Key, Vec<u8>) {
+    let key = kit_crypto::Key::from_bytes(*server_key).derive("auth.google.verifier.v1");
+    let aad = [b"auth.google_logins.verifier:", login.as_bytes().as_slice()].concat();
+    (key, aad)
+}
+
+/// Seals the PKCE verifier of the Google sign-in `login`.
+pub(crate) fn seal_verifier(
+    server_key: &[u8; 32],
+    login: Uuid,
+    verifier: &str,
+) -> Result<Vec<u8>, kit_crypto::CryptoError> {
+    let (key, aad) = verifier_context(server_key, login);
+    kit_crypto::seal(&key, &aad, verifier.as_bytes())
+}
+
+/// Opens what [`seal_verifier`] made for the same sign-in.
+pub(crate) fn open_verifier(server_key: &[u8; 32], login: Uuid, sealed: &[u8]) -> Option<String> {
+    let (key, aad) = verifier_context(server_key, login);
+    String::from_utf8(kit_crypto::open(&key, &aad, sealed).ok()?).ok()
 }
 
 /// First bytes of a TOTP secret sealed by [`seal_totp`]; older rows have none.

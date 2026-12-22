@@ -187,7 +187,8 @@ impl HttpLog {
         }
     }
 
-    /// Records dropped because the queue was full.
+    /// Records not taken: the queue was full, or they came after [`HttpLog::shutdown`]. Requests that
+    /// end during a normal shutdown count here too.
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
@@ -521,7 +522,8 @@ mod tests {
                     CASE WHEN n <= 5 THEN $1 ELSE $2 END,
                     CASE WHEN n <= 5 THEN 'token' ELSE 'staff' END,
                     CASE WHEN n <= 5 THEN 'DELETE' ELSE 'POST' END,
-                    '/x', CASE WHEN n <= 5 THEN 500 ELSE 200 END, 1, 'r'
+                    CASE WHEN n <= 5 THEN '/rare/{id}' ELSE '/x' END,
+                    CASE WHEN n <= 5 THEN 500 ELSE 200 END, 1, 'r'
                FROM generate_series(1, 20005) n",
         )
         .bind(rare)
@@ -567,6 +569,13 @@ mod tests {
                 "http_log_status_idx",
                 HttpFilter {
                     status: Some((500, 599)),
+                    ..none()
+                },
+            ),
+            (
+                "http_log_route_idx",
+                HttpFilter {
+                    route: Some("/rare".into()),
                     ..none()
                 },
             ),

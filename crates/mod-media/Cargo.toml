@@ -31,6 +31,7 @@ hmac = "0.12"
 tokio.workspace = true
 async-trait = "0.1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "avif"] }
+moxcms = "0.8"
 
 [dev-dependencies]
 kit-db = { path = "../kit-db", features = ["testing"] }

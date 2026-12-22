@@ -2399,3 +2399,97 @@ async fn planned_notifications_announce_all_users_in_one_statement() {
     got.sort();
     assert_eq!(got, [1, 2, 3].map(|n| format!("u:{}", uid(n))));
 }
+
+#[tokio::test]
+async fn the_stream_catches_up_after_the_listener_lost_its_connection() {
+    let t = db().await;
+    let inbox = live(&t).await;
+    let mut sse = Sse::open(&router_for(&inbox, uid(1), &[])).await;
+    assert_eq!(sse.unread(WAIT).await.unwrap()["count"], 0);
+    exec(
+        &t,
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+          WHERE datname = current_database() AND query LIKE 'LISTEN%' AND pid <> pg_backend_pid()",
+    )
+    .await
+    .unwrap();
+    assert!(invoice_paid(&t, uid(1), 1, "100").await);
+    assert_eq!(sse.unread(WAIT * 2).await.expect("caught up")["count"], 1);
+}
+
+#[tokio::test]
+async fn the_export_holds_the_users_own_notifications() {
+    use ports::account::AccountDataPort;
+    let t = db().await;
+    let plans = vec![plan(uid(1), "a"), plan(uid(1), "b"), plan(uid(2), "c")];
+    mod_inbox::insert_plans::<support::Catalog>(t.db().pool(), plans)
+        .await
+        .unwrap();
+    let mut conn = t.db().pool().acquire().await.unwrap();
+    let out = mod_inbox::AccountDataService
+        .export(&mut conn, uid(1))
+        .await
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].key, "notifications");
+    let text = out[0].data.to_string();
+    assert_eq!(text.matches("created_at").count(), 2, "{text}");
+    assert!(!text.contains("dedupe_key"), "{text}");
+}
+
+#[tokio::test]
+async fn broadcasts_of_a_given_up_audience_leave_the_staff_list_and_need_a_new_one() {
+    let t = db().await;
+    let gone = broadcast(&t, plain("all", "Old")).await;
+    broadcast(&t, plain("all", "Kept")).await;
+    sqlx::query("UPDATE inbox.broadcasts SET audience = 'given_up' WHERE id = $1::uuid")
+        .bind(gone.to_string())
+        .execute(t.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(read_counts(&t).await, [("Kept".to_owned(), 0)]);
+    let uri = format!("{BASE}/{gone}");
+    let (st, v) = send(&staff(&t), "PATCH", &uri, Some(json!({"active": false}))).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert!(v["error"]["fields"]["audience"].is_array(), "{v}");
+    let (st, v) = send(&staff(&t), "PATCH", &uri, Some(json!({"audience": "all"}))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(read_counts(&t).await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_broadcast_time_outside_the_supported_years_is_refused() {
+    let t = db().await;
+    let far = "+012026-01-01T00:00:00Z";
+    for field in ["starts_at", "ends_at"] {
+        let mut b = plain("all", "Far");
+        b[field] = json!(far);
+        let (st, v) = send(&staff(&t), "POST", BASE, Some(b)).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{field}: {v}");
+        assert!(v["error"]["fields"][field].is_array(), "{v}");
+    }
+    let uri = format!("{BASE}/{}", broadcast(&t, plain("all", "Near")).await);
+    let (st, v) = send(&staff(&t), "PATCH", &uri, Some(json!({"ends_at": far}))).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+}
+
+#[tokio::test]
+async fn plans_with_the_same_keys_in_another_order_do_not_deadlock() {
+    let t = db().await;
+    let pool = t.db().pool();
+    let plans = |keys: &mut dyn Iterator<Item = u128>| -> Vec<_> {
+        keys.map(|n| plan(uid(n), &format!("k{n:03}"))).collect()
+    };
+    for _ in 0..10 {
+        let (a, b) = tokio::join!(
+            mod_inbox::insert_plans::<support::Catalog>(pool, plans(&mut (0..200))),
+            mod_inbox::insert_plans::<support::Catalog>(pool, plans(&mut (0..200).rev())),
+        );
+        assert!(a.unwrap() || b.unwrap());
+        assert_eq!(sqlx_count(&t).await, 200);
+        sqlx::query("DELETE FROM inbox.notifications")
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+}

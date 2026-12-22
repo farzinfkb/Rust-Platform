@@ -265,3 +265,32 @@ fn debug_of_a_staff_member_hides_the_name() {
     assert!(text.contains(&member.id.to_string()), "{text}");
     assert!(!text.contains("ops"), "{text}");
 }
+
+#[test]
+fn debug_of_an_operator_load_hides_the_name() {
+    let load = ports::dashboard::OperatorLoad {
+        staff_id: Uuid::from_u128(7),
+        name: Some("ops@example.com".into()),
+        active: 3,
+        waiting: 2,
+        breached: 1,
+    };
+    let text = format!("{load:?}");
+    assert!(text.contains(&load.staff_id.to_string()), "{text}");
+    assert!(!text.contains("ops"), "{text}");
+}
+
+#[tokio::test]
+async fn default_exact_settlement_is_refused_not_settled() {
+    let db = TestDb::new(&[]).await;
+    let mut conn = db.db().pool().acquire().await.unwrap();
+    let payment = Subject {
+        kind: "payment".into(),
+        id: Uuid::nil(),
+    };
+    let total = Money::irr(1_000);
+    let answer = WholeInvoices
+        .settle_exact(&mut conn, Uuid::nil(), Uuid::nil(), total, payment)
+        .await;
+    assert!(matches!(answer, Err(SettleError::Port(_))));
+}

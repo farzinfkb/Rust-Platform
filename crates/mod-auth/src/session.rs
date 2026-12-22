@@ -10,6 +10,7 @@ use axum::{
 };
 use chrono::{DateTime, Duration, Utc};
 use kit_api::Principal;
+use kit_db::sqlx::AssertSqlSafe;
 use kit_db::{Uuid, sqlx::PgConnection};
 use kit_http::ApiError;
 
@@ -164,6 +165,7 @@ pub(crate) fn customer(req: &Request) -> Result<SessionInfo, ApiError> {
 /// Another request may have ended it since the session layer looked: the answer is the one the
 /// caller's next request would get. Every change that adds a way into the account starts here.
 pub(crate) async fn lock_open(
+    auth: &Auth,
     conn: &mut PgConnection,
     user: Uuid,
     session: Uuid,
@@ -171,17 +173,40 @@ pub(crate) async fn lock_open(
     if crate::deletion::lock_user(conn, user).await? != "active" {
         return Err(signed_out());
     }
-    let open: bool = kit_db::sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM auth.sessions
-                         WHERE id = $1 AND user_id = $2
-                           AND revoked_at IS NULL AND expires_at > now())",
-    )
+    match open_kind(auth, conn, user, session).await? {
+        Some(_) => Ok(()),
+        None => Err(signed_out()),
+    }
+}
+
+/// The kind of this session of `user`; `None` once it has ended.
+pub(crate) async fn open_kind(
+    auth: &Auth,
+    conn: &mut PgConnection,
+    user: Uuid,
+    session: Uuid,
+) -> Result<Option<String>, ApiError> {
+    kit_db::sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT s.kind FROM auth.sessions s WHERE s.id = $1 AND s.user_id = $2 AND {}",
+        live(auth)
+    )))
     .bind(session)
     .bind(user)
-    .fetch_one(&mut *conn)
+    .fetch_optional(&mut *conn)
     .await
-    .map_err(db_err)?;
-    if open { Ok(()) } else { Err(signed_out()) }
+    .map_err(db_err)
+}
+
+/// The SQL condition for a session `s` that still signs its user in: not ended, not expired and
+/// not older than [`crate::SessionLimits`] allow.
+pub(crate) fn live(auth: &Auth) -> String {
+    let limits = auth.0.session_limits;
+    format!(
+        "s.revoked_at IS NULL AND s.expires_at > now()
+         AND s.created_at > now() - make_interval(days => CASE s.kind WHEN 'staff' THEN {} ELSE {} END)",
+        days_i32(limits.staff_max_days),
+        days_i32(limits.customer_max_days)
+    )
 }
 
 /// Permissions of a user for a session kind. Customer sessions never get staff-role permissions.
@@ -190,12 +215,23 @@ pub(crate) async fn permissions(
     user_id: Uuid,
     kind: &str,
 ) -> Result<(Vec<String>, BTreeSet<String>), ApiError> {
+    let mut conn = auth.db().pool().acquire().await.map_err(db_err)?;
+    permissions_in(auth, &mut conn, user_id, kind).await
+}
+
+/// [`permissions`] on the caller's connection.
+pub(crate) async fn permissions_in(
+    auth: &Auth,
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    kind: &str,
+) -> Result<(Vec<String>, BTreeSet<String>), ApiError> {
     let rows: Vec<(String, bool, bool, Vec<String>)> = kit_db::sqlx::query_as(
         "SELECT r.name, r.staff, r.all_perms, r.perms FROM auth.user_roles ur
          JOIN auth.roles r ON r.id = ur.role_id WHERE ur.user_id = $1 ORDER BY r.name",
     )
     .bind(user_id)
-    .fetch_all(auth.db().pool())
+    .fetch_all(&mut *conn)
     .await
     .map_err(db_err)?;
     let mut roles = Vec::new();
@@ -225,18 +261,17 @@ pub(crate) async fn lookup(
     headers: &HeaderMap,
 ) -> Result<Option<(SessionInfo, Principal)>, ApiError> {
     let limits = auth.0.session_limits;
-    let row: Option<(Uuid, Uuid, String, DateTime<Utc>)> = kit_db::sqlx::query_as(
-        "SELECT s.id, s.user_id, s.kind, s.last_seen_at FROM auth.sessions s
+    let row: Option<(Uuid, Uuid, String, DateTime<Utc>)> =
+        kit_db::sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT s.id, s.user_id, s.kind, s.last_seen_at FROM auth.sessions s
          JOIN auth.users u ON u.id = s.user_id
-         WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > now() AND u.status = 'active'
-           AND s.created_at > now() - make_interval(days => CASE s.kind WHEN 'staff' THEN $2 ELSE $3 END)",
-    )
-    .bind(crypto::sha256(token.as_bytes()))
-    .bind(days_i32(limits.staff_max_days))
-    .bind(days_i32(limits.customer_max_days))
-    .fetch_optional(auth.db().pool())
-    .await
-    .map_err(db_err)?;
+         WHERE s.token_hash = $1 AND u.status = 'active' AND {}",
+            live(auth)
+        )))
+        .bind(crypto::sha256(token.as_bytes()))
+        .fetch_optional(auth.db().pool())
+        .await
+        .map_err(db_err)?;
     let Some((id, user_id, kind, last_seen)) = row else {
         return Ok(None);
     };
@@ -248,7 +283,7 @@ pub(crate) async fn lookup(
                     expires_at = LEAST(now() + make_interval(days => $2),
                                        created_at + make_interval(days => $4)),
                     ip_prefix = COALESCE($3, ip_prefix)
-             WHERE id = $1",
+             WHERE id = $1 AND last_seen_at < now() - interval '5 minutes'",
         )
         .bind(id)
         .bind(days_i32(auth.config().session_days))
@@ -405,10 +440,5 @@ where
 }
 
 pub(crate) fn client_ip(auth: &Auth, headers: &HeaderMap) -> String {
-    headers
-        .get(auth.config().client_ip_header.as_str())
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".into())
+    kit_http::client_ip(headers, &auth.config().client_ip_header)
 }

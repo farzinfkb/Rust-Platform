@@ -446,6 +446,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn put_signs_the_type_and_the_length() {
+        let (s, server) = answering(status("200 OK"));
+        s.put(V, "a/k.png", "image/png", b"12345".to_vec())
+            .await
+            .unwrap();
+        let head = server.join().unwrap().to_ascii_lowercase();
+        assert!(head.starts_with("put /private/a/k.png?"), "{head}");
+        for line in [
+            "x-amz-signedheaders=content-length%3bcontent-type%3bhost",
+            "\r\ncontent-type: image/png\r\n",
+            "\r\ncontent-length: 5\r\n",
+        ] {
+            assert!(head.contains(line), "{line}: {head}");
+        }
+    }
+
+    #[tokio::test]
     async fn first_bytes_asks_for_a_range_and_copes_with_a_store_that_ignores_it() {
         for line in ["206 Partial Content", "200 OK"] {
             let (s, server) = answering(format!(

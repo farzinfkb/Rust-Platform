@@ -21,22 +21,78 @@ pub(crate) fn percent_decoded(s: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| s.to_owned())
 }
 
-/// The first `$ref` that points inside a component's schema. The generated type of a schema has no
-/// `properties` or `items` to follow it into.
-pub(crate) fn inner_ref(v: &Value) -> Option<&str> {
+/// Why a `$ref` has no type.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BadRef<'a> {
+    /// It points inside a component's schema: the generated type has no `properties` or `items` to
+    /// follow it into.
+    Inner(&'a str),
+    /// It is no component of this document.
+    Unknown(&'a str),
+}
+
+/// Keywords whose object maps names (of properties, schemas, statuses) to values. A name is no keyword,
+/// even if it reads like one: a property may be called `default`.
+const NAME_MAPS: [&str; 16] = [
+    "$defs",
+    "callbacks",
+    "content",
+    "definitions",
+    "dependentSchemas",
+    "headers",
+    "links",
+    "parameters",
+    "pathItems",
+    "paths",
+    "patternProperties",
+    "properties",
+    "requestBodies",
+    "responses",
+    "schemas",
+    "webhooks",
+];
+
+/// The first `$ref` of the document that has no type.
+pub(crate) fn bad_ref(doc: &Value) -> Option<BadRef<'_>> {
+    find(doc, doc, false)
+}
+
+fn find<'a>(doc: &Value, v: &'a Value, names: bool) -> Option<BadRef<'a>> {
     match v {
-        Value::Array(a) => a.iter().find_map(inner_ref),
+        Value::Array(a) => a.iter().find_map(|v| find(doc, v, false)),
         Value::Object(o) => o.iter().find_map(|(k, v)| match (k.as_str(), v) {
-            ("$ref", Value::String(r)) => r
-                .strip_prefix("#/components/schemas/")
-                .is_some_and(|name| name.contains('/'))
-                .then_some(r.as_str()),
+            _ if names => find(doc, v, false),
+            ("$ref", Value::String(r)) => check(doc, r),
             // data, not schemas
             ("example" | "examples" | "default" | "const" | "enum", _) => None,
-            _ => inner_ref(v),
+            (k, _) => find(doc, v, NAME_MAPS.contains(&k)),
         }),
         _ => None,
     }
+}
+
+fn check<'a>(doc: &Value, r: &'a str) -> Option<BadRef<'a>> {
+    let Some((section, name)) = r
+        .strip_prefix("#/components/")
+        .and_then(|p| p.split_once('/'))
+    else {
+        return Some(BadRef::Unknown(r));
+    };
+    if name.contains('/') {
+        return Some(BadRef::Inner(r));
+    }
+    let known = doc
+        .get("components")
+        .and_then(|c| c.get(section))
+        .and_then(|s| s.get(pointer_decoded(name)));
+    known.is_none().then_some(BadRef::Unknown(r))
+}
+
+/// One segment of a reference: a JSON pointer inside a URI fragment.
+fn pointer_decoded(segment: &str) -> String {
+    percent_decoded(segment)
+        .replace("~1", "/")
+        .replace("~0", "~")
 }
 
 /// `#/components/schemas/User` -> `components["schemas"]["User"]`
@@ -44,9 +100,7 @@ pub(crate) fn ref_type(r: &str) -> String {
     let Some(p) = r.strip_prefix("#/") else {
         return "unknown".into();
     };
-    let mut parts = p
-        .split('/')
-        .map(|s| percent_decoded(s).replace("~1", "/").replace("~0", "~"));
+    let mut parts = p.split('/').map(pointer_decoded);
     let mut out = parts.next().unwrap_or_default();
     // the first segment is written bare: anything but a plain name would be code
     if !is_ident(&out) {
@@ -76,12 +130,51 @@ mod tests {
         for odd in ["100%", "%zz", "%", "%\u{e9}1"] {
             assert_eq!(percent_decoded(odd), odd);
         }
-        let doc =
-            |r: &str| json!({"openapi": "3.1.0", "components": {"schemas": {"B": {"$ref": r}}}});
+        let doc = |r: &str| {
+            json!({"openapi": "3.1.0", "components": {"schemas": {
+                "A": {"type": "string"}, "x/{y}": {"type": "string"}, "B": {"$ref": r}
+            }}})
+        };
         assert!(generate(&doc("#/components/schemas/A")).is_ok());
+        assert!(generate(&doc("#/components/schemas/x~1%7By%7D")).is_ok());
         let inner = "#/components/schemas/A/properties/b";
         assert_eq!(generate(&doc(inner)), Err(Error::InnerRef(inner.into())));
         let shown = json!({"openapi": "3.1.0", "example": {"$ref": inner}});
         assert!(generate(&shown).is_ok(), "an example is data");
+    }
+
+    #[test]
+    fn a_reference_to_nothing_is_an_error() {
+        for r in [
+            "#/components/schemas/Missing",
+            "#/components/responses/A",
+            "#/components/schemas",
+            "#/paths/x",
+            "other.json#/components/schemas/A",
+        ] {
+            let doc = json!({"openapi": "3.1.0", "components": {"schemas": {
+                "A": {"type": "string"}, "B": {"$ref": r}
+            }}});
+            assert_eq!(generate(&doc), Err(Error::UnknownRef(r.into())));
+        }
+    }
+
+    #[test]
+    fn a_property_named_like_a_keyword_is_looked_into() {
+        let missing = "#/components/schemas/Missing";
+        for name in ["default", "example", "enum", "const", "properties", "$ref"] {
+            let doc = json!({"openapi": "3.1.0", "components": {"schemas": {
+                "A": {"type": "object", "properties": {name: {"$ref": missing}}}
+            }}});
+            assert_eq!(
+                generate(&doc),
+                Err(Error::UnknownRef(missing.into())),
+                "{name}"
+            );
+        }
+        let doc = json!({"openapi": "3.1.0", "components": {"schemas": {
+            "A": {"type": "object", "default": {"$ref": missing}}
+        }}});
+        assert!(generate(&doc).is_ok(), "a default value is data");
     }
 }

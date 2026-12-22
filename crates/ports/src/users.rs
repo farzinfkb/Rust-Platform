@@ -102,7 +102,8 @@ pub trait UserDirectoryPort: Send + Sync {
     /// Takes a shared row lock on the user (`FOR SHARE`, held until the caller's transaction ends)
     /// and returns the status (`active`, `blocked`, `deleted`); `None` when the user is unknown.
     /// Account deletion approval locks the same row `FOR UPDATE`, so a start path that calls this
-    /// inside its own transaction either finishes before the erasure or sees `deleted`.
+    /// inside its own transaction either finishes before the erasure or sees `deleted`. Call it before
+    /// locking rows of your own: the approval locks the user first, so the other order can deadlock.
     ///
     /// Default: the status [`UserDirectoryPort::summaries`] reports, without a lock: an erased
     /// account is refused, but one erased during the caller's transaction is not noticed. A
@@ -152,8 +153,10 @@ pub trait UserDirectoryPort: Send + Sync {
         Ok(None)
     }
 
-    /// Users whose display name, e-mail or phone number contains `needle` (case-insensitive), at
-    /// most `limit` ids (staff order search). The needle is personal data: never
+    /// Users found by `needle`, at most `limit` ids (staff order search): a word of the display name
+    /// or of the e-mail starts with it (case-insensitive), or the phone number starts or ends with
+    /// its digits (three at least, with or without the country code). Not the middle of a word:
+    /// `ezaei` does not find `Rezaei`. The needle is personal data: never
     /// log it. Default: unsupported, so existing implementations keep working.
     async fn search_ids(
         &self,
@@ -185,6 +188,7 @@ pub async fn is_deleted_locked(
 
 /// Grants and revokes roles by name (implemented by auth). Both calls are idempotent and run on
 /// the caller's connection so a role change can share a transaction with the caller's own rows.
+/// Both may lock the user: call them before locking rows of your own.
 /// Roles take effect on the user's next request (permissions are read per request, not cached
 /// in the session).
 #[async_trait]

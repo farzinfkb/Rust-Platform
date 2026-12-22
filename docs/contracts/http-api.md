@@ -63,7 +63,8 @@ only routes that name a permission it holds; on public routes it counts as anony
 ## Idempotency
 
 A route that documents `Idempotency-Key` runs once per key: 1 to 128 visible ASCII characters. The same
-key while the first request still runs is `idempotency_conflict`; the same key with different data is
+key after the first request ended gives its answer again. While the first one still runs, a route either
+waits for it or answers `idempotency_conflict`: try again shortly. The same key with different data is
 `idempotency_mismatch`. Where the header is required, a missing one is `validation_failed`.
 
 ## Concurrent edits

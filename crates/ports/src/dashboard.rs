@@ -13,7 +13,7 @@ use serde::Serialize;
 use crate::{PgConnection, PortError, Uuid};
 
 /// One staff member's share of the ticket queue, a snapshot of now.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct OperatorLoad {
     /// Id of the staff member.
     pub staff_id: Uuid,
@@ -27,6 +27,18 @@ pub struct OperatorLoad {
     pub waiting: i64,
     /// Of those, the ones past their SLA target.
     pub breached: i64,
+}
+
+/// Without the name, which may be a work e-mail.
+impl std::fmt::Debug for OperatorLoad {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OperatorLoad")
+            .field("staff_id", &self.staff_id)
+            .field("active", &self.active)
+            .field("waiting", &self.waiting)
+            .field("breached", &self.breached)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The ticket queue now.
@@ -53,6 +65,9 @@ pub struct TicketKpis {
 }
 
 /// FX requests paid today in one currency.
+///
+/// The two amounts are plain JSON numbers, unlike money everywhere else in the API: a consumer reads
+/// them that way today. They become money objects with the next breaking release.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct FxPaidToday {
     /// Currency code (`USD`).

@@ -226,7 +226,10 @@ pub(crate) struct AdminStaff {
     pub totp_enabled: bool,
     /// `active`, `blocked` (disabled) or `deleted`.
     pub status: String,
-    /// Too many wrong passwords: sign-in is refused until the lock ends.
+    /// Sign-in is refused for now: after 20 failed second factors, for up to a day, or after 100
+    /// wrong passwords from many networks, for up to 15 minutes (networks the account was used from
+    /// before are not held up). "Enable" lifts it. Ten wrong passwords from one network stop that
+    /// network only and do not show here.
     pub locked: bool,
     pub created_at: DateTime<Utc>,
     /// Most recent staff sign-in (session start).
@@ -361,7 +364,9 @@ pub(crate) struct AdminAuditEntry {
     /// `user`, `staff` or `role`.
     pub target_kind: String,
     pub target_id: Uuid,
-    /// Names only (roles, permissions, statuses); never personal data.
+    /// What changed: names of roles, permissions and statuses, counts, masked contacts, and the
+    /// reason staff typed for a block, a contact change or a deletion. That text may name a person:
+    /// show it to auditors only. Never a full contact value or a secret.
     pub detail: Value,
     pub created_at: DateTime<Utc>,
 }

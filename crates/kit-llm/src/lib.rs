@@ -6,7 +6,8 @@
 //!   goes in `output_config.format`. The temperature is not sent: current models refuse it. Thinking counts
 //!   towards the token limit; `LLM_EFFORT` says how much of it to do.
 //! * `openai_compatible`: `POST {base}/chat/completions` (`Authorization: Bearer`), the shape
-//!   most hosted and self-hosted gateways speak. Structured output goes in `response_format`.
+//!   most hosted and self-hosted gateways speak. Structured output goes in `response_format`, the token
+//!   limit in `max_tokens`, or in `max_completion_tokens` with `LLM_TOKEN_FIELD` (OpenAI's own newer models).
 //!
 //! Structured output is strict. Give [`LlmRequest::response_format`] a schema in which **every**
 //! object, nested ones included, has `additionalProperties: false` and lists all of its properties
@@ -66,6 +67,26 @@ pub enum Provider {
     OpenAiCompatible,
 }
 
+/// The field that carries the answer's token limit to an `openai_compatible` server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TokenField {
+    /// `max_tokens`: what most gateways and self-hosted servers read.
+    #[default]
+    MaxTokens,
+    /// `max_completion_tokens`: OpenAI's own newer models refuse the other one.
+    MaxCompletionTokens,
+}
+
+impl TokenField {
+    /// The name of the field, which is also the value of `LLM_TOKEN_FIELD`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TokenField::MaxTokens => "max_tokens",
+            TokenField::MaxCompletionTokens => "max_completion_tokens",
+        }
+    }
+}
+
 impl Provider {
     /// Reads `anthropic` or `openai_compatible`, ignoring case and surrounding whitespace; `None`
     /// for anything else.
@@ -93,6 +114,8 @@ pub struct LlmConfig {
     /// How much work the model puts into an answer, thinking included: one of [`EFFORTS`]; `None`
     /// leaves the model's default. `anthropic` only.
     pub effort: Option<String>,
+    /// Where the token limit goes. `openai_compatible` only.
+    pub token_field: TokenField,
     /// Limit for one request, including reading the answer.
     pub timeout: Duration,
     /// Calls allowed in flight at once; further ones fail with [`LlmError::Busy`].
@@ -106,6 +129,7 @@ impl std::fmt::Debug for LlmConfig {
             .field("base_url_host", &host_of(&self.base_url))
             .field("model", &self.model)
             .field("effort", &self.effort)
+            .field("token_field", &self.token_field)
             .field("timeout", &self.timeout)
             .field("max_concurrent", &self.max_concurrent)
             .finish_non_exhaustive()
@@ -121,7 +145,7 @@ fn host_of(url: &str) -> String {
 
 impl LlmConfig {
     /// Reads `LLM_PROVIDER`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` and the optional
-    /// `LLM_EFFORT` / `LLM_TIMEOUT_SECS` / `LLM_MAX_CONCURRENT` through `get`.
+    /// `LLM_EFFORT` / `LLM_TOKEN_FIELD` / `LLM_TIMEOUT_SECS` / `LLM_MAX_CONCURRENT` through `get`.
     ///
     /// `Ok(None)` when `LLM_PROVIDER` is unset or blank (the feature is off). A provider with a
     /// missing or invalid companion setting is an error naming the variable (never its value).
@@ -172,6 +196,18 @@ impl LlmConfig {
                 return Err(format!("LLM_EFFORT must be one of {}", EFFORTS.join(", ")));
             }
         }
+        let token_field = match var("LLM_TOKEN_FIELD").map(|f| f.to_ascii_lowercase()) {
+            None => TokenField::default(),
+            Some(_) if provider != Provider::OpenAiCompatible => {
+                return Err(
+                    "LLM_TOKEN_FIELD works with LLM_PROVIDER=openai_compatible only".into(),
+                );
+            }
+            Some(f) => [TokenField::MaxTokens, TokenField::MaxCompletionTokens]
+                .into_iter()
+                .find(|t| t.as_str() == f)
+                .ok_or("LLM_TOKEN_FIELD must be max_tokens or max_completion_tokens")?,
+        };
         let timeout = match var("LLM_TIMEOUT_SECS") {
             None => DEFAULT_TIMEOUT_SECS,
             Some(v) => v
@@ -194,6 +230,7 @@ impl LlmConfig {
             api_key: Secret::new(api_key),
             model,
             effort,
+            token_field,
             timeout: Duration::from_secs(timeout),
             max_concurrent,
         }))
@@ -243,7 +280,7 @@ impl HttpLlm {
             ),
             Provider::OpenAiCompatible => (
                 format!("{}/chat/completions", self.cfg.base_url),
-                openai_body(&self.cfg.model, req),
+                openai_body(&self.cfg.model, self.cfg.token_field, req),
             ),
         }
     }
@@ -269,7 +306,7 @@ fn anthropic_body(model: &str, effort: Option<&str>, req: &LlmRequest) -> Value 
     body
 }
 
-fn openai_body(model: &str, req: &LlmRequest) -> Value {
+fn openai_body(model: &str, token_field: TokenField, req: &LlmRequest) -> Value {
     let mut messages = Vec::with_capacity(req.messages.len() + 1);
     if !req.system.is_empty() {
         messages.push(json!({"role": "system", "content": req.system}));
@@ -277,7 +314,8 @@ fn openai_body(model: &str, req: &LlmRequest) -> Value {
     for m in &req.messages {
         messages.push(json!({"role": m.role.as_str(), "content": m.content}));
     }
-    let mut body = json!({"model": model, "max_tokens": req.max_tokens, "messages": messages});
+    let mut body = json!({"model": model, "messages": messages});
+    body[token_field.as_str()] = json!(req.max_tokens);
     if let Some(t) = req.temperature {
         body["temperature"] = json!(t);
     }
@@ -331,11 +369,17 @@ fn parse_openai(v: &Value) -> Option<LlmResponse> {
         .get("refusal")
         .and_then(Value::as_str)
         .is_some_and(|r| !r.is_empty());
-    let text = message
-        .get("content")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
+    let text = match message.get("content") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        // Some gateways answer in parts, as requests may be written.
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect(),
+        Some(_) => return None,
+    };
     let usage = v.get("usage").cloned().unwrap_or(Value::Null);
     // Some compatible servers leave the reason out of a complete answer.
     let stop_reason = match choice.get("finish_reason").and_then(Value::as_str) {
@@ -594,5 +638,35 @@ mod tests {
         let d = format!("{r:?}");
         assert!(!d.contains("secret"));
         assert!(d.contains("prompt_chars"));
+    }
+
+    #[test]
+    fn the_token_field_is_a_setting_of_openai_compatible_servers() {
+        let with = |provider, field| {
+            LlmConfig::from_lookup(lookup(&[
+                ("LLM_PROVIDER", provider),
+                ("LLM_API_KEY", "k"),
+                ("LLM_BASE_URL", "https://llm.example.com/v1"),
+                ("LLM_MODEL", "m"),
+                ("LLM_TOKEN_FIELD", field),
+            ]))
+        };
+        let request = LlmRequest::new("", vec![LlmMessage::user("Hi")], 300);
+        for (field, sent, absent) in [
+            ("", "max_tokens", "max_completion_tokens"),
+            ("max_tokens", "max_tokens", "max_completion_tokens"),
+            (
+                "Max_Completion_Tokens",
+                "max_completion_tokens",
+                "max_tokens",
+            ),
+        ] {
+            let c = with("openai_compatible", field).unwrap().unwrap();
+            let body = openai_body(&c.model, c.token_field, &request);
+            assert_eq!(body[sent], 300, "{field}");
+            assert!(body.get(absent).is_none(), "{field}");
+        }
+        assert!(with("openai_compatible", "tokens").is_err());
+        assert!(with("anthropic", "max_tokens").is_err());
     }
 }

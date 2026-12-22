@@ -12,10 +12,10 @@ repository.workspace = true
 [features]
 default = []
 # Throwaway-database harness for tests in this and other crates.
-testing = []
+testing = ["tokio/net", "tokio/io-util", "tokio/macros", "tokio/sync"]
 
 [dependencies]
-sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "macros"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "uuid", "chrono", "json", "macros"] }
 tokio = { version = "1", features = ["rt", "time"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 sha2 = "0.11"

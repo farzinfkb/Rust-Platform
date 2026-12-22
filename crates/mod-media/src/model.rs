@@ -89,13 +89,14 @@ pub struct MediaView<P> {
     pub visibility: Visibility,
     /// Upload state; only `ready` files have a URL.
     pub status: MediaStatus,
-    /// The uploader's file name (display only).
+    /// The uploader's file name (display only). Empty for a public file of somebody else, unless the
+    /// caller has `media.manage`.
     pub filename: String,
     /// MIME type, lower case and without parameters.
     pub content_type: String,
     /// Bytes.
     pub size: i64,
-    /// User who uploaded the file.
+    /// User who uploaded the file. The nil UUID where `filename` is withheld.
     pub owner_id: Uuid,
     /// Public objects: the permanent URL. Private objects: a presigned GET URL, only for people
     /// allowed to read them. `null` until the object is `ready`.

@@ -483,7 +483,7 @@ where
             .execute(&mut *tx)
             .await;
     if let Err(e) = inserted {
-        if e.as_database_error().and_then(|d| d.code()).as_deref() == Some("23505") {
+        if kit_db::is_unique_violation(&e) {
             return Err(already_requested());
         }
         return Err(session::db_err(e));

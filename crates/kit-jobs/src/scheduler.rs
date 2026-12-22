@@ -14,14 +14,17 @@ const RETRY: chrono::Duration = chrono::Duration::seconds(2);
 /// Missed ticks looked at one by one before jumping ahead.
 const MAX_CATCH_UP: usize = 1_000;
 
+/// Longest sleep: after a clock step or a paused machine a tick is late by no more than this.
+const MAX_SLEEP: Duration = Duration::from_secs(30);
+
 /// Why a task could not be registered.
 #[derive(Debug, thiserror::Error)]
 pub enum ScheduleError {
-    /// The cron expression did not parse; holds the parser's message.
+    /// The cron expression did not parse, or no date ever matches it (30 February); holds the reason.
     #[error("invalid cron expression: {0}")]
     Cron(String),
-    /// The interval is shorter than 1 ms.
-    #[error("interval must be at least 1 millisecond")]
+    /// The interval is shorter than 1 ms, or so long that its next tick has no date.
+    #[error("interval must be at least 1 millisecond and end within the supported years")]
     Interval,
 }
 
@@ -129,7 +132,7 @@ impl Scheduler {
     ///
     /// # Errors
     ///
-    /// [`ScheduleError::Cron`] if `expr` does not parse.
+    /// [`ScheduleError::Cron`] if `expr` does not parse or never fires.
     pub fn cron(self, kind: impl Into<String>, expr: &str) -> Result<Self, ScheduleError> {
         self.cron_with(kind, expr, Value::Object(serde_json::Map::new()))
     }
@@ -138,7 +141,7 @@ impl Scheduler {
     ///
     /// # Errors
     ///
-    /// [`ScheduleError::Cron`] if `expr` does not parse.
+    /// [`ScheduleError::Cron`] if `expr` does not parse or never fires.
     pub fn cron_with(
         mut self,
         kind: impl Into<String>,
@@ -151,14 +154,18 @@ impl Scheduler {
             .parse(expr)
             .map_err(|e| ScheduleError::Cron(e.to_string()))?;
         let kind = kind.into();
-        self.tasks.push(Task {
+        let task = Task {
             nth: self.tasks.iter().filter(|t| t.kind == kind).count(),
             kind,
             queue: crate::job::DEFAULT_QUEUE.to_owned(),
             payload,
             max_attempts: crate::job::DEFAULT_MAX_ATTEMPTS,
             schedule: Schedule::Cron(Box::new(cron)),
-        });
+        };
+        if task.next_after(Utc::now()).is_none() {
+            return Err(ScheduleError::Cron("no date ever matches".to_owned()));
+        }
+        self.tasks.push(task);
         Ok(self)
     }
 
@@ -166,7 +173,7 @@ impl Scheduler {
     ///
     /// # Errors
     ///
-    /// [`ScheduleError::Interval`] if `interval` is shorter than 1 ms.
+    /// [`ScheduleError::Interval`] if `interval` is shorter than 1 ms or too long to have a next tick.
     pub fn every(self, kind: impl Into<String>, interval: Duration) -> Result<Self, ScheduleError> {
         self.every_with(kind, interval, Value::Object(serde_json::Map::new()))
     }
@@ -175,7 +182,7 @@ impl Scheduler {
     ///
     /// # Errors
     ///
-    /// [`ScheduleError::Interval`] if `interval` is shorter than 1 ms.
+    /// [`ScheduleError::Interval`] if `interval` is shorter than 1 ms or too long to have a next tick.
     pub fn every_with(
         mut self,
         kind: impl Into<String>,
@@ -186,14 +193,18 @@ impl Scheduler {
             return Err(ScheduleError::Interval);
         }
         let kind = kind.into();
-        self.tasks.push(Task {
+        let task = Task {
             nth: self.tasks.iter().filter(|t| t.kind == kind).count(),
             kind,
             queue: crate::job::DEFAULT_QUEUE.to_owned(),
             payload,
             max_attempts: crate::job::DEFAULT_MAX_ATTEMPTS,
             schedule: Schedule::Every(interval),
-        });
+        };
+        if task.next_after(Utc::now()).is_none() {
+            return Err(ScheduleError::Interval);
+        }
+        self.tasks.push(task);
         Ok(self)
     }
 
@@ -244,7 +255,7 @@ impl Scheduler {
                 cancel.cancelled().await;
                 return;
             };
-            let wait = (due - Utc::now()).to_std().unwrap_or(Duration::ZERO);
+            let wait = pause(due, Utc::now());
             tokio::select! {
                 () = cancel.cancelled() => return,
                 () = tokio::time::sleep(wait) => {}
@@ -256,7 +267,13 @@ impl Scheduler {
                     Some(s) if s.wake <= now => s.at,
                     _ => continue,
                 };
-                match self.fire_task(task, at).await {
+                // A database that does not answer must not hold the shutdown up. A tick cut off here may
+                // or may not be stored; the next process that asks for it finds out by its key.
+                let fired = tokio::select! {
+                    () = cancel.cancelled() => return,
+                    fired = self.fire_task(task, at) => fired,
+                };
+                match fired {
                     Ok(Some(id)) => {
                         tracing::debug!(kind = %task.kind, job = %id, "scheduled tick enqueued")
                     }
@@ -271,9 +288,20 @@ impl Scheduler {
                 *slot = task
                     .next_after(at.max(Utc::now() - chrono::Duration::milliseconds(1)))
                     .map(Slot::new);
+                if slot.is_none() {
+                    tracing::error!(kind = %task.kind, "schedule has no further tick; the task has ended");
+                }
             }
         }
     }
+}
+
+/// How long to sleep before looking at the clock again.
+fn pause(due: DateTime<Utc>, now: DateTime<Utc>) -> Duration {
+    (due - now)
+        .to_std()
+        .unwrap_or(Duration::ZERO)
+        .min(MAX_SLEEP)
 }
 
 #[cfg(test)]
@@ -320,5 +348,28 @@ mod tests {
                 .next_after(Utc::now())
                 .is_some()
         );
+    }
+
+    #[test]
+    fn a_long_wait_looks_at_the_clock_in_between() {
+        let now = Utc::now();
+        let after = |s| pause(now + chrono::Duration::seconds(s), now);
+        assert_eq!(after(-5), Duration::ZERO);
+        assert_eq!(after(7), Duration::from_secs(7));
+        assert_eq!(after(86_400), MAX_SLEEP);
+    }
+
+    #[tokio::test]
+    async fn a_schedule_that_never_fires_is_refused() {
+        let s = || Scheduler::new(PgPool::connect_lazy("postgres://localhost/none").unwrap());
+        assert!(matches!(
+            s().cron("k", "0 0 30 2 *"),
+            Err(ScheduleError::Cron(_))
+        ));
+        assert!(s().cron("k", "0 0 29 2 *").is_ok(), "leap days do come");
+        assert!(matches!(
+            s().every("k", Duration::MAX),
+            Err(ScheduleError::Interval)
+        ));
     }
 }

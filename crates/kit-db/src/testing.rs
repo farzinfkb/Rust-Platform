@@ -149,8 +149,9 @@ impl Drop for TestDb {
 }
 
 /// A canonical, order-independent description of everything in `schema`: tables and columns
-/// (type, nullability, default), constraints, indexes, views, sequences, functions and
-/// triggers. Two databases with equal snapshots have the same schema for that module. Built
+/// (type, nullability, default, identity), constraints, indexes, views, sequences (names), functions,
+/// aggregates and triggers (also whether they are disabled). Not covered: the order of columns, comments, privileges,
+/// row-level security, rules, sequence options and storage settings. Built
 /// from the catalog rather than `pg_dump`, so it needs no client binary of a matching version.
 /// The schema name is replaced by `$schema` so snapshots of different modules' copies compare.
 #[allow(
@@ -164,17 +165,19 @@ pub async fn schema_snapshot(db: &Db, schema: &str) -> Vec<String> {
                || CASE WHEN a.attnotnull THEN ' not null' ELSE '' END
                || coalesce(' default ' || pg_get_expr(d.adbin, d.adrelid), '')
                || CASE WHEN a.attgenerated <> '' THEN ' generated' ELSE '' END
+               || CASE a.attidentity WHEN 'a' THEN ' identity always'
+                                     WHEN 'd' THEN ' identity by default' ELSE '' END
           FROM pg_attribute a
           JOIN pg_class c ON c.oid = a.attrelid
           JOIN pg_namespace n ON n.oid = c.relnamespace
           LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
          WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'v', 'm') AND a.attnum > 0 AND NOT a.attisdropped
         UNION ALL
-        SELECT 'constraint ' || c.relname || ' ' || pg_get_constraintdef(k.oid)
+        SELECT 'constraint ' || c.relname || '.' || k.conname || ' ' || pg_get_constraintdef(k.oid)
           FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid
           JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1
         UNION ALL
-        SELECT 'domain-constraint ' || t.typname || ' ' || pg_get_constraintdef(k.oid)
+        SELECT 'domain-constraint ' || t.typname || '.' || k.conname || ' ' || pg_get_constraintdef(k.oid)
           FROM pg_constraint k JOIN pg_type t ON t.oid = k.contypid
           JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = $1
         UNION ALL
@@ -199,9 +202,17 @@ pub async fn schema_snapshot(db: &Db, schema: &str) -> Vec<String> {
         UNION ALL
         SELECT 'function ' || pg_get_functiondef(p.oid)
           FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-         WHERE n.nspname = $1 AND p.prokind IN ('f', 'p')
+         WHERE n.nspname = $1 AND p.prokind IN ('f', 'p', 'w')
+        UNION ALL
+        SELECT 'aggregate ' || p.oid::regprocedure || ' ' || g.aggtransfn || ' '
+               || format_type(g.aggtranstype, NULL) || ' ' || g.aggfinalfn
+               || coalesce(' ' || g.agginitval, '')
+          FROM pg_aggregate g JOIN pg_proc p ON p.oid = g.aggfnoid
+          JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = $1
         UNION ALL
         SELECT 'trigger ' || pg_get_triggerdef(t.oid)
+               || CASE t.tgenabled WHEN 'O' THEN '' WHEN 'D' THEN ' disabled'
+                                   ELSE ' enabled ' || t.tgenabled::text END
           FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
           JOIN pg_namespace n ON n.oid = c.relnamespace
          WHERE n.nspname = $1 AND NOT t.tgisinternal";
@@ -308,5 +319,59 @@ pub async fn baseline_diff(m: &ModuleMigrations, deps: &[&ModuleMigrations]) -> 
         only_history,
         only_baseline,
         rows,
+    }
+}
+
+/// A TCP proxy in front of Postgres whose connections can be made to die without a word, as after a
+/// failover or behind a firewall that forgets them: they stay open and nothing passes any more.
+pub struct SilentProxy {
+    port: u16,
+    dead: tokio::sync::watch::Sender<u64>,
+}
+
+#[allow(
+    clippy::expect_used,
+    clippy::missing_panics_doc,
+    reason = "test helper: failing is a panic"
+)]
+impl SilentProxy {
+    /// Listens on a free local port and forwards to the server of `options`.
+    pub async fn start(options: &sqlx::postgres::PgConnectOptions) -> SilentProxy {
+        let front = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the proxy");
+        let port = front.local_addr().expect("proxy address").port();
+        let to = (options.get_host().to_owned(), options.get_port());
+        let (dead, seen) = tokio::sync::watch::channel(0);
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = front.accept().await {
+                let Ok(mut server) = tokio::net::TcpStream::connect((to.0.as_str(), to.1)).await
+                else {
+                    continue;
+                };
+                let mut seen = seen.clone();
+                seen.mark_unchanged();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                        _ = seen.changed() => std::future::pending::<()>().await,
+                    }
+                });
+            }
+        });
+        SilentProxy { port, dead }
+    }
+
+    /// `options`, but through the proxy.
+    pub fn route(
+        &self,
+        options: sqlx::postgres::PgConnectOptions,
+    ) -> sqlx::postgres::PgConnectOptions {
+        options.host("127.0.0.1").port(self.port)
+    }
+
+    /// Silences every connection of this moment; later ones work.
+    pub fn silence(&self) {
+        self.dead.send_modify(|n| *n += 1);
     }
 }

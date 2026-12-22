@@ -59,7 +59,7 @@ async fn run_one(
     action: CustomerBulkAction,
     reason: &Option<String>,
 ) -> Result<Outcome, ApiError> {
-    let mut tx = auth.db().pool().begin().await.map_err(db_err)?;
+    let (mut tx, caller) = caller.begin(auth, permission(action), Some(id)).await?;
     let edit = StatusEdit {
         change: match action {
             CustomerBulkAction::Block => Change::Block,
@@ -69,7 +69,7 @@ async fn run_one(
         customers_only: true,
         reason: reason.clone(),
     };
-    let out = change_status_in_tx(auth, &mut tx, caller, id, &edit).await?;
+    let out = change_status_in_tx(auth, &mut tx, &caller, id, &edit).await?;
     tx.commit().await.map_err(db_err)?;
     Ok(out)
 }

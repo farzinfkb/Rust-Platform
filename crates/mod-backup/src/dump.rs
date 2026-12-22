@@ -244,13 +244,21 @@ impl Dumper for PgDump {
                 }
             }
         }
+        // The end of the output is not the end of the process. Asking instead of waiting leaves the child
+        // to the watchdog between two looks.
+        let status = loop {
+            let ended = child
+                .lock()
+                .map_err(|_| DumpError::Spawn)?
+                .try_wait()
+                .map_err(|_| DumpError::Spawn)?;
+            if let Some(status) = ended {
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
         let _ = done_tx.send(());
         let _ = watchdog.join();
-        let status = child
-            .lock()
-            .map_err(|_| DumpError::Spawn)?
-            .wait()
-            .map_err(|_| DumpError::Spawn)?;
         if timed_out.load(Ordering::SeqCst) {
             return Err(DumpError::Timeout);
         }
@@ -467,5 +475,15 @@ mod tests {
         let r = PgDump::new("/nonexistent/pg_dump", target(), Duration::from_secs(1))
             .dump(&mut Vec::new());
         assert_eq!(r, Err(DumpError::Spawn));
+    }
+
+    #[test]
+    fn a_child_that_closes_its_output_and_stays_is_timed_out() {
+        let (dir, bin) = script("echo PGDMP; exec sleep 30 >&-");
+        let started = Instant::now();
+        let r = PgDump::new(bin, target(), Duration::from_millis(500)).dump(&mut Vec::new());
+        assert_eq!(r, Err(DumpError::Timeout));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        cleanup(&dir);
     }
 }

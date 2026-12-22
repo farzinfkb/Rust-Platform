@@ -1,4 +1,4 @@
-//! In-app notifications (the bell): decisions, "In-app notifications: mod-inbox".
+//! In-app notifications (the bell). The contract is in `docs/contracts/v0.2.x-media-inbox-notify.md`.
 //!
 //! * Only `kind` + `params` are stored; title and body are rendered at read time in the request
 //!   locale (`Accept-Language`, fa default), so wording fixes and new locales apply to old rows.

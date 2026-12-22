@@ -147,3 +147,18 @@ fn the_input_schema_names_everything_a_call_needs() {
         assert!(loose["properties"][name].is_object(), "{name}");
     }
 }
+
+#[test]
+fn a_required_idempotency_key_is_an_argument_however_the_route_says_so() {
+    let perm = Access::Perm("things.edit");
+    let mut only_required = route(Method::Post, "/things", "addThing", perm);
+    only_required.idempotency_required = true;
+    let tool = tools(only_required).remove(0);
+    assert!(tool.idempotent && tool.idempotency_required);
+    let schema = &tool.input_schema;
+    assert!(
+        schema["properties"]["idempotency_key"].is_object(),
+        "{schema}"
+    );
+    assert_eq!(schema["required"], json!(["idempotency_key"]));
+}

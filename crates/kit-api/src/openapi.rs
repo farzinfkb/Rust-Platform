@@ -223,8 +223,8 @@ fn add_errors<S>(r: &Route<S>, responses: &mut Map<String, Value>) {
     let mut statuses: Vec<u16> = r.errors.iter().map(|e| e.status).collect();
     match r.access {
         Access::Public => {}
-        Access::Authenticated => statuses.push(401),
-        Access::Perm(_) | Access::AnyOf(_) => statuses.extend([401, 403]),
+        // 403: an API token on a signed-in-only route, or a missing permission.
+        Access::Authenticated | Access::Perm(_) | Access::AnyOf(_) => statuses.extend([401, 403]),
     }
     if r.body.is_some() {
         statuses.push(413);

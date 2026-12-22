@@ -669,3 +669,36 @@ async fn many_jobs_are_enqueued_like_single_ones() {
     }
     db.drop_db().await;
 }
+
+#[tokio::test]
+async fn batches_with_the_same_keys_in_another_order_do_not_deadlock() {
+    let db = TestDb::new().await;
+    let keys: Vec<String> = (0..200).map(|n| format!("k{n:03}")).collect();
+    let batch = |keys: Vec<String>| -> Vec<Job> {
+        keys.into_iter()
+            .map(|k| Job::new("t", json!({})).dedupe_key(k))
+            .collect()
+    };
+    let up = batch(keys.clone());
+    let down = batch(keys.into_iter().rev().collect());
+    for _ in 0..10 {
+        let (a, b) = tokio::join!(enqueue_many(&db.pool, &up), enqueue_many(&db.pool, &down));
+        assert_eq!(a.unwrap() + b.unwrap(), 200);
+        sqlx::query("DELETE FROM kit_jobs.jobs")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+    // Of two jobs with one key the earlier one is kept.
+    let twice = [
+        Job::new("first", json!({})).dedupe_key("same"),
+        Job::new("second", json!({})).dedupe_key("same"),
+    ];
+    assert_eq!(enqueue_many(&db.pool, &twice).await.unwrap(), 1);
+    let kind: String = sqlx::query_scalar("SELECT kind FROM kit_jobs.jobs")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(kind, "first");
+    db.drop_db().await;
+}

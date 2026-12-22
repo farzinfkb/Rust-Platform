@@ -3441,3 +3441,233 @@ async fn the_audit_log_cannot_be_changed_or_emptied() {
     }
     assert_eq!(e.audits("user.block", user).await, 1);
 }
+
+/// What the caller may do is looked at again once the write has its locks: a session layer that ran
+/// before the change does not help.
+#[tokio::test]
+async fn a_caller_disabled_or_demoted_while_the_request_waits_changes_nothing() {
+    let e = &env().await;
+    let roles = json!({"name": "late", "permissions": ["orders.view"]});
+    for (n, change, want) in [
+        (
+            "disabled",
+            "UPDATE auth.users SET status = 'blocked' WHERE id = $1",
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "signed-out",
+            "UPDATE auth.sessions SET revoked_at = now() WHERE user_id = $1",
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "demoted",
+            "DELETE FROM auth.user_roles WHERE user_id = $1",
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let (id, token) = e
+            .staff_session(&format!("{n}@example.com"), &["owner"])
+            .await;
+        let victim = e.staff(&format!("victim-{n}@example.com"), &[]).await;
+        let disable = format!("/api/v1/admin/staff/{victim}/disable");
+        let mut other = e.pool().begin().await.expect("tx");
+        kit_db::sqlx::query("SELECT 1 FROM auth.roles WHERE all_perms FOR UPDATE")
+            .execute(&mut *other)
+            .await
+            .expect("lock");
+        kit_db::sqlx::query(change)
+            .bind(id)
+            .execute(&mut *other)
+            .await
+            .expect("change");
+        let ((a, _, _), (b, _, _), ()) = tokio::join!(
+            e.call(
+                "POST",
+                "/api/v1/admin/roles",
+                Some(roles.clone()),
+                Some(&token)
+            ),
+            e.call("POST", &disable, None, Some(&token)),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                other.commit().await.expect("commit");
+            }
+        );
+        assert_eq!((a, b), (want, want), "{n}");
+        let active = "SELECT count(*) FROM auth.users WHERE id = $1 AND status = 'active'";
+        assert_eq!(e.count(active, victim).await, 1, "{n}");
+    }
+    let made = "SELECT count(*) FROM auth.roles WHERE name = 'late'";
+    assert_eq!(e.total(made).await, 0);
+}
+
+#[tokio::test]
+async fn the_staff_list_shows_a_refused_sign_in_and_enable_lifts_it() {
+    let e = &env().await;
+    let (_, t) = owner(e, "boss@example.com").await;
+    let (id, uri) = cli_staff(e, "s@example.com", &["support"]).await;
+    let locked = async || {
+        let (_, v, _) = e.call("GET", "/api/v1/admin/staff", None, Some(&t)).await;
+        let rows = v["results"].as_array().expect("rows").clone();
+        let row = rows.iter().find(|r| r["id"] == id.to_string());
+        row.expect("listed")["locked"].as_bool().expect("bool")
+    };
+    let sign_in = async || {
+        e.call(
+            "POST",
+            "/api/v1/auth/staff/login",
+            Some(json!({"email": "s@example.com", "password": PASSWORD})),
+            None,
+        )
+        .await
+    };
+    // Password and a wrong code: 422 when neither step is limited.
+    let try_in = async || {
+        let (st, v, _) = sign_in().await;
+        if st != StatusCode::OK {
+            return st;
+        }
+        let body = json!({"challenge": v["challenge"], "code": "000000"});
+        let path = "/api/v1/auth/staff/totp";
+        e.call("POST", path, Some(body), None).await.0
+    };
+    let enable = format!("/api/v1/admin/staff/{id}/enable");
+    assert!(!locked().await);
+    // Both kinds of limit that hold on every network.
+    for spend in ["wrong passwords", "wrong codes"] {
+        if spend == "wrong codes" {
+            kit_db::sqlx::query(
+                "INSERT INTO auth.rate_limits (key, window_start, count)
+                 VALUES ('staff-2fa:' || $1::text, now(), 20)
+                 ON CONFLICT (key) DO UPDATE SET count = 20",
+            )
+            .bind(id)
+            .execute(e.pool())
+            .await
+            .expect("limit");
+        } else {
+            let body = json!({"email": "s@example.com", "password": "wrong password!"});
+            let path = "/api/v1/auth/staff/login";
+            e.call("POST", path, Some(body), None).await;
+            // As if many networks had filled it.
+            kit_db::sqlx::query(
+                "UPDATE auth.rate_limits SET count = 100 WHERE key LIKE 'staff-email:%'",
+            )
+            .execute(e.pool())
+            .await
+            .expect("limits");
+        }
+        assert_eq!(try_in().await, StatusCode::TOO_MANY_REQUESTS, "{spend}");
+        assert!(locked().await, "{spend}");
+        let before = e.audits("staff.unlock", id).await;
+        for _ in 0..2 {
+            let (st, _, _) = e.call("POST", &enable, None, Some(&t)).await;
+            assert_eq!(st, StatusCode::NO_CONTENT);
+        }
+        assert!(!locked().await, "{spend}");
+        assert_eq!(e.audits("staff.unlock", id).await, before + 1, "{spend}");
+        assert_eq!(try_in().await, StatusCode::UNPROCESSABLE_ENTITY, "{spend}");
+    }
+    assert!(e.login("s@example.com", PASSWORD, &uri).await.is_some());
+}
+
+#[tokio::test]
+async fn sessions_past_their_end_or_their_longest_life_are_neither_shown_nor_counted() {
+    let e = &env().await;
+    let (_, t) = owner(e, "boss@example.com").await;
+    let user = e.customer("+989120000001", None).await;
+    e.session(user, "customer").await;
+    let expired = e.session(user, "customer").await;
+    let old = e.session(user, "customer").await;
+    for (token, set) in [
+        (&expired, "expires_at = now() - interval '1 minute'"),
+        (&old, "created_at = now() - interval '4000 days'"),
+    ] {
+        kit_db::sqlx::query(kit_db::sqlx::AssertSqlSafe(format!(
+            "UPDATE auth.sessions SET {set} WHERE token_hash = $1"
+        )))
+        .bind(Sha256::digest(token.as_bytes()).to_vec())
+        .execute(e.pool())
+        .await
+        .expect("age");
+        let me = e.call("GET", "/api/v1/me", None, Some(token)).await;
+        assert_eq!(me.0, StatusCode::UNAUTHORIZED, "{set}");
+    }
+    let path = format!("/api/v1/admin/users/{user}/sessions");
+    let (_, v, _) = e.call("GET", &path, None, Some(&t)).await;
+    assert_eq!(v["count"], 1, "{v}");
+    let revoke = format!("/api/v1/admin/users/{user}/sessions/revoke-all");
+    let (st, v, _) = e.call("POST", &revoke, None, Some(&t)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    // The expired one has ended by itself; the over-aged one is ended for good.
+    assert_eq!(v["revoked"], 2, "{v}");
+}
+
+#[tokio::test]
+async fn a_block_body_that_is_too_large_answers_413() {
+    let e = &env().await;
+    let (_, t) = owner(e, "boss@example.com").await;
+    let user = e.customer("+989120000001", None).await;
+    let path = format!("/api/v1/admin/users/{user}/block");
+    let body = json!({"reason": "x".repeat(3 * 1024 * 1024)});
+    let (st, v, _) = e.call("POST", &path, Some(body), Some(&t)).await;
+    assert_eq!(
+        (st, code(&v)),
+        (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large")
+    );
+}
+
+#[tokio::test]
+async fn taking_permissions_out_of_a_role_needs_those_of_its_members() {
+    let e = &env().await;
+    let junior = ["roles.manage", "orders.view", "tickets.view"];
+    e.role("junior", &junior).await;
+    let role = e.role("shared", &["orders.view", "tickets.view"]).await;
+    e.role("users_role", &["users.manage"]).await;
+    let (_, jt) = e.staff_session("j@example.com", &["junior"]).await;
+    let (_, ot) = owner(e, "o@example.com").await;
+    let senior = e.staff("t@example.com", &["shared"]).await;
+    let path = format!("/api/v1/admin/roles/{role}");
+    let edit = async |permissions: Value, token: &str| {
+        let body = json!({"permissions": permissions});
+        let (st, v, _) = e.call("PATCH", &path, Some(body), Some(token)).await;
+        (st, code(&v).to_owned())
+    };
+    // Members no stronger than the caller.
+    let (st, _) = edit(json!(["orders.view"]), &jt).await;
+    assert_eq!(st, StatusCode::OK);
+    e.give(senior, "users_role").await;
+    let (st, why) = edit(json!([]), &jt).await;
+    assert_eq!(
+        (st, why.as_str()),
+        (StatusCode::FORBIDDEN, "escalation_denied")
+    );
+    // Adding takes nothing from anybody, and an owner may do both.
+    let (st, _) = edit(json!(["orders.view", "tickets.view"]), &jt).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(edit(json!([]), &ot).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_cli_and_the_panel_creating_one_account_do_not_deadlock() {
+    let e = &env().await;
+    let (_, t) = owner(e, "boss@example.com").await;
+    for n in 0..5 {
+        let email = format!("new{n}@example.com");
+        let body = json!({"email": email, "password": PASSWORD, "roles": ["owner"]});
+        let (panel, cli) = tokio::join!(
+            e.call("POST", "/api/v1/admin/staff", Some(body), Some(&t)),
+            mod_auth::create_staff(&e.auth, &email, PASSWORD, &["owner"]),
+        );
+        match cli {
+            Ok(_) => assert_eq!(
+                (panel.0, code(&panel.1)),
+                (StatusCode::CONFLICT, "email_taken")
+            ),
+            Err(why) => {
+                assert_eq!(panel.0, StatusCode::CREATED, "{why}");
+                assert!(!why.contains("deadlock"), "{why}");
+            }
+        }
+    }
+}

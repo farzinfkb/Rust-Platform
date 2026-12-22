@@ -64,7 +64,7 @@ const REQUIRED: [&str; 6] = [
 
 impl MediaConfig {
     /// Reads the configuration through `var` (a variable's value by name). `Ok(None)` when none of
-    /// the required variables is set (media disabled).
+    /// the required variables is set (media disabled). A blank value counts as not set.
     ///
     /// * Required: `MEDIA_S3_ENDPOINT`, `MEDIA_S3_BUCKET_PUBLIC`, `MEDIA_S3_BUCKET_PRIVATE`,
     ///   `MEDIA_S3_ACCESS_KEY_ID`, `MEDIA_S3_SECRET_KEY`, `MEDIA_PUBLIC_BASE_URL`.
@@ -84,6 +84,7 @@ impl MediaConfig {
         var: &dyn Fn(&str) -> Option<String>,
         production: bool,
     ) -> Result<Option<Self>, String> {
+        let var = |k: &str| var(k).filter(|v| !v.trim().is_empty());
         let set: Vec<&str> = REQUIRED
             .iter()
             .copied()
@@ -257,5 +258,29 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(c.internal_endpoint.as_str(), "http://127.0.0.1:23900/");
+    }
+
+    #[test]
+    fn a_blank_value_counts_as_not_set() {
+        for name in REQUIRED {
+            let vars: Vec<(&str, &str)> = FULL
+                .iter()
+                .map(|(k, v)| (*k, if *k == name { "  " } else { *v }))
+                .collect();
+            let e = MediaConfig::from_lookup(&lookup(&vars), true).unwrap_err();
+            assert!(e.contains(&format!("{name} is not set")), "{e}");
+        }
+        let all: Vec<(&str, &str)> = FULL.iter().map(|(k, _)| (*k, "")).collect();
+        assert!(
+            MediaConfig::from_lookup(&lookup(&all), true)
+                .unwrap()
+                .is_none()
+        );
+        let mut region = FULL.to_vec();
+        region.push(("MEDIA_S3_REGION", ""));
+        let cfg = MediaConfig::from_lookup(&lookup(&region), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.region, "garage");
     }
 }

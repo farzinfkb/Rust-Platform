@@ -739,3 +739,27 @@ fn a_query_documents_its_422_and_no_csrf_drops_the_header() {
     assert!(!signed.to_string().contains("CsrfToken"));
     assert!(signed["responses"]["403"].is_null());
 }
+
+#[test]
+fn a_signed_in_only_get_documents_the_refusal_of_api_tokens() {
+    let mine = Route::<()>::new(
+        Method::Get,
+        "/me",
+        "me",
+        Access::Authenticated,
+        axum::routing::get(|| async {}),
+    )
+    .doc("t", "me");
+    let doc = Api::new().module(vec![mine]).openapi(&ApiInfo {
+        title: "t",
+        version: "1",
+        description: "d",
+    });
+    let responses = &doc["paths"]["/me"]["get"]["responses"];
+    assert!(responses["401"].is_object(), "{responses}");
+    let refused = &responses["403"];
+    assert!(
+        refused.to_string().contains("session_required"),
+        "{refused}"
+    );
+}

@@ -149,7 +149,17 @@ async fn env_build(
     kyc: Option<Arc<FakeKyc>>,
     media: Option<Arc<FakeMedia>>,
 ) -> Env {
-    let db = source_roles::test_db().await;
+    env_on(source_roles::test_db().await, None, channels, kyc, media).await
+}
+
+/// `pool`: the database the app uses, when it is to have another pool than the test.
+async fn env_on(
+    db: kit_db::testing::TestDb,
+    pool: Option<kit_db::Db>,
+    channels: &[&str],
+    kyc: Option<Arc<FakeKyc>>,
+    media: Option<Arc<FakeMedia>>,
+) -> Env {
     let sender = Arc::new(MemorySender::default());
     let cfg = AuthConfig {
         server_key: [7u8; 32],
@@ -176,7 +186,8 @@ async fn env_build(
         }),
     };
     kit_jobs::migrate(db.db().pool()).await.expect("kit_jobs");
-    let mut auth = Auth::new(db.db().clone(), cfg, sender.clone()).expect("auth");
+    let pool = pool.unwrap_or_else(|| db.db().clone());
+    let mut auth = Auth::new(pool, cfg, sender.clone()).expect("auth");
     if let Some(k) = kyc {
         auth = auth.with_kyc(k);
     }
@@ -3415,4 +3426,81 @@ async fn unsubscribe_links_pass_the_csrf_check_and_nothing_near_them_does() {
         };
         assert_eq!(status, expected, "{path}");
     }
+}
+
+/// A transaction that needs a second connection of the pool stops the whole app once every
+/// connection is held by one that waits.
+#[tokio::test]
+async fn checking_a_code_uses_one_connection() {
+    let t = source_roles::test_db().await;
+    let one =
+        kit_db::Db::connect_options_with(t.connect_options(), 1, kit_db::SessionTimeouts::NONE)
+            .await
+            .expect("one connection");
+    let e = env_on(t, Some(one), &["email", "sms"], None, None).await;
+    let mut c = Client::default();
+    let started = std::time::Instant::now();
+    sign_in(&e, &mut c, OLD_PHONE, OLD_INTL, "Chrome").await;
+    let body = json!({"phone": "09123334455"});
+    let (st, v) = contact_otp(&e, &mut c, body.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let code = code_for(&e, Identifier::Phone("+989123334455".into()));
+    let (st, v) = contact_verify(&e, &mut c, body, &code).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    clear_limits(&e).await;
+    let path = "/api/v1/me/deletion-request";
+    let (st, v, _) = c.call(&e.app, "POST", &format!("{path}/otp"), None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (_, v, _) = c
+        .call(&e.app, "POST", path, Some(json!({"code": "000000"})))
+        .await;
+    assert_ne!(v["error"]["code"], "internal_error", "{v}");
+    // Waiting for a connection takes ten seconds before it fails.
+    assert!(started.elapsed().as_secs() < 9);
+}
+
+#[tokio::test]
+async fn starting_telegram_sign_ins_is_limited_per_address() {
+    let e = env().await;
+    let mut c = Client::default();
+    let path = "/api/v1/auth/telegram/start";
+    // Gives the client its CSRF cookie.
+    c.call(&e.app, "GET", "/api/v1/public/config", None).await;
+    assert!(c.call(&e.app, "POST", path, None).await.0.is_success());
+    fill(&e, "tg-start-ip:", 30).await;
+    let (st, v, _) = c.call(&e.app, "POST", path, None).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{v}");
+}
+
+#[tokio::test]
+async fn parallel_requests_of_one_session_write_its_last_use_once() {
+    let e = env().await;
+    let mut c = Client::default();
+    sign_in(&e, &mut c, OLD_PHONE, OLD_INTL, "Chrome").await;
+    let pool = e._db.db().pool();
+    for sql in [
+        "UPDATE auth.sessions SET last_seen_at = now() - interval '1 hour'",
+        "CREATE TABLE auth.writes (n int)",
+        "CREATE FUNCTION auth.note() RETURNS trigger LANGUAGE plpgsql AS
+         'BEGIN INSERT INTO auth.writes VALUES (1); PERFORM pg_sleep(0.2); RETURN NULL; END'",
+        "CREATE TRIGGER note AFTER UPDATE ON auth.sessions FOR EACH ROW EXECUTE FUNCTION auth.note()",
+    ] {
+        kit_db::sqlx::query(sql).execute(pool).await.expect("setup");
+    }
+    let cookies = c.cookies.clone();
+    let calls = (0..5).map(|_| {
+        let (app, cookies) = (e.app.clone(), cookies.clone());
+        tokio::spawn(async move {
+            let mut c = Client { cookies, ip: None };
+            c.call(&app, "GET", "/api/v1/me", None).await.0
+        })
+    });
+    for call in calls.collect::<Vec<_>>() {
+        assert_eq!(call.await.expect("call"), StatusCode::OK);
+    }
+    let writes: i64 = kit_db::sqlx::query_scalar("SELECT count(*) FROM auth.writes")
+        .fetch_one(pool)
+        .await
+        .expect("writes");
+    assert_eq!(writes, 1);
 }

@@ -904,15 +904,45 @@ async fn an_aborted_job_keeps_the_encode_slot_until_its_encode_ends() {
     first.abort();
     assert!(first.await.unwrap_err().is_cancelled());
 
-    let second = run(&ids[1]);
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // The second image does not wait in its place of the worker: its job comes back later.
+    for _ in 0..2 {
+        let second = run(&ids[1]).await.unwrap().unwrap();
+        assert_eq!(second, VariantsOutcome::Deferred);
+    }
     assert_eq!(started(), 1, "two encodes at once");
-    // Nor does the waiting job hold its source in memory.
+    let later: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM kit_jobs.jobs
+          WHERE kind = 'media.variants' AND payload->>'media_id' = $1
+            AND run_at > now() + interval '10 seconds'",
+    )
+    .bind(&ids[1])
+    .fetch_one(e.t.db().pool())
+    .await
+    .unwrap();
+    // Two at a turn of the round.
+    assert!((1..=2).contains(&later), "{later} jobs");
+    let tries: i32 =
+        sqlx::query_scalar("SELECT variants_tries FROM media.media WHERE id = $1::uuid")
+            .bind(&ids[1])
+            .fetch_one(e.t.db().pool())
+            .await
+            .unwrap();
+    assert_eq!(tries, 0, "waiting is no try");
+    // Nor was its source loaded.
     let first_key = e.key_of(&ids[0]).await;
     assert_eq!(*e.store.gets.lock().unwrap(), [first_key]);
     go.send(()).unwrap();
     go.send(()).unwrap();
-    assert_eq!(second.await.unwrap().unwrap(), VariantsOutcome::Failed);
+    // The slot is free once the aborted encode has ended.
+    let last = loop {
+        match run(&ids[1]).await.unwrap().unwrap() {
+            VariantsOutcome::Deferred => {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            done => break done,
+        }
+    };
+    assert_eq!(last, VariantsOutcome::Failed);
     assert_eq!(started(), 2);
 }
 
@@ -1306,7 +1336,7 @@ async fn a_finished_job_with_an_old_key_does_not_block_requeuing() {
     .fetch_one(pool)
     .await
     .unwrap();
-    assert_eq!(key, format!("media.variants:{uuid}:w128-256-512-1024:v3"));
+    assert_eq!(key, format!("media.variants:{uuid}:w128-256-512-1024:v4"));
 }
 
 /// `n` ready images without renditions, ready since two days, the first one the longest.
@@ -1370,6 +1400,15 @@ async fn images_whose_jobs_are_stuck_do_not_starve_the_sweep() {
     .await
     .unwrap();
     assert_eq!(queued, newer);
+    // An hour later the stuck ones get jobs of their own.
+    kit_db::sqlx::query(
+        "UPDATE media.media SET variants_checked_at = now() - interval '2 hours' WHERE id = ANY($1)",
+    )
+    .bind(&stuck)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(e.state.variants_sweep().await.unwrap(), 25);
 }
 
 #[tokio::test]
@@ -1540,4 +1579,39 @@ async fn lookup_by_urls_returns_ready_public_objects_with_size_and_variants() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn an_animated_image_loses_the_still_renditions_of_an_earlier_version() {
+    let tc = fake(vec![(VariantFormat::Webp, 128, 10)]);
+    let mut e = Env::new(Some(tc)).await;
+    let id = e
+        .upload(&e.editor(), "cms_image", "image/webp", vec![1; 100])
+        .await;
+    let uuid: Uuid = id.parse().unwrap();
+    assert_eq!(
+        e.state.make_variants(uuid).await.unwrap(),
+        VariantsOutcome::Done { kept: 1 }
+    );
+    let original = e.key_of(&id).await;
+    assert_eq!(e.store.keys().len(), 2);
+
+    // What the real transcoder answers for an animation.
+    e.state = e.state.clone().with_transcoder(Arc::new(FakeTranscoder {
+        width: 1,
+        height: 1,
+        out: Vec::new(),
+        result: Err(TranscodeError::Unsupported),
+    }));
+    sqlx::query("UPDATE media.media SET variants_state = NULL")
+        .execute(e.t.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        e.state.make_variants(uuid).await.unwrap(),
+        VariantsOutcome::Skipped
+    );
+    assert_eq!(e.state_of(&id).await.as_deref(), Some("skipped"));
+    assert_eq!(e.count("SELECT count(*) FROM media.variants").await, 0);
+    assert_eq!(e.store.keys().into_iter().collect::<Vec<_>>(), [original]);
 }

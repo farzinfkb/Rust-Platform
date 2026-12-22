@@ -31,7 +31,7 @@ sha2 = "0.10"
 
 [dev-dependencies]
 kit-db = { path = "../kit-db", features = ["testing"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 

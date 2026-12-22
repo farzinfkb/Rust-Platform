@@ -21,9 +21,9 @@ pub struct PayableInvoice {
 /// Why [`InvoicePort::settle`] did not settle.
 #[derive(Debug)]
 pub enum SettleError {
-    /// The target does not exist or does not belong to the payer.
+    /// The target does not exist or, in [`InvoicePort::settle_exact`], belongs to someone else.
     NotFound,
-    /// The amount confirmed by the gateway does not equal what the target expects.
+    /// What was paid does not equal what the target expects ([`InvoicePort::settle_exact`]).
     AmountMismatch,
     /// Infrastructure failure.
     Port(PortError),
@@ -63,12 +63,34 @@ pub trait InvoicePort: Send + Sync {
 
     /// Marks the invoice paid by `payment` inside the caller's transaction. Idempotent:
     /// `Ok(false)` when it was already paid.
+    ///
+    /// It is told neither the payer nor the amount, and [`InvoicePort::payable`] holds no lock: an
+    /// invoice whose amount changes between the two calls is settled for the old amount. New callers
+    /// use [`InvoicePort::settle_exact`].
     async fn settle(
         &self,
         conn: &mut PgConnection,
         invoice: Uuid,
         payment: Subject,
     ) -> Result<bool, SettleError>;
+
+    /// [`InvoicePort::settle`] for exactly `total`, all that `payer` paid (the gateway part plus the
+    /// wallet part). The implementation locks the invoice first, then compares: `NotFound` when it
+    /// is not `payer`'s, `AmountMismatch` when the amount still to pay is not `total`; nothing is
+    /// changed then. Default: an error, so an implementation that cannot check never passes for one
+    /// that did.
+    async fn settle_exact(
+        &self,
+        _conn: &mut PgConnection,
+        _invoice: Uuid,
+        _payer: Uuid,
+        _total: Money,
+        _payment: Subject,
+    ) -> Result<bool, SettleError> {
+        Err(SettleError::Port(PortError(
+            "this invoice port does not check the amount when it settles".into(),
+        )))
+    }
 
     /// What each of `ids` is, for the ids this port knows (others are left out). Reads only; no
     /// owner check (the caller already holds the payment rows). Default: knows none, so existing

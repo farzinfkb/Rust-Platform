@@ -120,7 +120,8 @@ fn tool<S>(r: &Route<S>) -> Option<McpTool> {
             required.push("if_match");
         }
     }
-    if r.idempotent {
+    let idempotent = r.idempotent || r.idempotency_required;
+    if idempotent {
         props.insert(
             "idempotency_key".into(),
             json!({"type": "string", "minLength": 1, "maxLength": 128,
@@ -165,7 +166,7 @@ fn tool<S>(r: &Route<S>) -> Option<McpTool> {
         path: r.path,
         permission,
         dangerous: r.dangerous,
-        idempotent: r.idempotent,
+        idempotent,
         idempotency_required: r.idempotency_required,
         if_match: r.if_match,
         if_match_optional: r.if_match_optional,

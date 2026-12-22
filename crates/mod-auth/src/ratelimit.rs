@@ -44,11 +44,12 @@ pub(crate) fn ipv6_network_tag(auth: &Auth, headers: &HeaderMap) -> Option<Strin
         .then(|| network_tag(auth, headers))
 }
 
-/// Whether the account that owns this identity has had a session from the client's network. The
-/// limits that count over all networks skip such a client: strangers fill those, and its owner
+/// Whether a stored session of the account that owns this identity, open or ended, was last used from
+/// the client's network. The limits that count over all networks skip such a client: strangers fill those, and its owner
 /// must still get in.
 pub(crate) async fn known_network(
     auth: &Auth,
+    conn: &mut PgConnection,
     headers: &HeaderMap,
     kind: &str,
     value: &str,
@@ -63,7 +64,7 @@ pub(crate) async fn known_network(
     .bind(kind)
     .bind(value)
     .bind(prefix)
-    .fetch_one(auth.db().pool())
+    .fetch_one(&mut *conn)
     .await
     .map_err(session::db_err)
 }

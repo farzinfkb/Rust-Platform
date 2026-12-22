@@ -17,7 +17,7 @@ use crate::{
     Auth,
     admin::{audit, end_sessions, lock_owner_roles},
     normalize_email,
-    staff::{clear_factor_failures, clear_throttle, hash_password, new_totp, password_acceptable},
+    staff::{clear_factor_failures, clear_throttle, hash_in_slot, new_totp, password_acceptable},
 };
 
 type Conn = kit_db::sqlx::PgConnection;
@@ -272,7 +272,7 @@ pub async fn revoke_staff_sessions(auth: &Auth, email: &str) -> Result<u64, Stri
     Ok(revoked)
 }
 
-/// Sets a new password (the one staff rule: 12+ characters), clears the sign-in lock and ends
+/// Sets a new password (the one staff rule: 12+ characters), lifts every sign-in limit and ends
 /// every session of the account. The authenticator is untouched. Returns how many sessions ended.
 ///
 /// # Errors
@@ -281,14 +281,9 @@ pub async fn set_staff_password(auth: &Auth, email: &str, password: &str) -> Res
     if !password_acceptable(password) {
         return Err(crate::staff::CreateError::Password.text());
     }
-    let hash = {
-        let p = password.to_owned();
-        tokio::task::spawn_blocking(move || hash_password(&p))
-            .await
-            .map_err(|e| e.to_string())??
-    };
+    let hash = hash_in_slot(password).await.map_err(api)?;
     let mut tx = auth.db().pool().begin().await.map_err(db)?;
-    let (_, t) = lock_staff(&mut tx, email).await?;
+    let (email, t) = lock_staff(&mut tx, email).await?;
     kit_db::sqlx::query(
         "UPDATE auth.staff_credentials SET password_hash = $2, failed_count = 0,
                 locked_until = NULL, updated_at = now() WHERE user_id = $1",
@@ -299,8 +294,10 @@ pub async fn set_staff_password(auth: &Auth, email: &str, password: &str) -> Res
     .await
     .map_err(db)?;
     let sessions_revoked = end_sessions(&mut tx, t.id).await.map_err(api)?;
-    // Whoever filled that count knew the old password.
-    clear_factor_failures(&mut tx, t.id).await.map_err(api)?;
+    // The new password must work at once, whoever filled the limits.
+    clear_throttle(auth, &mut tx, t.id, &email)
+        .await
+        .map_err(db)?;
     audit_cli(
         &mut tx,
         "staff.password_set",

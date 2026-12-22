@@ -134,11 +134,14 @@ pub(crate) async fn replace_group(
     if let Some(field) = field_with_nul(&after) {
         return Err(ApiError::validation().field(field, "field_invalid"));
     }
-    sqlx::query("INSERT INTO settings.groups (key) VALUES ($1) ON CONFLICT DO NOTHING")
-        .bind(key)
-        .execute(&mut *conn)
-        .await
-        .map_err(db_err)?;
+    // To have a row to lock. Its time is that of a group never saved: this save may be a no-op.
+    sqlx::query(
+        "INSERT INTO settings.groups (key, updated_at) VALUES ($1, 'epoch') ON CONFLICT DO NOTHING",
+    )
+    .bind(key)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
     let current: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLS} FROM settings.groups WHERE key = $1 FOR UPDATE"
     )))

@@ -531,7 +531,7 @@ where
         .returns::<MarketingCampaign>(200, campaign::campaign_example)
         .errors(CAMPAIGN_SEND_ERRORS)
         .if_match()
-        .idempotent()
+        .idempotent_required()
         .dangerous(true)
         .no_mcp(),
         Route::new(

@@ -28,7 +28,8 @@ use crate::{
 pub enum ErrorKind {
     /// Could not connect (including connect timeout and proxy tunnel refusal).
     Connect,
-    /// The overall request timeout elapsed after connecting.
+    /// The overall request timeout elapsed after connecting: the time for connecting is always
+    /// shorter, so a dead route is a [`ErrorKind::Connect`].
     Timeout,
     /// Any other failure, such as a connection dropped mid-exchange; also reported for errors
     /// raised before anything was sent.
@@ -457,6 +458,18 @@ async fn accepts_connections(relay: &Url) -> bool {
     )
 }
 
+/// The connect timeout of a request that may take `total`. It has to end first: the total timeout
+/// does not tell a dead route from a slow server, so the breaker would never open. Clients are kept
+/// per connect timeout, so a shortened one is rounded down to one of eight steps per power of two.
+fn connect_within(configured: Duration, total: Duration) -> Duration {
+    if configured < total {
+        return configured;
+    }
+    let ms = u64::try_from(total.as_millis() * 9 / 10).unwrap_or(u64::MAX);
+    let step = (ms.checked_ilog2().unwrap_or(0)).saturating_sub(3);
+    Duration::from_millis((ms >> step << step).max(1))
+}
+
 fn is_idempotent(m: &Method) -> bool {
     matches!(
         *m,
@@ -519,7 +532,8 @@ impl EgressRequest {
         self
     }
 
-    /// Overrides the rule's total timeout for this request.
+    /// Overrides the rule's total timeout for this request. When it is not longer than the rule's
+    /// connect timeout, connecting gets about nine tenths of it.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
@@ -577,7 +591,8 @@ impl EgressRequest {
                 latency_ms = field::Empty,
                 outcome = field::Empty,
             );
-            let client = inner.client(route, policy.connect_timeout, self.public_only)?;
+            let connect = connect_within(policy.connect_timeout, total);
+            let client = inner.client(route, connect, self.public_only)?;
             let mut rb = client
                 .request(self.method.clone(), self.url.clone())
                 .headers(self.headers.clone())
@@ -814,5 +829,21 @@ mod tests {
         let e = egress(EgressConfig::default());
         assert!(e.get("ftp://x.org").is_err());
         assert!(e.get("nonsense").is_err());
+    }
+
+    #[test]
+    fn connecting_always_ends_before_the_request_does() {
+        let ms = Duration::from_millis;
+        assert_eq!(connect_within(ms(5000), ms(30_000)), ms(5000));
+        assert_eq!(connect_within(ms(5000), ms(1000)), ms(896));
+        assert_eq!(connect_within(ms(5000), ms(5000)), ms(4096));
+        assert_eq!(connect_within(ms(5000), ms(1)), ms(1));
+        let mut seen = std::collections::BTreeSet::new();
+        for total in 2..=5000 {
+            let c = connect_within(ms(5000), ms(total));
+            assert!(c < ms(total), "{total}");
+            seen.insert(c);
+        }
+        assert!(seen.len() <= 13 * 8, "{} clients", seen.len());
     }
 }

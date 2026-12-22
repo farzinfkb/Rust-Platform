@@ -128,6 +128,9 @@ async fn fresh_database_reads_defaults_and_saves_create_rows() {
     .await;
     assert_eq!(same.status, StatusCode::OK);
     assert_eq!(same.etag.as_deref(), Some("\"1\""));
+    // It leaves no trace of a save.
+    let after = call(&a, "GET", "/api/v1/admin/settings", &[], None).await;
+    assert_eq!(after.json, r.json);
 
     let r = call(
         &a,
@@ -274,9 +277,9 @@ async fn baseline_matches_history_except_documented_shop_parts() {
     let d = kit_db::testing::baseline_diff(&mod_settings::MIGRATIONS, &[]).await;
     assert!(d.only_baseline.is_empty(), "{:#?}", d.only_baseline);
     let mut expected = vec![
-        "constraint audit CHECK ((group_key = ANY (ARRAY['brand'::text, 'contact'::text, 'commerce'::text])))".to_owned(),
-        "constraint groups CHECK ((key = ANY (ARRAY['brand'::text, 'contact'::text, 'commerce'::text])))".to_owned(),
-        "constraint saved_filters CHECK ((list = ANY (ARRAY['tickets'::text, 'customers'::text, 'products'::text, 'orders'::text, 'invoices'::text])))".to_owned(),
+        "constraint audit.audit_group_key_check CHECK ((group_key = ANY (ARRAY['brand'::text, 'contact'::text, 'commerce'::text])))".to_owned(),
+        "constraint groups.groups_key_check CHECK ((key = ANY (ARRAY['brand'::text, 'contact'::text, 'commerce'::text])))".to_owned(),
+        "constraint saved_filters.saved_filters_list_check CHECK ((list = ANY (ARRAY['tickets'::text, 'customers'::text, 'products'::text, 'orders'::text, 'invoices'::text])))".to_owned(),
     ];
     expected.sort();
     assert_eq!(d.only_history, expected);

@@ -213,3 +213,5 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   document is made from it. Codes of single fields are in `KIT_FIELD_MESSAGES`.
 - The gate proves with `cargo metadata` that a consumer copy builds against this checkout
   (`scripts/consumer-sources`).
+- §15 is superseded where it says that the migration connection gets its limits back: the runner works on
+  a connection of its own, which it closes at the end.

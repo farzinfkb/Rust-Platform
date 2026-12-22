@@ -2256,6 +2256,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tower",
+ "tracing",
 ]
 
 [[package]]
@@ -2639,6 +2640,7 @@ dependencies = [
  "kit-egress",
  "kit-http",
  "kit-jobs",
+ "moxcms",
  "ports",
  "schemars 1.2.3",
  "serde",
@@ -4202,6 +4204,7 @@ dependencies = [
  "log",
  "memchr",
  "percent-encoding",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -4212,6 +4215,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "webpki-roots",
 ]
 
 [[package]]

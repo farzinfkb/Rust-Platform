@@ -154,6 +154,8 @@ struct Inner<P> {
     storage: Option<Storage>,
     access: Vec<(P, Arc<dyn MediaAccessPort>)>,
     transcoder: Option<Arc<dyn ImageTranscoder>>,
+    /// One image load and encode at a time (`make_variants`).
+    encode_slot: Arc<tokio::sync::Semaphore>,
 }
 
 /// Module state over the app's purposes `P`: the database, the storage (when configured) and the
@@ -192,6 +194,7 @@ impl<P: MediaPurpose> Media<P> {
             storage: None,
             access: Vec::new(),
             transcoder: None,
+            encode_slot: Arc::new(tokio::sync::Semaphore::new(1)),
         }))
     }
 
