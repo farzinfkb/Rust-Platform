@@ -255,8 +255,11 @@ async fn a_dead_route_opens_the_breaker_when_the_total_timeout_is_the_shorter_on
     let e = egress(&cfg);
     let r = e.get("https://slow.example/").unwrap().send().await;
     assert_eq!(r.unwrap_err().kind(), ErrorKind::Connect);
-    let h = e.health();
-    assert!(h.len() == 1 && h[0].open, "{h:?}");
+    // The answer does not wait for the breaker once the time is up.
+    while !e.health().iter().any(|h| h.open) {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(e.health().len(), 1);
 }
 
 /// Following one would reach an address nobody checked, a private one after a `public_only` request too.

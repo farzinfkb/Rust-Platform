@@ -78,3 +78,22 @@ fn a_component_that_is_a_reference_itself_is_followed() {
         "{ts}"
     );
 }
+
+#[test]
+fn a_parameter_of_the_operation_replaces_the_one_of_its_path() {
+    let page = |required: bool| {
+        serde_json::json!([{"name": "page", "in": "query", "required": required,
+            "schema": {"type": "integer"}}])
+    };
+    let doc = serde_json::json!({
+        "openapi": "3.1.0",
+        "paths": {"/a": {
+            "parameters": page(true),
+            "get": {"operationId": "list", "parameters": page(false), "responses": {}},
+        }},
+    });
+    let ts = kit_tsgen::generate(&doc).unwrap_or_default();
+    assert!(ts.contains("page?: number"), "{ts}");
+    let alias = "ListQuery = NonNullable<operations[\"list\"][\"parameters\"][\"query\"]>;";
+    assert!(ts.contains(alias), "{ts}");
+}

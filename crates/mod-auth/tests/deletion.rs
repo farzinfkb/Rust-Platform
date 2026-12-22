@@ -949,7 +949,6 @@ async fn a_contact_change_racing_the_approval_leaves_no_contact_on_the_erased_ac
         .execute(&mut *hold)
         .await
         .unwrap();
-    let pause = |ms| tokio::time::sleep(std::time::Duration::from_millis(ms));
     let path = format!("/api/v1/admin/deletion-requests/{request}/approve");
     let (approved, changed, ()) = tokio::join!(
         e.call(
@@ -959,7 +958,7 @@ async fn a_contact_change_racing_the_approval_leaves_no_contact_on_the_erased_ac
             Some(&boss)
         ),
         async {
-            pause(400).await;
+            e.db.wait_for_locks(1).await;
             e.call(
                 "POST",
                 "/api/v1/me/contact/verify",
@@ -969,7 +968,7 @@ async fn a_contact_change_racing_the_approval_leaves_no_contact_on_the_erased_ac
             .await
         },
         async {
-            pause(1000).await;
+            e.db.wait_for_locks(2).await;
             hold.commit().await.unwrap();
         }
     );
@@ -1002,7 +1001,6 @@ async fn a_profile_change_racing_the_approval_writes_nothing_on_the_erased_accou
         .execute(&mut *hold)
         .await
         .unwrap();
-    let pause = |ms| tokio::time::sleep(std::time::Duration::from_millis(ms));
     let path = format!("/api/v1/admin/deletion-requests/{request}/approve");
     let (approved, changed, ()) = tokio::join!(
         e.call(
@@ -1012,7 +1010,7 @@ async fn a_profile_change_racing_the_approval_writes_nothing_on_the_erased_accou
             Some(&boss)
         ),
         async {
-            pause(400).await;
+            e.db.wait_for_locks(1).await;
             e.call(
                 "PATCH",
                 "/api/v1/me",
@@ -1022,7 +1020,7 @@ async fn a_profile_change_racing_the_approval_writes_nothing_on_the_erased_accou
             .await
         },
         async {
-            pause(1000).await;
+            e.db.wait_for_locks(2).await;
             hold.commit().await.unwrap();
         }
     );

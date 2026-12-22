@@ -71,6 +71,9 @@ pub trait Dumper: Send + Sync + 'static {
 /// direct child only. Its output must be a custom-format dump from the first byte on; anything else,
 /// also nothing at all, is a failed dump even if the exit code is 0.
 ///
+/// Its major version must be that of the server or newer: an older one refuses with exit code 1, and every
+/// run ends with `dump_failed`.
+///
 /// What `DATABASE_URL` leaves open comes from the same `PG*` variables the app's own connection
 /// reads, `PGPASSFILE` and `~/.pgpass` included. Every other `PG*` variable (`PGSERVICE`,
 /// `PGTARGETSESSIONATTRS`, `PGCONNECT_TIMEOUT`, ...) is withheld from `pg_dump`: the app does not

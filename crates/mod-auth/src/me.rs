@@ -230,20 +230,55 @@ where
     Ok(Json(build_me(&auth, info.user_id, &info.kind).await?))
 }
 
-pub(crate) async fn build_me(auth: &Auth, user_id: Uuid, kind: &str) -> Result<Me, ApiError> {
+async fn build_me(auth: &Auth, user_id: Uuid, kind: &str) -> Result<Me, ApiError> {
+    let mut conn = auth.db().pool().acquire().await.map_err(session::db_err)?;
+    let me = read(auth, &mut conn, user_id, kind).await?;
+    drop(conn);
+    Ok(me.with_avatar(auth).await)
+}
+
+/// [`Me`] without its picture, which may be missing.
+pub(crate) struct PlainMe {
+    me: Me,
+    avatar_id: Option<Uuid>,
+}
+
+impl PlainMe {
+    /// Looks the picture up on a connection of its own; cannot fail (see [`avatar_urls`]).
+    pub(crate) async fn with_avatar(self, auth: &Auth) -> Me {
+        let mut me = self.me;
+        // The id is shown only together with a live URL (deleted or storage off: both null).
+        if let Some(id) = self.avatar_id
+            && let Some(url) = avatar_urls(auth, &[id]).await.remove(&id)
+        {
+            me.user.avatar_media_id = Some(id.to_string());
+            me.user.avatar = Some(url);
+        }
+        me
+    }
+}
+
+/// Reads the account for [`Me`] on the caller's connection. A sign-in does it before it commits: an
+/// answer that cannot be built must not use up the code.
+pub(crate) async fn read(
+    auth: &Auth,
+    conn: &mut kit_db::sqlx::PgConnection,
+    user_id: Uuid,
+    kind: &str,
+) -> Result<PlainMe, ApiError> {
     let (display_name, locale, avatar_id): (Option<String>, Option<String>, Option<Uuid>) =
         kit_db::sqlx::query_as(
             "SELECT display_name, locale, avatar_media_id FROM auth.users WHERE id = $1",
         )
         .bind(user_id)
-        .fetch_one(auth.db().pool())
+        .fetch_one(&mut *conn)
         .await
         .map_err(session::db_err)?;
     let ids: Vec<(String, String)> = kit_db::sqlx::query_as(
         "SELECT kind, value FROM auth.identities WHERE user_id = $1 AND verified_at IS NOT NULL ORDER BY created_at",
     )
     .bind(user_id)
-    .fetch_all(auth.db().pool())
+    .fetch_all(&mut *conn)
     .await
     .map_err(session::db_err)?;
     let find = |k: &str| {
@@ -258,14 +293,9 @@ pub(crate) async fn build_me(auth: &Auth, user_id: Uuid, kind: &str) -> Result<M
         .or_else(|| email.clone().map(Identifier::Email))
         .map(|i| i.masked())
         .unwrap_or_default();
-    let (roles, perms) = session::permissions(auth, user_id, kind).await?;
-    // The id is shown only together with a live URL (deleted or storage off: both null).
-    let avatar = match avatar_id {
-        Some(id) => avatar_urls(auth, &[id]).await.remove(&id).map(|u| (id, u)),
-        None => None,
-    };
+    let (roles, perms) = session::permissions_in(auth, conn, user_id, kind).await?;
     let cfg = auth.config();
-    Ok(Me {
+    let me = Me {
         user: MeUser {
             id: user_id.to_string(),
             name: display_name
@@ -273,8 +303,8 @@ pub(crate) async fn build_me(auth: &Auth, user_id: Uuid, kind: &str) -> Result<M
                 .unwrap_or(fallback),
             email,
             phone: phone.map(|p| format!("0{}", p.trim_start_matches("+98"))),
-            avatar_media_id: avatar.as_ref().map(|(id, _)| id.to_string()),
-            avatar: avatar.map(|(_, url)| url),
+            avatar_media_id: None,
+            avatar: None,
             locale,
         },
         roles,
@@ -284,7 +314,8 @@ pub(crate) async fn build_me(auth: &Auth, user_id: Uuid, kind: &str) -> Result<M
         branding: cfg.branding.clone(),
         counters: Counters::default(),
         session_kind: kind.to_owned(),
-    })
+    };
+    Ok(PlainMe { me, avatar_id })
 }
 
 pub(crate) async fn get_me<S>(

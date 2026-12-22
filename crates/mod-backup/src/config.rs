@@ -29,7 +29,7 @@ pub struct BackupSettings {
     /// Bytes per part (`BACKUP_PART_MB`, 1-45 decimal megabytes).
     pub part_bytes: u64,
     /// Program to run (`BACKUP_PG_DUMP`, default `pg_dump` found on `PATH`); see
-    /// [`PgDump`](crate::PgDump) on wrappers.
+    /// [`PgDump`](crate::PgDump) on its version and on wrappers.
     pub pg_dump: String,
     /// Directory for the encrypted temp file (`BACKUP_TMP_DIR`); `None` uses the system one.
     pub tmp_dir: Option<String>,

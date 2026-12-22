@@ -181,6 +181,35 @@ async fn removed_applied_migration_is_rejected() {
 }
 
 #[tokio::test]
+async fn a_schema_used_twice_and_a_version_below_one_are_rejected() {
+    static NONE: ModuleMigrations = ModuleMigrations {
+        schema: "twice",
+        items: &[],
+        baseline: None,
+    };
+    static ZERO: ModuleMigrations = ModuleMigrations {
+        schema: "zero",
+        items: &[Migration {
+            version: 0,
+            name: "zero",
+            sql: "SELECT 1",
+        }],
+        baseline: None,
+    };
+    let t = TestDb::new(&[]).await;
+    let err = migrate(t.db(), &[&NONE, &NONE]).await.unwrap_err();
+    assert!(
+        matches!(&err, Error::DuplicateSchema { schema } if schema == "twice"),
+        "got {err:?}"
+    );
+    let err = migrate(t.db(), &[&ZERO]).await.unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidVersion { version: 0, .. }),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
 async fn out_of_order_versions_rejected() {
     let t = TestDb::new(&[]).await;
     let err = migrate(t.db(), &[&BAD_ORDER]).await.unwrap_err();

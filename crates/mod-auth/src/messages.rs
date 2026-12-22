@@ -9,6 +9,12 @@ pub const MESSAGES: &[Message] = &[
         en: "To sign out of this device, use log out.",
     },
     Message {
+        code: "media_unavailable",
+        fa: "ذخیره‌سازی فایل در حال حاضر در دسترس نیست.",
+        ar: "تخزين الملفات غير متاح حاليًا.",
+        en: "File storage is not available right now.",
+    },
+    Message {
         code: "telegram_unavailable",
         fa: "ورود با تلگرام فعلاً در دسترس نیست.",
         ar: "تسجيل الدخول عبر تيليجرام غير متاح حالياً.",

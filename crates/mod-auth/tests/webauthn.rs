@@ -1318,6 +1318,26 @@ async fn without_configuration_passkeys_are_off_and_totp_login_is_unchanged() {
     assert_eq!(st, StatusCode::OK);
 }
 
+/// A copy of the key starts its sign-in, the owner signs in, then the copy answers.
+#[tokio::test]
+async fn a_counter_that_another_sign_in_has_passed_is_refused() {
+    let e = env().await;
+    let s = e.staff("a@example.com").await;
+    let mut soft = SoftPasskey::new(true);
+    e.register(&s, &mut soft, "key").await;
+    let (challenge, id, credential) = e.assertion(&s, &mut soft).await;
+    kit_db::sqlx::query(
+        "UPDATE auth.webauthn_credentials
+            SET sign_count = 100, passkey = jsonb_set(passkey, '{cred,counter}', '100')",
+    )
+    .execute(e.pool())
+    .await
+    .expect("counter");
+    let (st, v, set) = e.login_finish(&challenge, &id, credential).await;
+    assert!(st.is_client_error(), "{st} {v}");
+    assert!(set.is_empty(), "{set:?}");
+}
+
 #[tokio::test]
 async fn messages_exist_in_every_language() {
     use kit_http::i18n::Message;
@@ -1432,7 +1452,7 @@ async fn a_block_and_a_registration_at_once_do_not_deadlock() {
             Some(&s.session),
         ),
         async {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            e.db.wait_for_locks(1).await;
             kit_db::sqlx::query("DELETE FROM auth.webauthn_challenges WHERE user_id = $1")
                 .bind(s.id)
                 .execute(&mut *block)

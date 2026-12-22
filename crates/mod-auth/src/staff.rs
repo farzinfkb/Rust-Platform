@@ -517,8 +517,9 @@ where
         return Err(totp_invalid());
     }
     let token = pending.succeed(&mut tx, &auth, &headers).await?;
+    let me = me::read(&auth, &mut tx, user_id, "staff").await?;
     tx.commit().await.map_err(session::db_err)?;
-    let me = me::build_me(&auth, user_id, "staff").await?;
+    let me = me.with_avatar(&auth).await;
     Ok((session::session_cookies(&auth, &token), Json(me)).into_response())
 }
 

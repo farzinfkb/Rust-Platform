@@ -207,15 +207,7 @@ where
 {
     let auth = Auth::from_ref(&state);
     let id = parse(&body.identifier)?;
-    let p = auth.config().otp.clone();
-    let ip = ratelimit::client_tag(&auth, &headers);
-    ratelimit::hit(
-        auth.db(),
-        &format!("otp-verify-ip:{ip}"),
-        3600,
-        p.per_ip_per_hour * 4,
-    )
-    .await?;
+    limit_checks(&auth, &headers).await?;
 
     let mut tx = auth.db().pool().begin().await.map_err(session::db_err)?;
     crate::account::lock_owner(&mut tx, id.kind(), id.value()).await?;
@@ -229,9 +221,17 @@ where
         return Err(otp_error("otp_invalid"));
     };
     let token = session::create(&mut tx, &auth, user_id, "customer", &headers).await?;
+    let me = me::read(&auth, &mut tx, user_id, "customer").await?;
     tx.commit().await.map_err(session::db_err)?;
-    let me = me::build_me(&auth, user_id, "customer").await?;
+    let me = me.with_avatar(&auth).await;
     Ok((session::session_cookies(&auth, &token), Json(me)).into_response())
+}
+
+/// Every check of a code counts against the client's address, whatever the code is for.
+pub(crate) async fn limit_checks(auth: &Auth, headers: &HeaderMap) -> Result<(), ApiError> {
+    let ip = ratelimit::client_tag(auth, headers);
+    let limit = auth.config().otp.per_ip_per_hour.saturating_mul(4);
+    ratelimit::hit(auth.db(), &format!("otp-verify-ip:{ip}"), 3600, limit).await
 }
 
 /// Checks `code` against the open challenges of `id` issued for `purpose` to `user`, and consumes

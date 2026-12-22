@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 struct Env {
-    _db: kit_db::testing::TestDb,
+    db: kit_db::testing::TestDb,
     auth: Auth,
     app: Router,
     sender: Arc<MemorySender>,
@@ -205,7 +205,7 @@ async fn env_on(
         ))
         .with_state(auth.clone());
     Env {
-        _db: db,
+        db,
         auth,
         app,
         sender,
@@ -771,7 +771,11 @@ async fn telegram_sign_in_via_bot() {
     );
     assert!(reply["text"].as_str().unwrap_or("").contains("تأیید شد"));
     let (_, reply) = webhook(&e.app, "hook-secret", press(&right, 777)).await;
-    assert!(is_expired(&reply), "single use: {reply}");
+    let text = reply["text"].as_str().unwrap_or("");
+    assert!(
+        text.contains("تأیید شد"),
+        "Telegram repeated the update: {reply}"
+    );
 
     let (st, v, _) = c.call(&e.app, "GET", &status, None).await;
     assert_eq!((st, v["status"].as_str()), (StatusCode::OK, Some("done")));
@@ -818,7 +822,7 @@ async fn telegram_sign_in_via_bot() {
 /// Signs `c` in with the phone's OTP; clears rate limits first so one test can sign in often.
 async fn sign_in(e: &Env, c: &mut Client, phone: &str, intl: &str, ua: &str) -> Value {
     kit_db::sqlx::query("DELETE FROM auth.rate_limits")
-        .execute(e._db.db().pool())
+        .execute(e.db.db().pool())
         .await
         .expect("reset limits");
     let (st, _, _) = c.call(&e.app, "GET", "/api/v1/public/config", None).await;
@@ -1417,7 +1421,7 @@ async fn role_port_grants_and_revokes_without_a_new_session_and_refuses_staff_ro
         .as_str()
         .and_then(|s| s.parse().ok())
         .expect("user id");
-    let pool = e._db.db().pool();
+    let pool = e.db.db().pool();
     let svc = mod_auth::RoleService;
     let mut conn = pool.acquire().await.expect("conn");
 
@@ -1514,7 +1518,7 @@ const OLD_INTL: &str = "+989121234567";
 
 async fn clear_limits(e: &Env) {
     kit_db::sqlx::query("DELETE FROM auth.rate_limits")
-        .execute(e._db.db().pool())
+        .execute(e.db.db().pool())
         .await
         .expect("reset limits");
 }
@@ -1554,7 +1558,7 @@ async fn identities_of(e: &Env, user: &str) -> Vec<(String, String)> {
         "SELECT kind, value FROM auth.identities WHERE user_id = $1::uuid ORDER BY kind",
     )
     .bind(user)
-    .fetch_all(e._db.db().pool())
+    .fetch_all(e.db.db().pool())
     .await
     .expect("identities")
 }
@@ -1742,7 +1746,7 @@ async fn contact_events(e: &Env) -> Vec<Value> {
     kit_db::sqlx::query_scalar(
         "SELECT payload FROM kit_jobs.jobs WHERE kind = 'auth.contact_changed' ORDER BY created_at",
     )
-    .fetch_all(e._db.db().pool())
+    .fetch_all(e.db.db().pool())
     .await
     .expect("events")
 }
@@ -1797,7 +1801,7 @@ async fn a_staff_session_cannot_change_contact_data() {
     );
     let emails: i64 =
         kit_db::sqlx::query_scalar("SELECT count(*) FROM auth.identities WHERE kind = 'email'")
-            .fetch_one(e._db.db().pool())
+            .fetch_one(e.db.db().pool())
             .await
             .expect("count");
     assert_eq!(emails, 1, "only the staff member's own identity");
@@ -1856,7 +1860,7 @@ async fn a_code_only_completes_the_flow_it_was_issued_for() {
     let users: i64 = kit_db::sqlx::query_scalar(
         "SELECT count(*) FROM auth.identities WHERE value = 'n@example.com'",
     )
-    .fetch_one(e._db.db().pool())
+    .fetch_one(e.db.db().pool())
     .await
     .expect("count");
     assert_eq!(users, 0);
@@ -1934,7 +1938,7 @@ async fn a_new_customer_queues_one_registered_event_and_a_returning_one_does_not
     let rows: Vec<(Value, Option<String>)> = kit_db::sqlx::query_as(
         "SELECT payload, dedupe_key FROM kit_jobs.jobs WHERE kind = 'auth.customer_registered'",
     )
-    .fetch_all(e._db.db().pool())
+    .fetch_all(e.db.db().pool())
     .await
     .expect("jobs");
     assert_eq!(rows.len(), 1);
@@ -1952,7 +1956,7 @@ async fn a_new_customer_queues_one_registered_event_and_a_returning_one_does_not
     let n: i64 = kit_db::sqlx::query_scalar(
         "SELECT count(*) FROM kit_jobs.jobs WHERE kind = 'auth.customer_registered'",
     )
-    .fetch_one(e._db.db().pool())
+    .fetch_one(e.db.db().pool())
     .await
     .expect("count");
     assert_eq!(n, 2);
@@ -1973,7 +1977,7 @@ async fn the_directory_port_tells_staff_from_customers() {
     let mut c = Client::default();
     let me = sign_in(&e, &mut c, "09121234567", "+989121234567", "ua").await;
     let customer: kit_db::Uuid = me["user"]["id"].as_str().expect("ok").parse().expect("ok");
-    let mut conn = e._db.db().pool().acquire().await.expect("conn");
+    let mut conn = e.db.db().pool().acquire().await.expect("conn");
     let dir = mod_auth::UserDirectoryService;
     assert!(
         dir.has_staff_role(&mut conn, created.user_id)
@@ -1986,7 +1990,7 @@ async fn the_directory_port_tells_staff_from_customers() {
         "SELECT count(*) FROM kit_jobs.jobs WHERE payload->>'user_id' = $1",
     )
     .bind(created.user_id.to_string())
-    .fetch_one(e._db.db().pool())
+    .fetch_one(e.db.db().pool())
     .await
     .expect("count");
     assert_eq!(n, 0);
@@ -2572,6 +2576,17 @@ async fn two_first_sign_ins_of_one_person_at_once_share_an_account() {
     assert_eq!((users, sessions), (1, 2));
 }
 
+#[test]
+fn every_declared_error_has_a_message() {
+    kit_http::i18n::register(mod_auth::MESSAGES);
+    let known = kit_http::i18n::registered_codes();
+    for route in mod_auth::routes::<Auth>() {
+        for e in route.errors {
+            assert!(known.contains(&e.code), "{}: {}", route.path, e.code);
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_telegram_name_loses_control_and_direction_characters() {
     let e = env().await;
@@ -2893,7 +2908,7 @@ async fn race(
         a.call(&e.app, "POST", path, Some(body_a)),
         b.call(&e.app, "POST", path, Some(body_b)),
         async {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            e.db.wait_for_locks(2).await;
             hold.commit().await.expect("release");
         }
     );
@@ -3165,6 +3180,16 @@ async fn housekeeping_deletes_only_dead_rows() {
     .execute(e.auth.db().pool())
     .await
     .expect("away");
+    // So does a staff member who has only used the shop since: the staff list shows the last sign-in.
+    kit_db::sqlx::raw_sql(
+        "WITH u AS (INSERT INTO auth.users (id) VALUES (gen_random_uuid()) RETURNING id)
+         INSERT INTO auth.sessions (id, token_hash, user_id, kind, last_seen_at, expires_at)
+         SELECT gen_random_uuid(), k::text::bytea, id, k, now() - age, now() - age
+           FROM u, (VALUES ('staff', interval '1 year'), ('customer', interval '1 day')) s (k, age)",
+    )
+    .execute(e.auth.db().pool())
+    .await
+    .expect("staff");
 
     let got = mod_auth::prune(&e.auth).await.expect("prune");
     assert_eq!(
@@ -3630,7 +3655,7 @@ async fn parallel_requests_of_one_session_write_its_last_use_once() {
     let e = env().await;
     let mut c = Client::default();
     sign_in(&e, &mut c, OLD_PHONE, OLD_INTL, "Chrome").await;
-    let pool = e._db.db().pool();
+    let pool = e.db.db().pool();
     for sql in [
         "UPDATE auth.sessions SET last_seen_at = now() - interval '1 hour'",
         "CREATE TABLE auth.writes (n int)",
@@ -3661,13 +3686,9 @@ async fn parallel_requests_of_one_session_write_its_last_use_once() {
 #[tokio::test]
 async fn a_support_bot_does_not_sign_anybody_in() {
     let e = env().await;
-    let auth = Auth::new(
-        e._db.db().clone(),
-        e.auth.config().clone(),
-        e.sender.clone(),
-    )
-    .expect("auth")
-    .without_telegram_sign_in();
+    let auth = Auth::new(e.db.db().clone(), e.auth.config().clone(), e.sender.clone())
+        .expect("auth")
+        .without_telegram_sign_in();
     let app = Api::<Auth>::new()
         .module(mod_auth::routes())
         .router()

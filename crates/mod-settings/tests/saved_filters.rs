@@ -42,14 +42,17 @@ impl Env {
     }
 
     fn as_user(&self, user: u128, perms: &[&str]) -> Router {
-        let principal = Principal {
+        self.as_principal(Principal {
             user_id: Some(Uuid::from_u128(user).to_string()),
             permissions: perms
                 .iter()
                 .map(|s| (*s).to_owned())
                 .collect::<BTreeSet<_>>(),
             ..Default::default()
-        };
+        })
+    }
+
+    fn as_principal(&self, principal: Principal) -> Router {
         Api::<Settings<Toy>>::new()
             .module(mod_settings::routes::<Settings<Toy>, Toy>())
             .router()
@@ -293,10 +296,30 @@ async fn shared_filters_are_visible_to_list_viewers_and_editable_by_owner_only()
 #[tokio::test]
 async fn access_needs_staff_and_a_list() {
     let env = Env::new().await;
-    // A customer (no admin.access) is refused outright.
+    // A customer (no admin.access) and a caller without a session are refused by every route.
+    let owner = env.staff(10);
+    let r = create(&owner, "tickets", "Mine", json!({}), true).await;
+    let one = format!("{URL}/{}", r.json["id"].as_str().unwrap());
     let customer = env.as_user(1, &[]);
-    let r = call(&customer, "GET", &format!("{URL}?list=tickets"), None).await;
+    let anonymous = env.as_principal(Principal::default());
+    let new = json!({"list": "tickets", "name": "x", "query": {}, "shared": false});
+    let list = format!("{URL}?list=tickets");
+    for (method, uri, body) in [
+        ("GET", list.as_str(), None),
+        ("POST", URL, Some(new)),
+        ("PUT", one.as_str(), Some(json!({"shared": false}))),
+        ("DELETE", one.as_str(), None),
+    ] {
+        let r = call(&customer, method, uri, body.clone()).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{method}");
+        let r = call(&anonymous, method, uri, body).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{method}");
+    }
+    // The owner, once the permission to see the list is gone.
+    let demoted = env.as_user(10, &["admin.access", "orders.view"]);
+    let r = call(&demoted, "PUT", &one, Some(json!({"shared": false}))).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(names(&owner, "tickets").await, ["Mine"]);
 
     let a = env.tickets_only(10);
     let r = call(&a, "GET", URL, None).await;

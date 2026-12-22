@@ -127,8 +127,10 @@ impl ExpiryReminder {
         now: chrono::DateTime<chrono::Utc>,
         expires_at: chrono::DateTime<chrono::Utc>,
     ) -> i64 {
-        let secs = (expires_at - now).num_seconds().max(0);
-        ((secs + 86_399) / 86_400).max(1)
+        let left = expires_at - now;
+        let whole = left.num_days();
+        let rounded = whole + i64::from(left > chrono::Duration::days(whole));
+        rounded.max(1)
     }
 
     /// The expiry date as a Tehran calendar date: Jalali `YYYY/MM/DD` for `fa`, ISO
@@ -380,6 +382,8 @@ mod tests {
         assert_eq!(ExpiryReminder::days_between(now, after(25)), 2);
         assert_eq!(ExpiryReminder::days_between(now, after(72)), 3);
         assert_eq!(ExpiryReminder::days_between(now, after(-5)), 1);
+        let just_over = after(24) + chrono::Duration::microseconds(1);
+        assert_eq!(ExpiryReminder::days_between(now, just_over), 2);
         assert_eq!(days_text(1, "en"), "1 day");
         assert_eq!(days_text(3, "en"), "3 days");
         assert_eq!(days_text(3, "fa"), "3 روز");

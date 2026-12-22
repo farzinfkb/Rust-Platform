@@ -21,8 +21,7 @@ use kit_db::{Uuid, sqlx::PgConnection};
 use kit_http::{ApiError, JsonBody};
 
 use crate::{
-    Auth, Identifier, Me, OtpIdentifier, OtpRequested, OtpVerify, SessionInfo, me, otp, ratelimit,
-    session,
+    Auth, Identifier, Me, OtpIdentifier, OtpRequested, OtpVerify, SessionInfo, me, otp, session,
 };
 
 /// Refuses a staff account whatever kind of session it uses: its e-mail is also kept in
@@ -120,15 +119,7 @@ where
     let who = session::customer(&req)?;
     let body = read_body::<OtpVerify>(req).await?;
     let id = parse(&body.identifier)?;
-    let p = auth.config().otp.clone();
-    let ip = ratelimit::client_tag(&auth, &headers);
-    ratelimit::hit(
-        auth.db(),
-        &format!("otp-verify-ip:{ip}"),
-        3600,
-        p.per_ip_per_hour * 4,
-    )
-    .await?;
+    otp::limit_checks(&auth, &headers).await?;
 
     let mut tx = auth.db().pool().begin().await.map_err(session::db_err)?;
     session::lock_open(&auth, &mut tx, who.user_id, who.id).await?;
@@ -171,9 +162,10 @@ where
         Some(_) => return Err(in_use()),
         None => replace_identity(&auth, &mut tx, &who, &id).await?,
     }
+    let me = me::read(&auth, &mut tx, who.user_id, &who.kind).await?;
     tx.commit().await.map_err(session::db_err)?;
     tracing::info!(user_id = %who.user_id, kind = id.kind(), "contact changed");
-    Ok(Json(me::build_me(&auth, who.user_id, &who.kind).await?))
+    Ok(Json(me.with_avatar(&auth).await))
 }
 
 /// Makes `id` the caller's identity of its kind, ends their other sessions and queues the notice.

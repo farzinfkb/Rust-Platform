@@ -370,7 +370,9 @@ impl<P: MediaPurpose> Media<P> {
             tx.commit().await?;
             let keys: Vec<String> = stored.into_iter().map(|s| s.0).collect();
             if delete_renditions(storage, &keys).await.len() < keys.len() {
+                // A purge that is running now would close the row again; the retry reopens it then.
                 self.reopen_purge(id).await?;
+                return Err(MediaJobError("renditions of a deleted file remain".into()));
             }
             return Ok(VariantsOutcome::Gone);
         };

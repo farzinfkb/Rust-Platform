@@ -57,15 +57,14 @@ impl Gen<'_> {
             let o = format!("operations[{}]", lit_str(id));
             let mut lines = Vec::new();
             let r = self.resolve(op);
-            let params: Vec<&Value> = self.doc["paths"][path]["parameters"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .chain(r["parameters"].as_array().into_iter().flatten())
-                .map(|p| self.resolve(p))
-                .collect();
+            let shared = &self.doc["paths"][path]["parameters"];
+            let params = self.params(&[shared, &r["parameters"]]);
             for (g, suffix) in [("path", "Path"), ("query", "Query")] {
-                let mine: Vec<&&Value> = params.iter().filter(|p| p["in"] == g).collect();
+                let mine: Vec<&Value> = params
+                    .iter()
+                    .filter(|(_, at, _)| at == g)
+                    .map(|(_, _, p)| self.resolve(p))
+                    .collect();
                 if mine.is_empty() {
                     continue;
                 }

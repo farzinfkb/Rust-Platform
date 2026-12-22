@@ -13,6 +13,13 @@ PASS=app_dev
 DB=app_dev
 ADMIN=${PGSUPERUSER:-$(id -un)}
 
+# The role is a superuser with a password everybody can read here: never on a server others can reach.
+case "$HOST" in
+  127.0.0.1|localhost|::1|/*) ;;
+  *) echo "dev-db: PGHOST=$HOST is not this machine; refusing to create a role with a public password there" >&2
+     exit 1 ;;
+esac
+
 psql_admin() { psql -X -q -v ON_ERROR_STOP=1 -h "$HOST" -p "$PORT" -U "$ADMIN" -d postgres "$@"; }
 
 if ! psql_admin -tAc "SELECT 1" >/dev/null 2>&1; then

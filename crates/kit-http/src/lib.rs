@@ -30,13 +30,14 @@ pub struct ErrorCode(pub &'static str);
 impl ErrorCode {
     /// Whether the code only says that something optional is switched off, not set up or not offered
     /// (`*_not_configured`, `*_unavailable`): expected, not a fault to report. It judges by the name;
-    /// `kyc_unavailable`, `mail_unavailable` and `audience_unavailable` say that something failed and
-    /// do not count.
+    /// `kyc_unavailable`, `mail_unavailable`, `audience_unavailable` and `deletion_unavailable` say that
+    /// something failed and do not count.
     pub fn is_feature_off(self) -> bool {
         ![
             "kyc_unavailable",
             "mail_unavailable",
             "audience_unavailable",
+            "deletion_unavailable",
         ]
         .contains(&self.0)
             && (self.0.ends_with("_not_configured") || self.0.ends_with("_unavailable"))
@@ -248,6 +249,7 @@ mod tests {
             "kyc_unavailable",
             "mail_unavailable",
             "audience_unavailable",
+            "deletion_unavailable",
             "internal",
             "unavailable",
         ] {

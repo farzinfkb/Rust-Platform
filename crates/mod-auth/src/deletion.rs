@@ -424,15 +424,7 @@ where
     let auth = Auth::from_ref(&state);
     let me = session::customer(&req)?;
     let JsonBody(body) = JsonBody::<DeletionRequestCreate>::from_request(req, &()).await?;
-    let p = auth.config().otp.clone();
-    let ip = ratelimit::client_tag(&auth, &headers);
-    ratelimit::hit(
-        auth.db(),
-        &format!("otp-verify-ip:{ip}"),
-        3600,
-        p.per_ip_per_hour * 4,
-    )
-    .await?;
+    crate::otp::limit_checks(&auth, &headers).await?;
     ratelimit::hit(
         auth.db(),
         &format!("deletion-confirm:{}", me.user_id),

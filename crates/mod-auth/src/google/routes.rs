@@ -359,7 +359,7 @@ async fn flow(auth: &Auth, headers: &HeaderMap, q: CallbackQuery, ctx: &mut Ctx)
 }
 
 /// Sign-in with a verified Google identity. The identity is the `sub`; the e-mail only seeds a
-/// brand-new account and never attaches the Google identity to an existing one. Returns the raw
+/// brand-new account (when Google hosts it) and never attaches the Google identity to an existing one. Returns the raw
 /// token of the session, opened on the same transaction.
 async fn sign_in(auth: &Auth, headers: &HeaderMap, who: &Verified) -> Result<String, &'static str> {
     let mut tx = auth.db().pool().begin().await.map_err(dbf)?;
@@ -404,6 +404,9 @@ async fn sign_in(auth: &Auth, headers: &HeaderMap, who: &Verified) -> Result<Str
     else {
         return Err("account_blocked");
     };
+    if !who.email_hosted {
+        return open_session(auth, headers, tx, user).await;
+    }
     // The verified e-mail becomes the account's e-mail identity so the same address signing in
     // with a code later reaches this account, not a second one.
     let added = kit_db::sqlx::query(

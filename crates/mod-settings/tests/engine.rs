@@ -20,6 +20,7 @@ use http_body_util::BodyExt;
 use kit_api::{Api, ApiInfo, Principal};
 use kit_db::{Uuid, testing::TestDb};
 use mod_settings::Settings;
+use ports::audit::{AuditFilter, AuditSource as _};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -170,6 +171,26 @@ async fn fresh_database_reads_defaults_and_saves_create_rows() {
     assert_eq!(
         audit.json["results"][0]["after"],
         json!({"maintenance": true})
+    );
+
+    // The panel's trail names the group and the changed keys, never the values.
+    let mut conn = t.db().pool().acquire().await.unwrap();
+    let entries = mod_settings::AuditService
+        .entries(&mut conn, &AuditFilter::default(), None, 10)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].action, "settings.update");
+    assert_eq!(entries[0].actor_id, Some(Uuid::from_u128(7)));
+    let summary = &entries[0].summary;
+    assert!(
+        summary.contains("flags") && summary.contains("maintenance"),
+        "{summary}"
+    );
+    assert!(
+        !summary.contains("true") && !summary.contains("false"),
+        "{summary}"
     );
 
     let events: Vec<Value> =

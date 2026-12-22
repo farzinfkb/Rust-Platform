@@ -146,7 +146,7 @@ async fn an_audience_frozen_during_the_erasure_leaves_the_account_out() {
     AccountDataService.anonymise(&mut tx, uid(2)).await.unwrap();
     // The run starts while the erasure is not committed yet.
     let commit = async {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        env.t.wait_for_locks(1).await;
         tx.commit().await.unwrap();
     };
     tokio::join!(env.run(), commit);

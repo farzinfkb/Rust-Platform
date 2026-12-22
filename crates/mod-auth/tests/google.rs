@@ -174,6 +174,7 @@ fn claims(nonce: &str, sub: &str, email: &str) -> Value {
         "sub": sub,
         "email": email,
         "email_verified": true,
+        "hd": "example.com",
         "name": "Ana Test",
         "nonce": nonce,
         "iat": now(),
@@ -1264,6 +1265,29 @@ async fn a_sign_in_whose_session_cannot_be_stored_creates_no_account() {
     assert_eq!(count(&e, "SELECT count(*) FROM auth.users").await, 0);
 }
 
+/// Google may have checked such an address years ago; its owner of today gets an own account.
+#[tokio::test]
+async fn an_address_google_does_not_host_is_not_added_to_the_account() {
+    let e = env().await;
+    for (email, added) in [
+        ("old@company.example", false),
+        ("ana@gmail.com", true),
+        ("ana@gmail.com.example", false),
+    ] {
+        let (_, a) = login_with(&e, &mut Client::default(), |nonce| {
+            let mut c = claims(nonce, email, email);
+            c.as_object_mut().expect("obj").remove("hd");
+            c
+        })
+        .await;
+        assert_signed_in(&a);
+        let google = user_for(&e, "google", email).await;
+        assert!(google.is_some());
+        let expected = if added { google } else { None };
+        assert_eq!(user_for(&e, "email", email).await, expected, "{email}");
+    }
+}
+
 #[tokio::test]
 async fn an_existing_email_is_never_linked_silently() {
     let e = env().await;
@@ -1479,7 +1503,7 @@ async fn a_sign_in_during_the_unlink_opens_no_session() {
     }
     let mut late = Client::default();
     let commit = async {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        e.db.wait_for_locks(1).await;
         tx.commit().await.expect("commit");
     };
     tokio::join!(login(&e, &mut late, "sub-zoe", "zoe@example.com"), commit);

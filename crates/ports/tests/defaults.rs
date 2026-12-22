@@ -7,16 +7,19 @@
 //! The default methods added to existing ports keep their promises for implementations that do
 //! not override them.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use kit_db::{sqlx, testing::TestDb};
-use kit_money::Money;
+use kit_money::{Currency, Money};
+use ports::media::MediaLookupPort;
 use ports::payments::{InvoicePort, PayableInvoice, SettleError};
 use ports::stock::{OutOfStock, OutOfStockAt, StockPort};
 use ports::users::{StaffMember, UserDirectoryPort, UserSummary, is_deleted_locked};
 use ports::vouchers::{VoucherDiscount, VoucherLine, VoucherPort, VoucherRefusal};
+use ports::wallet::{Movement, WalletError, WalletPort};
 use ports::{PgConnection, PortError, Subject, Uuid};
 
 /// Reserves by writing a row, as a real implementation does.
@@ -126,7 +129,7 @@ impl StockPort for Shelf {
         &self,
         _: &mut PgConnection,
         _: &[Uuid],
-    ) -> Result<std::collections::HashMap<Uuid, i64>, PortError> {
+    ) -> Result<HashMap<Uuid, i64>, PortError> {
         Ok(Default::default())
     }
 }
@@ -293,4 +296,124 @@ async fn default_exact_settlement_is_refused_not_settled() {
         .settle_exact(&mut conn, Uuid::nil(), Uuid::nil(), total, payment)
         .await;
     assert!(matches!(answer, Err(SettleError::Port(_))));
+}
+
+/// Counts the debits; every one moves the money under the same id.
+struct PlainWallet(Mutex<Vec<Money>>);
+
+#[async_trait]
+impl WalletPort for PlainWallet {
+    async fn balance(
+        &self,
+        _: &mut PgConnection,
+        _: Uuid,
+        currency: Currency,
+    ) -> Result<Money, PortError> {
+        Ok(Money::new(0, currency))
+    }
+    async fn debit(
+        &self,
+        _: &mut PgConnection,
+        _: Uuid,
+        amount: Money,
+        _: Movement,
+    ) -> Result<Uuid, WalletError> {
+        if amount != Money::irr(100) {
+            return Err(WalletError::Insufficient {
+                balance: Money::irr(100),
+            });
+        }
+        self.0.lock().unwrap().push(amount);
+        Ok(Uuid::from_u128(5))
+    }
+    async fn credit(
+        &self,
+        _: &mut PgConnection,
+        _: Uuid,
+        _: Money,
+        _: Movement,
+    ) -> Result<Uuid, WalletError> {
+        Ok(Uuid::nil())
+    }
+}
+
+#[tokio::test]
+async fn a_wallet_without_credit_support_never_lends() {
+    let db = TestDb::new(&[]).await;
+    let mut conn = db.db().pool().acquire().await.unwrap();
+    let wallet = PlainWallet(Mutex::new(Vec::new()));
+    let movement = || Movement {
+        kind: "invoice_payment",
+        subject: Subject {
+            kind: "invoice".into(),
+            id: Uuid::nil(),
+        },
+        actor: None,
+        reason: None,
+        idempotency_key: "invoice:1:wallet".into(),
+    };
+    let covered = wallet
+        .debit_on_credit(&mut conn, Uuid::nil(), Money::irr(100), movement())
+        .await;
+    assert_eq!(covered.unwrap(), Uuid::from_u128(5));
+    let short = wallet
+        .debit_on_credit(&mut conn, Uuid::nil(), Money::irr(101), movement())
+        .await;
+    assert!(matches!(short, Err(WalletError::Insufficient { .. })));
+    assert_eq!(*wallet.0.lock().unwrap(), [Money::irr(100)]);
+}
+
+#[tokio::test]
+async fn default_locales_ask_for_every_user() {
+    let db = TestDb::new(&[]).await;
+    let mut conn = db.db().pool().acquire().await.unwrap();
+    let ids = [Uuid::from_u128(1), Uuid::from_u128(2)];
+    let locales = Directory.locales(&mut conn, &ids).await.unwrap();
+    assert_eq!(locales, [(ids[0], None), (ids[1], None)]);
+}
+
+/// Knows one public file.
+struct OneFile;
+
+#[async_trait]
+impl MediaLookupPort for OneFile {
+    async fn attachable(
+        &self,
+        _: &mut PgConnection,
+        _: Uuid,
+        _: &str,
+        _: &[Uuid],
+    ) -> Result<Vec<Uuid>, PortError> {
+        Ok(Vec::new())
+    }
+    async fn ready_of_purpose(
+        &self,
+        _: &mut PgConnection,
+        _: &str,
+        _: Uuid,
+    ) -> Result<bool, PortError> {
+        Ok(false)
+    }
+    async fn public_urls(
+        &self,
+        _: &mut PgConnection,
+        ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, String>, PortError> {
+        let known = ids.iter().filter(|id| id.as_u128() == 1);
+        Ok(known
+            .map(|id| (*id, "https://cdn.example.com/1.png".to_owned()))
+            .collect())
+    }
+}
+
+#[tokio::test]
+async fn default_public_media_has_the_url_and_no_more() {
+    let db = TestDb::new(&[]).await;
+    let mut conn = db.db().pool().acquire().await.unwrap();
+    let ids = [Uuid::from_u128(1), Uuid::from_u128(2)];
+    let media = OneFile.public_media(&mut conn, &ids).await.unwrap();
+    assert_eq!(media.len(), 1);
+    let file = &media[&ids[0]];
+    assert_eq!(file.url, "https://cdn.example.com/1.png");
+    assert!(file.width.is_none() && file.height.is_none() && file.variants.is_empty());
 }

@@ -54,6 +54,7 @@ struct FakeStore {
     fail_put: Mutex<bool>,
     /// Puts that succeed before the next ones fail.
     puts_left: Mutex<Option<usize>>,
+    fail_delete: Mutex<bool>,
     on_put: Mutex<Option<(kit_db::sqlx::PgPool, Uuid)>>,
     /// Keys read whole.
     gets: Mutex<Vec<String>>,
@@ -116,6 +117,9 @@ impl ObjectStore for FakeStore {
     }
 
     async fn delete(&self, v: Visibility, key: &str) -> Result<(), StoreError> {
+        if *self.fail_delete.lock().unwrap() {
+            return Err(StoreError("storage down".into()));
+        }
         self.objects.lock().unwrap().remove(&Self::key(v, key));
         self.deleted.lock().unwrap().push(key.to_owned());
         Ok(())
@@ -715,6 +719,31 @@ async fn a_file_deleted_while_the_job_works_leaves_no_renditions_behind() {
         e.state.make_variants(id2.parse().unwrap()).await.unwrap(),
         VariantsOutcome::Gone
     );
+}
+
+#[tokio::test]
+async fn renditions_that_cannot_be_removed_keep_the_job_and_the_purge_going() {
+    let e = Env::new(Some(fake(vec![(VariantFormat::Avif, 1000, 5)]))).await;
+    let id = e
+        .upload(&e.editor(), "cms_image", "image/png", vec![1; 100])
+        .await;
+    let uuid: Uuid = id.parse().unwrap();
+    *e.store.on_put.lock().unwrap() = Some((e.t.db().pool().clone(), uuid));
+    *e.store.fail_delete.lock().unwrap() = true;
+    assert!(e.state.make_variants(uuid).await.is_err());
+    // A purge that ended meanwhile closed the row.
+    kit_db::sqlx::query("UPDATE media.media SET purged_at = now() WHERE id = $1")
+        .bind(uuid)
+        .execute(e.t.db().pool())
+        .await
+        .unwrap();
+    *e.store.fail_delete.lock().unwrap() = false;
+    assert_eq!(
+        e.state.make_variants(uuid).await.unwrap(),
+        VariantsOutcome::Gone
+    );
+    e.state.cleanup_pending().await.unwrap();
+    assert!(e.store.keys().is_empty(), "{:?}", e.store.keys());
 }
 
 #[tokio::test]

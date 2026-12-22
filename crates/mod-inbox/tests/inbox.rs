@@ -2518,7 +2518,7 @@ async fn a_read_during_the_erasure_leaves_nothing_behind() {
     erase(&mut tx, uid(1)).await;
     let one = format!("/api/v1/notifications/{first}/read");
     let commit = async {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        t.wait_for_locks(2).await;
         tx.commit().await.unwrap();
     };
     let ((read, _), (all, v), ()) = tokio::join!(

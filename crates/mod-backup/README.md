@@ -22,6 +22,9 @@ Every caption has the part number, the number of parts, and the SHA-256 of the *
 file** (the parts joined), the same in all parts of one run. The staff list
 (`GET /api/v1/admin/backups`) shows the same checksum and number of parts.
 
+`pg_dump` on the server must have the major version of the database or a newer one. An older one refuses:
+every run then ends with `dump_failed` and exit code 1 in the log.
+
 ## Restore
 
 Needed: `age`, `gunzip`, the private key that belongs to `BACKUP_AGE_RECIPIENT`, and `pg_restore` of

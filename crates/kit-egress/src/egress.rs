@@ -624,8 +624,18 @@ impl EgressRequest {
                     let kind = classify(&err);
                     span.record("outcome", kind.as_str());
                     if kind == ErrorKind::Connect {
-                        let scope = inner.failed_scope(route, &self.url, &host).await;
-                        inner.record_failure(scope);
+                        // Looking at a relay takes up to a second: the caller waits only as long as
+                        // the attempt may still take, and the task records the failure in any case.
+                        let recording = tokio::spawn({
+                            let (inner, url) = (Arc::clone(inner), self.url.clone());
+                            let host = host.clone();
+                            async move {
+                                let scope = inner.failed_scope(route, &url, &host).await;
+                                inner.record_failure(scope);
+                            }
+                        });
+                        let left = total.saturating_sub(started.elapsed());
+                        let _ = tokio::time::timeout(left, recording).await;
                     }
                     let failover = may_failover
                         && attempt < last

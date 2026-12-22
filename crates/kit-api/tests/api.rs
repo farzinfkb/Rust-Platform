@@ -769,6 +769,11 @@ struct Shared {
     note: Option<String>,
 }
 
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct Filter {
+    state: Option<String>,
+}
+
 #[derive(Serialize, JsonSchema)]
 struct Answer {
     always: Option<String>,
@@ -800,6 +805,7 @@ fn an_answer_requires_the_fields_the_server_always_sends() {
     let api = Api::new().module(vec![
         route("a", "/a").returns::<Answer>(200, || json!({})),
         route("b", "/b").body::<Shared>(),
+        route("c", "/c").query::<Filter>(),
     ]);
     let doc = api.openapi(&INFO);
     let schemas = &doc["components"]["schemas"];
@@ -811,6 +817,7 @@ fn an_answer_requires_the_fields_the_server_always_sends() {
     assert_eq!(part, &json!(["kind", "text", "lang"]));
     // Also a request body: there the field may be left out.
     assert!(schemas["Shared"].get("required").is_none());
+    assert!(schemas["Filter"].get("required").is_none());
 }
 
 #[test]

@@ -2,6 +2,7 @@
 
 use axum::{
     Json,
+    body::{Body, Bytes},
     extract::{
         FromRequest, Request,
         rejection::{BytesRejection, JsonRejection},
@@ -9,13 +10,16 @@ use axum::{
     http::StatusCode,
 };
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 
 use crate::ApiError;
 
 /// The JSON request body. A body over the router's limit (axum's default is 2 MB) is 413
 /// `payload_too_large`; every other rejection is 422 `validation_failed` with one of these codes on
 /// `body`: `body_content_type` (not sent as JSON), `body_malformed` (not JSON), `body_fields_invalid`
-/// (a field is missing or of the wrong type; which one is not told), else `field_invalid`.
+/// (a field is missing or of the wrong type; which one is not told), else `field_invalid`. A text with
+/// a NUL character is `field_invalid` on its top-level field: JSON allows it and Postgres refuses it, which
+/// would be a 500.
 pub struct JsonBody<T>(pub T);
 
 impl<S, T> FromRequest<S> for JsonBody<T>
@@ -26,9 +30,15 @@ where
     type Rejection = ApiError;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let (parts, body) = req.into_parts();
+        let limited = Request::from_parts(parts.clone(), body);
+        let bytes = Bytes::from_request(limited, state).await?;
+        let req = Request::from_parts(parts, Body::from(bytes.clone()));
         match Json::<T>::from_request(req, state).await {
-            Ok(Json(v)) => Ok(JsonBody(v)),
-            Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => Err(too_large()),
+            Ok(Json(v)) => match field_with_nul(&bytes) {
+                Some(field) => Err(ApiError::validation().field(field, "field_invalid")),
+                None => Ok(JsonBody(v)),
+            },
             Err(e) => {
                 let code = match &e {
                     JsonRejection::MissingJsonContentType(_) => "body_content_type",
@@ -39,6 +49,33 @@ where
                 Err(ApiError::validation().field("body", code))
             }
         }
+    }
+}
+
+/// The top-level field of a JSON document that holds a NUL character, or `body`.
+fn field_with_nul(json: &[u8]) -> Option<String> {
+    // Only an escape can write one, so nearly every body is read once.
+    if !json.windows(6).any(|w| w == br"\u0000") {
+        return None;
+    }
+    match serde_json::from_slice(json).ok()? {
+        Value::Object(fields) => fields.into_iter().find_map(|(name, v)| {
+            if name.contains('\0') {
+                Some("body".to_owned())
+            } else {
+                has_nul(&v).then_some(name)
+            }
+        }),
+        other => has_nul(&other).then(|| "body".to_owned()),
+    }
+}
+
+fn has_nul(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.contains('\0'),
+        Value::Array(items) => items.iter().any(has_nul),
+        Value::Object(o) => o.iter().any(|(k, v)| k.contains('\0') || has_nul(v)),
+        _ => false,
     }
 }
 
@@ -65,7 +102,7 @@ impl From<BytesRejection> for ApiError {
 mod tests {
     use super::*;
     use crate::i18n::{self, Locale};
-    use axum::{Router, body::Body, extract::DefaultBodyLimit, middleware, routing::post};
+    use axum::{Router, extract::DefaultBodyLimit, middleware, routing::post};
     use http_body_util::BodyExt as _;
     use tower::ServiceExt as _;
 
@@ -90,6 +127,37 @@ mod tests {
         );
         for (body, ct) in [("[1,", json), ("{}", json), ("[1]", "text/plain")] {
             assert_eq!(status(body, ct).await, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+    }
+
+    #[test]
+    fn a_nul_is_found_and_its_field_named() {
+        let field = |json: &str| super::field_with_nul(json.as_bytes());
+        assert_eq!(
+            field(r#"{"a": "x", "b": "\\u0000"}"#),
+            None,
+            "an escaped backslash"
+        );
+        assert_eq!(field(r#"{"a": "x", "b": "y\u0000"}"#).as_deref(), Some("b"));
+        assert_eq!(field(r#"{"b": [{"c": "\u0000"}]}"#).as_deref(), Some("b"));
+        assert_eq!(field(r#"{"b": {"\u0000": 1}}"#).as_deref(), Some("b"));
+        assert_eq!(field(r#"{"\u0000": 1}"#).as_deref(), Some("body"));
+        assert_eq!(field(r#"["\u0000"]"#).as_deref(), Some("body"));
+    }
+
+    #[tokio::test]
+    async fn a_nul_in_a_text_is_422() {
+        let app = Router::new().route("/", post(|_: JsonBody<Value>| async {}));
+        for (body, want) in [
+            (r#"{"name": "a"}"#, StatusCode::OK),
+            (r#"{"name": "a\u0000"}"#, StatusCode::UNPROCESSABLE_ENTITY),
+        ] {
+            let req = Request::post("/")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .expect("request");
+            let resp = app.clone().oneshot(req).await.expect("response");
+            assert_eq!(resp.status(), want, "{body}");
         }
     }
 

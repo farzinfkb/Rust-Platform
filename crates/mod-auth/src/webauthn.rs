@@ -788,13 +788,15 @@ where
     )
     .await?;
     let token = pending.succeed(&mut tx, &auth, &headers).await?;
+    let me = me::read(&auth, &mut tx, user, "staff").await?;
     tx.commit().await.map_err(session::db_err)?;
-    let me = me::build_me(&auth, user, "staff").await?;
+    let me = me.with_avatar(&auth).await;
     Ok((session::session_cookies(&auth, &token), Json(me)).into_response())
 }
 
 /// Applies a verified assertion to the stored credential (counter, backup flags, last use) and
-/// returns its id; `None` when the credential is no longer this account's (removed meanwhile).
+/// returns its id; `None` when the credential is no longer this account's (removed meanwhile) or its
+/// counter did not rise.
 async fn use_credential(
     conn: &mut Conn,
     user: Uuid,
@@ -813,6 +815,14 @@ async fn use_credential(
         return Ok(None);
     };
     let mut passkey: Passkey = from_json(stored)?;
+    // The ceremony compared with the counter it started from; another sign-in may have raised it
+    // since. An authenticator that counts never repeats a number, a copy of its key does.
+    let (known, ..) = flags(&passkey);
+    let shown = i64::from(result.counter());
+    if (known > 0 || shown > 0) && shown <= known {
+        tracing::warn!(user_id = %user, passkey_id = %id, "passkey counter did not rise: the key may be copied");
+        return Ok(None);
+    }
     passkey.update_credential(result);
     let (counter, eligible, backed_up) = flags(&passkey);
     kit_db::sqlx::query(

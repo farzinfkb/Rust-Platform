@@ -1329,7 +1329,7 @@ async fn a_session_that_ends_while_its_token_is_made_gets_no_token() {
             Some(&session),
         ),
         async {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            e.db.wait_for_locks(1).await;
             hold.commit().await.expect("release");
         }
     );

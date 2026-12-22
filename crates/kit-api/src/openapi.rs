@@ -134,13 +134,24 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
     /// Schemas are made from what a type accepts, where a field with a default is optional. A type that
     /// only occurs in answers is described by what the server sends instead: a field is optional only
     /// when it can really be missing.
-    fn require_what_is_sent(&self, paths: &Map<String, Value>, schemas: &mut Map<String, Value>) {
+    ///
+    /// `queries` are the schemas of the query types: the document has their fields as parameters and no
+    /// reference to the type.
+    fn require_what_is_sent(
+        &self,
+        paths: &Map<String, Value>,
+        queries: &[Value],
+        schemas: &mut Map<String, Value>,
+    ) {
         let mut sent = Self::settings().for_serialize().into_generator();
         for r in &self.routes {
             operation(r, &mut sent);
         }
         let sent = sent.take_definitions(true);
         let mut accepted = BTreeSet::new();
+        for query in queries {
+            collect_refs(query, schemas, &mut accepted);
+        }
         for op in paths
             .values()
             .filter_map(Value::as_object)
@@ -164,9 +175,11 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
         let mut generator = Self::generator();
         let mut paths: Map<String, Value> = Map::new();
         let mut perms: BTreeSet<&'static str> = BTreeSet::new();
+        let mut queries: Vec<Value> = Vec::new();
 
         for r in &self.routes {
             perms.extend(r.access.permissions());
+            queries.extend(r.query.map(|q| q(&mut generator).to_value()));
             let op = operation(r, &mut generator);
             // OpenAPI has no catch-all segment: `{*rest}` is documented as the parameter `rest`.
             let item = paths
@@ -183,7 +196,7 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
 
         let mut schemas: Map<String, Value> =
             generator.take_definitions(true).into_iter().collect();
-        self.require_what_is_sent(&paths, &mut schemas);
+        self.require_what_is_sent(&paths, &queries, &mut schemas);
         // Keep the component's own keys (description, ...); replace only its value set.
         for (name, schema) in &self.overrides {
             if let Some(Value::Object(existing)) = schemas.get_mut(*name) {

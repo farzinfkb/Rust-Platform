@@ -154,3 +154,41 @@ async fn a_failed_readiness_check_logs_the_cause_and_hides_it_from_the_caller() 
         "{text}"
     );
 }
+
+#[tokio::test]
+async fn a_stuck_request_does_not_outlive_the_grace_period() {
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let stuck = Router::new().route(
+        "/",
+        axum::routing::get({
+            let reached = reached.clone();
+            async move || {
+                reached.notify_one();
+                std::future::pending::<()>().await;
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("address");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let grace = std::time::Duration::from_millis(50);
+    let server = tokio::spawn(app_server::serve(
+        listener,
+        stuck,
+        async { stopped.await.expect("signal") },
+        grace,
+    ));
+    let client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    client.writable().await.expect("writable");
+    client
+        .try_write(b"GET / HTTP/1.1\r\nhost: app\r\n\r\n")
+        .expect("request");
+    reached.notified().await;
+    assert!(!server.is_finished());
+    stop.send(()).expect("stop");
+    // Without the limit this waits for ever: the client keeps its connection open.
+    server.await.expect("task").expect("served");
+    drop(client);
+}

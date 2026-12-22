@@ -14,7 +14,10 @@
 //!   and `iat`/`nbf` fit a 60 s skew, the `nonce` matches and `email_verified` is true.
 //! * **Identity = the Google `sub`** (`auth.identities` kind `google`), never the e-mail. A new
 //!   `sub` whose e-mail belongs to any existing account (customer, blocked or staff) is **not**
-//!   linked: the user signs in another way and links Google from the profile.
+//!   linked: the user signs in another way and links Google from the profile. The e-mail becomes one
+//!   of the new account only when Google hosts it (Gmail, or a Workspace domain in `hd`): for other
+//!   addresses Google's check may be old, and whoever owns the address now must not end up in an
+//!   account that somebody else can open.
 //! * Staff never sign in or link through Google. All calls to Google go through [`GoogleHttp`]
 //!   (kit-egress in production, so the relay rules for Google apply; a fake in tests).
 //!

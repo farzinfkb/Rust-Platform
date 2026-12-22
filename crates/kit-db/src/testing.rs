@@ -76,6 +76,34 @@ impl TestDb {
         &self.db
     }
 
+    /// Ends once at least `n` statements in this database wait for a lock: a test of a race then knows
+    /// that the others have arrived, however slow the machine is.
+    ///
+    /// # Panics
+    ///
+    /// After 60 seconds, or if the database cannot be asked.
+    #[allow(
+        clippy::expect_used,
+        clippy::panic,
+        reason = "test helper: failing is a panic"
+    )]
+    pub async fn wait_for_locks(&self, n: i64) {
+        for _ in 0..6_000 {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity
+                  WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .fetch_one(self.db().pool())
+            .await
+            .expect("pg_stat_activity");
+            if waiting >= n {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("fewer than {n} statements wait for a lock");
+    }
+
     /// Unique database name.
     #[must_use]
     pub fn name(&self) -> &str {

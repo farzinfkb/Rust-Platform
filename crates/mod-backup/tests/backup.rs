@@ -29,8 +29,8 @@ use kit_db::testing::TestDb;
 use kit_egress::{Egress, EgressConfig, Secret};
 use kit_jobs::JobError;
 use mod_backup::{
-    Backup, BackupError, DbTarget, Document, DocumentSink, DumpError, Dumper, PgDump, SendError,
-    TelegramBackup,
+    Backup, BackupError, BackupSettings, DbTarget, Document, DocumentSink, DumpError, Dumper,
+    PgDump, SendError, TelegramBackup,
 };
 use serde_json::Value;
 use tower::ServiceExt;
@@ -757,6 +757,37 @@ async fn off_mode_is_a_no_op() {
     let egress = Arc::new(Egress::new(EgressConfig::default()).unwrap());
     let off = Backup::from_settings(t.db().clone(), None, "not a url", egress).unwrap();
     assert!(!off.enabled());
+}
+
+#[tokio::test]
+async fn settings_turn_the_backup_on_or_say_what_the_url_has_wrong() {
+    let t = TestDb::new(&[&mod_backup::MIGRATIONS]).await;
+    let egress = Arc::new(Egress::new(EgressConfig::default()).unwrap());
+    let from = |url: &str| {
+        let settings = BackupSettings {
+            bot_token: Secret::new("1:abc"),
+            chat_id: "-1001".into(),
+            recipient: age::x25519::Identity::generate().to_public(),
+            hour_utc: 5,
+            timeout_secs: 60,
+            part_bytes: 1_000_000,
+            pg_dump: "pg_dump".into(),
+            tmp_dir: None,
+            instance: "staging".into(),
+        };
+        Backup::from_settings(t.db().clone(), Some(settings), url, egress.clone())
+    };
+    let on = from("postgres://app:pw@127.0.0.1/app").unwrap();
+    assert!(on.enabled());
+    assert_eq!(on.cron().as_deref(), Some("0 5 * * *"));
+    for query in [
+        "no_such_parameter=1",
+        "sslrootcert=-----BEGIN%20CERTIFICATE-----",
+    ] {
+        let url = format!("postgres://app:pw@127.0.0.1/app?{query}");
+        let e = from(&url).err().expect(query);
+        assert!(!e.contains("pw"), "{e}");
+    }
 }
 
 #[tokio::test]

@@ -19,6 +19,7 @@ use http_body_util::BodyExt;
 use kit_api::Api;
 use kit_db::{Uuid, testing::TestDb};
 use mod_auth::{AppMeta, Auth, AuthConfig, Branding, MemorySender, OtpPolicy};
+use ports::audit::{AuditFilter, AuditSource as _};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
@@ -2611,6 +2612,28 @@ async fn contact_change_replaces_the_value_masks_the_audit_and_ends_sessions() {
         .await;
     assert_eq!((st, v["count"].as_i64()), (StatusCode::OK, Some(1)));
     assert!(!v.to_string().contains("person@example.com"));
+    // The trail of the whole panel names who and what, and neither the reason nor the addresses.
+    let mut conn = e.pool().acquire().await.expect("connection");
+    let filter = AuditFilter {
+        action_prefix: Some("auth.user.contact_change".into()),
+        ..Default::default()
+    };
+    let entries = mod_auth::AuditService
+        .entries(&mut conn, &filter, None, 10)
+        .await
+        .expect("entries");
+    drop(conn);
+    assert_eq!(entries.len(), 1);
+    let entry = &entries[0];
+    assert_eq!(entry.action, "auth.user.contact_change");
+    assert_eq!((entry.actor_id, entry.object_id), (Some(staff), Some(c)));
+    assert_eq!((entry.source, entry.object_kind.as_str()), ("auth", "user"));
+    let summary = &entry.summary;
+    assert!(summary.contains("sessions_revoked"), "{summary}");
+    assert!(
+        !summary.contains("example.com") && !summary.contains("mailbox"),
+        "{summary}"
+    );
 
     // Phone: masked the same way.
     let (st, v, _) = e
@@ -3412,7 +3435,7 @@ async fn a_role_given_away_while_it_is_deleted_stays() {
         .expect("grant");
     let path = format!("/api/v1/admin/roles/{role}");
     let ((st, v, _), ()) = tokio::join!(e.call("DELETE", &path, None, Some(&t)), async {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        e.db.wait_for_locks(1).await;
         grant.commit().await.expect("commit");
     });
     assert_eq!((st, code(&v)), (StatusCode::CONFLICT, "role_in_use"));
@@ -3560,7 +3583,7 @@ async fn a_caller_disabled_or_demoted_while_the_request_waits_changes_nothing() 
             ),
             e.call("POST", &disable, None, Some(&token)),
             async {
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                e.db.wait_for_locks(2).await;
                 other.commit().await.expect("commit");
             }
         );

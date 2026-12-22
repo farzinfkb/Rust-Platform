@@ -408,7 +408,7 @@ async fn confirm(auth: &Auth, query: &Value) -> Result<Response, ApiError> {
     let number: Option<i16> = answer.parse().ok();
     let right: Option<bool> = kit_db::sqlx::query_scalar(
         "UPDATE auth.telegram_logins
-            SET confirm_hash = NULL,
+            SET confirm_hash = CASE WHEN match_code = $3 THEN confirm_hash END,
                 status = CASE WHEN match_code = $3 THEN 'confirmed' ELSE status END,
                 confirmed_at = CASE WHEN match_code = $3 THEN now() END,
                 expires_at = CASE WHEN match_code = $3 THEN expires_at ELSE now() END
@@ -421,6 +421,19 @@ async fn confirm(auth: &Auth, query: &Value) -> Result<Response, ApiError> {
     .fetch_optional(auth.db().pool())
     .await
     .map_err(session::db_err)?;
+    let right = match right {
+        Some(right) => Some(right),
+        // Telegram repeats an update whose answer it did not get.
+        None => kit_db::sqlx::query_scalar(
+            "SELECT true FROM auth.telegram_logins
+              WHERE confirm_hash = $1 AND telegram_id = $2 AND status IN ('confirmed', 'consumed')",
+        )
+        .bind(confirm_hash(auth, button))
+        .bind(from_id)
+        .fetch_optional(auth.db().pool())
+        .await
+        .map_err(session::db_err)?,
+    };
     let t = texts(lang_of(query));
     let text = match right {
         Some(true) => t.login_done,

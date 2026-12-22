@@ -5,7 +5,7 @@
 //! routes with `Api::module` and its migrations to [`MIGRATIONS`], and by registering its `MESSAGES`, if it
 //! has any, with `kit_http::i18n::register` at startup.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{Json, Router, extract::State, http::header, middleware, routing::get};
 use kit_api::{Access, Api, ApiInfo, Method, Route};
@@ -86,15 +86,44 @@ pub fn api() -> Api<AppState> {
     ])
 }
 
+/// Longest wait of the readiness check: a full pool or a database host that vanished answers late or
+/// never, and the prober should hear "not ready" before it gives up by itself.
+const READY_WITHIN: Duration = Duration::from_secs(2);
+
 async fn readyz(State(s): State<AppState>) -> Result<Json<Health>, ApiError> {
-    kit_db::sqlx::query("SELECT 1")
-        .execute(s.db.pool())
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "readiness check failed");
-            ApiError::internal()
-        })?;
-    Ok(Json(Health { status: "ok" }))
+    let check = kit_db::sqlx::query("SELECT 1").execute(s.db.pool());
+    match tokio::time::timeout(READY_WITHIN, check).await {
+        Ok(Ok(_)) => return Ok(Json(Health { status: "ok" })),
+        Ok(Err(e)) => tracing::error!(error = %e, "readiness check failed"),
+        Err(_) => tracing::error!("readiness check timed out"),
+    }
+    Err(ApiError::internal())
+}
+
+/// Serves `app` until `stop` ends, then lets the running requests finish for at most `grace`: one slow
+/// client must not hold up a restart.
+///
+/// # Errors
+///
+/// When the listener fails.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    stop: impl Future<Output = ()> + Send + 'static,
+    grace: Duration,
+) -> std::io::Result<()> {
+    let (stopping, stopped) = tokio::sync::oneshot::channel();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        stop.await;
+        let _ = stopping.send(());
+    });
+    tokio::select! {
+        served = server.into_future() => served,
+        () = async { let _ = stopped.await; tokio::time::sleep(grace).await } => {
+            tracing::warn!("requests still running after the grace period; stopping anyway");
+            Ok(())
+        }
+    }
 }
 
 /// The OpenAPI 3.1 document of [`api`].

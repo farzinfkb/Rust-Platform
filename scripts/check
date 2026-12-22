@@ -132,6 +132,10 @@ if git cat-file -e "$RULE_BASE^{commit}" 2>/dev/null; then
       | grep -iE '(co-authored-by:.*(noreply@|[^a-z]bot([^a-z]|$))|generated (with|by) )'; then
     echo "a commit message carries a tool signature"; exit 1
   fi
+elif [ -n "${CI:-}" ]; then
+  echo "commit $RULE_BASE is missing: CI must fetch the full history"; exit 1
+else
+  echo "skipped: commit $RULE_BASE is not in this clone"
 fi
 
 # --locked: what is tested is what Cargo.lock pins. Consumers build without it: pointing them at

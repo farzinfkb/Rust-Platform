@@ -182,6 +182,9 @@ fn split_token(token: &str) -> Result<Parts<'_>, &'static str> {
 pub(crate) struct Verified {
     pub sub: String,
     pub email: String,
+    /// Google hosts the address, so its word that the person owns it today counts. For any other
+    /// address the check may be years old, and the address somebody else's by now.
+    pub email_hosted: bool,
     pub name: Option<String>,
 }
 
@@ -250,9 +253,15 @@ fn check_claims(
         .as_str()
         .and_then(crate::normalize_email)
         .ok_or("email")?;
+    let hosted_domain = claims["hd"].as_str().is_some_and(|d| !d.is_empty());
+    let email_hosted = hosted_domain
+        || ["@gmail.com", "@googlemail.com"]
+            .iter()
+            .any(|d| email.ends_with(d));
     Ok(Verified {
         sub: sub.to_owned(),
         email,
+        email_hosted,
         name: claims["name"].as_str().and_then(crate::me::provider_name),
     })
 }
