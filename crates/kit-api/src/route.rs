@@ -70,6 +70,10 @@ pub struct Route<S> {
     pub errors: &'static [ErrorSpec],
     /// Accepts `Idempotency-Key`.
     pub idempotent: bool,
+    /// Refuses a request without `Idempotency-Key` (422); implies `idempotent`.
+    pub idempotency_required: bool,
+    /// Answers `If-None-Match` with 304 and sends `ETag` on success.
+    pub conditional_get: bool,
     /// Requires `If-Match` (optimistic concurrency).
     pub if_match: bool,
     /// Accepts `If-Match` but works without it (documented as an optional header).
@@ -110,6 +114,8 @@ impl<S> Route<S> {
             example: None,
             errors: &[],
             idempotent: false,
+            idempotency_required: false,
+            conditional_get: false,
             if_match: false,
             if_match_optional: false,
             dangerous: method == Method::Delete,
@@ -212,6 +218,23 @@ impl<S> Route<S> {
         self
     }
 
+    /// `Idempotency-Key` must be sent: documented as a required header, a missing key is 422
+    /// `validation_failed` (`field_required` on `Idempotency-Key`). The handler enforces it.
+    #[must_use]
+    pub fn idempotent_required(mut self) -> Self {
+        self.idempotent = true;
+        self.idempotency_required = true;
+        self
+    }
+
+    /// The route reads `If-None-Match`: documented as an optional header, with 304 Not Modified
+    /// and an `ETag` header on the success response. The handler does the comparison.
+    #[must_use]
+    pub fn conditional_get(mut self) -> Self {
+        self.conditional_get = true;
+        self
+    }
+
     #[must_use]
     pub fn if_match(mut self) -> Self {
         self.if_match = true;
@@ -219,7 +242,7 @@ impl<S> Route<S> {
     }
 
     /// `If-Match` is honoured when sent but not required: documented as an optional header and
-    /// never answered with 428 (declare the 412 in `errors`).
+    /// never answered with 428 (412 `precondition_failed` is documented for it).
     #[must_use]
     pub fn if_match_optional(mut self) -> Self {
         self.if_match_optional = true;
@@ -308,6 +331,12 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
             }
             if r.summary.is_empty() || r.tag.is_empty() {
                 return Err(format!("{}: missing tag/summary", r.operation_id));
+            }
+            if r.conditional_get && r.method != Method::Get {
+                return Err(format!(
+                    "{}: conditional_get on a non-GET route",
+                    r.operation_id
+                ));
             }
         }
         Ok(())

@@ -3,6 +3,18 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
+## v0.2.10 — 2026-12-22
+
+`kit-api`, additive (OpenAPI output changes, so apps regenerate their generated files):
+
+- `Route::idempotent_required()`: `Idempotency-Key` documented as required (new
+  `IdempotencyKeyRequired` parameter), with 422 `validation_failed`; the MCP tool requires
+  `idempotency_key` (`McpTool::idempotency_required`). The handler still enforces it.
+- `Route::conditional_get()` (GET only, checked by `validate`): optional `If-None-Match`
+  (new `IfNoneMatch` parameter), 304 Not Modified, and an `ETag` header on the success response.
+- `x-error-codes` lists each code once (a route declaring 412 `precondition_failed` with an
+  optional `If-Match` listed it twice since v0.2.8).
+
 ## v0.2.9 — 2026-12-22
 
 Additive only.

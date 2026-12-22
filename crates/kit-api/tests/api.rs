@@ -377,3 +377,103 @@ fn api_doc_list() -> serde_json::Value {
     })["paths"]["/api/v1/products"]["get"]
         .clone()
 }
+
+#[test]
+fn required_idempotency_and_conditional_get_are_documented() {
+    let api: Api<()> = Api::new().module(vec![
+        Route::new(
+            Method::Post,
+            "/api/v1/pay",
+            "pay",
+            Access::Perm("pay.create"),
+            post(|| async { StatusCode::CREATED }),
+        )
+        .doc("pay", "Pay")
+        .returns::<Product>(201, || json!({"id": "p1", "title": "Netflix"}))
+        .idempotent_required(),
+        Route::new(
+            Method::Get,
+            "/api/v1/catalog",
+            "catalog",
+            Access::Public,
+            get(|| async { Json(json!([])) }),
+        )
+        .doc("catalog", "Catalog")
+        .returns::<Vec<Product>>(200, || json!([]))
+        .conditional_get(),
+    ]);
+    api.validate().expect("valid");
+    let doc = api.openapi(&ApiInfo {
+        title: "t",
+        version: "1",
+        description: "",
+    });
+    let pay = &doc["paths"]["/api/v1/pay"]["post"];
+    let params = pay["parameters"].as_array().expect("params");
+    assert!(
+        params
+            .iter()
+            .any(|p| p["$ref"] == "#/components/parameters/IdempotencyKeyRequired")
+    );
+    assert!(
+        !params
+            .iter()
+            .any(|p| p["$ref"] == "#/components/parameters/IdempotencyKey")
+    );
+    assert_eq!(
+        pay["responses"]["422"]["x-error-codes"][0],
+        "validation_failed"
+    );
+    assert_eq!(
+        doc["components"]["parameters"]["IdempotencyKeyRequired"]["required"],
+        true
+    );
+    let tool = api
+        .mcp_tools()
+        .into_iter()
+        .find(|t| t.name == "pay")
+        .expect("tool");
+    assert!(tool.idempotency_required);
+
+    let cat = &doc["paths"]["/api/v1/catalog"]["get"];
+    assert!(
+        cat["parameters"]
+            .as_array()
+            .expect("params")
+            .iter()
+            .any(|p| p["$ref"] == "#/components/parameters/IfNoneMatch")
+    );
+    assert_eq!(cat["responses"]["304"]["description"], "Not Modified");
+    assert!(cat["responses"]["304"].get("content").is_none());
+    assert!(cat["responses"]["200"]["headers"]["ETag"].is_object());
+}
+
+#[test]
+fn a_declared_412_is_listed_once_on_optional_if_match() {
+    static PRE: &[ErrorSpec] = &[ErrorSpec {
+        status: 412,
+        code: "precondition_failed",
+    }];
+    let api: Api<()> = Api::new().module(vec![
+        Route::new(
+            Method::Delete,
+            "/api/v1/x/{id}",
+            "deleteX",
+            Access::Perm("x.delete"),
+            delete(|| async { StatusCode::NO_CONTENT }),
+        )
+        .doc("x", "Delete x")
+        .no_content()
+        .errors(PRE)
+        .if_match_optional(),
+    ]);
+    let doc = api.openapi(&ApiInfo {
+        title: "t",
+        version: "1",
+        description: "",
+    });
+    assert_eq!(
+        doc["paths"]["/api/v1/x/{id}"]["delete"]["responses"]["412"]["x-error-codes"],
+        json!(["precondition_failed"])
+    );
+}

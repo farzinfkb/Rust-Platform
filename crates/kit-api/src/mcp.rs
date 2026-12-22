@@ -33,6 +33,8 @@ pub struct McpTool {
     /// Needs `confirm: true` in the arguments.
     pub dangerous: bool,
     pub idempotent: bool,
+    /// `idempotency_key` must be passed.
+    pub idempotency_required: bool,
     pub if_match: bool,
     pub if_match_optional: bool,
     pub has_query: bool,
@@ -112,6 +114,9 @@ fn tool<S>(r: &Route<S>) -> Option<McpTool> {
             json!({"type": "string", "minLength": 1, "maxLength": 128,
                    "description": "Same key and arguments run once (Idempotency-Key)"}),
         );
+        if r.idempotency_required {
+            required.push("idempotency_key");
+        }
     }
     if r.dangerous {
         props.insert(
@@ -149,6 +154,7 @@ fn tool<S>(r: &Route<S>) -> Option<McpTool> {
         permission,
         dangerous: r.dangerous,
         idempotent: r.idempotent,
+        idempotency_required: r.idempotency_required,
         if_match: r.if_match,
         if_match_optional: r.if_match_optional,
         has_query: r.query.is_some(),

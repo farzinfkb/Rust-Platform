@@ -42,6 +42,7 @@ fn reason(status: u16) -> &'static str {
         202 => "Accepted",
         204 => "No Content",
         302 => "Found",
+        304 => "Not Modified",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -180,6 +181,10 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
                     "IfMatchOptional": {"name": "If-Match", "in": "header", "required": false, "schema": {"type": "string"},
                                         "description": "Current ETag of the item; when sent and stale the change is refused with 412"},
                     "IdempotencyKey": {"name": "Idempotency-Key", "in": "header", "required": false, "schema": {"type": "string", "maxLength": 128}},
+                    "IdempotencyKeyRequired": {"name": "Idempotency-Key", "in": "header", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128},
+                                               "description": "Required: the same key and body run once; a missing key is 422 validation_failed (field_required on Idempotency-Key)"},
+                    "IfNoneMatch": {"name": "If-None-Match", "in": "header", "required": false, "schema": {"type": "string"},
+                                    "description": "ETag from an earlier answer; unchanged content is 304 Not Modified with no body"},
                     "AcceptLanguage": {"name": "Accept-Language", "in": "header", "required": false, "schema": {"type": "string", "enum": ["fa", "ar", "en"]}}
                 },
                 "securitySchemes": {
@@ -244,8 +249,13 @@ fn operation<S>(r: &Route<S>, g: &mut schemars::SchemaGenerator) -> Value {
     } else if r.if_match_optional {
         params.push(json!({"$ref": "#/components/parameters/IfMatchOptional"}));
     }
-    if r.idempotent {
+    if r.idempotency_required {
+        params.push(json!({"$ref": "#/components/parameters/IdempotencyKeyRequired"}));
+    } else if r.idempotent {
         params.push(json!({"$ref": "#/components/parameters/IdempotencyKey"}));
+    }
+    if r.conditional_get {
+        params.push(json!({"$ref": "#/components/parameters/IfNoneMatch"}));
     }
 
     let mut responses = Map::new();
@@ -278,7 +288,13 @@ fn operation<S>(r: &Route<S>, g: &mut schemars::SchemaGenerator) -> Value {
         }
         ok["content"] = json!({"application/json": media});
     }
+    if r.conditional_get {
+        ok["headers"] = json!({"ETag": {"description": "Send back as If-None-Match", "schema": {"type": "string"}}});
+    }
     responses.insert(r.status.to_string(), ok);
+    if r.conditional_get {
+        responses.insert("304".into(), json!({"description": reason(304)}));
+    }
 
     let mut statuses: Vec<u16> = r.errors.iter().map(|e| e.status).collect();
     match r.access {
@@ -286,7 +302,7 @@ fn operation<S>(r: &Route<S>, g: &mut schemars::SchemaGenerator) -> Value {
         Access::Authenticated => statuses.push(401),
         Access::Perm(_) => statuses.extend([401, 403]),
     }
-    if r.body.is_some() {
+    if r.body.is_some() || r.idempotency_required {
         statuses.push(422);
     }
     if r.method.changes() {
@@ -314,7 +330,7 @@ fn operation<S>(r: &Route<S>, g: &mut schemars::SchemaGenerator) -> Value {
         if st == 403 && r.method.changes() {
             codes.push("csrf_failed");
         }
-        if st == 422 && r.body.is_some() {
+        if st == 422 && (r.body.is_some() || r.idempotency_required) {
             codes.push("validation_failed");
         }
         if st == 412 && (r.if_match || r.if_match_optional) {
@@ -323,6 +339,8 @@ fn operation<S>(r: &Route<S>, g: &mut schemars::SchemaGenerator) -> Value {
         if st == 428 && r.if_match {
             codes.push("precondition_required");
         }
+        let mut seen = BTreeSet::new();
+        codes.retain(|c| seen.insert(*c));
         let mut resp = json!({
             "description": reason(st),
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
