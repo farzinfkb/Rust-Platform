@@ -23,7 +23,7 @@ Every error has a 4xx or 5xx status and this JSON body:
 |---|---|
 | `code` | Stable and machine-readable: branch on it. All codes of an app are the `ErrorCode` enum of its OpenAPI document; new ones may be added |
 | `message` | Text for a person, in the language of `Accept-Language` (`fa`, `ar`, `en`; `fa` when none of them is asked for). Never branch on it |
-| `fields` | Only for errors of single inputs: texts per field, in the same language. Problems of the whole body are under `body`, of the query string under `query`, of a header under its name |
+| `fields` | Only for errors of single inputs: texts per field, in the same language. Problems of the whole body are under `body`, of the query string under `query` (a NUL character under its parameter), of a header under its name |
 | `details` | Only where a route documents it: extra data such as the ids at fault |
 
 Codes any app may answer with:

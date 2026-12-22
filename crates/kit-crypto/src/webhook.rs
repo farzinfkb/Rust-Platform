@@ -119,6 +119,10 @@ pub fn parse_timestamp(t: &str) -> Option<i64> {
 /// Checks a request received at `now` (Unix seconds), given its [`TIMESTAMP_HEADER`] and
 /// [`SIGNATURE_HEADER`] values: the timestamp and its window first, then the signature in
 /// constant time. With an empty `secret` every signature is [`VerifyError::BadSignature`].
+///
+/// A repeat of the same request inside the window is accepted again. A receiver that must not handle an
+/// event twice remembers the event's id from the signed body. The signature text is no key for that:
+/// its hex digits may be upper or lower case.
 pub fn verify(
     secret: &[u8],
     timestamp_header: Option<&str>,
@@ -251,6 +255,9 @@ pub mod standard {
     /// when any `v1` signature (among the first [`MAX_SIGNATURES`]) matches any of `secrets`,
     /// compared in constant time. An empty secret matches nothing. Other versions (such as `v1a`)
     /// are skipped. A missing or empty id is `BadSignature`.
+    ///
+    /// A repeat of the same request inside the window is accepted again. A receiver that must not handle
+    /// an event twice remembers the `webhook-id`, which is signed; the signature text is no key for that.
     pub fn verify(
         secrets: &[&Secret],
         id_header: Option<&str>,

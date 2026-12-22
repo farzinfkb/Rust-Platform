@@ -435,10 +435,27 @@ const EXPORT_ERRORS: &[ErrorSpec] = &[
     },
 ];
 
-const REVOKE_SESSION_ERRORS: &[ErrorSpec] = &[ErrorSpec {
-    status: 409,
-    code: "session_current",
-}];
+const REVOKE_SESSION_ERRORS: &[ErrorSpec] = &[
+    ErrorSpec {
+        status: 404,
+        code: "not_found",
+    },
+    ErrorSpec {
+        status: 409,
+        code: "session_current",
+    },
+];
+
+const TELEGRAM_WEBHOOK_ERRORS: &[ErrorSpec] = &[
+    ErrorSpec {
+        status: 401,
+        code: "not_authenticated",
+    },
+    ErrorSpec {
+        status: 404,
+        code: "not_found",
+    },
+];
 
 const TOKEN_CREATE_ERRORS: &[ErrorSpec] = &[
     ErrorSpec {
@@ -516,7 +533,8 @@ where
         Route::new(Method::Post, "/api/v1/webhooks/telegram", "telegramWebhook", Access::Public, post(telegram::webhook::<S>))
             .doc("auth", "Telegram bot webhook (secret header; not for browsers)")
             .no_csrf()
-            .returns::<serde_json::Value>(200, telegram::webhook_example),
+            .returns::<serde_json::Value>(200, telegram::webhook_example)
+            .errors(TELEGRAM_WEBHOOK_ERRORS),
         Route::new(Method::Get, "/api/v1/auth/google/start", "startGoogleLogin", Access::Public, get(google::start::<S>))
             .doc("auth", "Start Google sign-in: 302 to Google (code flow, PKCE S256, state and nonce kept server-side) and sets the short-lived g_login binding cookie; 302 to the login page with error=google_unavailable when Google sign-in is off and error=rate_limited after too many starts")
             .query::<google::StartQuery>()
@@ -593,7 +611,7 @@ where
             .describe("Needs a cookie session: a request with an API token is 403 session_required. Unrevoked, unexpired sessions with device label, IP prefix and times; the current one first (`current: true`), then by last activity, at most 100.")
             .returns::<Vec<SessionView>>(200, devices::sessions_example),
         Route::new(Method::Post, "/api/v1/me/sessions/{id}/revoke", "revokeMySession", Access::Authenticated, post(devices::revoke::<S>))
-            .doc("auth", "Sign out one of the caller's other devices (409 for the current one: use logout)")
+            .doc("auth", "Sign out one of the caller's other devices (404 for any id that is not the caller's, 409 for the current one: use logout)")
             .no_content()
             .errors(REVOKE_SESSION_ERRORS)
             .no_mcp(),

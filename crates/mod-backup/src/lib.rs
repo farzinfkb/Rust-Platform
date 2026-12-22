@@ -7,7 +7,9 @@
 //!   encrypted file into parts (default 20 MB, never above 45 MB) and sends each with `sendDocument` through
 //!   kit-egress, with retries.
 //! * **Missed days**: a run is not made up for. If no server is up at the backup hour, that day has no
-//!   backup; pick an hour without planned downtime.
+//!   backup; pick an hour without planned downtime. The same happens when Telegram cannot be reached
+//!   until the last attempt of the job: schedule it with [`BACKUP_ATTEMPTS`]
+//!   (`scheduler.cron(BACKUP_JOB, &hour)?.max_attempts(BACKUP_ATTEMPTS)`).
 //! * **One at a time**: two servers never dump at once. A job that starts while another run is going
 //!   fails with `backup_running` and is retried by kit-jobs; if the other run outlasts the retries, the
 //!   job ends `dead`, where the dead-job alert shows it. A server that died gives the lock back after
@@ -70,6 +72,11 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
 
 /// The scheduled job kind.
 pub const BACKUP_JOB: &str = "backup.run";
+
+/// Attempts to give the scheduled job: with the default backoff of `kit-jobs` a run then outlasts an
+/// outage of Telegram or the network of about 40 minutes. The default of 5 gives up after about 3, and
+/// the day has no backup.
+pub const BACKUP_ATTEMPTS: i32 = 10;
 
 /// Sends per part before the run fails (the job itself is retried by kit-jobs on top).
 const SEND_ATTEMPTS: u32 = 4;

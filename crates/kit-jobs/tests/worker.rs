@@ -393,3 +393,39 @@ async fn a_claim_answered_after_its_lease_is_not_run() {
     assert!(!*ran.lock().unwrap());
     db.drop_db().await;
 }
+
+#[tokio::test]
+async fn a_slow_claim_leaves_time_to_renew_the_lease() {
+    let db = TestDb::new().await;
+    let id = enqueue(&db.pool, Job::new("k", json!({})))
+        .await
+        .unwrap()
+        .unwrap();
+    // The claim uses up most of its lease, the job needs longer than the rest.
+    sqlx::raw_sql(
+        "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN IF OLD.status <> 'running' AND NEW.status = 'running' THEN PERFORM pg_sleep(3.5); END IF;
+            RETURN NEW; END $$;
+         CREATE TRIGGER slow BEFORE UPDATE ON kit_jobs.jobs FOR EACH ROW EXECUTE FUNCTION slow();",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let w = fast_worker(&db.pool)
+        .lease(Duration::from_secs(5))
+        .register("k", |_, _| async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Ok(())
+        });
+    let h = tokio::spawn(w.run(cancel.clone()));
+    wait_for("the job", || async {
+        count(&db.pool, "status = 'done'").await == 1
+    })
+    .await;
+    cancel.cancel();
+    h.await.unwrap();
+    let job = get_job(&db.pool, id).await.unwrap().unwrap();
+    assert_eq!(job.attempts, 1, "{job:?}");
+    db.drop_db().await;
+}

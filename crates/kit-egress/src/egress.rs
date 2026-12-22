@@ -91,8 +91,8 @@ impl EgressError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteHealth {
     /// What the breaker tracks: a relay name when the relay itself cannot be reached, or
-    /// `route@host` (`direct@example.com`, `relay-a@example.com`) when one destination cannot be
-    /// reached through that route.
+    /// `route@host` (`direct@example.com`, `relay-a@example.com:8443` for a port other than 443) when
+    /// one destination cannot be reached through that route.
     pub scope: String,
     /// Connect failures since the last response through this scope.
     pub consecutive_failures: u32,
@@ -126,7 +126,7 @@ struct Inner {
     lookup: Lookup,
 }
 
-/// What one breaker covers: a route index and one destination behind it, or the whole relay
+/// What one breaker covers: a route index and one [`destination`] behind it, or the whole relay
 /// (`None`).
 type Scope = (usize, Option<String>);
 
@@ -256,6 +256,7 @@ impl Egress {
     pub fn client_for(&self, host: &str) -> Result<Client, EgressError> {
         let host = normalize_host(host);
         let policy = self.inner.rules.lookup(&host);
+        // The host is also its name as a destination on port 443, which such a client is mostly for.
         let route = self.inner.candidates(policy, &host, Instant::now())[0];
         self.inner.client(route, policy.connect_timeout, false)
     }
@@ -342,7 +343,7 @@ impl Inner {
     /// Which breaker a connect failure counts for. Only a relay that cannot be reached itself is
     /// at fault for all of its destinations; behind a working one, as on `direct`, the failure
     /// belongs to the one destination, so an unreachable gateway does not disable the others.
-    async fn failed_scope(&self, route: usize, url: &Url, host: &str) -> Scope {
+    async fn failed_scope(&self, route: usize, url: &Url) -> Scope {
         let relay_down = match &self.routes[route].kind {
             RouteKind::Direct => false,
             // Plain HTTP goes to the relay itself; there is no tunnel that could fail.
@@ -350,19 +351,19 @@ impl Inner {
             // A failed tunnel does not say which side failed (a timeout least of all).
             RouteKind::Relay { url: relay, .. } => !accepts_connections(relay).await,
         };
-        (route, (!relay_down).then(|| host.to_owned()))
+        (route, (!relay_down).then(|| destination(url)))
     }
 
     /// Routes in preference order, skipping open breakers. If every route is
     /// open, all are returned (failing fast with no attempt would be worse).
-    fn candidates(&self, policy: &Policy, host: &str, now: Instant) -> Vec<usize> {
+    fn candidates(&self, policy: &Policy, destination: &str, now: Instant) -> Vec<usize> {
         let breakers = lock(&self.breakers);
         let healthy: Vec<usize> = policy
             .routes
             .iter()
             .copied()
             .filter(|&r| {
-                ![None, Some(host.to_owned())]
+                ![None, Some(destination.to_owned())]
                     .into_iter()
                     .any(|h| breakers.get(&(r, h)).is_some_and(|s| s.is_open(now)))
             })
@@ -378,9 +379,10 @@ impl Inner {
         let cfg = self.breaker_cfg;
         let mut breakers = lock(&self.breakers);
         if breakers.len() >= MAX_SCOPES {
-            // Many failing hosts (URLs users chose): forget those not being skipped right now.
+            // Many failing hosts (URLs users chose): forget those not being skipped right now. The count
+            // of a relay, or of this very scope, goes on: it would never reach the threshold otherwise.
             let now = Instant::now();
-            breakers.retain(|_, s| s.is_open(now));
+            breakers.retain(|k, s| *k == scope || k.1.is_none() || s.is_open(now));
         }
         if let (route, Some(_)) = scope {
             // The relay was reached: its own failures are not consecutive any more.
@@ -396,10 +398,10 @@ impl Inner {
         );
     }
 
-    fn record_success(&self, route: usize, host: &str) {
+    fn record_success(&self, route: usize, destination: &str) {
         let mut breakers = lock(&self.breakers);
         breakers.remove(&(route, None));
-        breakers.remove(&(route, Some(host.to_owned())));
+        breakers.remove(&(route, Some(destination.to_owned())));
     }
 
     fn client(
@@ -445,6 +447,16 @@ impl Inner {
         let client = b.build().map_err(build_err)?;
         clients.insert(key, client.clone());
         Ok(client)
+    }
+}
+
+/// The destination a breaker counts for: the host, with the port unless it is 443. Another port is
+/// another service; a URL a user chose must not make a healthy one look dead.
+fn destination(url: &Url) -> String {
+    let host = normalize_host(url.host_str().unwrap_or_default());
+    match url.port_or_known_default() {
+        Some(port) if port != 443 => format!("{host}:{port}"),
+        _ => host,
     }
 }
 
@@ -579,7 +591,8 @@ impl EgressRequest {
         let policy = inner.rules.lookup(&host);
         let total = self.timeout.unwrap_or(policy.timeout);
         let may_failover = self.retryable || is_idempotent(&self.method);
-        let candidates = inner.candidates(policy, &host, Instant::now());
+        let destination = destination(&self.url);
+        let candidates = inner.candidates(policy, &destination, Instant::now());
         let last = candidates.len() - 1;
 
         for (attempt, &route) in candidates.iter().enumerate() {
@@ -611,7 +624,7 @@ impl EgressRequest {
                 Ok(resp) => {
                     span.record("status", resp.status().as_u16());
                     span.record("outcome", "ok");
-                    inner.record_success(route, &host);
+                    inner.record_success(route, &destination);
                     return Ok(resp);
                 }
                 // A relay would resolve the name itself and might reach what was refused here.
@@ -628,9 +641,8 @@ impl EgressRequest {
                         // the attempt may still take, and the task records the failure in any case.
                         let recording = tokio::spawn({
                             let (inner, url) = (Arc::clone(inner), self.url.clone());
-                            let host = host.clone();
                             async move {
-                                let scope = inner.failed_scope(route, &url, &host).await;
+                                let scope = inner.failed_scope(route, &url).await;
                                 inner.record_failure(scope);
                             }
                         });
@@ -762,9 +774,19 @@ mod tests {
             e.inner.record_failure((0, Some(format!("h{i}.example"))));
         }
         assert!(e.health().len() <= MAX_SCOPES);
-        // User-chosen hosts cannot crowd out the breaker of a relay.
-        e.inner.record_failure((0, None));
-        assert!(e.inner.breakers.lock().unwrap().contains_key(&(0, None)));
+        // User-chosen hosts cannot crowd out the breaker of a relay, not even when all are skipped.
+        for i in 0..MAX_SCOPES {
+            for _ in 0..3 {
+                e.inner
+                    .record_failure((0, Some(format!("dead{i}.example"))));
+            }
+        }
+        assert_eq!(e.health().iter().filter(|h| h.open).count(), MAX_SCOPES);
+        for _ in 0..3 {
+            e.inner.record_failure((0, None));
+        }
+        let relay = e.health().into_iter().find(|h| h.scope == "direct");
+        assert!(relay.is_some_and(|h| h.open));
     }
 
     #[test]

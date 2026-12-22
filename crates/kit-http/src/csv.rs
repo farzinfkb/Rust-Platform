@@ -2,8 +2,8 @@
 //!
 //! * UTF-8 with a BOM (spreadsheets then read Persian text correctly), CRLF lines,
 //!   `Content-Disposition: attachment`, `Cache-Control: no-store`, `nosniff`.
-//! * [`text`] neutralises formula injection: a text cell that starts with `=`, `+`, `-`, `@`, tab,
-//!   CR or LF gets a leading `'`. Numbers and timestamps are written as they are (a negative
+//! * [`text`] neutralises formula injection: a text cell that starts with `=`, `+`, `-`, `@` (or one of
+//!   their full-width forms), tab, CR or LF gets a leading `'`. Numbers and timestamps are written as they are (a negative
 //!   amount must stay a number), so only pass text through [`text`] and only numbers, ids and
 //!   instants without it.
 //! * The producer runs in its own task and writes through a bounded channel: a slow client slows
@@ -26,6 +26,11 @@ use tokio::sync::mpsc::Sender;
 /// Bytes buffered before a chunk is sent.
 const CHUNK: usize = 16 * 1024;
 
+/// What starts a formula. Some spreadsheets read the full-width forms like the plain ones.
+const FORMULA: [char; 8] = [
+    '=', '+', '-', '@', '\u{FF1D}', '\u{FF0B}', '\u{FF0D}', '\u{FF20}',
+];
+
 /// How long a client may leave a full buffer unread before the download is given up, so a stalled
 /// connection cannot hold what the producer holds (an export slot, a cursor) forever.
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(60);
@@ -37,17 +42,15 @@ pub const SEND_TIMEOUT: Duration = Duration::from_secs(60);
 pub fn text(s: &str) -> String {
     // Spreadsheets skip leading spaces before deciding that a cell is a formula. A quote opens a quoted
     // cell for one that splits elsewhere, so what counts is behind it.
-    let formula =
-        |rest: &str, start: &[char]| rest.trim_start_matches([' ', '"']).starts_with(start);
+    let bare = |rest: &str| rest.trim_start_matches([' ', '"']).chars().next();
+    let formula = |rest: &str| bare(rest).is_some_and(|c| FORMULA.contains(&c));
     let mut t = String::with_capacity(s.len() + 2);
-    if formula(s, &['=', '+', '-', '@', '\t', '\r', '\n']) {
+    if formula(s) || matches!(bare(s), Some('\t' | '\r' | '\n')) {
         t.push('\'');
     }
     for (i, c) in s.char_indices() {
         t.push(c);
-        if matches!(c, ';' | '\t' | '\r' | '\n')
-            && formula(&s[i + c.len_utf8()..], &['=', '+', '-', '@'])
-        {
+        if matches!(c, ';' | '\t' | '\r' | '\n') && formula(&s[i + c.len_utf8()..]) {
             t.push('\'');
         }
     }
@@ -221,7 +224,18 @@ mod tests {
     #[test]
     fn formula_prefixes_are_neutralised_and_quoting_works() {
         assert_eq!(text("Spotify"), "Spotify");
-        for evil in ["=1+1", "+1", "-1", "@SUM(A1)", "\tx", "\rx", "\nx", " =1+1"] {
+        for evil in [
+            "=1+1",
+            "+1",
+            "-1",
+            "@SUM(A1)",
+            "\tx",
+            "\rx",
+            "\nx",
+            " =1+1",
+            "\u{FF1D}1+1",
+            "\u{FF20}SUM(A1)",
+        ] {
             assert!(
                 text(evil).trim_start_matches('"').starts_with('\''),
                 "{evil:?} -> {:?}",

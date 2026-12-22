@@ -236,7 +236,7 @@ where
     let token = session::create(&mut tx, &auth, user_id, "customer", &headers).await?;
     tx.commit().await.map_err(session::db_err)?;
     let clear = session::set_cookie(&auth, BROWSER_COOKIE, "", 0, true);
-    let [a, b] = session::session_cookies(&auth, &token).0;
+    let [a, b] = session::session_cookies(&auth, &token, "customer").0;
     Ok((
         AppendHeaders([a, b, (header::SET_COOKIE, clear)]),
         Json(TelegramStatus {

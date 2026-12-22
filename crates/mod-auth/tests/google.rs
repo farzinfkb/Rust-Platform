@@ -1512,6 +1512,42 @@ async fn a_sign_in_during_the_unlink_opens_no_session() {
 }
 
 #[tokio::test]
+async fn a_first_sign_in_on_two_devices_at_once_shares_the_account() {
+    let e = env().await;
+    // What the other device's sign-in has written and not committed yet.
+    let mut tx = e.db.db().pool().begin().await.expect("tx");
+    kit_db::sqlx::raw_sql(
+        "WITH u AS (INSERT INTO auth.users (id) VALUES (gen_random_uuid()) RETURNING id)
+         INSERT INTO auth.identities (id, user_id, kind, value, verified_at)
+         SELECT gen_random_uuid(), u.id, k, v, now()
+           FROM u, (VALUES ('google', 'sub-twin'), ('email', 'twin@example.com')) i (k, v)",
+    )
+    .execute(&mut *tx)
+    .await
+    .expect("other device");
+    let mut here = Client::default();
+    let commit = async {
+        e.db.wait_for_locks(1).await;
+        tx.commit().await.expect("commit");
+    };
+    let (answer, ()) = tokio::join!(login(&e, &mut here, "sub-twin", "twin@example.com"), commit);
+    assert_signed_in(&answer);
+    // The cookie lasts as long as the session can, not only as long as an unused one.
+    let ninety_days = format!("Max-Age={}", 90 * 86_400);
+    let session = answer.set_cookies();
+    let session = session.iter().find(|c| c.starts_with("sessionid="));
+    assert!(
+        session.is_some_and(|c| c.contains(&ninety_days)),
+        "{session:?}"
+    );
+    let users: i64 = kit_db::sqlx::query_scalar("SELECT count(*) FROM auth.users")
+        .fetch_one(e.db.db().pool())
+        .await
+        .expect("users");
+    assert_eq!(users, 1);
+}
+
+#[tokio::test]
 async fn link_rules() {
     let e = env().await;
     let ana = customer(&e, "ana@example.com", "active").await;

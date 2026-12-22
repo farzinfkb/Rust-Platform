@@ -125,17 +125,13 @@ find crates template/crates -path '*/src/*' -name '*.rs' -print0 | xargs -0 awk 
 ' || { echo "source files over $MAX_CODE_LINES lines of code"; exit 1; }
 
 echo "== commit messages"
-# People sign commits; tools do not (CONTRIBUTING.md). Checked since the rule exists.
-RULE_BASE=80a62b4
-if git cat-file -e "$RULE_BASE^{commit}" 2>/dev/null; then
-  if git log --format='%h %B' "$RULE_BASE..HEAD" | grep -v 'dependabot\[bot\]' \
-      | grep -iE '(co-authored-by:.*(noreply@|[^a-z]bot([^a-z]|$))|generated (with|by) )'; then
-    echo "a commit message carries a tool signature"; exit 1
-  fi
-elif [ -n "${CI:-}" ]; then
-  echo "commit $RULE_BASE is missing: CI must fetch the full history"; exit 1
-else
-  echo "skipped: commit $RULE_BASE is not in this clone"
+# People sign commits; tools do not (CONTRIBUTING.md).
+if [[ -n "${CI:-}" && "$(git rev-parse --is-shallow-repository)" == true ]]; then
+  echo "CI must fetch the full history"; exit 1
+fi
+if git log --format='%h%n%B' HEAD | grep -v 'dependabot\[bot\]' \
+    | grep -iE '(co-authored-by:.*(noreply@|[^a-z]bot([^a-z]|$))|^[^[:alnum:]]*generated (with|by) )'; then
+  echo "a commit message carries a tool signature"; exit 1
 fi
 
 # --locked: what is tested is what Cargo.lock pins. Consumers build without it: pointing them at

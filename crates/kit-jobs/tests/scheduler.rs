@@ -95,6 +95,28 @@ async fn scheduler_rejects_bad_input() {
 }
 
 #[tokio::test]
+async fn the_attempt_limit_is_that_of_the_task_added_last() {
+    let db = TestDb::new().await;
+    let s = Scheduler::new(db.pool.clone())
+        .max_attempts(9) // no task yet
+        .cron("usual", "0 1 * * *")
+        .unwrap()
+        .cron("rare", "0 2 * * *")
+        .unwrap()
+        .max_attempts(10);
+    let at = Utc.with_ymd_and_hms(2030, 1, 1, 1, 0, 0).unwrap();
+    s.fire("usual", at).await.unwrap();
+    s.fire("rare", at).await.unwrap();
+    let limits: Vec<(String, i32)> =
+        sqlx::query_as("SELECT kind, max_attempts FROM kit_jobs.jobs ORDER BY kind")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(limits, [("rare".to_owned(), 10), ("usual".to_owned(), 5)]);
+    db.drop_db().await;
+}
+
+#[tokio::test]
 async fn two_tasks_of_one_kind_both_get_their_tick() {
     let db = TestDb::new().await;
     let make = || {

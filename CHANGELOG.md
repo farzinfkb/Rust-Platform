@@ -5,7 +5,426 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 
 ## Unreleased
 
-Security and reliability fixes.
+Security and reliability release.
+
+**Before upgrading (hosts of `mod-auth`):**
+
+- **Telegram webhook:** call `setWebhook` again with `allowed_updates: ["message", "callback_query"]`.
+  Sign-in now needs a press of a button in the bot. Without `callback_query` the presses never
+  arrive: every Telegram sign-in stays `pending` and expires after five minutes, and nobody gets in.
+- **Telegram sign-in page:** show the new `match_code` (two digits) of `POST /auth/telegram/start` next
+  to the link. The bot offers three numbers and asks which one the page shows; a wrong one ends the
+  sign-in. **A page that does not show the number makes people guess.**
+- **Daily job:** schedule `mod_auth::prune` once a day. It deletes dead codes, sign-ins, sessions and
+  counters. Do not schedule it if a window of your own `rate_limit_hit` is longer than 7 days.
+- **Contact notices:** `auth.contact_changed` now carries a `notice_id`. Mail the notice to the address
+  `ContactNoticePort::pending` gives, then call `complete`; the text must not say that staff made the
+  change. `kind` can also be `google` (a Google account was linked; the e-mail on file is told).
+  Until the host does this, the old contact is not told.
+- **No way back for staff sign-in:** a TOTP secret is sealed in a new form at its next use, which older
+  versions cannot read. New staff accounts have the new form from the start. Nobody has to enrol again.
+- **No way back after the first migration:** an older build does not start on a database that has
+  migrations it does not know, not even an old instance that restarts during a rolling deploy. Take a
+  backup before the upgrade; going back means restoring it.
+- **Account deletion (hosts of `mod-notify`):** register the new `mod_notify::AccountDataService` with
+  `Auth::with_account_data`. Without it a deleted account keeps its notification choices, its marketing
+  consent and its id in campaigns. Run `anonymise` for the accounts deleted before. The export gains the
+  sections `notification_preferences` and `campaigns`; remove your own sections of these names, if any.
+- There is no new environment variable and no new `AuthConfig` field. New optional
+  `Auth::with_session_limits(SessionLimits)`: 90 days for customers and 7 for staff by default.
+
+**What users and the panel see (`mod-auth`):**
+
+- Telegram: `status` stays `pending` until the right number is pressed. It answers 410
+  `telegram_login_expired` after a wrong number, after «It was not me», and for a confirmed sign-in
+  nobody collected in time.
+- Staff: 20 failed second factors in 24 hours answer 429 `rate_limited` with `Retry-After`; wrong
+  passwords no longer lock the account (10 per e-mail and network and 100 per e-mail in 15 minutes).
+- One-time codes: an earlier code stays valid until it expires; a sign-in uses them all up. The wait
+  between two requests, the hourly limit and the wrong guesses count per phone or e-mail **and
+  network** (IPv4 `/24`, IPv6 `/48`); over all networks three times `per_identifier_per_hour` requests
+  are allowed, so up to 18 messages an hour (was 6) can reach one phone with the default policy.
+  10 wrong codes in 24 hours from one network, or 100 comparisons with an open code from all networks
+  (a guess at three open codes counts three times), answer 429, the right code included. One IPv6
+  `/48` gets 20 times `per_ip_per_hour`. A network that a stored session of the account was last used
+  from has its own counts and is not held up by the limits over all networks.
+- Staff sign-in: as many passwords are checked at once as there are processor cores; who waits longer
+  than five seconds gets 429.
+- `GET /auth/telegram/status` answers 410 for up to an hour after a sign-in expired (it was 404 when the
+  browser had dropped the cookie).
+- Google: a customer at KYC level 2 can no longer link an account: the page gets
+  `google_error=kyc_locked` (or `kyc_unavailable`).
+- Changing a phone or e-mail ends the user's other sessions. A staff account gets 403
+  `customer_session_required` whatever its session, and a session revoked meanwhile 401.
+- Sessions older than the limit above end with the upgrade.
+- Panel: `locked` of a staff account now says that a limit over all networks refuses its sign-in (20
+  failed second factors, or 100 wrong passwords); it only showed a timed lock that is no longer set.
+  "Enable" lifts these limits, for an active account too (audited as `staff.unlock`).
+- Admin writes look at the caller again once they hold their locks: somebody disabled, demoted or signed
+  out while their request was under way gets 401 or 403, and nothing is changed. Taking permissions out of
+  a role needs every permission of its members (403 `escalation_denied`). Session lists and counts
+  leave out sessions that have passed their longest life.
+- **Creating an API token needs a fresh authenticator code** (`code` in `POST /me/api-tokens`; 422
+  `totp_invalid`, 429 `rate_limited`). The panel has to ask for the code.
+- A first Google sign-in adds the e-mail to the new account only when Google hosts the address (Gmail, or
+  the `hd` claim).
+- API tokens cannot carry `staff.manage`,
+  `roles.manage` or `users.contact.manage` (422 on creation, 403 with an older token).
+- Search finds the start of words of a name or e-mail and the first or last digits of a phone (from
+  three digits on, the country code not counted), not the middle of a word.
+- A malformed query on `/auth/telegram/status` and `/auth/google/callback` answers 422
+  `validation_failed` (was a plain-text 400).
+- A Google sign-in that is open during the upgrade fails once: its secret is sealed in a new form.
+- Codes for a contact change or a deletion requested before the upgrade must be requested again, and
+  rate-limit counters start over once.
+
+**Locks taken by the migrations.** No table is rewritten. `mod-inbox` 5 and `mod-media` 10
+update existing rows of `broadcasts` and `media`. "Fully" means
+that reads wait too. Nothing here was timed on production data.
+
+| Migration | Blocks |
+|---|---|
+| `mod-auth` 16 | `telegram_logins` fully until its commit (two index builds; never pruned before, so perhaps seconds); writes to `staff_challenges`, `webauthn_challenges` and `admin_audit` briefly; `contact_notices` and `otp_challenges` fully, for an instant |
+| `mod-auth` 15, 17 to 31, `mod-audit` 3 to 5, `mod-notify` 5 | nothing: built `CONCURRENTLY`; they wait for older open transactions |
+| `mod-inbox` 5 | `broadcasts` fully (it counts `broadcast_reads`, then builds the indexes of `notifications`); writes to `notifications`, and its reads for an instant at the end; writes to `broadcast_reads`, `broadcast_audit` and `targeted_sends`. A "mark as read" at the same moment can fail, or make the migration fail: then start again |
+| `mod-media` 10 | `media` fully until its commit (two index builds and an update; one more build blocks writes only) |
+| `mod-media` 11 | `media` fully, for an instant (one column) |
+| `mod-notify` 4 | `campaign_recipients` and `campaigns` fully until its commit; writes to `notification_preferences` and the two audit tables |
+| `mod-settings` 3, `mod-audit` 2, `kit-jobs` 2 | writes to `audit`, `http_log` and `jobs` while an index or trigger is made |
+
+**What consumers may notice:**
+
+- The OpenAPI output changes: routes with `Access::Authenticated` no longer list `bearer` (the
+  access layer always answered 403 `session_required` there), and `ErrorCode` gains
+  `session_required`, `payload_too_large`, `ambiguous_credentials`, `method_not_allowed` and
+  `account_deleted`. Regenerate `openapi.json` and `schema.ts`. Tagged unions become more precise in
+  `schema.ts`, so the front end may show new type errors.
+- Field errors with a common code (`field_required`, `field_invalid`, `field_too_long`) are translated
+  even when no module registered it. A test that expects the bare code in `error.fields` must change.
+- `mod-settings`: with a stored document that no longer fits its type the staff view answers with
+  defaults for that group and names it in the new `broken_groups` (was 500). **Show that field in the
+  panel**, or the defaults look like the real values. `SettingsCatalog::normalize` must fail wherever
+  `typed` fails. Editing a saved filter of a list that no longer exists answers 404 (was 500).
+- `kit-metrics`: requests the client gave up count with `status="cancelled"`, panics as 5xx.
+- `Api::validate` reports paths that axum would refuse at startup; `LLM_BASE_URL` with a `#` is refused.
+- The log line `audit exported` is now `audit export ended`, with an `outcome`.
+- `kit-api`: new `Access::AnyOf` for routes that accept one of several permissions, documented as
+  `x-permissions-any`. `GET /admin/roles`, `/admin/roles/{id}`, `/admin/permissions` and
+  `/admin/audit/auth` use it.
+- `kit-api`: types that only occur in answers now list as required every field the server always sends; a
+  nullable field was documented as one that may be missing. In `schema.ts` such fields lose their `?`:
+  code that reads them still compiles, **test data and mocks that leave them out do not**. Types that a
+  request also uses stay as they were.
+- `kit-api`: `Api::validate_components` refuses a type named `Error` or `ErrorCode`, whose component the
+  error envelope replaced in silence. New `Api::validate_examples` for a test that every example fits
+  its schema. New `Route::html_page`, for routes that answer with a page.
+- `kit-http`: `ErrorCode::is_feature_off` is false for `kyc_unavailable`, a failed lookup that log filters
+  took for a switched-off feature.
+- `kit-api`: new `Route::no_csrf` (public field `csrf`): the OpenAPI output of the Telegram webhook and
+  the unsubscribe route no longer lists the CSRF header. Routes with a query document 422.
+- `kit-llm`: the default `anthropic` model is `claude-sonnet-5-6`. The temperature is no longer sent to
+  that provider: its current models refuse it, so every such call failed. New optional `LLM_EFFORT`
+  (`low` to `max`; field `LlmConfig::effort`). Thinking counts towards `max_tokens`: **check low
+  limits**, the answer may come back empty. New optional `LLM_TOKEN_FIELD=max_completion_tokens` (field
+  `LlmConfig::token_field`) for `openai_compatible` servers that refuse `max_tokens`. An answer in parts is
+  joined; one of another shape is `BadResponse` instead of an empty text. With `max_completion_tokens` no
+  temperature is sent, which those models refuse. The last message must be from the user, as the first
+  one (`InvalidRequest`): current models refuse to continue an answer.
+- `kit-tsgen`: a `$ref` into the inside of a schema is an error (`Error::InnerRef`); it generated types
+  that did not compile. A map with integer keys (`patternProperties`) has its value type; it was `unknown`.
+  One to anything but an existing component is an error too (`Error::UnknownRef`),
+  also under a property named like a keyword (`default`, `example`).
+- `mod_notify::iran_mobile_local` refuses a number with letters or other characters in it instead of
+  dropping them.
+- `JsonBody` answers 413 `payload_too_large` for a body over the limit (was 422). For a body it cannot read,
+  the `body` field holds a translated message instead of a fixed English one.
+- `audit::run_all` and `SqlSource::run` return at most 1,000 rows a call, whatever the limit asked for.
+- New migrations: `mod-auth` 15 to 31 (sign-in columns, search functions, indexes, append-only
+  trigger), `mod-audit` 2 to 5 (trigger, indexes), `mod-media` 10 and 11 (columns, indexes), `mod-inbox` 5 (`read_count`, indexes, append-only
+  trigger), `mod-notify` 4 and 5 (campaign delivery columns, indexes), `mod-settings` 3 (index, append-only
+  trigger).
+- `kit-jobs` has a second migration, `MIGRATION_2_SQL` (two indexes). A host that registers
+  `MIGRATION_SQL` with its own runner registers this one after it; `kit_jobs::migrate` runs both.
+- Documented enum values turn some OpenAPI enums into `oneOf` of constants; the TypeScript types stay
+  the same. Invalid `query` and `ordering` parameters answer `field_invalid` in `mod-notify` and
+  `mod-settings`. The audit export can answer 429.
+- New enum variants for code that matches on every one: `VariantsOutcome::Deferred`, `TranscodeError::Encode`, `BackupError::Running`,
+  `kit_db::Error::InvalidIndex`. `mod_backup::DbTarget` has more fields and is `#[non_exhaustive]`:
+  build it with `DbTarget::from_url`.
+- With backups on, startup refuses a `DATABASE_URL` whose query parameters the dump cannot honour
+  (`channel_binding`, `connect_timeout` and others sqlx ignores), an unknown `sslmode` and certificates
+  given as PEM text, in the URL or in `PGSSLROOTCERT`, `PGSSLCERT` and `PGSSLKEY`. The error names the parameter, or its position when the name is unknown, and
+  never shows the URL. `sslmode=verify-ca` and `verify-full` need `sslrootcert` (or libpq's default file)
+  there: the app trusts public roots without it, `pg_dump` does not. **Check the URL before upgrading.** A backup run can end with the new
+  `error_code` `interrupted`.
+- New public fields for code that builds the structs by hand: `MediaConfig::conditional_put`,
+  `mod_notify::RunConfig::retry_delay`.
+- Port defaults that hid a missing implementation now fail: `InvoicePort::record_wallet_part` and
+  `UserDirectoryPort::has_staff_role` return an error, and `lock_status` reads the status from
+  `summaries`. Test doubles may need them.
+- `Money::parse` refuses surrounding whitespace, as the JSON Schema does.
+- `kit-egress`: a breaker cooldown above one day is refused (`ConfigError::CooldownTooLong`), and the
+  scope of a `RouteHealth` can be `relay@host`: a destination that fails behind a working relay no longer
+  disables the relay.
+- An audit export cut at its row limit ends with a warning row. Audit summaries leave out texts with
+  seven or more digits and long numbers whose key names no quantity.
+- OpenAPI: signed-in-only routes document 403 (`session_required`, for API tokens), more routes document 413 and 422, `{*rest}` is written `{rest}`, tuples have their real type.
+- Path ids that are not UUIDs answer 404 `not_found` in the error envelope in every module.
+- `GoogleConfig::validate` checks the provider endpoints as well.
+- Startup now refuses an empty Telegram webhook secret (`mod-auth`), a malformed
+  `BACKUP_TELEGRAM_BOT_TOKEN` (`mod-backup`) and a module schema named `public` or
+  `information_schema` (`kit-db`). `check_purposes` also refuses XML and script types.
+- `Debug` of types that hold credentials or contact data no longer prints them.
+
+- `mod-inbox`: creating or editing a broadcast refuses unknown fields (they were ignored), for example
+  `starts_at` in a `PATCH`. An edit that changes nothing leaves no audit row; the audit row names only the
+  fields that changed.
+- `mod-media`: `GET /media/{id}` of a public file shows `filename` and `owner_id` to its owner and to
+  `media.manage` only; others get an empty name and the nil UUID.
+- `mod-auth`: `adminBlockUser` and `adminDisableStaff` are marked dangerous: an MCP agent must pass
+  `confirm: true`. New `Auth::without_telegram_sign_in` keeps a bot for the support channel only.
+- `mod-notify`: sending a campaign takes only an `Idempotency-Key` of visible ASCII characters, like every
+  other route, and the OpenAPI document marks it as required.
+- `mod-media`: images with a wrong extension get renditions. Those already marked `failed` need
+  `POST /admin/media/{id}/variants`.
+
+**Security:**
+
+- Security fixes in most crates. Upgrading is recommended.
+
+**New settings and APIs that came with them:**
+
+- **Hosts with the inbox:** register the new `mod_inbox::AccountDataService` with `Auth::with_account_data`, and
+  run `anonymise` once for the accounts deleted before.
+- **A database on another machine:** use `sslmode=verify-full`. A server that offers TLS is now spoken to
+  encrypted by default, without a check of its certificate.
+- The panel's audit log is append-only and holds the reasons staff type for good: tell staff not to write
+  personal data there. The change history of `mod-settings` and the broadcast history are append-only too.
+- `mod-auth`: `with_account_data` on a cloned state panics at startup. `Auth::new` refuses codes of fewer than
+  four digits and `session_days` below 1.
+- `mod-auth`: `csrf_layer` lets `/api/v1/public/unsubscribe/` through, where the signed token is the permission.
+- `kit-egress`: use the new `EgressRequest::public_only` for URLs that users or third parties choose.
+  Breakers count per host and port; `RouteHealth::scope` has the port unless it is 443.
+- `ports`: new `InvoicePort::settle_exact`, with the payer and the amount to compare. `settle` stays; the
+  default of the new method is an error.
+- `mod-media`: optional one-time upload URLs (`MEDIA_S3_CONDITIONAL_PUT=1`, off by default); the store and its
+  CORS rule must allow `If-None-Match`. New `ObjectStore::first_bytes` (default: no check).
+- `mod-backup`: `pg_dump` gets only the `PG*` variables that sqlx reads too. `PGSERVICE`, `PGCONNECT_TIMEOUT`,
+  `PGSSLCRL` and `PGCLUSTER` no longer reach it.
+- `kit-http`: a NUL character in a path is 404, in a query or a JSON text 422 `field_invalid`. New
+  `From<BytesRejection> for ApiError`. `localize` adds `Vary: accept-language`.
+
+**Reliability and other fixes:**
+
+- Account export: `mod-media` adds a section `uploads` (without identity documents) and `mod-inbox` a
+  section `notifications`, once their `AccountDataService` is registered. **Remove your own sections of
+  these names**, if any.
+- `mod-inbox`: broadcasts of an audience the catalog no longer lists are left out of the staff list (one
+  of them made the whole page fail); editing one needs a new `audience`. `starts_at` and `ends_at`
+  outside the years 1 to 9999 answer 422.
+- `kit-jobs`: `Scheduler::cron` and `every` refuse a schedule that never fires (30 February) instead of
+  dropping it in silence.
+- `kit-db`: `schema_snapshot` also covers materialized views as such, stored and virtual columns, disabled triggers, identity columns, aggregates, window
+  functions and the names of constraints, so a stored snapshot or an expected line of `baseline_diff` may
+  differ. New `testing::SilentProxy` for tests of connections that die without a word.
+  New `TestDb::wait_for_locks`, which tells a test of a race when the others have arrived.
+- New `kit_http::client_ip` (the proxy's address header, or one shared `"unknown"`) and
+  `kit_db::is_unique_violation`, which modules kept copies of.
+- `ports`: new `vouchers::VoucherGuessPort`, the lock-out for guessing voucher codes, so that checkout
+  and FX need not depend on the vouchers module.
+- `mod-media`: renditions are converted to sRGB when the original carries another RGB profile; they
+  looked pale before. An animated WebP or PNG gets no renditions, which showed only its first frame.
+  Images made before keep theirs until `POST /admin/media/{id}/variants` is called for them.
+- `mod-audit`: the HTTP log keeps its records and tries again while the server is read-only (a standby not
+  promoted yet) or the TLS handshake fails; it dropped them.
+- `mod-media`: an image that waits for the encoder has one job, which looks again after 20 seconds to 5
+  minutes; the sweep added more every hour. An image of a purpose this version does not know is left to the
+  version that does. A `complete` that fails no longer deletes a file that a `complete` at the same time
+  accepted. A deleted account's unfinished uploads are removed whatever their purpose, with their names.
+- `kit-jobs`: the scheduler plans its ticks again when the clock is set back; they stopped for as long as
+  the step.
+- `mod-notify`: a numbered list with blank lines between the items keeps its numbers. A full mailbox
+  (`4.2.x`) no longer counts against the mail server. Sending a campaign with a body over the limit answers
+  413 in the usual shape.
+- `mod-notify`: repeating a scheduled send after its time answers the campaign instead of 422. A line of
+  spaces in a campaign text is a blank line. An account erased while its batch is being sent no longer
+  holds up the other recipients. Telegram messages are cut at 4,096 UTF-16 units, so a long one full of
+  emoji is not refused.
+- `mod-media`: `complete` on a finished file also lists its renditions. `MEDIA_PUBLIC_BASE_URL` with a query
+  or a fragment is refused at start; it made broken URLs.
+- `mod-audit`: the actor list says with `truncated` that there are more than 500. The route filter of the
+  HTTP log takes every route the log holds (`{*rest}`, up to 200 characters).
+- `kit-http`: `ErrorCode::is_feature_off` no longer covers `mail_unavailable` and `audience_unavailable`,
+  which say that something failed.
+- `mod-auth`: a phone is also found by last digits that begin with a zero. The numbers of ended sessions leave
+  out those that signed nobody in any more.
+- `mod-inbox`: a broadcast that ends in the microsecond it starts in is 422, no longer a 500.
+- `mod-notify`: when the fallback cannot check an address (450), the caller sees that, not the error of the
+  primary, so a campaign goes on.
+- `kit-api`: `validate_examples` also looks into maps and tuples. `kit-tsgen`: a path given by a reference
+  to `pathItems` is an error; it had no operations. `ports`: `SqlSource::literal_kinds` gives only the
+  values a `CASE` results in.
+- `mod-media`: a blank `MEDIA_*` variable counts as not set. With all of them blank, media is off.
+- `mod-notify`: invented addresses that a server refuses (501, 5.1.x, 4.1.x) no longer open the breaker of
+  the primary mail server or stop a campaign run.
+- `kit-http`: `ErrorCode::is_feature_off` no longer covers `deletion_unavailable` either, a failed erasure.
+- `kit-egress`: looking whether a relay is down no longer adds up to a second to a request whose time is up.
+- `mod-media`: renditions of a file deleted while they were made are removed even when the storage fails at
+  that moment.
+- `kit-api`: the optional fields of a query type stay optional in its component. `kit-tsgen`: the query alias
+  of an operation that overrides a parameter of its path is no longer wrong about `undefined`.
+- `mod-auth`: `prune` keeps the latest staff session beside the latest customer session, so the staff list
+  still knows the last sign-in of somebody who also uses the shop.
+- `ports`: `ExpiryReminder::days_between` rounds up fractions of a second too.
+- `kit-jobs`: new `Scheduler::max_attempts` for the task added last. `mod-backup`: new `BACKUP_ATTEMPTS`; **give
+  the daily job that many** (`.cron(BACKUP_JOB, &hour)?.max_attempts(BACKUP_ATTEMPTS)`), otherwise three minutes
+  without Telegram cost the day's backup.
+- `mod-auth`: the session cookie lasts as long as the session can (`SessionLimits`, 90 or 7 days by default), not
+  `session_days` from the sign-in: somebody who used the site every day was signed out after that time. An
+  unused session still ends after `session_days`, on the server. Names of invisible characters only, and
+  the marks that change the direction of the text, are refused. A first Google sign-in on two devices at the
+  same moment works on both. The OpenAPI document names the 404 of `revokeMySession` and `deleteMySession`, and
+  the 401 and 404 of `telegramWebhook`.
+- `kit-jobs`: after a slow claim the lease is renewed in time; a healthy job was stopped. `mod-inbox`: a stream that
+  waits for the database ends at a shutdown too.
+- `scripts/dev-db` refuses a `PGHOST` that is not this machine. The template's `/readyz` answers within two
+  seconds when the database does not.
+- `mod-notify` campaigns: an error, a deploy or a crash in the middle of a batch no longer loses the
+  rest of the batch; only the one message under way is given up, and not even that one when the host
+  calls the new `run_campaigns_until(&ctx.shutdown)` (**recommended**; `run_campaigns` still works, but a
+  deploy then pauses sending for up to three minutes). A refused login, a TLS error or a provider that
+  refuses the sender no longer marks the whole audience as failed: refused addresses are believed only
+  when the provider accepted other mail in the same run and fewer than five were refused after it;
+  otherwise they are tried again, `max_attempts` times in all. Trouble that hits everyone costs no attempt;
+  after three days of it without one accepted message the campaign is given up (time in which the job did
+  not run does not count). A message that ends without an answer is never repeated, so nobody gets a
+  campaign twice; the campaign then pauses, longer each time in a row and an hour at most, so that a
+  provider that never answers does not cost one recipient per run. A greylisted address waits
+  (`RunConfig::retry_delay`, 10 minutes) and no longer holds up the others; one campaign that cannot
+  start no longer holds back later ones.
+- `mod-notify`: every mail carries a `Message-ID` on the domain of its sender, the same one when it moves to
+  the second server.
+- `mod-notify`: one run sends at a time, on all servers together, so `per_second` is the rate the
+  provider sees. While a process of the old version is still running it can be twice that.
+- `mod-notify`: every step of an SMTP exchange has a time limit; a silent server could hold a login code
+  for minutes. A campaign mail that fails before its text goes out moves to the second server too.
+- `mod-notify`: `decide` and `is_enabled` return an error for a category the catalog does not have (it
+  read as "not wanted"), and a phone number with a country code other than 98 is refused instead of
+  being cut to an Iranian one.
+- `mod-notify`: a 550 to 553 whose enhanced code is about the sender (policy, quota) is reported as
+  `Provider(554)`, so login codes fail over to the second transport and callers do not give up on
+  the address. New `NotifyError::Uncertain`, from marketing mails only. A gateway error page of the
+  SMS provider can be retried.
+- `mod-notify`: failed test mails count towards the hourly limit, and parallel requests cannot pass
+  it.
+- `mod-inbox`: a listener connection that died without a word (failover, a firewall) is noticed after about
+  a minute; the badge stood still until a restart. After any reconnect every open stream counts again, so
+  nothing that happened meanwhile is missed. **The listener opens a connection of its own** and no longer
+  takes one from the pool: count one more per process towards `max_connections`.
+- `mod-media`: a job that finds the encoder busy is queued again for later instead of holding a place of
+  the worker.
+- `kit-egress`: with a total timeout not longer than the connect timeout a dead route counted as a slow
+  server and its breaker never opened.
+- `mod-inbox`: two `insert_plans` calls with the same keys no longer deadlock.
+- `kit-jobs`: the grace period of a worker covers all of its shutdown; a database that did not answer could hold it
+  up. A job stops when its lease ends, counted from before the claim: after a slow claim two workers
+  could run it.
+- `kit-metrics`: a collector that hangs no longer takes the HTTP metrics with it. After two seconds the
+  scrape goes on without it; the new gauge `app_metrics_collector_up` is then 0.
+- `mod-auth`: the user list filtered by status or by staff, and the member lists of roles, use indexes;
+  `prune` skips sessions that are in use at that moment instead of waiting for them.
+- `kit-jobs`: the scheduler looks at the clock at least every 30 seconds, so a clock step or a paused
+  machine no longer delays a tick for long. Two `enqueue_many` calls with the same keys no longer
+  deadlock. `archive_done` no longer reads the whole table per batch with a generic plan.
+- `kit-db`: Jalali dates at both ends of the supported years convert correctly.
+- `mod-inbox`: a stream counts again soon after a failed count; open streams now follow the schedule of
+  a broadcast; notifications of a kind this
+  build does not list in `InboxCatalog::kinds` are neither shown nor counted.
+- `mod-settings`: a stored document that no longer fits its type can be replaced; a NUL character
+  answers 422, not 500; a save no longer answers 500 after it succeeded; public settings are cached
+  for one minute at most, as documented (they could be six minutes old).
+- `kit-db`: a restart no longer waits for a running `pg_dump` (the version table was locked at every
+  start); a concurrent index build that left an invalid index is an error and not recorded as done;
+  report dates outside the years 1 to 9999 are refused instead of failing in the database.
+- `kit-jobs`: a scheduled tick that could not be enqueued is tried again until the next one is due; a
+  NUL character in an error text no longer loses the retry delay. New `requeue_dead` and `discard_dead`
+  for dead jobs, which hold their dedupe key until then, and `enqueue_many`.
+- `mod-backup`: a run that loses its lock, or whose lock connection goes silent, stops within seconds
+  (`db_failed`) instead of going on beside the next one. A `pg_dump` that closes its output but does not
+  end is stopped at the time limit too.
+- `mod-auth`: proving a contact the account already has, but never proved (an import), verifies it.
+- `mod-notify`: links in campaigns may contain paired brackets, as in `/wiki/Rust_(language)`; the body is
+  rendered once per batch, in linear time.
+- `mod-backup`: a cancelled run stops `pg_dump`; a run that was cut off is marked as failed and its
+  temporary file deleted; the dump reads every connection setting of `DATABASE_URL` the way the app
+  does. The restore procedure is in `crates/mod-backup/README.md`.
+- `kit-db`: processes that start at the same time no longer break a `CREATE INDEX CONCURRENTLY`
+  migration (a deadlock with the waiting process left an invalid index). A process of an older version
+  still waits the old way: **start one process first when upgrading to this version.**
+- `mod-backup`: only one run goes at a time, on all servers together. A scheduled job that finds another
+  run going fails with `backup_running` and is retried for about a minute, then ends as `dead`; it is not
+  counted as a backup. New `Backup::run_now` for a run started by hand: it answers
+  `BackupError::Running` at once. A server that died holding the lock blocks others for about 35 seconds.
+- `mod-media`: `complete` no longer holds a database connection while storage answers, so slow storage
+  cannot stop the whole app; real `.ico` files are accepted; images whose job is stuck no longer keep
+  newer ones from getting renditions and get a new job an hour later; an aborted job keeps its encode slot until the encode ends; runs
+  with different widths (a rolling deploy) no longer list removed files; a failed encoder marks the image as failed instead of leaving a
+  format out. A failed import no longer leaves its object behind. Erasing an account blanks
+  the names of its deleted files.
+- `mod-auth`: a permission the app no longer declares stays in stored roles without effect; it made
+  those roles and their members untouchable (`escalation_denied`), for an owner too. NUL characters in
+  panel input answer 422, not 500. A role given away while it is deleted answers 409 `role_in_use`.
+  Two passkey sign-ins of one account no longer cancel each other.
+- `mod-auth`: authenticator codes typed with Persian or Arabic digits are accepted.
+- `kit-db`: a timeout below one millisecond was rounded to 0, which means no limit.
+- `mod-notify`: a campaign could retry forever with an unreachable provider. Starting a campaign and `mod-settings` saves took a second pool connection inside
+  a transaction and could deadlock a busy pool. A test mail no longer holds a connection.
+- `mod-notify`: campaign mails carry the sender name of their own locale
+  (`MailSink::send_mail_in`, `send_marketing_in`; the defaults ignore the locale).
+- `mod-auth`: a failed fetch of the Google keys is tried again after 3 seconds, and sign-ins that arrive
+  during the first fetch wait for it instead of failing.
+- `kit-jobs`: a handler whose lease was taken over, or cannot be renewed in time, is stopped; a shutdown no
+  longer waits for a database that does not answer the scheduler; reclaimed jobs are logged; two scheduled tasks of one kind both
+  run; expired leases are reclaimed at full capacity too; `archive_done` works in batches;
+  `last_error` is cut at 4,000 characters; very short leases and huge intervals no longer panic.
+- `kit-db`: a cancelled migration no longer returns its connection to the pool with the lock held.
+- `kit-http`: a CSV download nobody reads for 60 seconds is dropped. New `Query` and `Path` extractors
+  that answer with the error envelope.
+- `kit-api`, `mod-audit`: a cursor or a date outside the years 1 to 9999 is refused instead of failing in
+  the database. `mod-audit` tries a failed log write again up to four times.
+- `kit-llm`: a refusal in the answer is reported as a refusal.
+- `kit-metrics`: the in-flight gauge survives cancelled requests; NaN and negative samples count as 0.
+- `kit-http`: a CSV export whose producer stops early fails instead of looking complete;
+  `Accept-Language` honours `q=0`.
+- `kit-money`: `i64::MIN` parses; new `checked_neg`; `-` panics on overflow in release builds too.
+- `mod-audit`: one refused record no longer loses its batch. `mod-settings`: concurrent partial
+  edits of a saved filter no longer undo each other.
+- `mod-backup`: a read error, a refusal inside a 200 answer or an answer that is not Telegram's no longer
+  counts as success, nor does a dump that is not one.
+
+**Performance:**
+
+- `kit-jobs`: claiming reads the due jobs in order from a new index instead of sorting the backlog (962
+  buffers before, about 20 after, with 50,000 jobs waiting).
+- `ports`: the actor list of an audit source steps from one actor to the next instead of reading every
+  row. **Every table behind a `SqlSource` needs an index that starts with its actor column**, best
+  `(actor, at DESC, id DESC)`, which also serves the rows of one actor; without it each step scans the
+  table. Rows without an actor are skipped, so a plain index and one with `WHERE actor IS NOT NULL` both work.
+- `mod-inbox`: the staff list reads a stored `read_count` (it does not fall when a reader's account is
+  deleted); lists and totals are read from new covering indexes. Migration 5 blocks writes to
+  `inbox.notifications` while it builds them.
+- `mod-notify`: SMTP connections are reused; closed campaigns keep their counts instead of counting
+  every recipient per list request; at most two audience counts run at once (429 otherwise); delivery
+  claims older than 180 days are deleted.
+- `mod-media`: renditions are at most 2,560 pixels wide. `mod-inbox::insert_plans` and rendition rows
+  are written in one statement. `mod-backup` hashes while writing. `mod-audit` allows two exports at a
+  time and looks each name up once.
+- `mod-inbox`: the unread count uses indexes instead of reading the whole history; a burst for some
+  users no longer wakes every stream; a broadcast spreads its recounts over two seconds. Streams
+  end after about 20 minutes, so a reconnect picks up changed permissions.
+
+**Repository:** the license is `AGPL-3.0-only` with an attribution term (`LICENSE`, `NOTICE`). CI, `cargo deny`, security policy, contribution guide, new README. The gate builds the docs with
+warnings as errors and reads machine-local settings from `.dev/gate.env`.
 
 ## v0.2.15 — 2026-12-22
 

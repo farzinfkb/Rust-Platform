@@ -316,9 +316,8 @@ pub struct AuthConfig {
     pub production: bool,
     /// `Secure` attribute on cookies (off only for plain-http local dev).
     pub secure_cookies: bool,
-    /// Days a session lives without being used, and the `Max-Age` of its cookie. The server-side
-    /// expiry moves forward while the session is in use, up to its maximum age ([`SessionLimits`]);
-    /// the cookie is not re-issued.
+    /// Days a session lives without being used. The expiry moves forward while the session is in use, up
+    /// to its maximum age ([`SessionLimits`]), which is also the `Max-Age` of the cookie.
     pub session_days: i64,
     /// One-time code rules.
     pub otp: OtpPolicy,

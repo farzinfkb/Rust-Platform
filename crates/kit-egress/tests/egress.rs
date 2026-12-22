@@ -227,6 +227,25 @@ async fn a_dead_https_destination_does_not_disable_its_relay() {
 }
 
 #[tokio::test]
+async fn a_dead_port_does_not_disable_the_other_ports_of_its_host() {
+    let proxy = spawn(Mode::Respond("502 Bad Gateway", "")).await;
+    let cfg = format!(
+        "{}\n[default]\nroutes = [\"a\"]\n\n[breaker]\nfailure_threshold = 1\n",
+        relay("a", proxy.addr, "alice", "pw-a"),
+    );
+    let e = egress(&cfg);
+    // A user's webhook URL with a port nobody listens on.
+    let r = e.get("https://api.example:1/").unwrap().public_only();
+    assert_eq!(r.send().await.unwrap_err().kind(), ErrorKind::Connect);
+    let h = e.health();
+    assert_eq!((h.len(), h[0].scope.as_str()), (1, "a@api.example:1"));
+    let r = e.get("https://api.example/").unwrap().send().await;
+    assert_eq!(r.unwrap_err().kind(), ErrorKind::Connect);
+    let scopes: Vec<String> = e.health().into_iter().map(|h| h.scope).collect();
+    assert_eq!(scopes, ["a@api.example", "a@api.example:1"]);
+}
+
+#[tokio::test]
 async fn a_tunnel_that_hangs_counts_for_the_destination_and_a_dead_relay_for_all() {
     let hang = spawn(Mode::Hang).await;
     let dead = dead_addr().await;

@@ -73,12 +73,14 @@ pub(crate) fn set_cookie(
     HeaderValue::from_str(&c).expect("cookie value is ASCII")
 }
 
-/// Cookies for a new session: session token + rotated CSRF token.
+/// Cookies for a new session: session token + rotated CSRF token. The session cookie lasts as long as the
+/// session ever can: the server ends one that is not used, and the browser must not forget one that is.
 pub(crate) fn session_cookies(
     auth: &Auth,
     token: &str,
+    kind: &str,
 ) -> axum::response::AppendHeaders<[(header::HeaderName, HeaderValue); 2]> {
-    let age = auth.config().session_days * 86_400;
+    let age = i64::from(days_i32(auth.0.session_limits.max_days(kind))) * 86_400;
     axum::response::AppendHeaders([
         (
             header::SET_COOKIE,

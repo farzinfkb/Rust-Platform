@@ -6,6 +6,8 @@ set -euo pipefail
 BIN=/opt/homebrew/opt/postgresql@18/bin
 command -v psql >/dev/null 2>&1 || export PATH="$BIN:$PATH"
 
+# Either would lead psql to another server than the one checked below.
+unset PGHOSTADDR PGSERVICE
 HOST=${PGHOST:-127.0.0.1}
 PORT=${PGPORT:-5432}
 ROLE=app

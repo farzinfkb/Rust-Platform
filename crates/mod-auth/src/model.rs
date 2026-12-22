@@ -181,7 +181,7 @@ pub struct StaffTotp {
 #[derive(Clone, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProfilePatch {
-    /// Trimmed, 1 to 64 characters, no control characters and none that change the
+    /// Trimmed, 1 to 64 characters, no control or invisible characters and none that change the
     /// direction of the text. Absent or `null` leaves it unchanged.
     pub display_name: Option<String>,
     /// `fa`, `en` or `ar`. Absent or `null` leaves it unchanged.

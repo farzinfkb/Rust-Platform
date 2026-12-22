@@ -773,6 +773,18 @@ async fn approval_anonymises_the_user_and_the_account_cannot_sign_in_again() {
     .execute(e.pool())
     .await
     .unwrap();
+    let stranger = e.customer("+989120000001", "Stranger").await;
+    kit_db::sqlx::query(
+        "INSERT INTO auth.google_logins
+                (id, state_hash, browser_hash, nonce_hash, verifier_sealed, purpose, user_id, expires_at)
+         SELECT gen_random_uuid(), u::text::bytea, 'b', 'n', 'v', 'link', u, now() + interval '1 hour'
+           FROM unnest(ARRAY[$1, $2]) u",
+    )
+    .bind(user)
+    .bind(stranger)
+    .execute(e.pool())
+    .await
+    .unwrap();
     let notice = kit_db::new_id();
     kit_db::sqlx::query(
         "INSERT INTO auth.contact_notices (id, user_id, kind, email) VALUES ($1, $2, 'phone', 'sara@example.com')",
@@ -849,6 +861,11 @@ async fn approval_anonymises_the_user_and_the_account_cannot_sign_in_again() {
             .await
             .unwrap();
     assert_eq!(telegram, [555_002]);
+    let google: Vec<Uuid> = kit_db::sqlx::query_scalar("SELECT user_id FROM auth.google_logins")
+        .fetch_all(e.pool())
+        .await
+        .unwrap();
+    assert_eq!(google, [stranger]);
     let leftover: Option<String> =
         kit_db::sqlx::query_scalar("SELECT email FROM auth.contact_notices WHERE id = $1")
             .bind(notice)

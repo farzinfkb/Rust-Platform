@@ -133,7 +133,7 @@ impl ModuleMigrations {
 /// while new databases can skip app-specific seed rows those migrations once contained.
 ///
 /// A baseline must create the same schema as `items[..=upto]` apart from documented
-/// differences; modules prove this with an equivalence test (see `testing::schema_dump`).
+/// differences; modules prove this with an equivalence test (see `testing::baseline_diff`).
 #[derive(Debug, Clone, Copy)]
 pub struct Baseline {
     /// The last version the squash covers; it must be one of the declared versions.

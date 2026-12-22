@@ -222,7 +222,7 @@ where
         .collect();
     Ok(match outcome {
         Ok(Done::SignedIn(token)) => {
-            let [a, b] = session::session_cookies(&auth, &token).0;
+            let [a, b] = session::session_cookies(&auth, &token, "customer").0;
             let mut location = String::from("/panel/login/done");
             if let Some(n) = &ctx.next {
                 location = with_param(&location, "next", n);
@@ -385,12 +385,16 @@ async fn sign_in(auth: &Auth, headers: &HeaderMap, who: &Verified) -> Result<Str
         return open_session(auth, headers, tx, user).await;
     }
     // New sub. Any account (customer, blocked, staff) that already owns this e-mail keeps it:
-    // the person signs in the usual way and links Google from the profile.
+    // the person signs in the usual way and links Google from the profile. An account that has this
+    // `sub` by now was made by the same person's sign-in on another device.
     let taken: bool = kit_db::sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM auth.identities WHERE kind = 'email' AND value = $1)
+        "SELECT EXISTS (SELECT 1 FROM auth.identities e WHERE e.kind = 'email' AND e.value = $1
+                          AND NOT EXISTS (SELECT 1 FROM auth.identities g WHERE g.user_id = e.user_id
+                                             AND g.kind = 'google' AND g.value = $2))
              OR EXISTS (SELECT 1 FROM auth.staff_credentials WHERE email = $1)",
     )
     .bind(&who.email)
+    .bind(&who.sub)
     .fetch_one(&mut *tx)
     .await
     .map_err(dbf)?;
@@ -421,8 +425,18 @@ async fn sign_in(auth: &Auth, headers: &HeaderMap, who: &Verified) -> Result<Str
     .map_err(dbf)?
     .rows_affected();
     if added == 0 {
-        // Lost a race with another sign-up on the same address: nothing is kept.
-        return Err("google_account_exists");
+        // Lost a race with another sign-up on the same address: fine if it was the same person's, else
+        // nothing is kept.
+        let owner: Option<Uuid> = kit_db::sqlx::query_scalar(
+            "SELECT user_id FROM auth.identities WHERE kind = 'email' AND value = $1",
+        )
+        .bind(&who.email)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(dbf)?;
+        if owner != Some(user) {
+            return Err("google_account_exists");
+        }
     }
     open_session(auth, headers, tx, user).await
 }

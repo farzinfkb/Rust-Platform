@@ -8,7 +8,8 @@ route table (health, readiness, OpenAPI at `/api/v1/openapi.json`, Prometheus me
 Start a project. It is a work based on this one: it keeps the attribution of [`NOTICE`](../NOTICE), and its
 source is open under the same [`LICENSE`](../LICENSE) once others use it.
 
-1. Copy this folder to the new repo root.
+1. Copy this folder to the new repo root, and `LICENSE` and `NOTICE` from the root of this one next to it;
+   the two links above then lose their `../`.
 2. In `Cargo.toml`, replace each `path = "../crates/…"` platform dependency with
    `{ git = "https://github.com/farzinfkb/Rust-Platform", tag = "vX.Y.Z" }` (same tag for all).
 3. Add modules: append their routes with `Api::module` in `app-server/src/lib.rs` and their

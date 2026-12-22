@@ -408,7 +408,13 @@ impl Conn {
             } else if self.last.is_some() {
                 self.wait_for_change().await?;
             }
-            let count = match self.viewer.unread(&self.pool).await {
+            // A database that does not answer must not hold the shutdown up.
+            let counted = tokio::select! {
+                counted = self.viewer.unread(&self.pool) => counted,
+                _ = self.closed.wait_for(|c| *c) => return None,
+                () = tokio::time::sleep_until(self.ends) => return None,
+            };
+            let count = match counted {
                 Ok(c) => c,
                 Err(_) => {
                     // Already logged. Without a first value the client has nothing yet: end the

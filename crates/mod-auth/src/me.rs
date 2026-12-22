@@ -90,10 +90,20 @@ pub(crate) async fn avatar_urls(
     })
 }
 
-/// Characters that never belong in a name: controls, and the bidi overrides and isolates that could
-/// make a name spoof another in staff screens. The zero-width non-joiner stays: Persian names need it.
+/// Characters that never belong in a name: controls, everything that changes the direction of the text
+/// (a name could spoof another in staff screens), and what shows as nothing. The zero-width non-joiner
+/// and joiner stay: Persian names and emoji need them.
 fn unwanted_in_name(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    c.is_control()
+        || matches!(c, '\u{AD}' | '\u{61C}' | '\u{115F}' | '\u{1160}' | '\u{180E}' | '\u{200B}'
+            | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
+            | '\u{2800}' | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}')
+}
+
+/// Whether nothing of `name` can be seen: it is empty or has only joiners.
+fn is_blank(name: &str) -> bool {
+    name.chars()
+        .all(|c| c.is_whitespace() || matches!(c, '\u{200C}' | '\u{200D}'))
 }
 
 /// The name a sign-in provider gives for a new account: unwanted characters dropped, trimmed, cut
@@ -101,14 +111,14 @@ fn unwanted_in_name(c: char) -> bool {
 pub(crate) fn provider_name(raw: &str) -> Option<String> {
     let s: String = raw.chars().filter(|c| !unwanted_in_name(*c)).collect();
     let s: String = s.trim().chars().take(NAME_MAX_CHARS).collect();
-    (!s.is_empty()).then_some(s)
+    (!is_blank(&s)).then_some(s)
 }
 
 /// Trimmed display name: 1..=64 characters, none of them [`unwanted_in_name`].
 fn clean_name(raw: &str) -> Result<String, ApiError> {
     let name = raw.trim();
     let n = name.chars().count();
-    if n == 0 {
+    if is_blank(name) {
         return Err(ApiError::validation().field("display_name", "field_required"));
     }
     if n > NAME_MAX_CHARS {

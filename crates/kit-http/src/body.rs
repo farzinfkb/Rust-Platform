@@ -58,7 +58,12 @@ fn field_with_nul(json: &[u8]) -> Option<String> {
     if !json.windows(6).any(|w| w == br"\u0000") {
         return None;
     }
-    match serde_json::from_slice(json).ok()? {
+    // The type may skip an unknown field that does not parse here (a number out of range, say): then nobody
+    // can tell where the NUL is.
+    let Ok(value) = serde_json::from_slice(json) else {
+        return Some("body".to_owned());
+    };
+    match value {
         Value::Object(fields) => fields.into_iter().find_map(|(name, v)| {
             if name.contains('\0') {
                 Some("body".to_owned())
@@ -143,6 +148,9 @@ mod tests {
         assert_eq!(field(r#"{"b": {"\u0000": 1}}"#).as_deref(), Some("b"));
         assert_eq!(field(r#"{"\u0000": 1}"#).as_deref(), Some("body"));
         assert_eq!(field(r#"["\u0000"]"#).as_deref(), Some("body"));
+        // A type that ignores `x` takes this; the number is out of range for a generic value.
+        let odd = r#"{"b": "\u0000", "x": 1e999}"#;
+        assert_eq!(field(odd).as_deref(), Some("body"));
     }
 
     #[tokio::test]

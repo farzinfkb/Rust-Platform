@@ -1,6 +1,7 @@
 //! What a staff search box finds, for the customer list and [`crate::UserDirectoryService`].
 //!
-//! Every branch reads an index, so a search does not get slower with every account:
+//! Every branch reads an index, so the cost follows the number of matches, not of accounts. A word that
+//! many share (`gmail`, `com`, one letter) still reads all of its matches. Found are:
 //! - names and e-mail addresses by the start of their words, in any order (`rez sar` finds «Sara
 //!   Rezaei», `rezaei@exam` finds `ali.rezaei@example.com`);
 //! - phone numbers by their first or last digits, in any notation, from three digits of the number

@@ -183,11 +183,14 @@ fn list(lines: &[&str], ordered: bool) -> (String, String) {
 /// or control characters.
 pub(crate) fn safe_url(url: &str) -> bool {
     (url.starts_with("https://") || url.starts_with("http://"))
-        && url.len() <= 2000
+        && url.len() <= MAX_URL
         && !url.chars().any(|c| {
             c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>' | '`')
         })
 }
+
+/// Longest link target in bytes.
+const MAX_URL: usize = 2_000;
 
 /// Inline markup of one line: `(html, text)`.
 fn inline(src: &str) -> (String, String) {
@@ -271,8 +274,8 @@ fn find_close(chars: &[char], from: usize, pat: &[char]) -> Option<usize> {
     None
 }
 
-/// Finds links in one line in linear time: what was looked up for one `[` is kept for the next, so a
-/// line of brackets costs no more than a line of text.
+/// Finds links in one line with a limited amount of work per bracket: what was looked up for one `[` is
+/// kept for the next, and a target is searched no further than the longest one allowed.
 struct Links<'a> {
     chars: &'a [char],
     /// The last `]` found, and the safe target that follows it with the index after its `)`.
@@ -301,14 +304,16 @@ impl<'a> Links<'a> {
     }
 
     /// The `(url)` after the `]` at `close`. Brackets inside the url may come in pairs, as in
-    /// `/wiki/Rust_(language)`; when they do not, the first `)` ends it.
+    /// `/wiki/Rust_(language)`; when they do not (within [`MAX_URL`]), the first `)` ends it.
     fn target(&self, close: usize) -> Option<(String, usize)> {
         let open = close.checked_add(1)?;
         if self.chars.get(open) != Some(&'(') {
             return None;
         }
         let (mut depth, mut first, mut end) = (0_usize, None, None);
-        for (j, c) in self.chars.iter().enumerate().skip(open) {
+        // The url and its two brackets.
+        let near = self.chars.iter().enumerate().skip(open).take(MAX_URL + 2);
+        for (j, c) in near {
             match c {
                 '(' => depth += 1,
                 ')' => {
@@ -427,6 +432,10 @@ mod tests {
         for tail in ["", "]", "](", "](x", "](ftp://e.org)"] {
             let src = format!("{}{tail}", "[".repeat(1_000_000));
             assert!(render_markdown(&src).text.starts_with("[["), "{tail}");
+        }
+        for link in ["[a](", "[a]((x)"] {
+            let src = link.repeat(50_000);
+            assert!(render_markdown(&src).text.starts_with(link), "{link}");
         }
     }
 

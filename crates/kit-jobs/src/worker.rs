@@ -377,8 +377,9 @@ impl Worker {
         // It is called inside the task too: a closure can panic before it returns its future.
         let payload = job.payload;
         let mut handle = AbortOnDrop(tokio::spawn(async move { handler(ctx, payload).await }));
-        let mut beat = tokio::time::interval(self.lease / 3);
-        beat.tick().await;
+        // Counted from the claim like the lease: after a slow one the first renewal is due at once.
+        let mut beat = tokio::time::interval_at(asked + self.lease / 3, self.lease / 3);
+        beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let outcome = loop {
             tokio::select! {
                 res = &mut handle.0 => break res,

@@ -119,7 +119,7 @@ pub struct Scheduler {
 
 impl Scheduler {
     /// A scheduler with no tasks. Ticks are enqueued on the default queue with the default attempt
-    /// limit.
+    /// limit, unless [`Scheduler::max_attempts`] sets another.
     pub fn new(pool: PgPool) -> Self {
         Self {
             pool,
@@ -206,6 +206,25 @@ impl Scheduler {
         }
         self.tasks.push(task);
         Ok(self)
+    }
+
+    /// Attempts for every tick of the task added last (at least 1); nothing without a task. A rare task
+    /// needs more of them than the default: with the default backoff its 5 end after about a minute,
+    /// 10 after 40 to 85 minutes.
+    ///
+    /// ```
+    /// # fn tasks(pool: sqlx::PgPool) -> Result<kit_jobs::Scheduler, kit_jobs::ScheduleError> {
+    /// let tasks = kit_jobs::Scheduler::new(pool)
+    ///     .cron("report.daily", "0 4 * * *")?
+    ///     .max_attempts(10);
+    /// # Ok(tasks) }
+    /// ```
+    #[must_use]
+    pub fn max_attempts(mut self, n: i32) -> Self {
+        if let Some(task) = self.tasks.last_mut() {
+            task.max_attempts = n.max(1);
+        }
+        self
     }
 
     /// Enqueues the tick of every task registered for `kind` at `scheduled_at` (idempotent across

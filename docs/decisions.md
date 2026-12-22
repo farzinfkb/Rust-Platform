@@ -1,7 +1,8 @@
 # Rust-Platform — architecture decisions
 
 Status: **locked** (owner approval 2026-12-20). Append-only: new decisions go at the end;
-the text of an older one stays, and the later entry names what it supersedes (§16 on §6, §18 on §1 and §15).
+the text of an older one stays, and the later entry names what it supersedes (§16 on §6, §18 on §1 and §15,
+§19 on §17).
 
 Technical names (crates, schemas, tables, routes, env vars) never contain a brand.
 

@@ -520,7 +520,7 @@ where
     let me = me::read(&auth, &mut tx, user_id, "staff").await?;
     tx.commit().await.map_err(session::db_err)?;
     let me = me.with_avatar(&auth).await;
-    Ok((session::session_cookies(&auth, &token), Json(me)).into_response())
+    Ok((session::session_cookies(&auth, &token, "staff"), Json(me)).into_response())
 }
 
 /// Result of [`create_staff`]: show `otpauth_uri` once (QR) to the new staff member. `Debug`

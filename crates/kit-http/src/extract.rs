@@ -9,7 +9,8 @@ use serde::de::DeserializeOwned;
 use crate::ApiError;
 
 /// The query string. One that does not fit `T` is 422 `validation_failed` with `field_invalid` on
-/// `query`; the parameter at fault is not named.
+/// `query`; the parameter at fault is not named. Only a NUL character (`%00`), which Postgres refuses, is
+/// `field_invalid` on its own parameter.
 ///
 /// ```
 /// use kit_http::Query;

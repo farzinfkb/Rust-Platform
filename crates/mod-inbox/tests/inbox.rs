@@ -1450,6 +1450,34 @@ async fn stream_needs_sign_in_and_ends_on_shutdown() {
 }
 
 #[tokio::test]
+async fn a_stream_that_waits_for_the_database_ends_on_shutdown_too() {
+    let t = db().await;
+    let inbox = Inbox::new(t.db().clone(), Arc::new(Users(Some(long_ago()))));
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let handle = inbox
+        .start_listener(async move {
+            let _ = stopped.await;
+        })
+        .await;
+    let mut sse = Sse::open(&router_for(&inbox, uid(1), &[])).await;
+    let mut hold = t.db().pool().begin().await.unwrap();
+    kit_db::sqlx::raw_sql("LOCK TABLE inbox.notifications")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let stream = tokio::spawn(async move { sse.body.frame().await.is_none() });
+    t.wait_for_locks(1).await;
+    stop.send(()).unwrap();
+    let ended = tokio::time::timeout(WAIT, stream).await;
+    assert!(ended.expect("the stream ends").unwrap());
+    hold.rollback().await.unwrap();
+    tokio::time::timeout(WAIT, handle)
+        .await
+        .expect("listener stops")
+        .unwrap();
+}
+
+#[tokio::test]
 async fn stream_route_is_documented_as_event_stream_and_hidden_from_mcp() {
     let api = Api::<Inbox>::new().module(support::routes());
     let entry = api
