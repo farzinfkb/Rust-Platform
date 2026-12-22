@@ -183,6 +183,7 @@ where
             "admin-settings",
             "Every settings group with its version (send it as If-Match when saving)",
         )
+        .describe("Needs settings.view. Read-only; each group carries its `version` and who saved it last (`updated_by_name`).")
         .returns::<C::Admin>(200, C::admin_example)
         .errors(GET_ERRORS),
         // Registered before `{group}`: the literal path wins either way, this keeps it readable.
@@ -270,6 +271,7 @@ where
             delete(saved_filters::delete::<S, C>),
         )
         .doc("admin-saved-filters", "Delete one of your own saved filters")
+        .describe("Needs admin.access. Only the owner deletes a filter: another staff member's filter is 404 not_found, the same as an unknown id. The delete is immediate.")
         .no_content()
         .dangerous(false)
         .errors(FILTER_DELETE_ERRORS)

@@ -158,6 +158,7 @@ where
             "notifications",
             "Unread count and the newest notification time (read or not), for the bell",
         )
+        .describe("Counts the caller's unread personal notifications plus unread broadcasts visible to them. `latest_at` is the newest creation time among them, read or not, so a client can tell when to refetch the list; the notification stream pushes the same pair.")
         .returns::<UnreadCount>(200, model::unread_example),
         Route::new(
             Method::Get,
@@ -184,6 +185,7 @@ where
             "notifications",
             "Mark every unread notification and visible broadcast as read",
         )
+        .describe("Marks the caller's unread personal notifications and every broadcast visible to them as read, answers how many changed, and pushes the new unread count to the caller's open notification streams. Safe to repeat: a second call changes nothing.")
         .returns::<ReadAllResult>(200, model::read_all_example),
         Route::new(
             Method::Post,

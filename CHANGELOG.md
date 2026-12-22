@@ -3,6 +3,17 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
+## v0.2.12 — 2026-12-22
+
+Documentation only (OpenAPI output changes, so apps regenerate their generated files):
+
+- `Route::describe` on the 21 platform operations that had no description: 17 in `mod-auth`
+  (admin staff, roles, audit, unblock and session revocation; `logout`, `getMe`,
+  `renameMyPasskey`, `listMySessions`, `revokeMyOtherSessions`), 2 in `mod-settings`
+  (`adminGetSiteSettings`, `adminDeleteSavedFilter`) and 2 in `mod-inbox`
+  (`unreadNotificationCount`, `markAllNotificationsRead`). Each states the permission, the
+  checks, the side effects and the notable error codes.
+
 ## v0.2.11 — 2026-12-22
 
 `kit-api`, additive (no OpenAPI output change):

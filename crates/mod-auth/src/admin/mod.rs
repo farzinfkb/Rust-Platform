@@ -615,10 +615,12 @@ where
             .errors(SESSIONS_ERRORS),
         Route::new(Method::Post, "/api/v1/admin/users/{id}/unblock", "adminUnblockUser", Access::Perm(USERS_MANAGE), post(users::unblock::<S>))
             .doc("admin-users", "Unblock an account (staff accounts also need staff.manage)")
+            .describe("Needs users.manage; a staff account also needs staff.manage and every permission it holds (403 escalation_denied), and its sign-in lock is cleared too. Your own account is 403 self_action_denied and a deleted account 409 invalid_state. An account already active answers 204 unchanged; a change is audited as user.unblock.")
             .no_content()
             .errors(ACTION_ERRORS),
         Route::new(Method::Post, "/api/v1/admin/users/{id}/sessions/revoke", "adminRevokeUserSessions", Access::Perm(USERS_MANAGE), post(users::revoke_sessions::<S>))
             .doc("admin-users", "Sign the account out everywhere")
+            .describe("Needs users.manage; a staff account also needs staff.manage and every permission it holds (403 escalation_denied). Your own account is 403 self_action_denied (use revokeMyOtherSessions). Ends every session of the account and answers how many; API tokens are not touched. Audited as user.sessions_revoke.")
             .returns::<Revoked>(200, model::revoked_example)
             .errors(ACTION_ERRORS)
             .no_mcp(),
@@ -654,6 +656,7 @@ where
         Route::new(Method::Get, "/api/v1/admin/staff", "adminListStaff", Access::Perm(STAFF_MANAGE), get(staff::list::<S>))
             .doc("admin-staff", "Staff accounts with roles, status and last sign-in")
             .query::<StaffListQuery>()
+            .describe("Needs staff.manage. Sorted by e-mail and paged (a page past the end is 404 not_found); each row has the roles, the status, whether sign-in is locked and the last staff sign-in.")
             .returns::<AdminStaffPage>(200, model::staff_page_example)
             .errors(LIST_ERRORS),
         Route::new(Method::Post, "/api/v1/admin/staff", "adminCreateStaff", Access::Perm(STAFF_MANAGE), post(staff::create::<S>))
@@ -664,10 +667,12 @@ where
             .no_mcp(),
         Route::new(Method::Post, "/api/v1/admin/staff/{id}/disable", "adminDisableStaff", Access::Perm(STAFF_MANAGE), post(staff::disable::<S>))
             .doc("admin-staff", "Disable a staff account and end its sessions")
+            .describe("Needs staff.manage, and the caller must hold every permission of the target (403 escalation_denied); yourself is 403 self_action_denied and a non-staff id is 404 not_found. Blocks the account and ends all its sessions; the last active holder of the all-permissions role is 409 last_all_permissions_holder and a deleted account 409 invalid_state. An account already disabled answers 204 unchanged; a change is audited as staff.disable.")
             .no_content()
             .errors(ACTION_ERRORS),
         Route::new(Method::Post, "/api/v1/admin/staff/{id}/enable", "adminEnableStaff", Access::Perm(STAFF_MANAGE), post(staff::enable::<S>))
             .doc("admin-staff", "Enable a staff account again and clear its sign-in lock")
+            .describe("Needs staff.manage, and the caller must hold every permission of the target (403 escalation_denied); yourself is 403 self_action_denied and a non-staff id is 404 not_found. Sets the account active and clears its failed sign-in count and lock; a deleted account is 409 invalid_state. An account already active answers 204 unchanged; a change is audited as staff.enable.")
             .no_content()
             .errors(ACTION_ERRORS),
         Route::new(Method::Post, "/api/v1/admin/staff/{id}/totp/reset", "adminResetStaffTotp", Access::Perm(STAFF_MANAGE), post(staff::reset_totp::<S>))
@@ -687,14 +692,17 @@ where
             .no_mcp(),
         Route::new(Method::Get, "/api/v1/admin/roles", "adminListRoles", Access::Authenticated, get(roles::list::<S>))
             .doc("admin-roles", "Roles with permissions and member counts (roles.manage or staff.manage)")
+            .describe("Needs roles.manage or staff.manage (403 permission_denied otherwise). Built-in roles come first, then the rest by name. Read-only.")
             .returns::<RolePage>(200, model::role_page_example)
             .errors(ANY_OF_ERRORS),
         Route::new(Method::Get, "/api/v1/admin/roles/{id}", "adminGetRole", Access::Authenticated, get(roles::detail::<S>))
             .doc("admin-roles", "One role (roles.manage or staff.manage)")
+            .describe("Needs roles.manage or staff.manage (403 permission_denied otherwise); an unknown id is 404 not_found. Read-only.")
             .returns::<RoleView>(200, model::role_example)
             .errors(ANY_OF_NOT_FOUND),
         Route::new(Method::Get, "/api/v1/admin/permissions", "adminListPermissions", Access::Authenticated, get(roles::permissions::<S>))
             .doc("admin-roles", "Every declared permission with its module (roles.manage or staff.manage)")
+            .describe("Needs roles.manage or staff.manage (403 permission_denied otherwise). Read-only: the permissions the installed modules declare, for building role editors.")
             .returns::<PermissionPage>(200, model::permission_page_example)
             .errors(ANY_OF_ERRORS),
         Route::new(Method::Post, "/api/v1/admin/roles", "adminCreateRole", Access::Perm(ROLES_MANAGE), post(roles::create::<S>))
@@ -711,23 +719,27 @@ where
             .no_mcp(),
         Route::new(Method::Delete, "/api/v1/admin/roles/{id}", "adminDeleteRole", Access::Perm(ROLES_MANAGE), delete(roles::remove::<S>))
             .doc("admin-roles", "Delete a custom role that has no members")
+            .describe("Needs roles.manage. Built-in roles, the all-permissions role and non-staff roles are 409 role_immutable; a role that still has members is 409 role_in_use, so revoke it from them first. Audited as role.delete with the role's name and permissions.")
             .no_content()
             .errors(ROLE_ERRORS)
             .no_mcp(),
         Route::new(Method::Post, "/api/v1/admin/users/{id}/roles", "adminGrantRole", Access::Perm(ROLES_MANAGE), post(roles::grant::<S>))
             .doc("admin-roles", "Give a staff account a staff role (idempotent)")
             .body::<RoleGrant>()
+            .describe("Needs roles.manage. The target must be a staff account (409 not_staff_user) other than the caller (403 self_action_denied), and the caller must hold every permission of both the target and the role (403 escalation_denied). An unknown role name is 422 with role_unknown on `role` and a non-staff role is 409 role_immutable. A role already held changes nothing; a new grant is audited as user.role_grant.")
             .no_content()
             .errors(GRANT_ERRORS)
             .no_mcp(),
         Route::new(Method::Delete, "/api/v1/admin/users/{id}/roles/{role}", "adminRevokeRole", Access::Perm(ROLES_MANAGE), delete(roles::revoke::<S>))
             .doc("admin-roles", "Take a staff role away from a staff account (idempotent)")
+            .describe("Needs roles.manage, with the same checks as granting; an unknown role name is 404 not_found. Taking the all-permissions role from its last active holder is 409 last_all_permissions_holder. A role the account does not hold changes nothing; a revoke is audited as user.role_revoke.")
             .no_content()
             .errors(GRANT_ERRORS)
             .no_mcp(),
         Route::new(Method::Get, "/api/v1/admin/audit/auth", "adminListAuthAudit", Access::Authenticated, get(audit::list::<S>))
             .doc("admin-audit", "Changes made through the admin API, newest first (roles.manage or staff.manage)")
             .query::<AdminAuditQuery>()
+            .describe("Needs roles.manage or staff.manage (403 permission_denied otherwise). Filters by `action`, `actor_id` and `target_id`; paged, and a page past the end is 404 not_found. Rows come from role, staff and account actions such as role.delete, user.block, staff.disable and user.sessions_revoke.")
             .returns::<AdminAuditPage>(200, model::audit_page_example)
             .errors(AUDIT_ERRORS),
     ]

@@ -858,6 +858,7 @@ where
             .returns::<PublicConfig>(200, me::public_config_example),
         Route::new(Method::Get, "/api/v1/me", "getMe", Access::Authenticated, get(me::get_me::<S>))
             .doc("auth", "The signed-in user, roles, permissions, features and branding")
+            .describe("Needs a cookie session: a request with an API token is 401 not_authenticated. The answer follows the session kind (customer or staff), and the apps load it after sign-in to decide what to show.")
             .returns::<Me>(200, me::me_example),
         Route::new(Method::Patch, "/api/v1/me", "updateMe", Access::Authenticated, patch(me::update_me::<S>))
             .doc("auth", "Change your own display name, locale and avatar (the only editable profile fields; phone and e-mail change through the contact flow). `avatar_media_id` is an own, ready upload of purpose avatar; null clears it")
@@ -952,9 +953,11 @@ where
             .no_mcp(),
         Route::new(Method::Post, "/api/v1/auth/logout", "logout", Access::Authenticated, post(session::logout::<S>))
             .doc("auth", "End the current session")
+            .describe("Revokes the cookie session the request came with and clears the session cookie. A request authenticated by an API token has no session to end: it still answers 204, and the token stays valid.")
             .no_content(),
         Route::new(Method::Get, "/api/v1/me/sessions", "listMySessions", Access::Authenticated, get(devices::list::<S>))
             .doc("auth", "The caller's signed-in devices (active sessions), current first")
+            .describe("Needs a cookie session: a request with an API token is 401 not_authenticated. Unrevoked, unexpired sessions with device label, IP prefix and times; the current one first (`current: true`), then by last activity, at most 100.")
             .returns::<Vec<SessionView>>(200, devices::sessions_example),
         Route::new(Method::Post, "/api/v1/me/sessions/{id}/revoke", "revokeMySession", Access::Authenticated, post(devices::revoke::<S>))
             .doc("auth", "Sign out one of the caller's other devices (409 for the current one: use logout)")
@@ -968,6 +971,7 @@ where
             .no_mcp(),
         Route::new(Method::Post, "/api/v1/me/sessions/revoke-others", "revokeMyOtherSessions", Access::Authenticated, post(devices::revoke_others::<S>))
             .doc("auth", "Sign out every device except this one")
+            .describe("Needs a cookie session: a request with an API token is 401 not_authenticated. Revokes every other session of the caller and answers how many; the current session stays signed in and API tokens are not touched.")
             .returns::<Revoked>(200, devices::revoked_example)
             .no_mcp(),
         Route::new(Method::Post, "/api/v1/auth/staff/login", "staffLogin", Access::Public, post(staff::login::<S>))
@@ -1012,6 +1016,7 @@ where
         Route::new(Method::Patch, "/api/v1/me/passkeys/{id}", "renameMyPasskey", Access::Authenticated, patch(webauthn::rename::<S>))
             .doc("auth", "Rename one of your passkeys (staff session only)")
             .body::<webauthn::PasskeyRename>()
+            .describe("Needs a staff cookie session (403 session_required otherwise). `nickname` is trimmed and must be 1 to 80 characters without control characters (422 field_required, field_too_long or field_invalid on `nickname`). A passkey of another account is 404 not_found, like a missing one.")
             .returns::<webauthn::PasskeyView>(200, webauthn::view_example)
             .errors(PASSKEY_OWN_ERRORS)
             .no_mcp(),
