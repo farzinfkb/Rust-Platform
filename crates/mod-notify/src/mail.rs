@@ -8,19 +8,34 @@ pub use crate::smtp::escape_html;
 /// with everything escaped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustomerMail {
+    /// Subject line.
     pub subject: String,
+    /// Plain-text part.
     pub text: String,
+    /// HTML part, a complete document. It is sent as is, so whoever builds it must escape it.
     pub html: String,
 }
 
 /// Where customer mails go (SMTP in production, a recorder in tests).
 #[async_trait::async_trait]
 pub trait MailSink: Send + Sync {
+    /// Sends `mail` to `to_email`.
+    ///
+    /// # Errors
+    ///
+    /// A [`NotifyError`] when the mail was not handed over, for example a bad address or an
+    /// unreachable provider. [`Smtp`](crate::Smtp) also reports a mail as failed when the answer
+    /// to it was lost, though it may have arrived: see [`MailSink::send_mail_in`].
     async fn send_mail(&self, to_email: &str, mail: &CustomerMail) -> Result<(), NotifyError>;
 
     /// A marketing mail: like [`MailSink::send_mail`] plus the RFC 8058 one-click headers
     /// (`List-Unsubscribe: <unsubscribe_url>` and `List-Unsubscribe-Post: List-Unsubscribe=One-Click`).
     /// The default refuses, so a sink that cannot add the headers never sends marketing mail.
+    ///
+    /// # Errors
+    ///
+    /// [`NotifyError::Uncertain`] when the mail may have arrived: do not send it again. After any
+    /// other error it was not delivered.
     async fn send_marketing(
         &self,
         _to_email: &str,
@@ -32,6 +47,15 @@ pub trait MailSink: Send + Sync {
 
     /// [`MailSink::send_mail`] with the sender name of `locale` (`fa`, `en`, `ar`). The default
     /// ignores the locale.
+    ///
+    /// **The mail can arrive twice.** When the answer to a finished message is lost,
+    /// [`Smtp`](crate::Smtp) sends it through the fallback, and without one reports
+    /// [`NotifyError::Unreachable`], after which a caller usually tries again. For these mails a
+    /// second copy is better than none; where it is not, use [`MailSink::send_marketing_in`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`MailSink::send_mail`].
     async fn send_mail_in(
         &self,
         to_email: &str,
@@ -43,6 +67,10 @@ pub trait MailSink: Send + Sync {
 
     /// [`MailSink::send_marketing`] with the sender name of `locale`. The default ignores the
     /// locale.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`MailSink::send_marketing`].
     async fn send_marketing_in(
         &self,
         to_email: &str,

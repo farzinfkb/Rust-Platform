@@ -6,8 +6,45 @@ use kit_http::ApiError;
 
 use crate::session::db_err;
 
+/// Locks (`FOR SHARE`) the user row that owns identity (`kind`, `value`), when there is one.
+///
+/// Sign-in flows call it before they lock their code or login row: blocking and erasing an account
+/// lock the user first and then delete those rows, and the same order everywhere cannot deadlock.
+pub(crate) async fn lock_owner(
+    conn: &mut PgConnection,
+    kind: &str,
+    value: &str,
+) -> Result<(), ApiError> {
+    kit_db::sqlx::query(
+        "SELECT 1 FROM auth.identities i JOIN auth.users u ON u.id = i.user_id
+          WHERE i.kind = $1 AND i.value = $2 FOR SHARE OF u",
+    )
+    .bind(kind)
+    .bind(value)
+    .execute(&mut *conn)
+    .await
+    .map(|_| ())
+    .map_err(db_err)
+}
+
+/// Whether `user` is a staff account: it has a staff role or staff credentials.
+pub(crate) async fn is_staff(
+    conn: &mut PgConnection,
+    user: Uuid,
+) -> Result<bool, kit_db::sqlx::Error> {
+    kit_db::sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM auth.user_roles ur JOIN auth.roles r ON r.id = ur.role_id
+                         WHERE ur.user_id = $1 AND r.staff)
+             OR EXISTS (SELECT 1 FROM auth.staff_credentials sc WHERE sc.user_id = $1)",
+    )
+    .bind(user)
+    .fetch_one(conn)
+    .await
+}
+
 /// The active user owning identity (`kind`, `value`), creating user + identity + customer role
-/// when none exists. `Ok(None)` means the account exists but is blocked or deleted.
+/// when none exists. `Ok(None)` means the account exists but is blocked or deleted. The user row
+/// stays locked until the caller commits, so the session it opens cannot outlive a block.
 pub(crate) async fn find_or_create_customer(
     conn: &mut PgConnection,
     kind: &str,
@@ -16,7 +53,7 @@ pub(crate) async fn find_or_create_customer(
 ) -> Result<Option<Uuid>, ApiError> {
     let existing: Option<(Uuid, String)> = kit_db::sqlx::query_as(
         "SELECT i.user_id, u.status FROM auth.identities i JOIN auth.users u ON u.id = i.user_id
-         WHERE i.kind = $1 AND i.value = $2",
+         WHERE i.kind = $1 AND i.value = $2 FOR SHARE OF u",
     )
     .bind(kind)
     .bind(value)
@@ -70,7 +107,7 @@ pub(crate) async fn find_or_create_customer(
             .await
             .map_err(db_err)?;
             if kind == "telegram" {
-                // Outbox: a Telegram identity now belongs to this customer (decisions §112).
+                // Outbox: a Telegram identity now belongs to this customer.
                 // Ids only; the consumer reads the Telegram id through the directory port.
                 kit_jobs::enqueue(
                     &mut *conn,

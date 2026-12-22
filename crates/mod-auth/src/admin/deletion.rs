@@ -1,4 +1,4 @@
-//! The staff side of account deletion (decisions §79): the queue, approve and reject.
+//! The staff side of account deletion: the queue, approve and reject.
 //!
 //! Permission `users.delete.manage`, seeded to no role (the all-permissions owner role has it).
 //! Both decisions need a reason and write `auth.admin_audit` in the same transaction as the change.
@@ -8,17 +8,17 @@
 
 use axum::{
     Json,
-    extract::{FromRef, Path, State},
+    extract::{FromRef, State},
 };
 use chrono::{DateTime, Utc};
 use kit_api::PageQuery;
 use kit_db::Uuid;
-use kit_http::{ApiError, JsonBody};
+use kit_http::{ApiError, JsonBody, Path, Query};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Caller, Qs, audit, conflict, denied, parse_id, self_denied, users::lock_target};
+use super::{Caller, audit, conflict, denied, parse_id, self_denied, users::lock_target};
 use crate::{Auth, Identifier, deletion, session::db_err};
 
 /// The permission that opens the queue and both decisions.
@@ -29,7 +29,7 @@ const MAX_REASON: usize = 500;
 
 /// One request in the queue.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct AdminDeletionRequest {
+pub(crate) struct AdminDeletionRequest {
     pub id: Uuid,
     /// The customer's user id (after approval the tombstone the financial rows still point at).
     pub user_id: Uuid,
@@ -49,14 +49,14 @@ pub struct AdminDeletionRequest {
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct AdminDeletionPage {
+pub(crate) struct AdminDeletionPage {
     /// Oldest request first, so the queue is worked in order.
     pub results: Vec<AdminDeletionRequest>,
     pub count: i64,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct DeletionQuery {
+pub(crate) struct DeletionQuery {
     /// `pending` (default), `approved`, `rejected` or `cancelled`.
     pub status: Option<String>,
     pub page: Option<u32>,
@@ -66,7 +66,7 @@ pub struct DeletionQuery {
 /// Body of approve and reject.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct DeletionDecision {
+pub(crate) struct DeletionDecision {
     /// Why; trimmed, 3 to 500 characters. Shown to the customer when rejecting.
     pub reason: String,
 }
@@ -144,7 +144,7 @@ fn item(r: Row) -> AdminDeletionRequest {
 pub(crate) async fn list<S>(
     State(s): State<S>,
     caller: Caller,
-    Qs(q): Qs<DeletionQuery>,
+    Query(q): Query<DeletionQuery>,
 ) -> Result<Json<AdminDeletionPage>, ApiError>
 where
     Auth: FromRef<S>,
@@ -187,13 +187,16 @@ where
     }))
 }
 
-async fn fetch(auth: &Auth, id: Uuid) -> Result<AdminDeletionRequest, ApiError> {
+async fn fetch(
+    conn: &mut kit_db::sqlx::PgConnection,
+    id: Uuid,
+) -> Result<AdminDeletionRequest, ApiError> {
     let row: Option<Row> = kit_db::sqlx::query_as(kit_db::sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM auth.deletion_requests r JOIN auth.users u ON u.id = r.user_id
           WHERE r.id = $1"
     )))
     .bind(id)
-    .fetch_optional(auth.db().pool())
+    .fetch_optional(&mut *conn)
     .await
     .map_err(db_err)?;
     row.map(item).ok_or_else(ApiError::not_found)
@@ -289,9 +292,11 @@ where
         json!({"request_id": id, "reason": reason}),
     )
     .await?;
+    // Read before the commit: a failure after it would report a decision that stands as failed.
+    let out = fetch(&mut tx, id).await?;
     tx.commit().await.map_err(db_err)?;
     tracing::info!(actor = %caller.user, user_id = %user, request_id = %id, "account deleted");
-    Ok(Json(fetch(&auth, id).await?))
+    Ok(Json(out))
 }
 
 pub(crate) async fn reject<S>(
@@ -323,7 +328,9 @@ where
         json!({"request_id": id, "reason": reason}),
     )
     .await?;
+    // Read before the commit: a failure after it would report a decision that stands as failed.
+    let out = fetch(&mut tx, id).await?;
     tx.commit().await.map_err(db_err)?;
     tracing::info!(actor = %caller.user, user_id = %user, request_id = %id, "deletion request rejected");
-    Ok(Json(fetch(&auth, id).await?))
+    Ok(Json(out))
 }

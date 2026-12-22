@@ -1,5 +1,9 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-//! SEO-14: AVIF/WebP renditions of public images (decisions §83): the job, the views, the public
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a failed test should panic"
+)]
+//! AVIF/WebP renditions of public images: the job, the views, the public
 //! endpoint, the rebuild endpoint, the sweep and the purge. Storage is an in-memory fake.
 
 use std::collections::{BTreeSet, HashMap};
@@ -48,7 +52,19 @@ struct FakeStore {
     deleted: Mutex<Vec<String>>,
     puts: Mutex<Vec<String>>,
     fail_put: Mutex<bool>,
+    /// Puts that succeed before the next ones fail.
+    puts_left: Mutex<Option<usize>>,
     on_put: Mutex<Option<(kit_db::sqlx::PgPool, Uuid)>>,
+    /// Keys read whole.
+    gets: Mutex<Vec<String>>,
+    /// The put of a key with this ending waits, once written, until the test goes on.
+    hold: Mutex<Option<(&'static str, Arc<Gate>)>>,
+}
+
+#[derive(Default)]
+struct Gate {
+    reached: tokio::sync::Notify,
+    open: tokio::sync::Notify,
 }
 
 impl FakeStore {
@@ -111,6 +127,7 @@ impl ObjectStore for FakeStore {
         key: &str,
         max_bytes: u64,
     ) -> Result<Option<Vec<u8>>, StoreError> {
+        self.gets.lock().unwrap().push(key.to_owned());
         let got = self.bytes(v, key);
         if got.as_ref().is_some_and(|b| b.len() as u64 > max_bytes) {
             return Err(StoreError("too large".into()));
@@ -128,8 +145,23 @@ impl ObjectStore for FakeStore {
         if *self.fail_put.lock().unwrap() {
             return Err(StoreError("storage down".into()));
         }
+        if let Some(left) = self.puts_left.lock().unwrap().as_mut() {
+            if *left == 0 {
+                return Err(StoreError("storage down".into()));
+            }
+            *left -= 1;
+        }
         self.seed(v, key, body, content_type);
         self.puts.lock().unwrap().push(key.to_owned());
+        let gate = self
+            .hold
+            .lock()
+            .unwrap()
+            .take_if(|(end, _)| key.ends_with(*end));
+        if let Some((_, gate)) = gate {
+            gate.reached.notify_one();
+            gate.open.notified().await;
+        }
         let hook = self.on_put.lock().unwrap().take();
         if let Some((pool, id)) = hook {
             kit_db::sqlx::query("UPDATE media.media SET status = 'deleted' WHERE id = $1")
@@ -718,13 +750,198 @@ async fn purging_a_deleted_file_removes_its_renditions_too() {
     );
 }
 
+#[tokio::test]
+async fn renditions_written_before_a_failure_go_with_the_deleted_file() {
+    let e = Env::new(Some(fake(vec![
+        (VariantFormat::Avif, 480, 5),
+        (VariantFormat::Webp, 480, 5),
+        (VariantFormat::Avif, 1000, 6),
+    ])))
+    .await;
+    let id = e
+        .upload(&e.editor(), "cms_image", "image/png", vec![1; 100])
+        .await;
+    let uuid: Uuid = id.parse().unwrap();
+    *e.store.puts_left.lock().unwrap() = Some(2);
+    assert!(e.state.make_variants(uuid).await.is_err());
+    assert_eq!(e.store.keys().len(), 3, "the original and two renditions");
+    let uri = format!("/api/v1/admin/media/{id}");
+    let (st, _, _) = call(&e.librarian(), "DELETE", &uri, None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert!(e.state.purge(uuid).await.unwrap());
+    assert!(e.store.keys().is_empty(), "{:?}", e.store.keys());
+
+    // A run that was still writing during the purge: its retry has the file purged again.
+    let key = e.key_of(&id).await;
+    let late = format!("{}_480w.webp", key.strip_suffix(".png").unwrap());
+    e.store
+        .seed(Visibility::Public, &late, vec![7; 5], "image/webp");
+    assert_eq!(
+        e.state.make_variants(uuid).await.unwrap(),
+        VariantsOutcome::Gone
+    );
+    e.state.cleanup_pending().await.unwrap();
+    assert!(e.store.keys().is_empty(), "{:?}", e.store.keys());
+}
+
+#[tokio::test]
+async fn renditions_of_a_failed_run_with_other_widths_are_replaced() {
+    let e = Env::new(Some(fake(vec![
+        (VariantFormat::Avif, 480, 5),
+        (VariantFormat::Webp, 480, 5),
+    ])))
+    .await;
+    let id = e
+        .upload(&e.editor(), "cms_image", "image/png", vec![1; 100])
+        .await;
+    let uuid: Uuid = id.parse().unwrap();
+    *e.store.puts_left.lock().unwrap() = Some(1);
+    assert!(e.state.make_variants(uuid).await.is_err());
+    *e.store.puts_left.lock().unwrap() = None;
+    let other = e
+        .state
+        .clone()
+        .with_transcoder(fake(vec![(VariantFormat::Webp, 960, 5)]));
+    assert_eq!(
+        other.make_variants(uuid).await.unwrap(),
+        VariantsOutcome::Done { kept: 1 }
+    );
+    assert_eq!(e.store.keys().len(), 2, "{:?}", e.store.keys());
+    assert_eq!(
+        e.count("SELECT count(*) FROM media.media WHERE rendition_keys IS NOT NULL")
+            .await,
+        0
+    );
+}
+
+/// Old and new processes of a rolling deploy make the same image with different widths.
+#[tokio::test]
+async fn overlapping_runs_with_other_widths_never_list_a_removed_file() {
+    let e = Env::new(Some(fake(vec![
+        (VariantFormat::Webp, 480, 5),
+        (VariantFormat::Webp, 960, 5),
+    ])))
+    .await;
+    let id = e
+        .upload(&e.editor(), "cms_image", "image/png", vec![1; 100])
+        .await;
+    let uuid: Uuid = id.parse().unwrap();
+    let gate = Arc::new(Gate::default());
+    *e.store.hold.lock().unwrap() = Some(("_960w.webp", gate.clone()));
+    let state = e.state.clone();
+    let slow = tokio::spawn(async move { state.make_variants(uuid).await });
+    gate.reached.notified().await;
+    // The other run starts and ends while the first has written its files but not listed them.
+    let other = e
+        .state
+        .clone()
+        .with_transcoder(fake(vec![(VariantFormat::Webp, 480, 5)]));
+    assert_eq!(
+        other.make_variants(uuid).await.unwrap(),
+        VariantsOutcome::Done { kept: 1 }
+    );
+    gate.open.notify_one();
+    let first = slow.await.unwrap();
+    let missing = async || -> Vec<String> {
+        let listed: Vec<String> =
+            kit_db::sqlx::query_scalar("SELECT object_key FROM media.variants")
+                .fetch_all(e.t.db().pool())
+                .await
+                .unwrap();
+        let there = e.store.keys();
+        listed.into_iter().filter(|k| !there.contains(k)).collect()
+    };
+    assert_eq!(missing().await, Vec::<String>::new());
+    assert!(first.is_err(), "the job must run again: {first:?}");
+    assert_eq!(
+        e.state.make_variants(uuid).await.unwrap(),
+        VariantsOutcome::Done { kept: 2 }
+    );
+    assert_eq!(missing().await, Vec::<String>::new());
+    assert_eq!(widths_of(&e, &id, "webp").await, [480, 960]);
+    assert_eq!(e.store.keys().len(), 3);
+}
+
+/// Counts its runs and blocks until the test lets it go.
+struct BlockingTranscoder {
+    started: std::sync::atomic::AtomicUsize,
+    go: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl ImageTranscoder for BlockingTranscoder {
+    fn transcode(&self, _: &[u8], _: &str, _: &[u32]) -> Result<Transcoded, TranscodeError> {
+        self.started
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.go.lock().unwrap().recv();
+        Err(TranscodeError::Undecodable)
+    }
+}
+
+#[tokio::test]
+async fn an_aborted_job_keeps_the_encode_slot_until_its_encode_ends() {
+    let (go, wait) = std::sync::mpsc::channel();
+    let tc = Arc::new(BlockingTranscoder {
+        started: Default::default(),
+        go: Mutex::new(wait),
+    });
+    let e = Env::new(Some(tc.clone())).await;
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let id = e
+            .upload(&e.editor(), "cms_image", "image/png", vec![1; 100])
+            .await;
+        ids.push(id);
+    }
+    let run = |id: &str| {
+        let (state, id) = (e.state.clone(), id.parse().unwrap());
+        tokio::spawn(async move { state.make_variants(id).await })
+    };
+    let started = || tc.started.load(std::sync::atomic::Ordering::SeqCst);
+    let first = run(&ids[0]);
+    while started() == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+
+    let second = run(&ids[1]);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(started(), 1, "two encodes at once");
+    // Nor does the waiting job hold its source in memory.
+    let first_key = e.key_of(&ids[0]).await;
+    assert_eq!(*e.store.gets.lock().unwrap(), [first_key]);
+    go.send(()).unwrap();
+    go.send(()).unwrap();
+    assert_eq!(second.await.unwrap().unwrap(), VariantsOutcome::Failed);
+    assert_eq!(started(), 2);
+}
+
+#[tokio::test]
+async fn an_image_that_cannot_be_encoded_is_failed_not_done() {
+    let e = Env::new(Some(Arc::new(FakeTranscoder {
+        width: 0,
+        height: 0,
+        out: vec![],
+        result: Err(TranscodeError::Encode),
+    })))
+    .await;
+    let id = e
+        .upload(&e.editor(), "cms_image", "image/png", vec![1; 10])
+        .await;
+    assert_eq!(
+        e.state.make_variants(id.parse().unwrap()).await.unwrap(),
+        VariantsOutcome::Failed
+    );
+    assert_eq!(e.state_of(&id).await.as_deref(), Some("failed"));
+}
+
 // ------------------------------------------------------------------ the real encoder
 
 #[tokio::test]
 async fn real_avif_and_webp_files_come_out_of_a_real_upload() {
     let e = Env::new(Some(Arc::new(ImageCrateTranscoder))).await;
     let png = noisy_png(520, 100);
-    // A CMS image: the default widths (product images get icon sizes, §122).
+    // A CMS image: the default widths (product images get icon sizes).
     let id = e
         .upload(&e.editor(), "cms_image", "image/png", png.clone())
         .await;
@@ -1045,7 +1262,7 @@ async fn the_sweep_queues_old_unprocessed_images_once() {
 
 #[tokio::test]
 async fn a_finished_job_with_an_old_key_does_not_block_requeuing() {
-    // Decisions §124: migration 0007 set product images back to NULL while their finished jobs
+    // Migration 0007 set product images back to NULL while their finished jobs
     // (key `media.variants:<id>`) were still in kit_jobs.jobs, and the sweep stalled.
     let e = Env::new(Some(fake(vec![]))).await;
     let id = e
@@ -1089,7 +1306,126 @@ async fn a_finished_job_with_an_old_key_does_not_block_requeuing() {
     .fetch_one(pool)
     .await
     .unwrap();
-    assert_eq!(key, format!("media.variants:{uuid}:w128-256-512-1024:v2"));
+    assert_eq!(key, format!("media.variants:{uuid}:w128-256-512-1024:v3"));
+}
+
+/// `n` ready images without renditions, ready since two days, the first one the longest.
+async fn waiting_images(e: &Env, prefix: &str, n: i32, tries: i32) -> Vec<Uuid> {
+    kit_db::sqlx::query_scalar(
+        "INSERT INTO media.media (id, owner_id, purpose, visibility, object_key, content_type,
+                                  filename, size, status, upload_expires_at, ready_at,
+                                  variants_tries)
+         SELECT gen_random_uuid(), $1, 'cms_image', 'public', $2 || g || '.png', 'image/png', 'a',
+                1, 'ready', now(), now() - interval '2 days' + g * interval '1 second', $4
+           FROM generate_series(1, $3) g
+         RETURNING id",
+    )
+    .bind(uid(ALICE))
+    .bind(prefix)
+    .bind(n)
+    .bind(tries)
+    .fetch_all(e.t.db().pool())
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn images_whose_jobs_are_stuck_do_not_starve_the_sweep() {
+    let e = Env::new(Some(fake(vec![]))).await;
+    let pool = e.t.db().pool();
+    // More than one sweep looks at, each with a dead job that holds the usual key.
+    let stuck = waiting_images(&e, "stuck/", 120, 0).await;
+    kit_db::sqlx::query(
+        "INSERT INTO kit_jobs.jobs (id, kind, status, dedupe_key)
+         SELECT gen_random_uuid(), 'media.variants', 'dead',
+                'media.variants:' || id || ':w480-960-1600:' || $2
+           FROM unnest($1::uuid[]) id",
+    )
+    .bind(&stuck)
+    .bind(mod_media::RENDITION_POLICY)
+    .execute(pool)
+    .await
+    .unwrap();
+    let newer = e
+        .upload(&e.editor(), "cms_image", "image/png", vec![1; 10])
+        .await;
+    kit_db::sqlx::query("DELETE FROM kit_jobs.jobs WHERE payload->>'media_id' = $1")
+        .bind(&newer)
+        .execute(pool)
+        .await
+        .unwrap();
+    kit_db::sqlx::query(
+        "UPDATE media.media SET ready_at = now() - interval '1 hour' WHERE id = $1",
+    )
+    .bind(Uuid::parse_str(&newer).unwrap())
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(e.state.variants_sweep().await.unwrap(), 0);
+    assert_eq!(e.state.variants_sweep().await.unwrap(), 1);
+    let queued: String = kit_db::sqlx::query_scalar(
+        "SELECT payload->>'media_id' FROM kit_jobs.jobs WHERE status = 'queued'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(queued, newer);
+}
+
+#[tokio::test]
+async fn an_image_gets_new_jobs_until_it_is_given_up() {
+    let e = Env::new(Some(fake(vec![(VariantFormat::Avif, 480, 5)]))).await;
+    let pool = e.t.db().pool();
+    let id = e
+        .upload(&e.editor(), "cms_image", "image/png", vec![1; 10])
+        .await;
+    let uuid: Uuid = id.parse().unwrap();
+    *e.store.fail_put.lock().unwrap() = true;
+    let mut jobs = 0;
+    while e.state_of(&id).await.is_none() {
+        jobs += 1;
+        assert!(jobs < 20, "never given up");
+        for _ in 0..5 {
+            assert!(e.state.make_variants(uuid).await.is_err());
+        }
+        kit_db::sqlx::query("UPDATE kit_jobs.jobs SET status = 'dead'")
+            .execute(pool)
+            .await
+            .unwrap();
+        // The job's own retries are left alone.
+        assert_eq!(e.state.variants_sweep().await.unwrap(), 0);
+        kit_db::sqlx::query(
+            "UPDATE media.media SET variants_checked_at = now() - interval '2 hours'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let queued = e.state.variants_sweep().await.unwrap();
+        assert_eq!(queued == 1, e.state_of(&id).await.is_none());
+    }
+    assert_eq!(jobs, 5);
+    assert_eq!(e.state_of(&id).await.as_deref(), Some("failed"));
+
+    // The rebuild endpoint starts it over.
+    *e.store.fail_put.lock().unwrap() = false;
+    let uri = format!("/api/v1/admin/media/{id}/variants");
+    let (st, _, _) = call(&e.librarian(), "POST", &uri, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    assert_eq!(
+        e.state.make_variants(uuid).await.unwrap(),
+        VariantsOutcome::Done { kept: 1 }
+    );
+}
+
+#[tokio::test]
+async fn an_image_missing_in_storage_is_final() {
+    let e = Env::new(Some(fake(vec![]))).await;
+    let id = waiting_images(&e, "lost/", 1, 0).await[0];
+    assert_eq!(
+        e.state.make_variants(id).await.unwrap(),
+        VariantsOutcome::Gone
+    );
+    assert_eq!(e.state_of(&id.to_string()).await.as_deref(), Some("failed"));
 }
 
 // ------------------------------------------------------------------ lookup by URL
@@ -1138,7 +1474,7 @@ async fn lookup_by_urls_returns_ready_public_objects_with_size_and_variants() {
     )
     .await;
     let pending = v["id"].as_str().unwrap().to_owned();
-    // A public file that is not site content (decisions §83 follow-up).
+    // A public file that is not site content.
     let avatar = e
         .upload(&e.alice(), "avatar", "image/png", vec![1; 10])
         .await;

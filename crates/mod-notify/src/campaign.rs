@@ -1,4 +1,4 @@
-//! Marketing campaign types, validation and the mail they become (decisions §100).
+//! Marketing campaign types, validation and the mail they become.
 
 use chrono::{DateTime, Utc};
 use kit_db::Uuid;
@@ -10,10 +10,12 @@ use crate::mail::{CustomerMail, html_shell};
 use crate::markdown;
 use crate::smtp::escape_html;
 
-pub const MAX_SUBJECT: usize = 150;
-pub const MAX_BODY: usize = 20_000;
+/// Longest campaign subject, in characters.
+pub(crate) const MAX_SUBJECT: usize = 150;
+/// Longest campaign body, in characters.
+pub(crate) const MAX_BODY: usize = 20_000;
 /// Widest `paid_within_days`.
-pub const MAX_PAID_DAYS: i32 = 730;
+pub(crate) const MAX_PAID_DAYS: i32 = 730;
 
 /// How the body text is written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -26,6 +28,7 @@ pub enum MarketingFormat {
 }
 
 impl MarketingFormat {
+    /// Stable name, as serialized and stored.
     pub fn key(self) -> &'static str {
         match self {
             MarketingFormat::Markdown => "markdown",
@@ -33,6 +36,7 @@ impl MarketingFormat {
         }
     }
 
+    /// Inverse of [`MarketingFormat::key`]; `None` for any other string.
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "markdown" => Some(MarketingFormat::Markdown),
@@ -47,14 +51,21 @@ impl MarketingFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MarketingStatus {
+    /// Saved but not sent; can be edited.
     Draft,
+    /// A send was accepted and waits for its start time.
     Scheduled,
+    /// Messages are going out to the audience.
     Sending,
+    /// No recipient is left to try. Some may have failed or been skipped, see the counts.
     Sent,
+    /// Stopped, nothing more is sent. Done by staff, or by the system when the audience is over the
+    /// limit at start time.
     Canceled,
 }
 
 impl MarketingStatus {
+    /// Stable name, as serialized and stored.
     pub fn key(self) -> &'static str {
         match self {
             MarketingStatus::Draft => "draft",
@@ -65,6 +76,7 @@ impl MarketingStatus {
         }
     }
 
+    /// Inverse of [`MarketingStatus::key`]; `None` for any other string.
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "draft" => MarketingStatus::Draft,
@@ -99,9 +111,11 @@ pub struct MarketingCampaignInput {
     pub subject: String,
     /// 1 to 20000 characters, in `format`.
     pub body: String,
+    /// How `body` is written.
     pub format: MarketingFormat,
     /// Language of the text (`fa`, `en` or `ar`): decides the direction and the footer.
     pub locale: String,
+    /// Filters that narrow who receives it; omitted means every customer who opted in.
     #[serde(default)]
     pub audience: MarketingAudience,
 }
@@ -113,6 +127,7 @@ pub struct MarketingCampaignStats {
     pub total: i64,
     /// Not sent yet (including the batch being sent).
     pub pending: i64,
+    /// Accepted by the mail provider.
     pub sent: i64,
     /// Refused by the provider or not delivered after the retries.
     pub failed: i64,
@@ -122,50 +137,84 @@ pub struct MarketingCampaignStats {
     pub unsubscribed: i64,
 }
 
+/// A campaign with its content and delivery counts.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct MarketingCampaign {
+    /// Id of the campaign.
     pub id: Uuid,
+    /// Subject line of the mail.
     pub subject: String,
+    /// Text of the mail, written in `format`.
     pub body: String,
+    /// How `body` is written.
     pub format: MarketingFormat,
+    /// Language of the text (`fa`, `en` or `ar`).
     pub locale: String,
+    /// Filters that narrow who receives it.
     pub audience: MarketingAudience,
+    /// Where the campaign is in its life.
     pub status: MarketingStatus,
     /// The ETag (`If-Match` of update and send).
     pub version: i32,
+    /// Time the send was set for (the acceptance time for an immediate send); `null` if no send was
+    /// requested.
     pub scheduled_at: Option<DateTime<Utc>>,
+    /// When the audience was frozen and sending began; `null` before that.
     pub started_at: Option<DateTime<Utc>>,
+    /// When sending finished; `null` unless the status is `sent`.
     pub finished_at: Option<DateTime<Utc>>,
+    /// When the campaign was canceled; `null` otherwise.
     pub canceled_at: Option<DateTime<Utc>>,
+    /// Staff member who created the draft.
     pub created_by: Uuid,
+    /// Staff member who requested the send; `null` if no send was requested.
     pub sent_by: Option<Uuid>,
+    /// When the draft was created.
     pub created_at: DateTime<Utc>,
+    /// When the campaign last changed.
     pub updated_at: DateTime<Utc>,
+    /// Delivery counts.
     pub stats: MarketingCampaignStats,
 }
 
 /// A row of the list (no body).
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct MarketingCampaignSummary {
+    /// Id of the campaign.
     pub id: Uuid,
+    /// Subject line of the mail.
     pub subject: String,
+    /// How the body is written.
     pub format: MarketingFormat,
+    /// Language of the text (`fa`, `en` or `ar`).
     pub locale: String,
+    /// Filters that narrow who receives it.
     pub audience: MarketingAudience,
+    /// Where the campaign is in its life.
     pub status: MarketingStatus,
+    /// The ETag (`If-Match` of update and send).
     pub version: i32,
+    /// Time the send was set for; `null` if no send was requested.
     pub scheduled_at: Option<DateTime<Utc>>,
+    /// When sending began; `null` before that.
     pub started_at: Option<DateTime<Utc>>,
+    /// When sending finished; `null` unless the status is `sent`.
     pub finished_at: Option<DateTime<Utc>>,
+    /// Staff member who created the draft.
     pub created_by: Uuid,
+    /// When the draft was created.
     pub created_at: DateTime<Utc>,
+    /// Delivery counts.
     pub stats: MarketingCampaignStats,
 }
 
+/// Filter and paging of the campaign list.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct MarketingCampaignQuery {
+    /// Which page of the list to return.
     #[serde(flatten)]
     pub page: kit_api::PageQuery,
+    /// Only campaigns in this status; all when omitted.
     pub status: Option<MarketingStatus>,
 }
 
@@ -187,6 +236,7 @@ pub struct MarketingAudienceCount {
     pub recipients: i64,
 }
 
+/// Result of a test send.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct MarketingTestResult {
     /// The test mail was handed to the mail provider (it goes to the caller's own address only).
@@ -358,10 +408,24 @@ pub(crate) struct Content<'a> {
 /// member types can inject markup) and, after it, the footer with the unsubscribe link. `test`
 /// marks the subject so a test is never mistaken for the real send.
 pub(crate) fn render_mail(c: &Content<'_>, unsubscribe_url: &str, test: bool) -> CustomerMail {
-    let body = match c.format {
+    render_mail_with(&render_body(c), c, unsubscribe_url, test)
+}
+
+/// The part of the mail that is the same for every recipient.
+pub(crate) fn render_body(c: &Content<'_>) -> markdown::Body {
+    match c.format {
         MarketingFormat::Markdown => markdown::render_markdown(c.body),
         MarketingFormat::Plain => markdown::render_plain(c.body),
-    };
+    }
+}
+
+/// [`render_mail`] around a body rendered before.
+pub(crate) fn render_mail_with(
+    body: &markdown::Body,
+    c: &Content<'_>,
+    unsubscribe_url: &str,
+    test: bool,
+) -> CustomerMail {
     let footer = footer_text(c.locale);
     let html = html_shell(
         &format!(
@@ -387,7 +451,11 @@ pub(crate) fn render_mail(c: &Content<'_>, unsubscribe_url: &str, test: bool) ->
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        reason = "a failed test should panic"
+    )]
     use super::*;
 
     #[test]

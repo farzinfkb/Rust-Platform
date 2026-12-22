@@ -1,4 +1,4 @@
-//! Storage configuration from environment variables (names in docs/rebuild/env.md).
+//! Storage configuration from environment variables (names at [`MediaConfig::from_lookup`]).
 
 use std::fmt;
 
@@ -9,16 +9,36 @@ use kit_egress::{Secret, Url};
 pub struct MediaConfig {
     /// S3 endpoint browsers reach (presigned URLs point here), no trailing slash, no path.
     pub endpoint: Url,
-    /// S3 endpoint the server itself uses for HEAD and DELETE (defaults to `endpoint`).
+    /// S3 endpoint of the server's own calls: checking and deleting objects, and moving the bytes of
+    /// imports and renditions (`MEDIA_S3_INTERNAL_ENDPOINT`, default `endpoint`).
     pub internal_endpoint: Url,
+    /// Region named in request signatures (`MEDIA_S3_REGION`, default `garage`).
     pub region: String,
+    /// Bucket of [`Visibility::Public`](crate::Visibility) objects.
     pub bucket_public: String,
+    /// Bucket of [`Visibility::Private`](crate::Visibility) objects; differs from `bucket_public`
+    /// when loaded from the environment.
     pub bucket_private: String,
+    /// Id of the S3 access key that signs every storage URL.
     pub access_key_id: String,
+    /// Secret of that access key; redacted from `Debug` output.
     pub secret_key: Secret,
     /// Base URL under which the public bucket's objects are served (no trailing slash): the
     /// permanent URL of an object is `<base>/<object key>`.
     pub public_base_url: String,
+    /// Upload URLs cannot overwrite an object (`If-None-Match: *`). Off by default
+    /// (`MEDIA_S3_CONDITIONAL_PUT`): it needs a store with conditional writes and a CORS rule that
+    /// allows the `If-None-Match` header.
+    ///
+    /// * Off: until the upload URL expires (10 minutes after it was issued) its holder can replace
+    ///   the file, also after `complete` checked it. The new file has the announced type and
+    ///   length, but nobody looks at its content again.
+    /// * On: the first upload stays, so what `complete` checked is what readers get.
+    /// * Either way the URL can store the object again once it was deleted. [`CLEANUP_JOB`]
+    ///   removes that copy after the URL expired.
+    ///
+    /// [`CLEANUP_JOB`]: crate::CLEANUP_JOB
+    pub conditional_put: bool,
 }
 
 impl fmt::Debug for MediaConfig {
@@ -43,9 +63,23 @@ const REQUIRED: [&str; 6] = [
 ];
 
 impl MediaConfig {
-    /// `Ok(None)` when none of the required variables is set (media disabled). Setting only some
-    /// of them is an error, so a typo cannot silently turn media off. In production the
-    /// browser-facing URLs must be `https` (a page cannot PUT to plain http).
+    /// Reads the configuration through `var` (a variable's value by name). `Ok(None)` when none of
+    /// the required variables is set (media disabled).
+    ///
+    /// * Required: `MEDIA_S3_ENDPOINT`, `MEDIA_S3_BUCKET_PUBLIC`, `MEDIA_S3_BUCKET_PRIVATE`,
+    ///   `MEDIA_S3_ACCESS_KEY_ID`, `MEDIA_S3_SECRET_KEY`, `MEDIA_PUBLIC_BASE_URL`.
+    /// * Optional: `MEDIA_S3_INTERNAL_ENDPOINT`, `MEDIA_S3_REGION`, `MEDIA_S3_CONDITIONAL_PUT`.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the variable (never a value of a secret) when:
+    ///
+    /// * only some of the required variables are set, so a typo cannot silently turn media off;
+    /// * an endpoint or the public base URL is not an `http(s)` URL, or an endpoint has a path;
+    /// * `production` is set and `MEDIA_S3_ENDPOINT` or `MEDIA_PUBLIC_BASE_URL` is not `https` (a
+    ///   page cannot PUT to plain http);
+    /// * a bucket name is not 3 to 63 characters of `a-z`, `0-9`, `-` and `.`, or both are the same;
+    /// * `MEDIA_S3_CONDITIONAL_PUT` is not `0`, `1`, `false` or `true`.
     pub fn from_lookup(
         var: &dyn Fn(&str) -> Option<String>,
         production: bool,
@@ -95,6 +129,11 @@ impl MediaConfig {
             access_key_id: get("MEDIA_S3_ACCESS_KEY_ID"),
             secret_key: Secret::new(get("MEDIA_S3_SECRET_KEY")),
             public_base_url: base,
+            conditional_put: match var("MEDIA_S3_CONDITIONAL_PUT").as_deref().map(str::trim) {
+                None | Some("0" | "false") => false,
+                Some("1" | "true") => true,
+                Some(_) => return Err("MEDIA_S3_CONDITIONAL_PUT must be 0 or 1".into()),
+            },
         }))
     }
 

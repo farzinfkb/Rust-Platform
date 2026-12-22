@@ -1,7 +1,11 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a failed test should panic"
+)]
 
 //! The mailer reads the `From` display name through `MailSenderPort` and falls back to
-//! `MAIL_FROM_NAME` (decisions §108). The address never changes.
+//! `MAIL_FROM_NAME`. The address never changes.
 
 use std::sync::Arc;
 

@@ -25,9 +25,12 @@ pub trait MediaPurpose:
     fn all() -> &'static [Self];
     /// The stored key (`snake_case`, also the first segment of the object key).
     fn as_str(self) -> &'static str;
+    /// The purpose whose [`MediaPurpose::as_str`] is `s`; `None` when [`MediaPurpose::all`] has
+    /// none.
     fn parse(s: &str) -> Option<Self> {
         Self::all().iter().copied().find(|p| p.as_str() == s)
     }
+    /// Visibility, accepted types, size limit and permissions of this purpose.
     fn rules(self) -> Rules;
     /// Public site assets: their metadata and renditions are readable without signing in
     /// (`GET /api/v1/public/media/{id}`) and they get AVIF/WebP renditions.
@@ -86,6 +89,7 @@ pub fn check_purposes<P: MediaPurpose>() -> Result<(), String> {
     Ok(())
 }
 
+/// Who can read a stored file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Visibility {
@@ -96,6 +100,7 @@ pub enum Visibility {
 }
 
 impl Visibility {
+    /// The stored and serialized form: `public` or `private`.
     pub fn as_str(self) -> &'static str {
         match self {
             Visibility::Public => "public",
@@ -103,6 +108,7 @@ impl Visibility {
         }
     }
 
+    /// Inverse of [`Visibility::as_str`]; `None` for any other text.
     pub fn parse(s: &str) -> Option<Visibility> {
         match s {
             "public" => Some(Visibility::Public),
@@ -114,9 +120,11 @@ impl Visibility {
 
 /// The rules of one purpose.
 pub struct Rules {
+    /// Decides the bucket and how the file is read.
     pub visibility: Visibility,
     /// Allowed (MIME type, file extension) pairs; the extension of the object key comes from here.
     pub types: &'static [(&'static str, &'static str)],
+    /// Largest accepted file in bytes, inclusive.
     pub max_size: u64,
     /// Permission needed to upload; `None`: any signed-in user.
     pub upload_perm: Option<&'static str>,
@@ -124,6 +132,7 @@ pub struct Rules {
     pub view_perm: Option<&'static str>,
 }
 
+/// Raster images, including AVIF and GIF; (MIME type, extension) pairs for [`Rules::types`].
 pub const IMAGES: &[(&str, &str)] = &[
     ("image/jpeg", "jpg"),
     ("image/png", "png"),
@@ -131,6 +140,7 @@ pub const IMAGES: &[(&str, &str)] = &[
     ("image/avif", "avif"),
     ("image/gif", "gif"),
 ];
+/// JPEG, PNG and WebP, for profile pictures.
 pub const AVATARS: &[(&str, &str)] = &[
     ("image/jpeg", "jpg"),
     ("image/png", "png"),
@@ -144,6 +154,7 @@ pub const BRAND_IMAGES: &[(&str, &str)] = &[
     ("image/x-icon", "ico"),
     ("image/vnd.microsoft.icon", "ico"),
 ];
+/// Common images, PDF and plain text, for files attached to a message or an order.
 pub const ATTACHMENTS: &[(&str, &str)] = &[
     ("image/jpeg", "jpg"),
     ("image/png", "png"),
@@ -159,6 +170,7 @@ pub const DOCUMENTS: &[(&str, &str)] = &[
     ("image/webp", "webp"),
     ("application/pdf", "pdf"),
 ];
+/// MP4 and WebM video.
 pub const VIDEOS: &[(&str, &str)] = &[("video/mp4", "mp4"), ("video/webm", "webm")];
 
 impl Rules {

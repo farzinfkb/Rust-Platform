@@ -1,4 +1,4 @@
-//! Staff API tokens (personal access tokens, AUTH-27, decisions §41).
+//! Staff API tokens (personal access tokens).
 //!
 //! Security model, in one place:
 //! - The token is `pat_` + 32 random bytes (base64url) from the same CSPRNG as session tokens.
@@ -18,14 +18,14 @@ use std::collections::BTreeSet;
 
 use axum::{
     Json,
-    extract::{FromRef, FromRequestParts, Path, State},
+    extract::{FromRef, FromRequestParts, State},
     http::{HeaderValue, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Duration, Utc};
 use kit_api::Principal;
 use kit_db::Uuid;
-use kit_http::{ApiError, JsonBody};
+use kit_http::{ApiError, JsonBody, Path};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -35,18 +35,30 @@ use crate::session::{SessionInfo, db_err};
 use crate::{Auth, crypto};
 
 /// Every API token starts with this; anything else in `Authorization: Bearer` is not ours.
-pub const TOKEN_PREFIX: &str = "pat_";
+pub(crate) const TOKEN_PREFIX: &str = "pat_";
 const DEFAULT_DAYS: i64 = 90;
 const MAX_DAYS: i64 = 365;
 /// Most live (not revoked, not expired) tokens one account may hold.
 const MAX_LIVE: i64 = 25;
 const MAX_SCOPES: usize = 200;
-/// Auth's own permissions that gate routes acting on the owner's **own identity** (decisions
-/// §41.1 of the source app): `admin.access` (staff self-service). The app adds its own with
+/// Auth's own permissions a token never carries, because what they do outlives the token or acts as
+/// the person:
+/// - `admin.access`: staff self-service on the owner's own identity.
+/// - `staff.manage` and `roles.manage`: a leaked token could make a staff account or widen a role,
+///   and that access would stay after the token is revoked.
+/// - `users.contact.manage`: it can move a customer's account to a contact of the caller's choice,
+///   who then signs in with a code; revoking the token does not give the account back.
+///
+/// The app adds its own with
 /// [`crate::Auth::with_not_delegable`] (for example a customer-facing area or personal
 /// progress). A token never carries them: creation answers 422 `scope_not_delegable`, and
 /// `authenticate` drops them from any stored row.
-pub const AUTH_NOT_DELEGABLE: &[&str] = &["admin.access"];
+pub const AUTH_NOT_DELEGABLE: &[&str] = &[
+    "admin.access",
+    "staff.manage",
+    "roles.manage",
+    "users.contact.manage",
+];
 /// `last_used_at` is written at most this often per token.
 const TOUCH_EVERY: Duration = Duration::minutes(1);
 
@@ -56,7 +68,9 @@ const TOUCH_EVERY: Duration = Duration::minutes(1);
 /// It carries ids only, never token material.
 #[derive(Debug, Clone)]
 pub struct TokenInfo {
+    /// Id of the token's record; not secret and not derived from the token.
     pub id: Uuid,
+    /// The account that owns the token and on whose behalf the request acts.
     pub user_id: Uuid,
 }
 
@@ -112,33 +126,50 @@ impl<S: Send + Sync> FromRequestParts<S> for StaffSession {
 /// A token as listed: never the secret, never its hash.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ApiToken {
+    /// Id of the token, used to revoke it.
     pub id: Uuid,
+    /// Label chosen when the token was created.
     pub name: String,
     /// First 8 characters of the token (`pat_` + 4), to recognise it in a list.
     pub prefix: String,
     /// Permissions the token was limited to when created; it can never exceed the owner's
     /// current permissions.
     pub scopes: Vec<String>,
+    /// When the token was created.
     pub created_at: DateTime<Utc>,
+    /// Last time the token authenticated a request, recorded at most once a minute; `null` if never
+    /// used.
     pub last_used_at: Option<DateTime<Utc>>,
+    /// From this instant on the token is refused.
     pub expires_at: DateTime<Utc>,
+    /// When the token was revoked; `null` if it was not. A token can be expired without being
+    /// revoked.
     pub revoked_at: Option<DateTime<Utc>>,
 }
 
+/// The API tokens of one account, including revoked and expired ones.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ApiTokenList {
+    /// Newest first, at most 100.
     pub results: Vec<ApiToken>,
+    /// Number of tokens the account has in total, which can be more than `results` holds.
     pub count: i64,
 }
 
 /// The create answer: the only time the token is ever shown. Sent with `Cache-Control: no-store`.
 #[derive(Clone, Serialize, JsonSchema)]
 pub struct ApiTokenCreated {
+    /// Id of the token, used to revoke it.
     pub id: Uuid,
+    /// The label given in the request, trimmed.
     pub name: String,
+    /// First 8 characters of the token (`pat_` + 4), to recognise it in a list.
     pub prefix: String,
+    /// Permissions the token is limited to, sorted and without duplicates.
     pub scopes: Vec<String>,
+    /// When the token was created.
     pub created_at: DateTime<Utc>,
+    /// From this instant on the token is refused.
     pub expires_at: DateTime<Utc>,
     /// The secret, `pat_...`. Shown once; store it now. Send it as `Authorization: Bearer <token>`.
     pub token: String,
@@ -158,6 +189,7 @@ impl std::fmt::Debug for ApiTokenCreated {
     }
 }
 
+/// Request to create an API token.
 #[derive(Clone, Deserialize, JsonSchema)]
 pub struct ApiTokenCreate {
     /// 1..=80 characters, to recognise the token later.
@@ -398,12 +430,9 @@ where
     let scope_list: Vec<String> = scopes.into_iter().collect();
 
     let mut tx = auth.db().pool().begin().await.map_err(db_err)?;
-    // Serializes creations per account so the cap below cannot be raced past.
-    kit_db::sqlx::query("SELECT id FROM auth.users WHERE id = $1 FOR UPDATE")
-        .bind(who.user)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db_err)?;
+    // Serializes creations per account so the cap below cannot be raced past, and refuses a session
+    // that a block or "sign out everywhere" ended meanwhile: its token would outlive both.
+    crate::session::lock_open(&mut tx, who.user, who.session).await?;
     let live: i64 = kit_db::sqlx::query_scalar(
         "SELECT count(*) FROM auth.api_tokens
           WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now()",

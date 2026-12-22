@@ -1,4 +1,13 @@
-//! Staff sign-in: e-mail + password (argon2id), then mandatory TOTP.
+//! Staff sign-in: e-mail + password (argon2id), then a mandatory second factor (TOTP here, a
+//! passkey in `webauthn`).
+//!
+//! What slows guessing down, and whom it can lock out:
+//! - Passwords: [`EMAIL_NET_LIMIT`] tries per e-mail and network, and a far higher ceiling per
+//!   e-mail over all networks ([`EMAIL_LIMIT`]). A wrong password needs no secret, so a tight
+//!   limit on the e-mail alone would let anyone keep an account out; the ceiling takes many
+//!   networks to reach. There is no other account lock for wrong passwords.
+//! - Second factors: [`FACTOR_LIMIT`] failures per account over all sign-ins, networks and factors.
+//!   Only somebody who passed the password step can add to that count.
 
 use argon2::{
     Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
@@ -11,19 +20,30 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
-use kit_db::Uuid;
+use kit_db::{Uuid, sqlx::PgConnection};
 use kit_http::{ApiError, JsonBody};
 use serde_json::{Value, json};
+use std::sync::{Arc, LazyLock};
+use tokio::sync::Semaphore;
 
 use crate::{Auth, StaffChallenge, StaffLogin, StaffTotp, crypto, me, ratelimit, session};
 
 /// user_id, attempts, expires_at, sealed TOTP secret, last used step, account is active.
 type ChallengeRow = (Uuid, i32, DateTime<Utc>, Vec<u8>, i64, bool);
 
-const MAX_FAILED: i32 = 10;
-const LOCK_MINUTES: i32 = 15;
+/// Window of the two password limits, seconds.
+const EMAIL_WINDOW: i64 = 900;
+/// Password tries per e-mail and network in a window.
+const EMAIL_NET_LIMIT: i64 = 10;
+/// Password tries per e-mail in a window, whatever the network.
+const EMAIL_LIMIT: i64 = 100;
+/// Window of the second-factor limit.
+const FACTOR_WINDOW: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+/// Failed second factors of an account in a window. A code is one of a million and three are
+/// accepted at a time, so even a year of trying stays near a 2 % chance.
+const FACTOR_LIMIT: u32 = 20;
 const CHALLENGE_SECONDS: f64 = 300.0;
-pub(crate) const CHALLENGE_ATTEMPTS: i32 = 5;
+const CHALLENGE_ATTEMPTS: i32 = 5;
 
 fn invalid() -> ApiError {
     ApiError::new(
@@ -41,6 +61,37 @@ pub(crate) fn hash_password(password: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Longest wait for a free hashing slot, seconds; also what the 429 tells the client to wait.
+const HASH_WAIT: u64 = 5;
+
+/// Runs one password check on a blocking thread, as many at a time as there are processor cores. A
+/// check takes 19 MiB and a full core, and anyone may start one: without a limit a burst of sign-ins
+/// takes the memory and the blocking threads of the whole process. 429 when no slot frees in time.
+async fn hashing(check: impl FnOnce() -> bool + Send + 'static) -> Result<bool, ApiError> {
+    static SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
+        let cores = std::thread::available_parallelism().map_or(2, usize::from);
+        Arc::new(Semaphore::new(cores))
+    });
+    run_in_slot(&SLOTS, std::time::Duration::from_secs(HASH_WAIT), check).await
+}
+
+async fn run_in_slot(
+    slots: &Arc<Semaphore>,
+    wait: std::time::Duration,
+    check: impl FnOnce() -> bool + Send + 'static,
+) -> Result<bool, ApiError> {
+    let slot = tokio::time::timeout(wait, slots.clone().acquire_owned())
+        .await
+        .map_err(|_| ratelimit::limited(HASH_WAIT))?
+        .map_err(|_| ApiError::internal())?;
+    // The slot moves along: a client that hangs up does not free it before the work is done.
+    let done = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        check()
+    });
+    Ok(done.await.unwrap_or(false))
+}
+
 fn verify_password(hash: &str, password: &str) -> bool {
     PasswordHash::new(hash).is_ok_and(|h| {
         Argon2::default()
@@ -55,14 +106,195 @@ fn dummy_hash() -> &'static str {
     H.get_or_init(|| hash_password("not-a-real-password").unwrap_or_default())
 }
 
-/// The per-address sign-in throttle bucket (the emergency CLI clears it by e-mail).
-pub(crate) fn email_throttle_key(email: &str) -> String {
-    let sub: String = crypto::sha256(email.as_bytes())
-        .iter()
-        .take(16)
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    format!("staff-email:{sub}")
+/// The sign-in throttle bucket of an e-mail; the one of a network adds `:` and the network's tag.
+fn email_throttle_key(auth: &Auth, email: &str) -> String {
+    let key = &auth.config().server_key;
+    let tag = crypto::keyed_tag(key, &[b"rate-staff-email", email.as_bytes()]);
+    format!("staff-email:{tag}")
+}
+
+fn factor_key(user: Uuid) -> String {
+    format!("staff-2fa:{user}")
+}
+
+/// Clears every sign-in limit of a staff account (recovery by an operator); whether there was one.
+pub(crate) async fn clear_throttle(
+    auth: &Auth,
+    conn: &mut PgConnection,
+    user: Uuid,
+    email: &str,
+) -> Result<bool, kit_db::sqlx::Error> {
+    kit_db::sqlx::query(
+        "DELETE FROM auth.rate_limits WHERE key IN ($1, $2) OR starts_with(key, $1 || ':')",
+    )
+    .bind(email_throttle_key(auth, email))
+    .bind(factor_key(user))
+    .execute(conn)
+    .await
+    .map(|r| r.rows_affected() > 0)
+}
+
+/// Forgets the failed second factors of `user`: after a good one, and when the factor is replaced.
+pub(crate) async fn clear_factor_failures(
+    conn: &mut PgConnection,
+    user: Uuid,
+) -> Result<(), ApiError> {
+    kit_db::sqlx::query("DELETE FROM auth.rate_limits WHERE key = $1")
+        .bind(factor_key(user))
+        .execute(conn)
+        .await
+        .map(|_| ())
+        .map_err(session::db_err)
+}
+
+/// A sign-in that passed the password step and waits for its second factor.
+pub(crate) struct PendingSignIn {
+    pub user: Uuid,
+    pub sealed: Vec<u8>,
+    pub last_step: i64,
+    challenge_hash: Vec<u8>,
+}
+
+/// Finds the sign-in behind `challenge` and locks it: the user row first (as blocking does, so the
+/// two cannot deadlock), then the challenge and the credentials. The credentials' lock makes the
+/// attempts on one account queue, so the failure count cannot be raced past.
+///
+/// 422 `challenge_expired` for an unknown, used up or expired challenge and for an account that was
+/// blocked meanwhile; 429 when the account has too many failed second factors.
+pub(crate) async fn lock_sign_in(
+    conn: &mut PgConnection,
+    challenge: &str,
+) -> Result<PendingSignIn, ApiError> {
+    let challenge_hash = crypto::sha256(challenge.as_bytes());
+    let row: Option<ChallengeRow> = kit_db::sqlx::query_as(
+        "SELECT ch.user_id, ch.attempts, ch.expires_at, c.totp_sealed, c.totp_last_step,
+                u.status = 'active'
+         FROM auth.staff_challenges ch JOIN auth.staff_credentials c ON c.user_id = ch.user_id
+         JOIN auth.users u ON u.id = ch.user_id
+         WHERE ch.token_hash = $1 FOR SHARE OF u FOR UPDATE OF ch, c",
+    )
+    .bind(&challenge_hash)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(session::db_err)?;
+    let Some((user, attempts, expires_at, sealed, last_step, active)) = row else {
+        return Err(challenge_expired());
+    };
+    if !active || expires_at <= Utc::now() || attempts >= CHALLENGE_ATTEMPTS {
+        return Err(challenge_expired());
+    }
+    if let Some(left) =
+        ratelimit::spent(conn, &factor_key(user), FACTOR_WINDOW, FACTOR_LIMIT).await?
+    {
+        tracing::warn!(user_id = %user, "too many failed second factors: the password may be known");
+        return Err(ratelimit::limited(left));
+    }
+    Ok(PendingSignIn {
+        user,
+        sealed,
+        last_step,
+        challenge_hash,
+    })
+}
+
+fn challenge_expired() -> ApiError {
+    ApiError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "challenge_expired",
+        "Challenge expired",
+    )
+}
+
+impl PendingSignIn {
+    /// Counts a failed second factor against this sign-in and against the account. The caller
+    /// commits, then refuses.
+    pub(crate) async fn failed(&self, conn: &mut PgConnection) -> Result<(), ApiError> {
+        kit_db::sqlx::query(
+            "UPDATE auth.staff_challenges SET attempts = attempts + 1 WHERE token_hash = $1",
+        )
+        .bind(&self.challenge_hash)
+        .execute(&mut *conn)
+        .await
+        .map_err(session::db_err)?;
+        kit_db::ratelimit::hit(
+            conn,
+            ratelimit::TABLE,
+            &factor_key(self.user),
+            FACTOR_WINDOW,
+            FACTOR_LIMIT,
+        )
+        .await
+        .map(|_| ())
+        .map_err(session::db_err)
+    }
+
+    /// Spends the sign-in and opens the staff session on the same transaction; returns the raw
+    /// session token.
+    pub(crate) async fn succeed(
+        self,
+        conn: &mut PgConnection,
+        auth: &Auth,
+        headers: &HeaderMap,
+    ) -> Result<String, ApiError> {
+        kit_db::sqlx::query("DELETE FROM auth.staff_challenges WHERE token_hash = $1")
+            .bind(&self.challenge_hash)
+            .execute(&mut *conn)
+            .await
+            .map_err(session::db_err)?;
+        clear_factor_failures(conn, self.user).await?;
+        session::create(conn, auth, self.user, "staff", headers).await
+    }
+}
+
+/// Checks a TOTP code against the locked credentials of `user` and marks its step used. `false`
+/// for a wrong or already used code. A secret in the older sealed form is sealed again on success.
+pub(crate) async fn check_totp(
+    auth: &Auth,
+    conn: &mut PgConnection,
+    user: Uuid,
+    sealed: &[u8],
+    last_step: i64,
+    code: &str,
+) -> Result<bool, ApiError> {
+    let key = &auth.config().server_key;
+    let totp = crypto::open_totp(key, user, sealed).ok_or_else(|| {
+        tracing::error!(user_id = %user, "cannot unseal a TOTP secret (server key changed?)");
+        ApiError::internal()
+    })?;
+    let unix = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
+    let last_step = u64::try_from(last_step).unwrap_or(0);
+    let code = crate::otp::normalize_digits(code);
+    let Some(step) = crypto::totp_verify(&totp.secret, &code, unix, last_step) else {
+        return Ok(false);
+    };
+    let resealed = if totp.outdated {
+        Some(crypto::seal_totp(key, user, &totp.secret).map_err(|e| {
+            tracing::error!(error = %e, "cannot seal a TOTP secret");
+            ApiError::internal()
+        })?)
+    } else {
+        None
+    };
+    kit_db::sqlx::query(
+        "UPDATE auth.staff_credentials
+            SET totp_last_step = $2, totp_sealed = COALESCE($3, totp_sealed) WHERE user_id = $1",
+    )
+    .bind(user)
+    .bind(i64::try_from(step).unwrap_or(i64::MAX))
+    .bind(resealed)
+    .execute(&mut *conn)
+    .await
+    .map_err(session::db_err)?;
+    Ok(true)
+}
+
+pub(crate) fn totp_invalid() -> ApiError {
+    ApiError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "totp_invalid",
+        "Invalid code",
+    )
+    .field("code", "totp_invalid")
 }
 
 pub(crate) async fn login<S>(
@@ -76,9 +308,21 @@ where
 {
     let auth = Auth::from_ref(&state);
     let email = crate::normalize_email(&body.email).unwrap_or_default();
-    let ip = session::client_ip(&auth, &headers);
+    let ip = ratelimit::client_tag(&auth, &headers);
     ratelimit::hit(auth.db(), &format!("staff-ip:{ip}"), 3600, 30).await?;
-    ratelimit::hit(auth.db(), &email_throttle_key(&email), 900, 10).await?;
+    let by_email = email_throttle_key(&auth, &email);
+    let network = ratelimit::network_tag(&auth, &headers);
+    // The narrow bucket first: what it refuses does not count towards the ceiling.
+    ratelimit::hit(
+        auth.db(),
+        &format!("{by_email}:{network}"),
+        EMAIL_WINDOW,
+        EMAIL_NET_LIMIT,
+    )
+    .await?;
+    if !ratelimit::known_network(&auth, &headers, "email", &email).await? {
+        ratelimit::hit(auth.db(), &by_email, EMAIL_WINDOW, EMAIL_LIMIT).await?;
+    }
 
     let row: Option<(Uuid, String, Option<DateTime<Utc>>, String)> = kit_db::sqlx::query_as(
         "SELECT c.user_id, c.password_hash, c.locked_until, u.status FROM auth.staff_credentials c
@@ -95,39 +339,68 @@ where
         return Err(invalid());
     }
     let Some((user_id, hash, locked_until, status)) = row else {
-        let _ = tokio::task::spawn_blocking(move || verify_password(dummy_hash(), &password)).await;
+        hashing(move || verify_password(dummy_hash(), &password)).await?;
+        // As much writing as a wrong password of a real account costs, so the time does not tell.
+        ratelimit::hit(
+            auth.db(),
+            &format!("{by_email}:unknown"),
+            EMAIL_WINDOW,
+            i64::from(u32::MAX),
+        )
+        .await?;
         return Err(invalid());
     };
-    let ok = tokio::task::spawn_blocking(move || verify_password(&hash, &password))
-        .await
-        .unwrap_or(false);
+    let stored = hash.clone();
+    let ok = hashing(move || {
+        // Made on the first sign-in of the process whether or not the account exists, so that
+        // request does not tell either.
+        let _ = dummy_hash();
+        verify_password(&stored, &password)
+    })
+    .await?;
     let locked = locked_until.is_some_and(|t| t > Utc::now());
     if !ok || locked || status != "active" {
         if !ok {
             kit_db::sqlx::query(
-                // An expired lock starts a fresh count: one typo must not lock the account again.
+                // The count is for operators. `locked_until` is no longer set here, only honoured
+                // and cleared once it has passed.
                 "UPDATE auth.staff_credentials SET
-                   failed_count = CASE WHEN locked_until <= now() THEN 1 ELSE failed_count + 1 END,
-                   locked_until = CASE WHEN locked_until <= now() THEN NULL
-                                       WHEN failed_count + 1 >= $2 THEN now() + make_interval(mins => $3)
-                                       ELSE locked_until END,
+                   failed_count = CASE WHEN locked_until <= now() THEN 1
+                                       ELSE LEAST(failed_count, 1000000) + 1 END,
+                   locked_until = CASE WHEN locked_until <= now() THEN NULL ELSE locked_until END,
                    updated_at = now()
                  WHERE user_id = $1",
             )
             .bind(user_id)
-            .bind(MAX_FAILED)
-            .bind(LOCK_MINUTES)
             .execute(auth.db().pool())
             .await
             .map_err(session::db_err)?;
         }
         return Err(invalid());
     }
-    kit_db::sqlx::query("UPDATE auth.staff_credentials SET failed_count = 0, locked_until = NULL WHERE user_id = $1")
-        .bind(user_id)
-        .execute(auth.db().pool())
-        .await
-        .map_err(session::db_err)?;
+    // The hash took a while: the password may have been replaced or the account blocked since, and
+    // either ends the open sign-ins. Checked again under the lock, so this one is among them.
+    let mut tx = auth.db().pool().begin().await.map_err(session::db_err)?;
+    let current: Option<bool> = kit_db::sqlx::query_scalar(
+        "SELECT u.status = 'active' AND c.password_hash = $2
+           FROM auth.users u JOIN auth.staff_credentials c ON c.user_id = u.id
+          WHERE u.id = $1 FOR SHARE OF u FOR UPDATE OF c",
+    )
+    .bind(user_id)
+    .bind(&hash)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(session::db_err)?;
+    if current != Some(true) {
+        return Err(invalid());
+    }
+    kit_db::sqlx::query(
+        "UPDATE auth.staff_credentials SET failed_count = 0, locked_until = NULL WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(session::db_err)?;
     let token = crypto::new_token();
     kit_db::sqlx::query(
         "INSERT INTO auth.staff_challenges (token_hash, user_id, expires_at)
@@ -136,9 +409,10 @@ where
     .bind(crypto::sha256(token.as_bytes()))
     .bind(user_id)
     .bind(CHALLENGE_SECONDS)
-    .execute(auth.db().pool())
+    .execute(&mut *tx)
     .await
     .map_err(session::db_err)?;
+    tx.commit().await.map_err(session::db_err)?;
     Ok(Json(StaffChallenge {
         totp_required: true,
         challenge: token,
@@ -156,74 +430,27 @@ where
     S: Clone + Send + Sync + 'static,
 {
     let auth = Auth::from_ref(&state);
-    let ip = session::client_ip(&auth, &headers);
+    let ip = ratelimit::client_tag(&auth, &headers);
     ratelimit::hit(auth.db(), &format!("staff-totp-ip:{ip}"), 3600, 60).await?;
-    let expired = || {
-        ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "challenge_expired",
-            "Challenge expired",
-        )
-    };
-    let challenge_hash = crypto::sha256(body.challenge.as_bytes());
-
     let mut tx = auth.db().pool().begin().await.map_err(session::db_err)?;
-    let row: Option<ChallengeRow> = kit_db::sqlx::query_as(
-        "SELECT ch.user_id, ch.attempts, ch.expires_at, c.totp_sealed, c.totp_last_step,
-                u.status = 'active'
-         FROM auth.staff_challenges ch JOIN auth.staff_credentials c ON c.user_id = ch.user_id
-         JOIN auth.users u ON u.id = ch.user_id
-         WHERE ch.token_hash = $1 FOR UPDATE OF ch, c",
+    let pending = lock_sign_in(&mut tx, &body.challenge).await?;
+    let user_id = pending.user;
+    let good = check_totp(
+        &auth,
+        &mut tx,
+        user_id,
+        &pending.sealed,
+        pending.last_step,
+        &body.code,
     )
-    .bind(&challenge_hash)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(session::db_err)?;
-    let Some((user_id, attempts, expires_at, sealed, last_step, active)) = row else {
-        return Err(expired());
-    };
-    // The account may have been blocked since the password step.
-    if !active || expires_at <= Utc::now() || attempts >= CHALLENGE_ATTEMPTS {
-        return Err(expired());
-    }
-    let secret = crypto::unseal(&auth.config().server_key, &sealed).ok_or_else(|| {
-        tracing::error!("cannot unseal a TOTP secret (server key changed?)");
-        ApiError::internal()
-    })?;
-    let unix = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
-    let code: String = body.code.chars().filter(char::is_ascii_digit).collect();
-    let Some(step) =
-        crypto::totp_verify(&secret, &code, unix, u64::try_from(last_step).unwrap_or(0))
-    else {
-        kit_db::sqlx::query(
-            "UPDATE auth.staff_challenges SET attempts = attempts + 1 WHERE token_hash = $1",
-        )
-        .bind(&challenge_hash)
-        .execute(&mut *tx)
-        .await
-        .map_err(session::db_err)?;
+    .await?;
+    if !good {
+        pending.failed(&mut tx).await?;
         tx.commit().await.map_err(session::db_err)?;
-        return Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "totp_invalid",
-            "Invalid code",
-        )
-        .field("code", "totp_invalid"));
-    };
-    kit_db::sqlx::query("UPDATE auth.staff_credentials SET totp_last_step = $2 WHERE user_id = $1")
-        .bind(user_id)
-        .bind(i64::try_from(step).unwrap_or(i64::MAX))
-        .execute(&mut *tx)
-        .await
-        .map_err(session::db_err)?;
-    kit_db::sqlx::query("DELETE FROM auth.staff_challenges WHERE token_hash = $1")
-        .bind(&challenge_hash)
-        .execute(&mut *tx)
-        .await
-        .map_err(session::db_err)?;
+        return Err(totp_invalid());
+    }
+    let token = pending.succeed(&mut tx, &auth, &headers).await?;
     tx.commit().await.map_err(session::db_err)?;
-
-    let token = session::create(&auth, user_id, "staff", &headers).await?;
     let me = me::build_me(&auth, user_id, "staff").await?;
     Ok((session::session_cookies(&auth, &token), Json(me)).into_response())
 }
@@ -231,7 +458,9 @@ where
 /// Result of [`create_staff`]: show `otpauth_uri` once (QR) to the new staff member. `Debug`
 /// hides it (it holds the TOTP secret).
 pub struct StaffCreated {
+    /// Id of the new account.
     pub user_id: Uuid,
+    /// Authenticator enrolment URI. It contains the TOTP secret: never log or store it.
     pub otpauth_uri: String,
 }
 
@@ -263,7 +492,7 @@ pub(crate) enum CreateError {
 }
 
 impl CreateError {
-    fn text(self) -> String {
+    pub(crate) fn text(self) -> String {
         match self {
             CreateError::Email => "invalid e-mail".into(),
             CreateError::Password => {
@@ -286,10 +515,14 @@ fn db_text(e: kit_db::sqlx::Error) -> CreateError {
     }
 }
 
-/// A fresh TOTP secret: the sealed form to store and the `otpauth://` URI to show once.
-pub(crate) fn new_totp(auth: &Auth, email: &str) -> (Vec<u8>, String) {
+/// A fresh TOTP secret for `user`: the sealed form to store and the `otpauth://` URI to show once.
+pub(crate) fn new_totp(
+    auth: &Auth,
+    user: Uuid,
+    email: &str,
+) -> Result<(Vec<u8>, String), kit_crypto::CryptoError> {
     let secret = crypto::random_bytes::<20>();
-    let sealed = crypto::seal(&auth.config().server_key, &secret);
+    let sealed = crypto::seal_totp(&auth.config().server_key, user, &secret)?;
     let enc = |s: &str| -> String {
         s.bytes()
             .map(|b| {
@@ -307,7 +540,7 @@ pub(crate) fn new_totp(auth: &Auth, email: &str) -> (Vec<u8>, String) {
         enc(email),
         crypto::base32(&secret)
     );
-    (sealed, uri)
+    Ok((sealed, uri))
 }
 
 /// Inserts user + e-mail identity + credentials + roles inside the caller's transaction.
@@ -331,8 +564,9 @@ pub(crate) async fn insert_staff(
             .map_err(|e| CreateError::Db(e.to_string()))?
             .map_err(CreateError::Db)?
     };
-    let (sealed, otpauth_uri) = new_totp(auth, &email);
     let user_id = kit_db::new_id();
+    let (sealed, otpauth_uri) =
+        new_totp(auth, user_id, &email).map_err(|e| CreateError::Db(e.to_string()))?;
     kit_db::sqlx::query("INSERT INTO auth.users (id, display_name) VALUES ($1, $2)")
         .bind(user_id)
         .bind(display_name)
@@ -378,8 +612,12 @@ pub(crate) async fn insert_staff(
 }
 
 /// Creates a staff account with password + TOTP and the given roles (CLI use, audited with actor
-/// `cli`; the admin API
-/// goes through `insert_staff` in its own transaction so it can audit and check permissions).
+/// `cli`; the admin API goes through `insert_staff` in its own transaction so it can audit and check
+/// permissions).
+///
+/// # Errors
+/// An invalid or taken e-mail, a password that is too short or too long, an unknown role, or a
+/// database error; no account is created then.
 pub async fn create_staff(
     auth: &Auth,
     email: &str,
@@ -403,4 +641,33 @@ pub async fn create_staff(
 
 pub(crate) fn challenge_example() -> Value {
     json!({"totp_required": true, "challenge": "q3Xv0b2m9L0kH7wQ4yJ8cZpR1sT6uV5nE2aD3fG4hI0", "webauthn_available": false})
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, reason = "a failed test should panic")]
+    use super::*;
+
+    #[tokio::test]
+    async fn password_checks_wait_for_a_slot_and_give_up() {
+        let slots = Arc::new(Semaphore::new(1));
+        let wait = std::time::Duration::from_millis(50);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let first = tokio::spawn({
+            let slots = slots.clone();
+            async move { run_in_slot(&slots, wait, move || held.recv().is_ok()).await }
+        });
+        while slots.available_permits() > 0 {
+            tokio::task::yield_now().await;
+        }
+        let refused = run_in_slot(&slots, wait, || true).await.expect_err("full");
+        assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+        // A caller that hangs up does not free the slot while its check still runs.
+        first.abort();
+        let _ = first.await;
+        assert_eq!(slots.available_permits(), 0);
+        release.send(()).expect("still running");
+        let long = std::time::Duration::from_secs(20);
+        assert!(run_in_slot(&slots, long, || true).await.expect("free"));
+    }
 }

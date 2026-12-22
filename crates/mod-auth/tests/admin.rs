@@ -1,4 +1,4 @@
-//! Admin API (decisions §37): customers, staff, roles, anti-escalation rules and the audit trail.
+//! Admin API: customers, staff, roles, anti-escalation rules and the audit trail.
 //!
 //! Fixtures are inserted with SQL (fast, no password hashing); staff creation through the API is
 //! then checked end to end with the real password + TOTP sign-in.
@@ -565,6 +565,10 @@ async fn customers_list_search_detail_and_no_secrets() {
         ("?search=%2B98935", vec![bob]),
         ("?search=KARIMI", vec![sara]),
         ("?search=sara@exam", vec![sara]),
+        ("?search=kar%20sar", vec![sara]),
+        ("?search=4567", vec![sara]),
+        ("?search=sara&status=blocked", vec![]),
+        ("?search=sara&staff=true", vec![]),
         ("?search=09999999999", vec![]),
         ("?search=%25", vec![]),
         ("?status=blocked", vec![]),
@@ -756,7 +760,7 @@ async fn customer_actions_block_unblock_and_end_sessions() {
     assert_eq!((st, code(&v)), (StatusCode::CONFLICT, "invalid_state"));
 }
 
-// ---- bulk customer edits (decisions §114) ------------------------------------------------
+// ---- bulk customer edits ------------------------------------------------
 
 const BULK: &str = "/api/v1/admin/customers/bulk";
 
@@ -2299,7 +2303,7 @@ async fn every_admin_route_refuses_anonymous_and_callers_without_the_permission(
     let _ = &e.auth;
 }
 
-// Owner decision 2026-12-14 (decisions §45): the seeded support role views customers, nothing more.
+// Owner decision 2026-12-14: the seeded support role views customers, nothing more.
 #[tokio::test]
 async fn seeded_support_role_views_but_does_not_manage_customers() {
     let e = env().await;
@@ -2336,7 +2340,7 @@ async fn seeded_support_role_views_but_does_not_manage_customers() {
     assert_eq!((st, code(&v)), (StatusCode::FORBIDDEN, "permission_denied"));
 }
 
-// ---- staff contact change (decisions §64) -----------------------------------------------------
+// ---- staff contact change -----------------------------------------------------
 
 struct Level(u8);
 
@@ -2914,7 +2918,7 @@ async fn contact_changes_are_rate_limited_per_staff_member() {
     }
 }
 
-// ---- emergency CLI functions (AUTH-28, decisions §74) ------------------------------------------
+// ---- emergency CLI functions ------------------------------------------
 
 /// Audit rows of `action` for `target`: `(actor_id, detail)`.
 async fn cli_audits(e: &Env, action: &str, target: Uuid) -> Vec<(Uuid, Value)> {
@@ -3011,7 +3015,8 @@ async fn cli_totp_reset_replaces_the_secret_ends_sessions_and_audits() {
 async fn cli_unlock_clears_lock_and_throttle_and_can_re_enable() {
     let e = &env().await;
     let (id, uri) = cli_staff(e, "locked@example.com", &["owner"]).await;
-    // Ten wrong passwords lock the account (and fill the per-address bucket).
+    // Ten wrong passwords fill the bucket of this address and network. The timed lock is only left
+    // over from before; it is set here by hand.
     for _ in 0..10 {
         let (st, _, _) = e
             .call(
@@ -3032,14 +3037,22 @@ async fn cli_unlock_clears_lock_and_throttle_and_can_re_enable() {
         )
         .await;
     assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "throttled");
-    let locked: bool = kit_db::sqlx::query_scalar(
-        "SELECT locked_until > now() FROM auth.staff_credentials WHERE user_id = $1",
+    let (failed, locked): (i32, bool) = kit_db::sqlx::query_as(
+        "SELECT failed_count, locked_until IS NOT NULL FROM auth.staff_credentials WHERE user_id = $1",
     )
     .bind(id)
     .fetch_one(e.pool())
     .await
-    .expect("locked");
-    assert!(locked);
+    .expect("credentials");
+    assert_eq!((failed, locked), (10, false), "anyone could lock it out");
+    kit_db::sqlx::query(
+        "UPDATE auth.staff_credentials SET locked_until = now() + interval '15 minutes'
+          WHERE user_id = $1",
+    )
+    .bind(id)
+    .execute(e.pool())
+    .await
+    .expect("lock");
 
     assert!(
         mod_auth::unlock_staff(&e.auth, "nobody@example.com", false)
@@ -3286,4 +3299,145 @@ async fn cli_set_password_changes_it_keeps_totp_and_ends_sessions() {
     assert_cli_audit(&rows, 1);
     assert_eq!(rows[0].1["sessions_revoked"], 1);
     assert!(!rows[0].1.to_string().contains(new));
+}
+
+// ---- races, retired permissions and odd input --------------------------------------------------
+
+#[tokio::test]
+async fn two_owners_disabled_at_the_same_time_leave_one() {
+    let e = &env().await;
+    e.role("everything", KNOWN).await;
+    let (_, ct) = e.staff_session("c@example.com", &["everything"]).await;
+    let a = e.staff("a@example.com", &["owner"]).await;
+    let b = e.staff("b@example.com", &["owner"]).await;
+    let (pa, pb) = (
+        format!("/api/v1/admin/staff/{a}/disable"),
+        format!("/api/v1/admin/users/{b}/roles/owner"),
+    );
+    let (x, y) = tokio::join!(
+        e.call("POST", &pa, None, Some(&ct)),
+        e.call("DELETE", &pb, None, Some(&ct)),
+    );
+    let mut got = [x.0, y.0];
+    got.sort();
+    assert_eq!(got, [StatusCode::NO_CONTENT, StatusCode::CONFLICT]);
+    let left = "SELECT count(*) FROM auth.users u JOIN auth.user_roles ur ON ur.user_id = u.id
+                  JOIN auth.roles r ON r.id = ur.role_id WHERE r.all_perms AND u.status = 'active'";
+    assert_eq!(e.total(left).await, 1);
+}
+
+#[tokio::test]
+async fn a_role_given_away_while_it_is_deleted_stays() {
+    let e = &env().await;
+    let (_, t) = owner(e, "boss@example.com").await;
+    let role = e.role("late", &["orders.view"]).await;
+    let user = e.staff("s@example.com", &[]).await;
+    let mut grant = e.pool().begin().await.expect("tx");
+    kit_db::sqlx::query("INSERT INTO auth.user_roles (user_id, role_id) VALUES ($1, $2)")
+        .bind(user)
+        .bind(role)
+        .execute(&mut *grant)
+        .await
+        .expect("grant");
+    let path = format!("/api/v1/admin/roles/{role}");
+    let ((st, v, _), ()) = tokio::join!(e.call("DELETE", &path, None, Some(&t)), async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        grant.commit().await.expect("commit");
+    });
+    assert_eq!((st, code(&v)), (StatusCode::CONFLICT, "role_in_use"));
+}
+
+#[tokio::test]
+async fn a_permission_the_app_no_longer_declares_locks_nobody_out() {
+    let e = &env().await;
+    let (_, t) = owner(e, "boss@example.com").await;
+    let role = e.role("old", &["orders.view", "retired.area"]).await;
+    let user = e.staff("s@example.com", &["old"]).await;
+    let (st, v, _) = e
+        .call(
+            "GET",
+            &format!("/api/v1/admin/roles/{role}"),
+            None,
+            Some(&t),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["permissions"], json!(["orders.view"]));
+    for (method, path) in [
+        ("POST", format!("/api/v1/admin/staff/{user}/disable")),
+        ("DELETE", format!("/api/v1/admin/users/{user}/roles/old")),
+        ("DELETE", format!("/api/v1/admin/roles/{role}")),
+    ] {
+        let (st, v, _) = e.call(method, &path, None, Some(&t)).await;
+        assert_eq!(st, StatusCode::NO_CONTENT, "{method} {path}: {v}");
+    }
+}
+
+#[tokio::test]
+async fn a_nul_character_is_refused_not_a_server_error() {
+    let e = &env().await;
+    let (_, t) = owner(e, "boss@example.com").await;
+    let user = e.customer("+989121234567", None).await;
+    let staff = e.staff("s@example.com", &[]).await;
+    let nul = "a\0b";
+    let cases = [
+        ("GET", "/api/v1/admin/users?search=a%00b".to_owned(), None),
+        (
+            "GET",
+            "/api/v1/admin/audit/auth?action=a%00b".to_owned(),
+            None,
+        ),
+        (
+            "POST",
+            format!("/api/v1/admin/users/{user}/block"),
+            Some(json!({"reason": nul})),
+        ),
+        (
+            "POST",
+            format!("/api/v1/admin/users/{user}/contact"),
+            Some(json!({"reason": nul, "phone": "09351112233"})),
+        ),
+        (
+            "POST",
+            format!("/api/v1/admin/users/{staff}/roles"),
+            Some(json!({"role": nul})),
+        ),
+    ];
+    for (method, path, body) in cases {
+        let (st, v, _) = e.call(method, &path, body, Some(&t)).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{method} {path}: {v}");
+    }
+    let (st, _, _) = e
+        .call(
+            "DELETE",
+            &format!("/api/v1/admin/users/{staff}/roles/a%00b"),
+            None,
+            Some(&t),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_audit_log_cannot_be_changed_or_emptied() {
+    let e = &env().await;
+    let (_, t) = owner(e, "boss@example.com").await;
+    let user = e.customer("+989121234567", None).await;
+    let path = format!("/api/v1/admin/users/{user}/block");
+    assert_eq!(
+        e.call("POST", &path, None, Some(&t)).await.0,
+        StatusCode::NO_CONTENT
+    );
+    for sql in [
+        "UPDATE auth.admin_audit SET action = 'x'",
+        "DELETE FROM auth.admin_audit",
+        "TRUNCATE auth.admin_audit",
+    ] {
+        let err = kit_db::sqlx::query(sql)
+            .execute(e.pool())
+            .await
+            .expect_err(sql);
+        assert!(err.to_string().contains("append-only"), "{sql}: {err}");
+    }
+    assert_eq!(e.audits("user.block", user).await, 1);
 }

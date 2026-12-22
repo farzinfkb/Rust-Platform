@@ -26,6 +26,7 @@ pub enum AudienceFilter {
 }
 
 impl AudienceFilter {
+    /// Whether a user holding `permissions` belongs to the audience.
     pub fn matches(self, permissions: &BTreeSet<String>) -> bool {
         match self {
             AudienceFilter::All => true,
@@ -60,6 +61,9 @@ pub trait InboxCatalog: Send + Sync + 'static {
     fn kinds() -> &'static [Self::Kind];
     /// The stored key of a kind (`[a-z0-9_]`, unique).
     fn kind_key(kind: Self::Kind) -> &'static str;
+    /// The kind stored as `key`; `None` when [`InboxCatalog::kinds`] has none. Personal
+    /// notifications whose stored key is not the [`InboxCatalog::kind_key`] of a listed kind are
+    /// left out of the list and of every count, and cannot be marked as read.
     fn parse_kind(key: &str) -> Option<Self::Kind> {
         Self::kinds()
             .iter()
@@ -79,6 +83,8 @@ pub trait InboxCatalog: Send + Sync + 'static {
     fn audiences() -> &'static [Self::Audience];
     /// The stored key of an audience (`[a-z0-9_]`, unique).
     fn audience_key(audience: Self::Audience) -> &'static str;
+    /// The audience stored as `key`; `None` when [`InboxCatalog::audiences`] has none. The staff
+    /// endpoints answer 500 for a broadcast with such a key.
     fn parse_audience(key: &str) -> Option<Self::Audience> {
         Self::audiences()
             .iter()
@@ -152,18 +158,25 @@ pub fn check_catalog<C: InboxCatalog>() -> Result<(), String> {
 }
 
 /// The shape every link must have whatever the prefix: an app-relative path with no scheme,
-/// no `//`, no `..` segment, no whitespace, control character or backslash.
+/// no `//`, no `.` or `..` segment, no whitespace, control character or backslash.
 fn valid_path(s: &str) -> bool {
+    // Browsers resolve percent-encoded dots like plain ones.
+    let dots = |segment: &str| {
+        let s = segment.to_ascii_lowercase().replace("%2e", ".");
+        s == "." || s == ".."
+    };
+    let path = s.split(['?', '#']).next().unwrap_or_default();
     s.starts_with('/')
         && !s.contains("//")
         && !s.contains(':')
         && !s
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+        && !path.split('/').any(dots)
         && !s.split(['/', '?', '#']).any(|seg| seg == "..")
 }
 
-/// The one link rule (decisions §22): a path under `prefix` (and longer than it) with the safe
+/// The one link rule: a path under `prefix` (and longer than it) with the safe
 /// shape of `valid_path`, at most [`crate::MAX_LINK`] characters. Every write path uses it:
 /// broadcasts (create and update) and notifications inserted from the app's plans.
 pub fn valid_link(prefix: &str, s: &str) -> bool {
@@ -179,7 +192,14 @@ mod tests {
 
     #[test]
     fn links_stay_under_the_prefix() {
-        let ok = ["/panel/orders/12", "/panel/x?tab=1#a", "/panel/a/b"];
+        let ok = [
+            "/panel/orders/12",
+            "/panel/x?tab=1#a",
+            "/panel/a/b",
+            "/panel/.well-known/a...b",
+            "/panel/x?v=1/./2",
+            "/panel/v1%2e2",
+        ];
         for s in ok {
             assert!(valid_link("/panel/", s), "{s}");
         }
@@ -191,6 +211,11 @@ mod tests {
             "javascript:alert(1)",
             "/panel/../x",
             "/panel/a/../../x",
+            "/panel/./x",
+            "/panel/%2e%2e/x",
+            "/panel/%2E%2e/x",
+            "/panel/.%2E",
+            "/panel/%2e?a=1",
             "/panel/",
             "/panel",
             "/other/x",

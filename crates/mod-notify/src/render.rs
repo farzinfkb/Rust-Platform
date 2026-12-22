@@ -9,18 +9,26 @@ use crate::catalog::{self, Channel, Entry, NotifyCatalog};
 /// A stored override as the renderer sees it.
 #[derive(Debug, Clone)]
 pub struct StoredOverride {
+    /// Event key.
     pub event: String,
+    /// Channel name as stored, see [`Channel::key`].
     pub channel: String,
+    /// Language: `fa`, `en` or `ar`.
     pub locale: String,
+    /// Replacement subject; needed for e-mail, absent otherwise.
     pub subject: Option<String>,
+    /// Replacement body, with `{{name}}` placeholders.
     pub body: String,
+    /// A disabled override is ignored and the default is used.
     pub enabled: bool,
 }
 
 /// A message ready to send.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rendered {
+    /// Single-line subject; `None` for channels without one.
     pub subject: Option<String>,
+    /// Body with placeholders filled and trailing whitespace removed.
     pub body: String,
 }
 
@@ -34,6 +42,8 @@ impl Overrides {
         Overrides(Vec::new())
     }
 
+    /// Overrides from rows the caller already has. Rows of other events, channels or locales are
+    /// simply never matched.
     pub fn from_rows(rows: Vec<StoredOverride>) -> Self {
         Overrides(rows)
     }
@@ -153,7 +163,11 @@ fn single_line(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        reason = "a failed test should panic"
+    )]
 
     use super::*;
     use crate::catalog::AUTH_OTP;

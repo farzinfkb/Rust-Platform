@@ -5,18 +5,32 @@ use kit_db::Uuid;
 use kit_http::ApiError;
 use sqlx::PgConnection;
 
-use crate::Media;
 use crate::model::{MediaStatus, MediaView};
 use crate::purpose::{MediaPurpose, Visibility};
+use crate::{Media, Storage};
 
 /// Job kind: remove a deleted row's object from storage. Payload `{media_id}`.
 pub const PURGE_JOB: &str = "media.purge";
-/// Scheduled job kind: retire uploads that stayed `pending` for more than 24 hours.
+/// Scheduled job kind: retire uploads that stayed `pending` for more than 24 hours, and remove
+/// files that [`PURGE_JOB`] could not.
 pub const CLEANUP_JOB: &str = "media.cleanup_pending";
 
 /// How long an upload may stay pending before the clean-up retires it.
 const PENDING_MAX_AGE_HOURS: i64 = 24;
 const CLEANUP_BATCH: i64 = 500;
+/// Deleted rows one clean-up run purges.
+const PURGE_BATCH: i64 = 500;
+/// Failures in a row that end the run: storage is down, and every call may wait for its timeout.
+const PURGE_MAX_FAILURES: u32 = 5;
+/// Deleted rows whose files are due, oldest first (`$1` rows); served by `media_purge_idx`. A purge
+/// counts as final only when it ran an hour after the upload URL expired: storage checks the expiry
+/// when a request starts, so a slow upload can end later than that.
+const PURGE_DUE_SQL: &str = "SELECT id FROM media.media
+      WHERE status = 'deleted'
+        AND (purged_at IS NULL OR purged_at - upload_expires_at < interval '1 hour')
+        AND (purged_at IS NULL OR upload_expires_at < now() - interval '1 hour')
+        AND COALESCE(purge_due_at, deleted_at, created_at) <= now()
+      ORDER BY COALESCE(purge_due_at, deleted_at, created_at) LIMIT $1";
 /// Lifetime of a presigned download URL.
 pub(crate) const DOWNLOAD_TTL_SECS: u32 = 300;
 
@@ -40,20 +54,20 @@ pub(crate) struct Row {
 }
 
 impl Row {
-    pub fn purpose<P: MediaPurpose>(&self) -> Result<P, ApiError> {
+    pub(crate) fn purpose<P: MediaPurpose>(&self) -> Result<P, ApiError> {
         P::parse(&self.purpose).ok_or_else(corrupt)
     }
 
-    pub fn visibility(&self) -> Result<Visibility, ApiError> {
+    pub(crate) fn visibility(&self) -> Result<Visibility, ApiError> {
         Visibility::parse(&self.visibility).ok_or_else(corrupt)
     }
 
-    pub fn status(&self) -> Result<MediaStatus, ApiError> {
+    pub(crate) fn status(&self) -> Result<MediaStatus, ApiError> {
         MediaStatus::parse(&self.status).ok_or_else(corrupt)
     }
 
     /// The view; `url` is filled by the caller (permanent, presigned or none).
-    pub fn view<P: MediaPurpose>(
+    pub(crate) fn view<P: MediaPurpose>(
         &self,
         url: Option<String>,
         url_expires_at: Option<DateTime<Utc>>,
@@ -101,7 +115,9 @@ pub(crate) async fn retire(
     by: Option<Uuid>,
 ) -> Result<bool, sqlx::Error> {
     let done: Option<Uuid> = sqlx::query_scalar(
-        "UPDATE media.media SET status = 'deleted', deleted_at = now(), deleted_by = $2
+        // The purge job gets an hour before the clean-up takes over.
+        "UPDATE media.media SET status = 'deleted', deleted_at = now(), deleted_by = $2,
+                purge_due_at = now() + interval '1 hour'
           WHERE id = $1 AND status <> 'deleted' RETURNING id",
     )
     .bind(id)
@@ -115,11 +131,14 @@ pub(crate) async fn retire(
     Ok(true)
 }
 
-async fn enqueue_purge(conn: &mut PgConnection, id: Uuid) -> Result<(), sqlx::Error> {
-    let job = kit_jobs::Job::new(PURGE_JOB, serde_json::json!({"media_id": id}))
-        .dedupe_key(format!("{PURGE_JOB}:{id}"));
-    kit_jobs::enqueue(conn, job).await?;
+pub(crate) async fn enqueue_purge(conn: &mut PgConnection, id: Uuid) -> Result<(), sqlx::Error> {
+    kit_jobs::enqueue(conn, purge_job(id)).await?;
     Ok(())
+}
+
+pub(crate) fn purge_job(id: Uuid) -> kit_jobs::Job {
+    kit_jobs::Job::new(PURGE_JOB, serde_json::json!({"media_id": id}))
+        .dedupe_key(format!("{PURGE_JOB}:{id}"))
 }
 
 /// Why a job could not finish (the worker retries).
@@ -141,79 +160,149 @@ impl From<sqlx::Error> for MediaJobError {
 }
 
 impl<P: MediaPurpose> Media<P> {
-    /// [`PURGE_JOB`]: deletes the object of a deleted row from storage (a missing object is
+    /// [`PURGE_JOB`]: deletes the objects of a deleted row from storage (a missing object is
     /// fine) and stamps `purged_at`. Rows that are live, unknown or already purged are skipped,
-    /// so replays are harmless.
+    /// so replays are harmless. A row purged earlier than an hour after its upload URL expired is
+    /// purged once more after that hour, because an upload could have written the object again.
     pub async fn purge(&self, id: Uuid) -> Result<bool, MediaJobError> {
         let storage = self
             .0
             .storage
             .as_ref()
             .ok_or_else(|| MediaJobError("media storage is not configured".into()))?;
-        let row: Option<(String, String)> = sqlx::query_as(
-            "SELECT visibility, object_key FROM media.media
-              WHERE id = $1 AND status = 'deleted' AND purged_at IS NULL",
+        let row: Option<(String, String, Vec<String>)> = sqlx::query_as(
+            "SELECT visibility, object_key,
+                    COALESCE(rendition_keys, '{}')
+                    || ARRAY(SELECT object_key FROM media.variants WHERE media_id = $1)
+               FROM media.media
+              WHERE id = $1 AND status = 'deleted'
+                AND (purged_at IS NULL
+                     OR (purged_at - upload_expires_at < interval '1 hour'
+                         AND upload_expires_at < now() - interval '1 hour'))",
         )
         .bind(id)
         .fetch_optional(self.db().pool())
         .await?;
-        let Some((visibility, key)) = row else {
+        let Some((visibility, key, renditions)) = row else {
             return Ok(false);
         };
-        let visibility = Visibility::parse(&visibility)
-            .ok_or_else(|| MediaJobError("unknown visibility".into()))?;
-        storage
-            .store
-            .delete(visibility, &key)
-            .await
-            .map_err(|e| MediaJobError(e.to_string()))?;
-        // The renditions go with the original (a missing object is fine).
-        let variant_keys: Vec<String> =
-            sqlx::query_scalar("SELECT object_key FROM media.variants WHERE media_id = $1")
-                .bind(id)
-                .fetch_all(self.db().pool())
-                .await?;
-        for vk in &variant_keys {
-            storage
-                .store
-                .delete(Visibility::Public, vk)
-                .await
-                .map_err(|e| MediaJobError(e.to_string()))?;
+        if let Err(e) = delete_objects(storage, &visibility, &key, renditions).await {
+            // Behind the other due rows, and out of the way of the job's own retries.
+            sqlx::query(
+                "UPDATE media.media SET purge_due_at = now() + interval '1 hour' WHERE id = $1",
+            )
+            .bind(id)
+            .execute(self.db().pool())
+            .await?;
+            return Err(e);
         }
-        sqlx::query("DELETE FROM media.variants WHERE media_id = $1")
-            .bind(id)
-            .execute(self.db().pool())
-            .await?;
-        sqlx::query("UPDATE media.media SET purged_at = now() WHERE id = $1")
-            .bind(id)
-            .execute(self.db().pool())
-            .await?;
+        sqlx::query(
+            "WITH gone AS (DELETE FROM media.variants WHERE media_id = $1)
+             UPDATE media.media SET purged_at = now() WHERE id = $1",
+        )
+        .bind(id)
+        .execute(self.db().pool())
+        .await?;
         Ok(true)
     }
 
-    /// [`CLEANUP_JOB`]: retires uploads still `pending` after 24 hours (their objects, if any,
-    /// are removed by [`PURGE_JOB`]s queued here). Up to 500 per run; a no-op without storage.
+    /// [`CLEANUP_JOB`]: retires uploads still `pending` after 24 hours, up to 500 per run, and
+    /// returns how many. Then removes the files of up to 500 deleted rows that are due: the ones
+    /// just retired, those whose [`PURGE_JOB`] ran out of attempts, and those purged while an
+    /// upload could still arrive. A file that cannot be removed is logged and tried again an hour
+    /// later. A no-op without storage.
     pub async fn cleanup_pending(&self) -> Result<u64, MediaJobError> {
         if !self.enabled() {
             return Ok(0);
         }
         let cutoff = Utc::now() - Duration::hours(PENDING_MAX_AGE_HOURS);
-        let mut tx = self.db().pool().begin().await?;
-        let ids: Vec<Uuid> = sqlx::query_scalar(
+        // No purge job for these: the sweep below takes them.
+        let retired = sqlx::query(
             "WITH old AS (
                  SELECT id FROM media.media WHERE status = 'pending' AND created_at < $1
                   ORDER BY created_at LIMIT $2 FOR UPDATE SKIP LOCKED)
-             UPDATE media.media m SET status = 'deleted', deleted_at = now()
-               FROM old WHERE m.id = old.id RETURNING m.id",
+             UPDATE media.media m
+                SET status = 'deleted', deleted_at = now(), purge_due_at = now()
+               FROM old WHERE m.id = old.id",
         )
         .bind(cutoff)
         .bind(CLEANUP_BATCH)
-        .fetch_all(&mut *tx)
-        .await?;
-        for id in &ids {
-            enqueue_purge(&mut tx, *id).await?;
+        .execute(self.db().pool())
+        .await?
+        .rows_affected();
+        self.purge_due().await?;
+        Ok(retired)
+    }
+
+    /// Purges due rows, oldest first. A failure moves its row an hour back, so rows that always
+    /// fail cannot keep the others waiting.
+    async fn purge_due(&self) -> Result<(), MediaJobError> {
+        let ids: Vec<Uuid> = sqlx::query_scalar(PURGE_DUE_SQL)
+            .bind(PURGE_BATCH)
+            .fetch_all(self.db().pool())
+            .await?;
+        let mut failures = 0;
+        for id in ids {
+            match self.purge(id).await {
+                Ok(_) => failures = 0,
+                Err(e) => {
+                    tracing::warn!(media_id = %id, error = %e, "media purge failed");
+                    failures += 1;
+                    if failures == PURGE_MAX_FAILURES {
+                        break;
+                    }
+                }
+            }
         }
-        tx.commit().await?;
-        Ok(ids.len() as u64)
+        Ok(())
+    }
+}
+
+/// Removes an original and its renditions.
+async fn delete_objects(
+    storage: &Storage,
+    visibility: &str,
+    key: &str,
+    mut renditions: Vec<String>,
+) -> Result<(), MediaJobError> {
+    let visibility =
+        Visibility::parse(visibility).ok_or_else(|| MediaJobError("unknown visibility".into()))?;
+    renditions.sort_unstable();
+    renditions.dedup();
+    let renditions = renditions.iter().map(|k| (Visibility::Public, k.as_str()));
+    for (visibility, key) in std::iter::once((visibility, key)).chain(renditions) {
+        storage
+            .store
+            .delete(visibility, key)
+            .await
+            .map_err(|e| MediaJobError(e.to_string()))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The planner uses a partial index only when the query implies its condition.
+    #[tokio::test]
+    async fn due_files_are_found_through_the_index() {
+        let t = kit_db::testing::TestDb::new(&[&crate::MIGRATIONS]).await;
+        let mut tx = t.db().pool().begin().await.unwrap();
+        sqlx::query("SET LOCAL enable_seqscan = off")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let sql = format!("EXPLAIN (COSTS OFF) {PURGE_DUE_SQL}");
+        let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(PURGE_BATCH)
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+        let plan = plan.join("\n");
+        assert!(
+            plan.contains("media_purge_idx") && !plan.contains("Sort"),
+            "{plan}"
+        );
     }
 }

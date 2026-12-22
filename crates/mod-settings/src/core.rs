@@ -71,6 +71,10 @@ pub(crate) async fn load_all(
 
 /// One group's document as `T` (`{}` when never saved), on the caller's connection. For apps
 /// implementing read ports (`ports::settings`) over their catalog.
+///
+/// # Errors
+/// When the query fails, or [`sqlx::Error::Decode`] when the document does not fit `T`; its text
+/// names the group, never a value.
 pub async fn read_group<T: DeserializeOwned>(
     conn: &mut PgConnection,
     key: &str,
@@ -81,7 +85,30 @@ pub async fn read_group<T: DeserializeOwned>(
             .fetch_optional(&mut *conn)
             .await?;
     serde_json::from_value(value.unwrap_or_else(|| json!({})))
-        .map_err(|e| sqlx::Error::Decode(Box::new(e)))
+        // serde's own text quotes the offending value.
+        .map_err(|_| {
+            sqlx::Error::Decode(
+                format!("settings group {key}: the stored document does not fit its type").into(),
+            )
+        })
+}
+
+/// The top-level field of `doc` holding a NUL character, which JSON allows and `jsonb` does not.
+fn field_with_nul(doc: &Value) -> Option<String> {
+    let (field, _) = doc
+        .as_object()?
+        .iter()
+        .find(|(k, v)| k.contains('\0') || has_nul(v))?;
+    Some(field.replace('\0', ""))
+}
+
+fn has_nul(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.contains('\0'),
+        Value::Array(items) => items.iter().any(has_nul),
+        Value::Object(o) => o.iter().any(|(k, v)| k.contains('\0') || has_nul(v)),
+        _ => false,
+    }
 }
 
 /// Outcome of [`replace_group`].
@@ -93,8 +120,9 @@ pub(crate) struct Replaced {
 }
 
 /// Replaces one group inside the caller's transaction: creates the row if missing, locks it,
-/// checks the version (412 when stale), writes the new document, bumps the version, adds the
-/// audit row and queues `settings.changed`. An identical document is a no-op.
+/// checks the version (412 when stale), refuses text Postgres cannot store (422), writes the new
+/// document, bumps the version, adds the audit row and queues `settings.changed`. An identical
+/// document is a no-op.
 pub(crate) async fn replace_group(
     conn: &mut PgConnection,
     key: &'static str,
@@ -103,6 +131,9 @@ pub(crate) async fn replace_group(
     after: Value,
     normalize: impl FnOnce(Value) -> Result<Value, ApiError>,
 ) -> Result<Replaced, ApiError> {
+    if let Some(field) = field_with_nul(&after) {
+        return Err(ApiError::validation().field(field, "field_invalid"));
+    }
     sqlx::query("INSERT INTO settings.groups (key) VALUES ($1) ON CONFLICT DO NOTHING")
         .bind(key)
         .execute(&mut *conn)
@@ -118,7 +149,15 @@ pub(crate) async fn replace_group(
     if current.version != expected_version {
         return Err(precondition_failed());
     }
-    let before = normalize(current.value)?;
+    // A stored document that no longer fits must stay replaceable: this save is how staff repair
+    // it. The history then shows it as it was stored.
+    let before = normalize(current.value.clone()).unwrap_or_else(|_| {
+        tracing::warn!(
+            group = key,
+            "settings: replacing a stored document that does not fit its type"
+        );
+        current.value
+    });
     if before == after {
         return Ok(Replaced {
             version: current.version,

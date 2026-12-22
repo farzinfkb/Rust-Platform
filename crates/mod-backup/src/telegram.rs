@@ -3,34 +3,54 @@
 use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use kit_egress::{Egress, Secret, header};
+use kit_egress::{Egress, ResponseExt as _, Secret, header};
 
+/// Public Bot API endpoint.
 pub const TELEGRAM_BASE_URL: &str = "https://api.telegram.org";
+/// Largest answer read from Telegram.
+const MAX_ANSWER: usize = 64 * 1024;
 /// Bot API upload of a large part over a relay can be slow.
 const SEND_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// One file to deliver.
 pub struct Document {
+    /// Name the file gets in the chat. It goes unescaped into a multipart header, so it must not
+    /// contain quotes or line breaks.
     pub file_name: String,
+    /// Message text shown with the file.
     pub caption: String,
     /// Shared, so a retry does not copy a 20 MB part again.
     pub bytes: Arc<Vec<u8>>,
 }
 
+/// Why a part was not delivered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendError {
-    /// Worth trying again (network, 5xx, 429); `after` is Telegram's own wait when given.
-    Retryable { after: Option<Duration> },
+    /// Worth trying again (network, 5xx, 429, a success that is not Telegram's answer); `after` is
+    /// Telegram's own wait when given.
+    Retryable {
+        /// `retry_after` of a 429 answer; `None` if there was none.
+        after: Option<Duration>,
+    },
     /// Telegram refused for good (bad token, chat unknown, bot blocked, file too large).
+    ///
+    /// Holds the HTTP status, or Telegram's `error_code` from a 2xx body; 0 if the request could
+    /// not be built.
     Rejected(u16),
 }
 
 /// Where the parts go. Production is [`TelegramBackup`]; tests use a recorder.
 #[async_trait]
 pub trait DocumentSink: Send + Sync + 'static {
+    /// Makes one attempt to deliver `doc`; retrying is the caller's job.
+    ///
+    /// # Errors
+    ///
+    /// See [`SendError`].
     async fn send(&self, doc: Document) -> Result<(), SendError>;
 }
 
+/// [`DocumentSink`] that uploads to one chat with `sendDocument`.
 pub struct TelegramBackup {
     egress: Arc<Egress>,
     token: Secret,
@@ -84,12 +104,14 @@ pub(crate) fn multipart(
     out
 }
 
-/// 429 and 5xx are retryable (with Telegram's `retry_after` seconds when the body has them),
-/// any other non-2xx is final.
+/// Delivered only when the body says `"ok": true`. 429 and 5xx are retryable (with Telegram's
+/// `retry_after` seconds when the body has them), any other non-2xx is final.
 pub(crate) fn classify(status: u16, body: &[u8]) -> Result<(), SendError> {
     match status {
-        // A relay may answer 200 with Telegram's refusal in the body.
+        // A relay may answer 200 with Telegram's refusal in the body, and a proxy or a block page
+        // answers 200 with a page of its own: nothing was delivered then.
         200..=299 => match serde_json::from_slice::<serde_json::Value>(body) {
+            Ok(v) if v["ok"] == true => Ok(()),
             Ok(v) if v["ok"] == false => {
                 let code = v["error_code"].as_u64().and_then(|c| u16::try_from(c).ok());
                 match code {
@@ -97,7 +119,7 @@ pub(crate) fn classify(status: u16, body: &[u8]) -> Result<(), SendError> {
                     _ => Err(SendError::Rejected(status)),
                 }
             }
-            _ => Ok(()),
+            _ => Err(SendError::Retryable { after: None }),
         },
         429 => {
             let after = serde_json::from_slice::<serde_json::Value>(body)
@@ -143,7 +165,12 @@ impl DocumentSink for TelegramBackup {
             .await
             .map_err(|_| SendError::Retryable { after: None })?;
         let status = resp.status().as_u16();
-        let body = resp.bytes().await.unwrap_or_default();
+        // Without the answer it is not known whether the part arrived: a second copy does no harm, a
+        // missing one does.
+        let body = resp
+            .bytes_capped(MAX_ANSWER)
+            .await
+            .map_err(|_| SendError::Retryable { after: None })?;
         classify(status, &body)
     }
 }
@@ -171,8 +198,22 @@ mod tests {
 
     #[test]
     fn classification() {
-        assert_eq!(classify(200, b"{}"), Ok(()));
         assert_eq!(classify(200, br#"{"ok":true}"#), Ok(()));
+        for foreign in [
+            "{}",
+            "",
+            "<!DOCTYPE html><html><body>Access denied</body></html>",
+            r#"{"ok":"true"}"#,
+            r#"{"ok":null}"#,
+            r#"[true]"#,
+            r#"{"ok":tr"#,
+        ] {
+            assert_eq!(
+                classify(200, foreign.as_bytes()),
+                Err(SendError::Retryable { after: None }),
+                "{foreign}"
+            );
+        }
         assert_eq!(
             classify(200, br#"{"ok":false}"#),
             Err(SendError::Rejected(200))

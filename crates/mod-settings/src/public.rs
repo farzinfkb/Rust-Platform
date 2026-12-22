@@ -13,8 +13,9 @@ use crate::core::load_all;
 use crate::util::{db_err, none_match};
 use crate::{Settings, SettingsCatalog};
 
-/// Short shared caching; a change shows up within a minute (maintenance flips included).
-const CACHE: &str = "public, max-age=60, stale-while-revalidate=300";
+/// Short shared caching; a change shows up within a minute (maintenance flips included), so no
+/// cache may serve it stale while it revalidates.
+const CACHE: &str = "public, max-age=60";
 
 pub(crate) async fn get<S, C>(
     State(state): State<S>,

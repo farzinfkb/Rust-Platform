@@ -22,32 +22,43 @@ pub enum NotificationSource {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 #[schemars(rename = "Notification")]
 pub struct Notification<K> {
+    /// Id of the notification or broadcast; used to mark it as read.
     pub id: Uuid,
+    /// What the notification is about.
     pub kind: K,
     /// Always sent by the server; typed optional in the schema so existing client mocks keep
     /// compiling (absent is read as `personal`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<NotificationSource>,
+    /// Short headline, plain text.
     pub title: String,
+    /// Message text, plain text.
     pub body: String,
-    /// Panel-relative path (always starts with `/panel/`).
+    /// Path inside the panel; starts with the application's link prefix.
     pub link: Option<String>,
+    /// When it was created; for a broadcast, when it started.
     pub created_at: DateTime<Utc>,
+    /// When the caller first read it; `null` while unread.
     pub read_at: Option<DateTime<Utc>>,
     /// Raw event parameters (amounts are rial decimal strings).
     pub params: Value,
 }
 
+/// Filter and paging of the caller's notification list.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct ListQuery {
     /// `true`: only unread; `false`: only read; absent: all.
     pub unread: Option<bool>,
+    /// 1-based page number (default 1). A page past the end is 404.
     pub page: Option<u32>,
+    /// Items per page, default 20; larger than 100 is reduced to 100.
     pub page_size: Option<u32>,
 }
 
+/// The caller's unread total and newest notification time.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct UnreadCount {
+    /// Unread personal notifications plus unread broadcasts the caller can see.
     pub count: i64,
     /// Time of the newest notification of the user (a broadcast counts from its start), read or
     /// not (null when none).
@@ -57,18 +68,20 @@ pub struct UnreadCount {
 /// The `type` of an [`InboxStreamEvent`] (also the SSE `event:` name).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 pub enum InboxStreamEventType {
+    /// The unread count or the newest notification time of the caller.
     #[serde(rename = "notifications.unread")]
     NotificationsUnread,
 }
 
-/// One event of `GET /notifications/stream`, the JSON of its `data:` line (decisions §6
-/// "Realtime via SSE": `{type, id, at, data}`).
+/// One event of `GET /notifications/stream`, the JSON of its `data:` line: `{type, id, at, data}`.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct InboxStreamEvent {
+    /// Which event this is.
     #[serde(rename = "type")]
     pub kind: InboxStreamEventType,
     /// Unique event id (UUID v7).
     pub id: Uuid,
+    /// When the event was built.
     pub at: DateTime<Utc>,
     /// The caller's unread count, same as `GET /notifications/unread-count`.
     pub data: UnreadCount,
@@ -85,6 +98,7 @@ impl InboxStreamEvent {
     }
 }
 
+/// Outcome of marking everything as read.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ReadAllResult {
     /// Notifications that were unread and are now read.
@@ -129,25 +143,39 @@ pub(crate) fn read_all_example() -> Value {
 // Staff broadcasts
 // ---------------------------------------------------------------------------------------------
 
+/// Longest broadcast or staff message title, in characters.
 pub const MAX_TITLE: usize = 150;
+/// Longest broadcast or staff message body, in characters.
 pub const MAX_BODY: usize = 2000;
+/// Longest notification link, in characters.
 pub const MAX_LINK: usize = 500;
 
 /// A broadcast as staff see it.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 #[schemars(rename = "Broadcast")]
 pub struct Broadcast<A> {
+    /// Id of the broadcast.
     pub id: Uuid,
+    /// Who sees the broadcast.
     pub audience: A,
+    /// Headline, plain text as written.
     pub title: String,
+    /// Message text, plain text as written.
     pub body: String,
-    /// Panel-relative path (always starts with `/panel/`).
+    /// Path inside the panel; starts with the application's link prefix.
     pub link: Option<String>,
+    /// `false` hides the broadcast from all users.
     pub active: bool,
+    /// Users see it from this time. Without `ends_at`, users who joined after this time do not see
+    /// it.
     pub starts_at: DateTime<Utc>,
+    /// Users stop seeing it at this time; `null` means no end.
     pub ends_at: Option<DateTime<Utc>>,
+    /// Staff user who created it.
     pub created_by: Uuid,
+    /// When it was created.
     pub created_at: DateTime<Utc>,
+    /// When it was last changed.
     pub updated_at: DateTime<Utc>,
     /// Users who marked it read.
     pub read_count: i64,
@@ -158,36 +186,51 @@ pub struct Broadcast<A> {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 #[schemars(rename = "BroadcastPage")]
 pub struct BroadcastPage<A> {
+    /// Broadcasts of this page, latest start first.
     pub results: Vec<Broadcast<A>>,
+    /// Number of broadcasts matching the filter, over all pages.
     pub count: i64,
 }
 
+/// A new broadcast.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(rename = "CreateBroadcast")]
 pub struct CreateBroadcast<A> {
+    /// Who sees the broadcast.
     pub audience: A,
     /// 1..=150 characters, plain text.
     pub title: String,
     /// 1..=2000 characters, plain text.
     pub body: String,
-    /// Panel-relative path starting with `/panel/`.
+    /// Path inside the panel; must start with the application's link prefix, for example `/panel/`.
     pub link: Option<String>,
-    /// Default: now (and `active` default: true).
+    /// `false` creates it hidden. Default: true.
     pub active: Option<bool>,
+    /// Users see it from this time (default: now).
     pub starts_at: Option<DateTime<Utc>>,
+    /// Users stop seeing it at this time; must be after `starts_at`. Absent or `null`: no end.
     pub ends_at: Option<DateTime<Utc>>,
 }
 
-/// Partial update: absent keeps, `null` clears `link` and `ends_at`.
+/// Partial update: absent keeps, `null` clears `link` and `ends_at`. An update that changes nothing
+/// is answered with the broadcast as it is and leaves no trace in the audit trail.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(rename = "UpdateBroadcast")]
 pub struct UpdateBroadcast<A> {
+    /// New audience; absent keeps the current one.
     pub audience: Option<A>,
+    /// New title, 1..=150 characters, plain text; absent keeps the current one.
     pub title: Option<String>,
+    /// New body, 1..=2000 characters, plain text; absent keeps the current one.
     pub body: Option<String>,
+    /// New app-relative link; `null` or an empty string removes it, absent keeps it.
     #[serde(default, deserialize_with = "double_option")]
     pub link: Option<Option<String>>,
+    /// `false` hides the broadcast, `true` shows it again; absent keeps the current value.
     pub active: Option<bool>,
+    /// New end time, after `starts_at`; `null` removes the end, absent keeps it.
     #[serde(default, deserialize_with = "double_option")]
     pub ends_at: Option<Option<DateTime<Utc>>>,
 }
@@ -200,11 +243,14 @@ where
     Option::<T>::deserialize(d).map(Some)
 }
 
+/// Filter and paging of the staff broadcast list.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct BroadcastListQuery {
     /// `true`: only active; `false`: only deactivated; absent: all.
     pub active: Option<bool>,
+    /// 1-based page number (default 1). A page past the end is 404.
     pub page: Option<u32>,
+    /// Items per page, default 20; larger than 100 is reduced to 100.
     pub page_size: Option<u32>,
 }
 
@@ -230,18 +276,19 @@ pub(crate) fn broadcast_page_example() -> Value {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Staff messages to chosen users (decisions §90)
+// Staff messages to chosen users
 // ---------------------------------------------------------------------------------------------
 
-/// At most this many distinct recipients per send.
+/// At most this many ids in `user_ids` per send, duplicates included.
 pub const MAX_RECIPIENTS: usize = 500;
-pub const MIN_REASON: usize = 3;
-pub const MAX_REASON: usize = 500;
+pub(crate) const MIN_REASON: usize = 3;
+pub(crate) const MAX_REASON: usize = 500;
 
+/// A plain-text message from staff to chosen users.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SendNotification {
-    /// 1..=500 user ids (duplicates are folded). Each is checked against the user directory.
+    /// 1..=500 user ids, duplicates included; a user listed twice gets the message once. Each is checked against the user directory.
     pub user_ids: Vec<Uuid>,
     /// 1..=150 characters, plain text (markup such as `<b>` is refused).
     pub title: String,
@@ -251,6 +298,7 @@ pub struct SendNotification {
     pub reason: String,
 }
 
+/// What one send did. The three outcome counts add up to `requested`.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct SendResult {
     /// Id of this send (the audit row). A replay with the same `Idempotency-Key` returns it again.
@@ -261,8 +309,9 @@ pub struct SendResult {
     pub delivered: i64,
     /// Ids the user directory does not know.
     pub skipped_unknown: i64,
-    /// Erased accounts (decisions §79), skipped.
+    /// Erased accounts, skipped.
     pub skipped_deleted: i64,
+    /// When the message was first sent.
     pub created_at: DateTime<Utc>,
 }
 

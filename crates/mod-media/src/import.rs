@@ -1,18 +1,25 @@
-//! Server-side import of one catalog image (decisions §119): the `catalog-set-images` CLI stores
+//! Server-side import of one catalog image: the `catalog-set-images` CLI stores
 //! a file it read from disk, with no presigned upload and no signed-in uploader.
 
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use kit_db::{Uuid, new_id};
 
 use crate::Media;
+use crate::core::retire;
 use crate::purpose::{MediaPurpose, normalize_mime};
+use crate::uploads::UPLOAD_TTL_SECS;
+use crate::util::{MAX_FILENAME_CHARS, clean_filename};
 
 /// What [`Media::import_image`] created.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedImage {
+    /// Id of the new media row.
     pub id: Uuid,
+    /// Key of the stored object, `<purpose>/<yyyy>/<mm>/<id>.<ext>`.
     pub object_key: String,
+    /// MIME type established from the file's name and magic bytes.
     pub content_type: String,
+    /// Size in bytes.
     pub size: i64,
 }
 
@@ -62,11 +69,20 @@ pub fn check_image_file<P: MediaPurpose>(
 }
 
 impl<P: MediaPurpose> Media<P> {
-    /// Stores `bytes` as a file of `purpose` (an image purpose): the object goes to the configured
-    /// store under the same key scheme as uploads (`<purpose>/<yyyy>/<mm>/<uuidv7>.<ext>`), then a `ready`
-    /// row is written (so a failed put leaves no row). `owner` is recorded as the uploader (the
+    /// Stores `bytes` as a file of `purpose` (an image purpose) under the same key scheme as
+    /// uploads (`<purpose>/<yyyy>/<mm>/<uuidv7>.<ext>`). `owner` is recorded as the uploader (the
     /// column is NOT NULL; the CLI passes its reserved actor id). The variants sweep picks the
-    /// row up like any other ready public image. Fails when storage is not configured.
+    /// row up like any other ready public image.
+    ///
+    /// The row is written first, as `pending`, and becomes `ready` once the object is stored. So
+    /// whatever fails, also the process itself, a row points at the object and the clean-up
+    /// ([`crate::PURGE_JOB`], [`crate::CLEANUP_JOB`]) removes both.
+    ///
+    /// # Errors
+    ///
+    /// A message for the operator when storage is not configured, [`check_image_file`] refuses the
+    /// file, storage or the database fails, or the row was deleted meanwhile. The file is then not
+    /// in the library, and the call can be repeated.
     pub async fn import_image(
         &self,
         purpose: P,
@@ -87,29 +103,15 @@ impl<P: MediaPurpose> Media<P> {
         let now = Utc::now();
         let key = format!("{}/{}/{id}.{ext}", purpose.as_str(), now.format("%Y/%m"));
         let size = i64::try_from(bytes.len()).map_err(|_| "the file is too large".to_owned())?;
-        storage
-            .store
-            .put(rules.visibility, &key, &mime, bytes)
-            .await
-            .map_err(|e| format!("storage write failed: {e}"))?;
-        // Display text only, like the upload path (no path separators or control characters).
-        let display: String = filename
-            .trim()
+        let display: String = clean_filename(filename)
             .chars()
-            .map(|c| {
-                if c.is_control() || c == '/' || c == '\\' {
-                    '_'
-                } else {
-                    c
-                }
-            })
-            .take(255)
+            .take(MAX_FILENAME_CHARS)
             .collect();
         sqlx::query(
             "INSERT INTO media.media
                  (id, owner_id, purpose, visibility, object_key, content_type, filename, size,
-                  status, upload_expires_at, ready_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'ready', $9, $9)",
+                  upload_expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(id)
         .bind(owner)
@@ -119,16 +121,52 @@ impl<P: MediaPurpose> Media<P> {
         .bind(&mime)
         .bind(display)
         .bind(size)
-        .bind(now)
+        // A write that timed out here may still reach storage: purged again after this time.
+        .bind(now + Duration::seconds(UPLOAD_TTL_SECS))
         .execute(self.db().pool())
         .await
         .map_err(|e| format!("database: {e}"))?;
-        Ok(ImportedImage {
-            id,
-            object_key: key,
-            content_type: mime,
-            size,
-        })
+        if let Err(e) = storage
+            .store
+            .put(rules.visibility, &key, &mime, bytes)
+            .await
+        {
+            self.abandon_import(id).await;
+            return Err(format!("storage write failed: {e}"));
+        }
+        let ready = sqlx::query(
+            "UPDATE media.media SET status = 'ready', ready_at = now()
+              WHERE id = $1 AND status = 'pending'",
+        )
+        .bind(id)
+        .execute(self.db().pool())
+        .await;
+        match ready {
+            Ok(done) if done.rows_affected() == 1 => Ok(ImportedImage {
+                id,
+                object_key: key,
+                content_type: mime,
+                size,
+            }),
+            Ok(_) => Err("the file was deleted during the import".to_owned()),
+            Err(e) => {
+                // The update may have been committed all the same.
+                self.abandon_import(id).await;
+                Err(format!("database: {e}"))
+            }
+        }
+    }
+
+    /// Retires the row of a failed import now; when that fails too, the clean-up does it later.
+    async fn abandon_import(&self, id: Uuid) {
+        let retired = async {
+            let mut tx = self.db().pool().begin().await?;
+            retire(&mut tx, id, None).await?;
+            tx.commit().await
+        };
+        if let Err(e) = retired.await {
+            tracing::warn!(media_id = %id, error = %e, "failed import left to the clean-up");
+        }
     }
 }
 

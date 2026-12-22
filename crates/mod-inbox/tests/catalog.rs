@@ -1,6 +1,10 @@
 //! The module with catalogs: the shop's (as the app keeps it) and a second one with another link
 //! prefix, other audiences and other kind keys, so nothing of the shop is assumed.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a failed test should panic"
+)]
 
 mod support;
 
@@ -224,6 +228,8 @@ fn hostile(prefix: &str) -> Vec<String> {
         "javascript:alert(1)".to_owned(),
         format!("{prefix}../x"),
         format!("{prefix}a/../../x"),
+        format!("{prefix}%2e%2E/x"),
+        format!("{prefix}a/.%2e/x"),
         prefix.to_owned(),
         "/elsewhere/x".to_owned(),
         format!("{prefix}a b"),

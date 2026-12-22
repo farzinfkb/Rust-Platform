@@ -4,14 +4,31 @@ use std::collections::BTreeSet;
 
 use axum::{
     Json,
-    extract::{FromRequestParts, Query},
+    extract::FromRequestParts,
     http::{HeaderValue, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
 use kit_api::Principal;
 use kit_db::Uuid;
 use kit_http::ApiError;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::Serialize;
+
+/// Longest stored file name, in characters.
+pub(crate) const MAX_FILENAME_CHARS: usize = 255;
+
+/// The file name as display text: control characters and path separators become `_`.
+pub(crate) fn clean_filename(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .map(|c| {
+            if c.is_control() || c == '/' || c == '\\' {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
 
 /// The caller as the auth layer resolved it.
 pub(crate) struct Caller {
@@ -20,7 +37,7 @@ pub(crate) struct Caller {
 }
 
 impl Caller {
-    pub fn user(&self) -> Result<Uuid, ApiError> {
+    pub(crate) fn user(&self) -> Result<Uuid, ApiError> {
         self.user.ok_or_else(|| {
             ApiError::new(
                 StatusCode::UNAUTHORIZED,
@@ -30,7 +47,7 @@ impl Caller {
         })
     }
 
-    pub fn has(&self, perm: &str) -> bool {
+    pub(crate) fn has(&self, perm: &str) -> bool {
         self.perms.contains(perm)
     }
 }
@@ -46,20 +63,6 @@ impl<S: Send + Sync> FromRequestParts<S> for Caller {
                 .and_then(|s| Uuid::parse_str(s).ok()),
             perms: p.map(|p| p.permissions.clone()).unwrap_or_default(),
         })
-    }
-}
-
-/// `axum::extract::Query` with rejections in the error envelope.
-pub(crate) struct Qs<T>(pub T);
-
-impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for Qs<T> {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        match Query::<T>::from_request_parts(parts, state).await {
-            Ok(Query(v)) => Ok(Qs(v)),
-            Err(_) => Err(ApiError::validation().field("query", "field_invalid")),
-        }
     }
 }
 
@@ -102,11 +105,6 @@ pub(crate) fn unavailable() -> ApiError {
 
 pub(crate) fn unprocessable(code: &'static str) -> ApiError {
     ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, code, code)
-}
-
-/// A path id that does not parse cannot exist: 404.
-pub(crate) fn parse_id(s: &str) -> Result<Uuid, ApiError> {
-    Uuid::parse_str(s).map_err(|_| ApiError::not_found())
 }
 
 /// 201 with `Location`.

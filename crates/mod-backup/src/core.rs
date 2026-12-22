@@ -4,28 +4,40 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use chrono::{DateTime, Utc};
 use kit_db::Uuid;
-use kit_jobs::JobError;
+use kit_jobs::{CancellationToken, JobError};
 
 use crate::dump::DumpError;
 use crate::model::BackupRun;
-use crate::pipeline::{PipelineError, TempFile, encrypt_dump, part_count, read_part, sha256_file};
+use crate::pipeline::{PipelineError, TempFile, encrypt_dump, part_count, read_part, temp_files};
 use crate::telegram::{Document, SendError};
 use crate::{Active, Backup};
 
 /// Why a run failed. Codes are stored and shown to staff; they carry no tool output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackupError {
+    /// `pg_dump` could not be run.
     DumpUnavailable,
+    /// `pg_dump` did not succeed, or its output could not be read.
     DumpFailed,
+    /// `pg_dump` exceeded its time limit and was killed.
     DumpTimeout,
+    /// Compressing, encrypting or finishing the encrypted file failed.
     Encrypt,
+    /// Creating, writing or reading the temp file failed, or a blocking task did.
     Io,
+    /// The run could not be locked or recorded in the database, or lost its lock on the way.
     Db,
+    /// Another run is going, on this server or another one. Nothing was recorded.
+    Running,
+    /// A part was still undelivered after all attempts.
     TelegramUnreachable,
+    /// Telegram refused a part for good.
     TelegramRejected,
 }
 
 impl BackupError {
+    /// Stable identifier stored in `backup.runs.error_code` (except `backup_running`, which has no
+    /// record of its own) and used as the job's error message.
     pub fn code(self) -> &'static str {
         match self {
             Self::DumpUnavailable => "dump_unavailable",
@@ -34,6 +46,7 @@ impl BackupError {
             Self::Encrypt => "encrypt_failed",
             Self::Io => "io_failed",
             Self::Db => "db_failed",
+            Self::Running => "backup_running",
             Self::TelegramUnreachable => "telegram_unreachable",
             Self::TelegramRejected => "telegram_rejected",
         }
@@ -49,31 +62,178 @@ impl BackupError {
     }
 }
 
+/// Advisory lock key of a running backup (the ASCII bytes of `kitbakup`).
+const RUN_LOCK: i64 = 0x6b69_7462_616b_7570;
+
+/// How often a run makes sure that it still holds its lock.
+const LOCK_CHECK: Duration = Duration::from_secs(5);
+
+/// Returns once the session that holds the run lock is gone.
+async fn lock_lost(lock: &mut sqlx::PgConnection, every: Duration) {
+    loop {
+        tokio::time::sleep(every).await;
+        if kit_db::sqlx::Connection::ping(&mut *lock).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Stored error code of a run whose process or job ended before it could record an outcome.
+const INTERRUPTED: &str = "interrupted";
+
 /// What a finished run produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunReport {
+    /// Id of the row in `backup.runs`.
     pub id: Uuid,
+    /// Size of the encrypted file in bytes, before splitting.
     pub size_bytes: u64,
+    /// Number of documents sent, at least 1.
     pub parts: u64,
+    /// Lowercase hex SHA-256 of the whole encrypted file.
     pub sha256: String,
 }
 
 impl Backup {
-    /// The scheduled job (`backup.run`). Off: a no-op. A failed run is recorded and the job
-    /// fails (retry with backoff, or dead for a problem a retry cannot fix).
+    /// The scheduled job (`backup.run`). Off: a no-op (`None`). A failed run is recorded and the job
+    /// fails (retry with backoff, or dead for a problem a retry cannot fix). While another run is
+    /// in progress, on any server, the job fails with a retry too: that run may belong to a server
+    /// that died, and then a job that ended well would hide a day without a backup.
+    ///
+    /// # Errors
+    ///
+    /// A [`JobError`] whose message is a [`BackupError::code`]; fatal if [`BackupError::fatal`].
     pub async fn run_job(&self) -> Result<Option<RunReport>, JobError> {
+        self.run_now().await.map_err(|e| {
+            if e.fatal() {
+                JobError::fatal(e.code())
+            } else {
+                JobError::retry(e.code())
+            }
+        })
+    }
+
+    /// One run, now, outside the job queue; `None` when the backup is off. Takes as long as the dump
+    /// and the uploads do, and dropping the future stops it.
+    ///
+    /// # Errors
+    ///
+    /// [`BackupError::Running`] at once while another run is in progress, on any server; otherwise
+    /// why the run failed.
+    pub async fn run_now(&self) -> Result<Option<RunReport>, BackupError> {
         let Some(active) = &self.0.active else {
             tracing::debug!("database backup is off; job skipped");
             return Ok(None);
         };
-        match self.run_active(active).await {
-            Ok(report) => Ok(Some(report)),
-            Err(e) if e.fatal() => Err(JobError::fatal(e.code())),
-            Err(e) => Err(JobError::retry(e.code())),
+        // Held by a connection of its own until the run ends, so a crash releases it as well.
+        let mut lock = match self.lock_run().await {
+            Ok(Some(l)) => l,
+            Ok(None) => {
+                tracing::info!("another database backup is running");
+                return Err(BackupError::Running);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "backup lock could not be taken");
+                return Err(BackupError::Db);
+            }
+        };
+        self.settle_interrupted(active).await;
+        let result = self.run_active(active, &mut lock).await;
+        if let Err(e) = kit_db::sqlx::Connection::close(lock).await {
+            tracing::warn!(error = %e, "backup lock connection not closed cleanly");
+        }
+        result.map(Some)
+    }
+
+    /// The run lock, as the connection that holds it; `None` when another run has it.
+    ///
+    /// The server notices a holder that vanished without closing the connection only by keepalives, by
+    /// default after two hours. These make it about 35 seconds: less than the lease of the holder's
+    /// job, and less than the retries of a job that waits for the lock. A Unix socket ignores them.
+    async fn lock_run(&self) -> Result<Option<sqlx::PgConnection>, sqlx::Error> {
+        let mut conn = self.0.db.pool().acquire().await?.detach();
+        sqlx::query(
+            "SELECT set_config('tcp_keepalives_idle', '15', false),
+                    set_config('tcp_keepalives_interval', '5', false),
+                    set_config('tcp_keepalives_count', '4', false),
+                    set_config('idle_session_timeout', '0', false)",
+        )
+        .execute(&mut conn)
+        .await?;
+        let free: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(RUN_LOCK)
+            .fetch_one(&mut conn)
+            .await?;
+        Ok(free.then_some(conn))
+    }
+
+    /// Cleans up after runs that were cut off. Call it with the run lock held: no run is alive then,
+    /// so a `running` row is stale. Problems are logged and do not stop the new run.
+    async fn settle_interrupted(&self, a: &Active) {
+        let pool = self.0.db.pool();
+        let marked = sqlx::query(
+            "UPDATE backup.runs SET status = 'failed', finished_at = now(), error_code = $1
+             WHERE status = 'running'",
+        )
+        .bind(INTERRUPTED)
+        .execute(pool)
+        .await;
+        match marked {
+            Ok(r) if r.rows_affected() > 0 => {
+                tracing::warn!(
+                    runs = r.rows_affected(),
+                    "interrupted backup runs marked failed"
+                );
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "interrupted backup runs could not be marked"),
+        }
+        let dir = a.tmp_dir.clone();
+        let files = match tokio::task::spawn_blocking(move || temp_files(&dir)).await {
+            Ok(Ok(files)) if files.is_empty() => return,
+            Ok(Ok(files)) => files,
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "backup temp directory could not be read");
+                return;
+            }
+            Err(_) => return,
+        };
+        // The directory may be shared with an instance on another database, whose run may be going:
+        // only files of runs recorded here are ours to delete.
+        let ids: Vec<Uuid> = files.iter().map(|(id, _)| *id).collect();
+        let ours: Vec<Uuid> = match sqlx::query_scalar(
+            "SELECT id FROM backup.runs WHERE id = ANY($1) AND status <> 'running'",
+        )
+        .bind(&ids)
+        .fetch_all(pool)
+        .await
+        {
+            Ok(ours) => ours,
+            Err(e) => {
+                tracing::warn!(error = %e, "old backup temp files could not be looked up");
+                return;
+            }
+        };
+        let removed = tokio::task::spawn_blocking(move || {
+            for (_, path) in files.into_iter().filter(|(id, _)| ours.contains(id)) {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => tracing::info!("temp file of an interrupted backup deleted"),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "old backup temp file could not be deleted");
+                    }
+                }
+            }
+        });
+        if removed.await.is_err() {
+            tracing::warn!("old backup temp files could not be deleted");
         }
     }
 
-    pub(crate) async fn run_active(&self, a: &Active) -> Result<RunReport, BackupError> {
+    async fn run_active(
+        &self,
+        a: &Active,
+        lock: &mut sqlx::PgConnection,
+    ) -> Result<RunReport, BackupError> {
         let pool = self.0.db.pool();
         let id = kit_db::new_id();
         let started = Utc::now();
@@ -83,7 +243,15 @@ impl Backup {
             .execute(pool)
             .await
             .map_err(|_| BackupError::Db)?;
-        let outcome = execute(a, id, started).await;
+        // Without the lock another server may start a dump and take this run for a dead one: stop.
+        // Dropping the run kills the dump and deletes the temp file.
+        let outcome = tokio::select! {
+            done = execute(a, id, started) => done,
+            () = lock_lost(lock, LOCK_CHECK) => {
+                tracing::warn!("backup lock lost; the run stops");
+                Err(BackupError::Db)
+            }
+        };
         let recorded =
             match &outcome {
                 Ok(r) => sqlx::query(
@@ -120,6 +288,10 @@ impl Backup {
     }
 
     /// Most recent runs, newest first.
+    ///
+    /// # Errors
+    ///
+    /// If the query fails, which includes a negative `limit`.
     pub async fn list_runs(&self, limit: i64) -> Result<Vec<BackupRun>, sqlx::Error> {
         sqlx::query_as::<_, BackupRun>(
             "SELECT id, started_at, finished_at, status, size_bytes, parts, sha256, error_code
@@ -134,27 +306,20 @@ impl Backup {
 async fn execute(a: &Active, id: Uuid, started: DateTime<Utc>) -> Result<RunReport, BackupError> {
     let (tmp, file) =
         TempFile::create(&a.tmp_dir, &id.simple().to_string()).map_err(|_| BackupError::Io)?;
-    let size = {
+    let (size, sha256) = {
         let (dumper, recipient) = (a.dumper.clone(), a.recipient.clone());
-        tokio::task::spawn_blocking(move || encrypt_dump(dumper.as_ref(), &recipient, file))
-            .await
-            .map_err(|_| BackupError::Io)?
-            .map_err(|e| match e {
-                PipelineError::Dump(DumpError::Spawn) => BackupError::DumpUnavailable,
-                PipelineError::Dump(DumpError::Timeout) => BackupError::DumpTimeout,
-                PipelineError::Dump(DumpError::Failed(_)) => BackupError::DumpFailed,
-                PipelineError::Dump(DumpError::Write) => BackupError::Io,
-                PipelineError::Encrypt => BackupError::Encrypt,
-            })?
+        // A blocking task outlives an aborted job, which also frees the run lock: the guard stops
+        // the dump when this future is dropped.
+        let cancel = CancellationToken::new();
+        let _stop = cancel.clone().drop_guard();
+        tokio::task::spawn_blocking(move || {
+            encrypt_dump(dumper.as_ref(), &recipient, file, &cancel)
+        })
+        .await
+        .map_err(|_| BackupError::Io)?
+        .map_err(run_error)?
     };
     let path = tmp.path().to_owned();
-    let sha256 = {
-        let path = path.clone();
-        tokio::task::spawn_blocking(move || sha256_file(&path))
-            .await
-            .map_err(|_| BackupError::Io)?
-            .map_err(|_| BackupError::Io)?
-    };
     let n = part_count(size, a.part_bytes);
     let stamp = started.format("%Y%m%dT%H%MZ");
     let date = started.format("%Y-%m-%d");
@@ -187,6 +352,20 @@ async fn execute(a: &Active, id: Uuid, started: DateTime<Utc>) -> Result<RunRepo
     })
 }
 
+fn run_error(e: PipelineError) -> BackupError {
+    match e {
+        PipelineError::Dump(DumpError::Spawn) => BackupError::DumpUnavailable,
+        PipelineError::Dump(DumpError::Timeout) => BackupError::DumpTimeout,
+        PipelineError::Dump(DumpError::Failed(exit_code)) => {
+            // The code is all there is: the tool's own output may hold data.
+            tracing::warn!(?exit_code, "database dump failed");
+            BackupError::DumpFailed
+        }
+        PipelineError::Encrypt => BackupError::Encrypt,
+        PipelineError::Dump(DumpError::Write) | PipelineError::Io => BackupError::Io,
+    }
+}
+
 /// Tries one part up to `attempts` times; waits Telegram's `retry_after` (at most 60 s) or an
 /// exponential backoff from `retry_base`.
 async fn send_with_retries(a: &Active, doc: impl Fn() -> Document) -> Result<(), BackupError> {
@@ -214,4 +393,32 @@ async fn send_with_retries(a: &Active, doc: impl Fn() -> Document) -> Result<(),
 
 pub(crate) fn tmp_dir(configured: Option<&str>) -> PathBuf {
     configured.map_or_else(std::env::temp_dir, PathBuf::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kit_db::testing::TestDb;
+
+    #[tokio::test]
+    async fn the_server_soon_notices_a_lock_holder_that_vanished() {
+        let t = TestDb::new(&[&crate::MIGRATIONS]).await;
+        let backup = Backup::new(t.db().clone());
+        let mut lock = backup.lock_run().await.unwrap().unwrap();
+        let (tcp, idle, interval, count): (bool, String, String, String) = sqlx::query_as(
+            "SELECT inet_client_addr() IS NOT NULL, current_setting('tcp_keepalives_idle'),
+                    current_setting('tcp_keepalives_interval'),
+                    current_setting('tcp_keepalives_count')",
+        )
+        .fetch_one(&mut lock)
+        .await
+        .unwrap();
+        if tcp {
+            assert_eq!([idle, interval, count], ["15", "5", "4"]);
+        }
+        assert!(backup.lock_run().await.unwrap().is_none());
+        // Gone with its connection.
+        kit_db::sqlx::Connection::close(lock).await.unwrap();
+        assert!(backup.lock_run().await.unwrap().is_some());
+    }
 }

@@ -4,41 +4,28 @@ use std::collections::BTreeMap;
 
 use axum::{
     Json,
-    extract::{FromRef, Path, State},
+    extract::{FromRef, State},
     response::Response,
 };
 use chrono::{DateTime, Duration, Utc};
+use kit_db::Uuid;
 use kit_db::new_id;
-use kit_http::{ApiError, JsonBody};
+use kit_http::{ApiError, JsonBody, Path};
 
 use crate::core::{DOWNLOAD_TTL_SECS, Row, fetch, retire};
 use crate::model::{MediaStatus, MediaView, UploadRequest, UploadTicket};
 use crate::purpose::{MediaPurpose, Visibility, normalize_mime};
 use crate::store::ObjectHead;
 use crate::util::{
-    Caller, created, db_err, forbidden, parse_id, port_err, storage_err, unprocessable,
+    Caller, MAX_FILENAME_CHARS, clean_filename, created, db_err, forbidden, port_err, storage_err,
+    unprocessable,
 };
 use crate::{Media, core};
 
 /// Presigned upload validity.
-const UPLOAD_TTL_SECS: i64 = 600;
+pub(crate) const UPLOAD_TTL_SECS: i64 = 600;
 /// Upload slots one user may request per hour (all purposes).
 pub(crate) const UPLOADS_PER_HOUR: i64 = 60;
-const MAX_FILENAME_CHARS: usize = 255;
-
-/// The file name as display text: control characters and path separators become `_`.
-fn clean_filename(raw: &str) -> String {
-    raw.trim()
-        .chars()
-        .map(|c| {
-            if c.is_control() || c == '/' || c == '\\' {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect()
-}
 
 pub(crate) async fn create<S, P>(
     State(state): State<S>,
@@ -146,15 +133,19 @@ where
     .map_err(db_err)?;
     tx.commit().await.map_err(db_err)?;
 
+    let size = body.size.to_string();
+    let mut signed = vec![("content-type", mime.as_str()), ("content-length", &size)];
+    let mut send = BTreeMap::from([("Content-Type".to_owned(), mime.clone())]);
+    if storage.config.conditional_put {
+        signed.push(("if-none-match", "*"));
+        send.insert("If-None-Match".to_owned(), "*".to_owned());
+    }
     let url = storage.config.presign(
         false,
         "PUT",
         rules.visibility,
         &key,
-        &[
-            ("content-type", mime.as_str()),
-            ("content-length", &body.size.to_string()),
-        ],
+        &signed,
         u32::try_from(UPLOAD_TTL_SECS).unwrap_or(600),
     );
     Ok(created(
@@ -164,7 +155,7 @@ where
             status: MediaStatus::Pending,
             method: "PUT".into(),
             url,
-            headers: BTreeMap::from([("Content-Type".to_owned(), mime)]),
+            headers: send,
             expires_at,
         },
     ))
@@ -174,7 +165,7 @@ where
 pub(crate) async fn complete<S, P>(
     State(state): State<S>,
     caller: Caller,
-    Path(id): Path<String>,
+    Path(id): Path<Uuid>,
 ) -> Result<Json<MediaView<P>>, ApiError>
 where
     P: MediaPurpose,
@@ -183,12 +174,10 @@ where
 {
     let media = Media::<P>::from_ref(&state);
     let user = caller.user()?;
-    let id = parse_id(&id)?;
     let storage = media.storage()?;
-    let mut conn = media.db().pool().acquire().await.map_err(db_err)?;
-    let row = fetch(&mut conn, id)
-        .await
-        .map_err(db_err)?
+    // No connection is held while storage answers: a slow store would drain the pool.
+    let row = fetch_pooled(&media, id)
+        .await?
         .filter(|r| r.owner_id == user)
         .ok_or_else(ApiError::not_found)?;
     if row.status()? == MediaStatus::Ready {
@@ -235,7 +224,7 @@ where
     .fetch_optional(&mut *tx)
     .await
     .map_err(db_err)?;
-    // A public image of a site purpose gets AVIF/WebP renditions from a job (SEO-14).
+    // A public image of a site purpose gets AVIF/WebP renditions from a job.
     if let Some(r) = &updated
         && media.variants_enabled()
         && let Ok(p) = r.purpose::<P>()
@@ -249,12 +238,20 @@ where
     // Lost a race with a concurrent complete or delete: show the current state.
     let row = match updated {
         Some(r) => r,
-        None => fetch(&mut conn, id)
-            .await
-            .map_err(db_err)?
+        None => fetch_pooled(&media, id)
+            .await?
             .ok_or_else(ApiError::not_found)?,
     };
     Ok(Json(public_or_none_view(&media, &row)?))
+}
+
+/// [`fetch`] on a connection that is back in the pool afterwards.
+async fn fetch_pooled<P: MediaPurpose>(
+    media: &Media<P>,
+    id: kit_db::Uuid,
+) -> Result<Option<Row>, ApiError> {
+    let mut conn = media.db().pool().acquire().await.map_err(db_err)?;
+    fetch(&mut conn, id).await.map_err(db_err)
 }
 
 /// `media_size_mismatch` / `media_type_mismatch` when the stored object is not the announced one.
@@ -284,6 +281,8 @@ fn content_fits(content_type: &str, bytes: &[u8]) -> bool {
             // AVIF, HEIC and the rest of the ISO media family.
             || bytes.get(4..8) == Some(b"ftyp")
             || bytes.starts_with(b"BM")
+            // ICO (favicons).
+            || bytes.starts_with(b"\0\0\x01\0")
             || bytes.starts_with(b"II*\0")
             || bytes.starts_with(b"MM\0*");
     }
@@ -311,7 +310,7 @@ fn public_or_none_view<P: MediaPurpose>(
 pub(crate) async fn get_one<S, P>(
     State(state): State<S>,
     caller: Caller,
-    Path(id): Path<String>,
+    Path(id): Path<Uuid>,
 ) -> Result<Json<MediaView<P>>, ApiError>
 where
     P: MediaPurpose,
@@ -320,7 +319,6 @@ where
 {
     let media = Media::<P>::from_ref(&state);
     let user = caller.user()?;
-    let id = parse_id(&id)?;
     let storage = media.storage()?;
     let mut conn = media.db().pool().acquire().await.map_err(db_err)?;
     let row = fetch(&mut conn, id)
@@ -397,6 +395,36 @@ where
 #[cfg(test)]
 mod tests {
     use super::content_fits;
+    use crate::{ATTACHMENTS, AVATARS, BRAND_IMAGES, DOCUMENTS, IMAGES, VIDEOS};
+
+    #[test]
+    fn a_real_file_of_every_built_in_type_fits() {
+        for (mime, _) in [
+            IMAGES,
+            AVATARS,
+            BRAND_IMAGES,
+            ATTACHMENTS,
+            DOCUMENTS,
+            VIDEOS,
+        ]
+        .concat()
+        {
+            let real: &[u8] = match mime {
+                "image/jpeg" => b"\xff\xd8\xff\xe0\0\x10JFIF",
+                "image/png" => b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR",
+                "image/webp" => b"RIFF\x04\0\0\0WEBPVP8 ",
+                "image/avif" => b"\0\0\0\x20ftypavif",
+                "image/gif" => b"GIF89a",
+                "image/x-icon" | "image/vnd.microsoft.icon" => b"\0\0\x01\0\x01\0\x20\x20",
+                "application/pdf" => b"%PDF-1.7",
+                "text/plain" => b"hello",
+                "video/mp4" => b"\0\0\0\x20ftypisom",
+                "video/webm" => b"\x1a\x45\xdf\xa3",
+                other => panic!("no sample for {other}"),
+            };
+            assert!(content_fits(mime, real), "{mime}");
+        }
+    }
 
     #[test]
     fn content_is_checked_against_the_announced_type() {

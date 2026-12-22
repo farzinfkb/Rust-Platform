@@ -1,10 +1,15 @@
-//! Account deletion request, staff decision and data export (decisions §79, AUTH-31).
+//! Account deletion request, staff decision and data export.
 //!
 //! The other modules are stood in by a fake `AccountDataPort` the test can set (a blocker, a
 //! failure, rows per user); the real ports against real tables are checked in app-server
 //! (`account_deletion_tests.rs`).
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::type_complexity)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::type_complexity,
+    reason = "a failed test should panic"
+)]
 
 #[path = "support/source_roles.rs"]
 mod source_roles;
@@ -748,6 +753,26 @@ async fn approval_anonymises_the_user_and_the_account_cannot_sign_in_again() {
     .execute(e.pool())
     .await
     .unwrap();
+    // A sign-in code of the phone, a code sent to a contact that belongs to nobody, and Telegram
+    // sign-ins; one of each is somebody else's and stays.
+    kit_db::sqlx::query(
+        "INSERT INTO auth.otp_challenges (id, kind, value, code_hash, expires_at, user_id) VALUES
+           (gen_random_uuid(), 'phone', '+989121234567', '\\x00', now(), NULL),
+           (gen_random_uuid(), 'email', 'next@example.com', '\\x00', now(), $1),
+           (gen_random_uuid(), 'email', 'stranger@example.com', '\\x00', now(), NULL)",
+    )
+    .bind(user)
+    .execute(e.pool())
+    .await
+    .unwrap();
+    kit_db::sqlx::query(
+        "INSERT INTO auth.telegram_logins (id, token_hash, browser_hash, telegram_id, display_name, expires_at)
+         VALUES (gen_random_uuid(), 'a', 'a', 555001, 'Sara', now()),
+                (gen_random_uuid(), 'b', 'b', 555002, 'Other', now())",
+    )
+    .execute(e.pool())
+    .await
+    .unwrap();
     let notice = kit_db::new_id();
     kit_db::sqlx::query(
         "INSERT INTO auth.contact_notices (id, user_id, kind, email) VALUES ($1, $2, 'phone', 'sara@example.com')",
@@ -772,7 +797,7 @@ async fn approval_anonymises_the_user_and_the_account_cannot_sign_in_again() {
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["status"], "approved");
     assert_eq!(v["decided_by"], boss_id.to_string());
-    // The Telegram link going away is announced once (decisions §112), with the user id only.
+    // The Telegram link going away is announced once, with the user id only.
     let unlinked: Vec<kit_db::sqlx::types::JsonValue> = kit_db::sqlx::query_scalar(
         "SELECT payload FROM kit_jobs.jobs WHERE kind = 'auth.telegram_unlinked'",
     )
@@ -813,6 +838,17 @@ async fn approval_anonymises_the_user_and_the_account_cannot_sign_in_again() {
     ] {
         assert_eq!(e.count(sql, user).await, 0, "{sql}");
     }
+    let codes: Vec<String> = kit_db::sqlx::query_scalar("SELECT value FROM auth.otp_challenges")
+        .fetch_all(e.pool())
+        .await
+        .unwrap();
+    assert_eq!(codes, ["stranger@example.com"]);
+    let telegram: Vec<i64> =
+        kit_db::sqlx::query_scalar("SELECT telegram_id FROM auth.telegram_logins")
+            .fetch_all(e.pool())
+            .await
+            .unwrap();
+    assert_eq!(telegram, [555_002]);
     let leftover: Option<String> =
         kit_db::sqlx::query_scalar("SELECT email FROM auth.contact_notices WHERE id = $1")
             .bind(notice)
@@ -889,6 +925,117 @@ async fn approval_anonymises_the_user_and_the_account_cannot_sign_in_again() {
             (StatusCode::CONFLICT, Some("invalid_state"))
         );
     }
+}
+
+#[tokio::test]
+async fn a_contact_change_racing_the_approval_leaves_no_contact_on_the_erased_account() {
+    let e = env().await;
+    let user = e.customer("+989121234567", "Sara").await;
+    let token = e.session(user, "customer").await;
+    assert_eq!(e.file(&token).await.0, StatusCode::CREATED);
+    let request = e.pending_request(user).await;
+    let (_, boss) = e.staff("boss@example.com", &[PERM]).await;
+    e.clear_limits().await;
+    let phone = json!({"phone": "09351112233"});
+    let (st, v, _) = e
+        .call("POST", "/api/v1/me/contact/otp", Some(phone), Some(&token))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    // The approval has started and waits for the identity; the change arrives meanwhile.
+    let mut hold = e.pool().begin().await.unwrap();
+    kit_db::sqlx::query("SELECT 1 FROM auth.identities WHERE user_id = $1 FOR UPDATE")
+        .bind(user)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let pause = |ms| tokio::time::sleep(std::time::Duration::from_millis(ms));
+    let path = format!("/api/v1/admin/deletion-requests/{request}/approve");
+    let (approved, changed, ()) = tokio::join!(
+        e.call(
+            "POST",
+            &path,
+            Some(json!({"reason": "confirmed by phone"})),
+            Some(&boss)
+        ),
+        async {
+            pause(400).await;
+            e.call(
+                "POST",
+                "/api/v1/me/contact/verify",
+                Some(json!({"phone": "09351112233", "code": CODE})),
+                Some(&token),
+            )
+            .await
+        },
+        async {
+            pause(1000).await;
+            hold.commit().await.unwrap();
+        }
+    );
+    assert_eq!(approved.0, StatusCode::OK, "{}", approved.1);
+    assert_eq!(changed.0, StatusCode::UNAUTHORIZED, "{}", changed.1);
+    assert_eq!(
+        e.count(
+            "SELECT count(*) FROM auth.identities WHERE user_id = $1",
+            user
+        )
+        .await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_profile_change_racing_the_approval_writes_nothing_on_the_erased_account() {
+    let e = env().await;
+    let user = e.customer("+989121234567", "Sara").await;
+    let token = e.session(user, "customer").await;
+    assert_eq!(e.file(&token).await.0, StatusCode::CREATED);
+    let request = e.pending_request(user).await;
+    let (_, boss) = e.staff("boss@example.com", &[PERM]).await;
+    e.clear_limits().await;
+
+    // The approval has started and waits for the identity; the new name arrives meanwhile.
+    let mut hold = e.pool().begin().await.unwrap();
+    kit_db::sqlx::query("SELECT 1 FROM auth.identities WHERE user_id = $1 FOR UPDATE")
+        .bind(user)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let pause = |ms| tokio::time::sleep(std::time::Duration::from_millis(ms));
+    let path = format!("/api/v1/admin/deletion-requests/{request}/approve");
+    let (approved, changed, ()) = tokio::join!(
+        e.call(
+            "POST",
+            &path,
+            Some(json!({"reason": "confirmed by phone"})),
+            Some(&boss)
+        ),
+        async {
+            pause(400).await;
+            e.call(
+                "PATCH",
+                "/api/v1/me",
+                Some(json!({"display_name": "Sara Again"})),
+                Some(&token),
+            )
+            .await
+        },
+        async {
+            pause(1000).await;
+            hold.commit().await.unwrap();
+        }
+    );
+    assert_eq!(approved.0, StatusCode::OK, "{}", approved.1);
+    assert_eq!(changed.0, StatusCode::UNAUTHORIZED, "{}", changed.1);
+    assert_eq!(
+        e.count(
+            "SELECT count(*) FROM auth.users WHERE id = $1 AND display_name LIKE 'Sara%'",
+            user
+        )
+        .await,
+        0
+    );
 }
 
 #[tokio::test]

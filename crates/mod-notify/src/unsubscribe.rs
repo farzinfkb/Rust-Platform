@@ -1,4 +1,4 @@
-//! One-click marketing unsubscribe (decisions §100, RFC 8058).
+//! One-click marketing unsubscribe (RFC 8058).
 //!
 //! The link in every campaign mail carries a signed token `u1.<payload>.<mac>`: the payload is the
 //! customer id and the campaign id (16 bytes each), the mac an HMAC-SHA256 over a fixed label and
@@ -15,14 +15,14 @@
 use axum::{
     Json,
     body::Bytes,
-    extract::{FromRef, Path, State},
+    extract::{FromRef, State},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
 use kit_db::Uuid;
-use kit_http::ApiError;
+use kit_http::{ApiError, Path};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -44,7 +44,9 @@ const MAX_TOKEN_LEN: usize = 128;
 /// strings and never change them: a new label invalidates every link already mailed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SignerLabels {
+    /// Input of the signing-key derivation.
     pub key: &'static [u8],
+    /// Prefix of every signed payload.
     pub mac: &'static [u8],
 }
 
@@ -61,14 +63,16 @@ impl std::fmt::Debug for UnsubscribeSigner {
     }
 }
 
+#[allow(
+    clippy::expect_used,
+    clippy::missing_panics_doc,
+    reason = "HMAC takes a key of any length"
+)]
 impl UnsubscribeSigner {
     /// Derives the signing key from a server secret (never used directly, so the secret's other
     /// uses cannot be turned into valid tokens): `HMAC-SHA256(master, labels.key)`.
     pub fn derive(master: &[u8], labels: SignerLabels) -> Self {
-        let mut mac = HmacSha256::new_from_slice(master).unwrap_or_else(|_| {
-            // HMAC accepts any key length; this branch cannot be reached.
-            HmacSha256::new_from_slice(labels.key).expect("fixed key")
-        });
+        let mut mac = HmacSha256::new_from_slice(master).expect("any key length is accepted");
         mac.update(labels.key);
         UnsubscribeSigner {
             key: mac.finalize().into_bytes().into(),
@@ -83,7 +87,7 @@ impl UnsubscribeSigner {
         m
     }
 
-    /// The token for `user` and `campaign` (the nil id for a test send).
+    /// The token for `user` and `campaign` (a test mail names the real campaign too).
     pub fn sign(&self, user: Uuid, campaign: Uuid) -> String {
         let mut payload = [0u8; 32];
         payload[..16].copy_from_slice(user.as_bytes());
@@ -308,7 +312,11 @@ where
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        reason = "a failed test should panic"
+    )]
     use super::*;
 
     const LABELS: SignerLabels = SignerLabels {

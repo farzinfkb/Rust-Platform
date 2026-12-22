@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 /// One account in the customer list. `email` and `phone` are shown as stored (E.164 phone).
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct AdminUserSummary {
+pub(crate) struct AdminUserSummary {
     pub id: Uuid,
     pub display_name: Option<String>,
     /// The user's e-mail identity (a verified one first).
@@ -26,21 +26,20 @@ pub struct AdminUserSummary {
     pub created_at: DateTime<Utc>,
     /// Most recent session activity; absent when the user never signed in.
     pub last_seen_at: Option<DateTime<Utc>>,
-    /// Public URL of the profile picture; absent when there is none or storage is off
-    /// (decisions §87).
+    /// Public URL of the profile picture; absent when there is none or storage is off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avatar_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct AdminUserPage {
+pub(crate) struct AdminUserPage {
     pub results: Vec<AdminUserSummary>,
     pub count: i64,
 }
 
 /// A sign-in identity of a user.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct IdentityView {
+pub(crate) struct IdentityView {
     /// `phone`, `email`, `google` or `telegram`.
     pub kind: String,
     /// The address or number for `phone` and `email`; absent for provider ids.
@@ -51,7 +50,7 @@ pub struct IdentityView {
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct AdminUser {
+pub(crate) struct AdminUser {
     pub id: Uuid,
     pub display_name: Option<String>,
     pub email: Option<String>,
@@ -62,7 +61,7 @@ pub struct AdminUser {
     pub created_at: DateTime<Utc>,
     pub last_seen_at: Option<DateTime<Utc>>,
     pub identities: Vec<IdentityView>,
-    /// Public URL of the profile picture; present only when one is set (decisions §87).
+    /// Public URL of the profile picture; present only when one is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
     /// Why the account was blocked (from the latest block); present only while it is blocked
@@ -73,15 +72,15 @@ pub struct AdminUser {
 
 /// Optional body of `POST /admin/users/{id}/block`.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
-pub struct BlockBody {
+pub(crate) struct BlockBody {
     /// Why the account is blocked; trimmed, at most 500 characters, empty means none.
     pub reason: Option<String>,
 }
 
-/// What `POST /admin/customers/bulk` does to every listed account (decisions §114).
+/// What `POST /admin/customers/bulk` does to every listed account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum CustomerBulkAction {
+pub(crate) enum CustomerBulkAction {
     /// Same as `POST /admin/users/{id}/block`: ends every session.
     Block,
     /// Same as `POST /admin/users/{id}/unblock`.
@@ -90,7 +89,7 @@ pub enum CustomerBulkAction {
 
 /// Body of `POST /admin/customers/bulk`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct CustomerBulkRequest {
+pub(crate) struct CustomerBulkRequest {
     /// 1 to 100 distinct account ids (a repeated id is 422).
     pub ids: Vec<Uuid>,
     pub action: CustomerBulkAction,
@@ -101,7 +100,7 @@ pub struct CustomerBulkRequest {
 /// The outcome for one account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum CustomerBulkStatus {
+pub(crate) enum CustomerBulkStatus {
     /// Changed (and audited).
     Ok,
     /// No such account.
@@ -113,7 +112,7 @@ pub enum CustomerBulkStatus {
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct CustomerBulkItem {
+pub(crate) struct CustomerBulkItem {
     pub id: Uuid,
     pub status: CustomerBulkStatus,
     /// With `invalid`: `self_action_denied`, `staff_account_protected`, `invalid_state` (deleted
@@ -123,7 +122,7 @@ pub struct CustomerBulkItem {
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct CustomerBulkResult {
+pub(crate) struct CustomerBulkResult {
     /// One entry per id, in request order.
     pub results: Vec<CustomerBulkItem>,
 }
@@ -139,7 +138,7 @@ pub(crate) fn customer_bulk_example() -> Value {
 
 /// Body of `POST /admin/users/{id}/contact`: exactly one of `phone` and `email`, and why.
 #[derive(Clone, Deserialize, JsonSchema)]
-pub struct ContactChangeBody {
+pub(crate) struct ContactChangeBody {
     /// The customer's new phone number (Iranian mobile; Persian digits accepted).
     #[serde(default)]
     pub phone: Option<String>,
@@ -158,7 +157,7 @@ impl std::fmt::Debug for ContactChangeBody {
 
 /// What a staff contact change did. Values are masked (`0912***4567`, `a***@example.com`).
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct ContactChanged {
+pub(crate) struct ContactChanged {
     /// `phone` or `email`.
     pub kind: String,
     /// The replaced value, masked; absent when the customer had none of this kind.
@@ -177,7 +176,7 @@ pub(crate) fn contact_changed_example() -> Value {
 
 /// One live session of an account. Never carries the token or its hash.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct AdminSession {
+pub(crate) struct AdminSession {
     pub id: Uuid,
     pub created_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,
@@ -195,7 +194,7 @@ pub struct AdminSession {
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct AdminSessionList {
+pub(crate) struct AdminSessionList {
     /// Newest first, at most 100.
     pub results: Vec<AdminSession>,
     /// All live sessions of the account (may exceed the 100 listed).
@@ -203,8 +202,9 @@ pub struct AdminSessionList {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct UserListQuery {
-    /// Matches an id exactly, or part of the display name, e-mail or phone.
+pub(crate) struct UserListQuery {
+    /// An exact id, the start of words of the display name or e-mail (every typed word must match),
+    /// or the first or last digits of the phone.
     pub search: Option<String>,
     /// `active`, `blocked` or `deleted`.
     pub status: Option<String>,
@@ -217,7 +217,7 @@ pub struct UserListQuery {
 // ---- staff -------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct AdminStaff {
+pub(crate) struct AdminStaff {
     pub id: Uuid,
     pub email: String,
     pub display_name: Option<String>,
@@ -234,20 +234,20 @@ pub struct AdminStaff {
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct AdminStaffPage {
+pub(crate) struct AdminStaffPage {
     pub results: Vec<AdminStaff>,
     pub count: i64,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct StaffListQuery {
+pub(crate) struct StaffListQuery {
     pub page: Option<u32>,
     pub page_size: Option<u32>,
 }
 
-/// The password is hashed at once and never returned or logged.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct StaffCreate {
+/// The password is hashed at once and never returned or logged; `Debug` hides it.
+#[derive(Clone, Deserialize, JsonSchema)]
+pub(crate) struct StaffCreate {
     pub email: String,
     /// Initial password, at least 12 characters; tell the new member through another channel.
     pub password: String,
@@ -256,17 +256,34 @@ pub struct StaffCreate {
     pub roles: Vec<String>,
 }
 
-/// Shown once: the new member scans `otpauth_uri` (QR) into an authenticator app.
-#[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct StaffEnrolment {
+impl std::fmt::Debug for StaffCreate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaffCreate")
+            .field("roles", &self.roles)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Shown once: the new member scans `otpauth_uri` (QR) into an authenticator app. `Debug` hides it
+/// (it holds the TOTP secret).
+#[derive(Clone, Serialize, JsonSchema)]
+pub(crate) struct StaffEnrolment {
     pub id: Uuid,
     pub otpauth_uri: String,
+}
+
+impl std::fmt::Debug for StaffEnrolment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaffEnrolment")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 // ---- roles -------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct RoleView {
+pub(crate) struct RoleView {
     pub id: Uuid,
     pub name: String,
     pub description: Option<String>,
@@ -283,13 +300,13 @@ pub struct RoleView {
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct RolePage {
+pub(crate) struct RolePage {
     pub results: Vec<RoleView>,
     pub count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct PermissionView {
+pub(crate) struct PermissionView {
     pub name: String,
     /// The part before the dot (`orders` in `orders.view`).
     pub module: String,
@@ -297,14 +314,14 @@ pub struct PermissionView {
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct PermissionPage {
+pub(crate) struct PermissionPage {
     pub results: Vec<PermissionView>,
     pub count: i64,
 }
 
 /// Roles made here are always staff roles.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct RoleCreate {
+pub(crate) struct RoleCreate {
     /// 2..=40 characters: `a-z`, `0-9`, `_`; starts with a letter.
     pub name: String,
     pub description: Option<String>,
@@ -313,7 +330,7 @@ pub struct RoleCreate {
 
 /// Partial update: absent keeps, `null` clears `description`.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
-pub struct RolePatch {
+pub(crate) struct RolePatch {
     pub name: Option<String>,
     #[serde(default, deserialize_with = "double_option")]
     pub description: Option<Option<String>>,
@@ -329,14 +346,14 @@ where
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct RoleGrant {
+pub(crate) struct RoleGrant {
     pub role: String,
 }
 
 // ---- audit -------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct AdminAuditEntry {
+pub(crate) struct AdminAuditEntry {
     pub id: Uuid,
     pub actor_id: Uuid,
     /// e.g. `user.block`, `staff.create`, `role.update`, `user.role_grant`.
@@ -350,13 +367,13 @@ pub struct AdminAuditEntry {
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct AdminAuditPage {
+pub(crate) struct AdminAuditPage {
     pub results: Vec<AdminAuditEntry>,
     pub count: i64,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct AdminAuditQuery {
+pub(crate) struct AdminAuditQuery {
     pub action: Option<String>,
     pub actor_id: Option<Uuid>,
     pub target_id: Option<Uuid>,
@@ -440,4 +457,30 @@ pub(crate) fn audit_page_example() -> Value {
     json!({"results": [{"id": UID, "actor_id": UID2, "action": "user.block", "target_kind": "user",
                          "target_id": UID, "detail": {"from": "active", "to": "blocked"},
                          "created_at": "2026-12-13T10:02:00Z"}], "count": 1})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StaffCreate, StaffEnrolment};
+
+    #[test]
+    fn debug_shows_no_password_and_no_totp_secret() {
+        let create = StaffCreate {
+            email: "boss@example.com".into(),
+            password: "correct horse battery".into(),
+            display_name: Some("Boss".into()),
+            roles: vec!["owner".into()],
+        };
+        let shown = format!("{create:?}");
+        assert!(shown.contains("owner"));
+        assert!(
+            !shown.contains("horse") && !shown.contains("boss@"),
+            "{shown}"
+        );
+        let enrolment = StaffEnrolment {
+            id: kit_db::new_id(),
+            otpauth_uri: "otpauth://totp/x?secret=ABC".into(),
+        };
+        assert!(!format!("{enrolment:?}").contains("secret"));
+    }
 }

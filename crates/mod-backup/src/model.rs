@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 /// One backup run.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, sqlx::FromRow)]
 pub struct BackupRun {
+    /// Id of the run.
     pub id: Uuid,
+    /// When the run began (RFC 3339).
     pub started_at: DateTime<Utc>,
     /// Empty while the run is `running` (or if the process died mid-run).
     pub finished_at: Option<DateTime<Utc>>,
@@ -14,6 +16,7 @@ pub struct BackupRun {
     pub status: String,
     /// Size of the whole encrypted file in bytes (before splitting).
     pub size_bytes: Option<i64>,
+    /// Number of files the backup was split into and sent as; empty unless the run succeeded.
     pub parts: Option<i32>,
     /// sha256 (hex) of the whole encrypted file; the same value is in every part's caption.
     pub sha256: Option<String>,
@@ -25,9 +28,11 @@ pub struct BackupRun {
 /// The staff view: whether the backup is on and the most recent runs, newest first.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct BackupList {
+    /// Whether the daily backup is configured.
     pub enabled: bool,
     /// Daily start time (UTC hour); empty when the backup is off.
     pub hour_utc: Option<u8>,
+    /// Recent runs, newest first.
     pub items: Vec<BackupRun>,
 }
 

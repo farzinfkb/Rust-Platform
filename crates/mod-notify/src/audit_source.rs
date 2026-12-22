@@ -1,4 +1,4 @@
-//! Read-only audit source over this module's own audit tables (decisions §80). Summaries are
+//! Read-only audit source over this module's own audit tables. Summaries are
 //! masked: only allow-listed keys and identifier-shaped values, never reasons, notes or contact data.
 
 use async_trait::async_trait;
@@ -16,7 +16,7 @@ fn summarize_0(_a: &str, m: &Value) -> String {
         summary::changed_keys(&m["before"], &m["after"]),
     ])
 }
-// Campaign actions (decisions §100): counts, formats and statuses only, never a subject, a body
+// Campaign actions: counts, formats and statuses only, never a subject, a body
 // or an address.
 fn summarize_1(_a: &str, m: &Value) -> String {
     summary::facts(

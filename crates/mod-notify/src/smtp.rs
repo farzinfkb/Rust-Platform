@@ -2,11 +2,12 @@
 //! requires STARTTLS (no plaintext fallback). The mail goes straight to the SMTP host, not
 //! through the egress relay. Errors never carry the recipient, the code or the password.
 
+#[cfg(test)]
 use std::time::Duration;
 
 use kit_egress::Secret;
 use lettre::{
-    AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
+    Message,
     message::{Body, Mailbox, MultiPart, SinglePart, header::ContentType},
     transport::smtp::authentication::Credentials,
 };
@@ -14,14 +15,17 @@ use lettre::{
 use crate::{
     NotifyError,
     catalog::{AUTH_OTP, Channel},
-    mail_failover::{FailoverPolicy, Lane, MailTransportStats, Route, is_recipient_rejection},
+    mail_failover::{
+        FailoverPolicy, Lane, MailTransportStats, Route, is_about_address, is_recipient_rejection,
+    },
     render::Overrides,
+    smtp_transport::Transport,
 };
 
 /// Port that means implicit TLS (SMTPS).
 pub const SMTPS_PORT: u16 = 465;
+/// Mail submission port, secured with STARTTLS.
 pub const DEFAULT_SUBMISSION_PORT: u16 = 587;
-const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How the connection is secured. Plaintext does not exist on purpose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,14 +47,18 @@ impl SmtpTls {
     }
 }
 
-/// The optional second transport (INT-06, decisions §111). Same TLS rules as the primary.
+/// The optional second transport. Same TLS rules as the primary.
 #[derive(Clone)]
 pub struct SmtpFallback {
+    /// SMTP server host name.
     pub host: String,
+    /// SMTP server port.
     pub port: u16,
+    /// How the connection is secured.
     pub tls: SmtpTls,
     /// Authentication is used only when both are set.
     pub username: Option<String>,
+    /// Password for `username`.
     pub password: Option<Secret>,
     /// Envelope and header address when the fallback provider signs for another domain
     /// (SPF/DKIM). `None`: the primary `MAIL_FROM`.
@@ -69,15 +77,22 @@ impl std::fmt::Debug for SmtpFallback {
     }
 }
 
+/// Settings of the SMTP mailer.
 #[derive(Clone)]
 pub struct SmtpConfig {
+    /// Host name of the primary SMTP server.
     pub host: String,
+    /// Port of the primary SMTP server.
     pub port: u16,
+    /// How the connection to the primary is secured.
     pub tls: SmtpTls,
     /// Authentication is used only when both are set.
     pub username: Option<String>,
+    /// Password for `username`.
     pub password: Option<Secret>,
+    /// Envelope and header sender address (`MAIL_FROM`).
     pub from_address: String,
+    /// Default sender display name (`MAIL_FROM_NAME`); blank means none.
     pub from_name: String,
     /// Brand shown in the subject and the body.
     pub brand: String,
@@ -98,18 +113,29 @@ impl std::fmt::Debug for SmtpConfig {
     }
 }
 
+/// What a second copy of a message would mean.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Copies {
+    /// Harmless: try the other transport whenever the outcome is unknown.
+    Allowed,
+    /// Not wanted: stop when the message may already have been delivered.
+    Avoid,
+}
+
 #[derive(Clone)]
 struct FallbackLane {
-    transport: AsyncSmtpTransport<Tokio1Executor>,
+    transport: Transport,
     /// Set only when it differs from the primary address.
     from_address: Option<lettre::Address>,
 }
 
+/// SMTP mailer for login codes and customer mails, with an optional fallback transport. Clones
+/// share the breaker and the counters.
 #[derive(Clone)]
 pub struct Smtp {
     cfg: SmtpConfig,
     from: Mailbox,
-    transport: AsyncSmtpTransport<Tokio1Executor>,
+    transport: Transport,
     fallback: Option<FallbackLane>,
     stats: MailTransportStats,
     /// Where template overrides are read per send (none: always the code defaults).
@@ -122,7 +148,12 @@ pub struct Smtp {
 }
 
 impl Smtp {
-    /// Builds the transport (no connection is made here). Fails on a bad host or from address.
+    /// Builds the transports; the first send connects.
+    ///
+    /// # Errors
+    ///
+    /// A sentence naming the setting when a host name or a sender address is not valid; it never
+    /// repeats the value.
     pub fn new(cfg: SmtpConfig) -> Result<Self, String> {
         let from_address = cfg
             .from_address
@@ -183,20 +214,29 @@ impl Smtp {
         self.stats.clone()
     }
 
+    /// [`Smtp::try_lanes`]; an unknown outcome is only told apart when a copy would matter.
+    async fn dispatch(&self, message: Message, copies: Copies) -> Result<Lane, NotifyError> {
+        match self.try_lanes(message, copies).await {
+            Err(NotifyError::Uncertain) if copies == Copies::Allowed => {
+                Err(NotifyError::Unreachable)
+            }
+            r => r,
+        }
+    }
+
     /// Sends through the primary, or through the fallback when the primary fails for its own
     /// reasons (see `mail_failover.rs`). Returns the transport that accepted the mail. Errors
     /// never carry the recipient.
-    async fn dispatch(&self, message: Message) -> Result<Lane, NotifyError> {
+    async fn try_lanes(&self, message: Message, copies: Copies) -> Result<Lane, NotifyError> {
         let stats = &self.stats;
         let Some(fb) = &self.fallback else {
-            return match self.transport.send(message).await {
-                Ok(_) => {
+            return match self.transport.send(&message).await {
+                Ok(()) => {
                     stats.sent(Lane::Primary);
                     Ok(Lane::Primary)
                 }
                 Err(e) => {
-                    let e = map_error(&e);
-                    if is_recipient_rejection(&e) {
+                    if is_about_address(&e) {
                         stats.rejected();
                     } else {
                         stats.failed(Lane::Primary);
@@ -213,7 +253,7 @@ impl Smtp {
         if route == Route::FallbackFirst {
             match self.send_fallback(fb, &message).await {
                 Ok(()) => return Ok(Lane::Fallback),
-                Err(e) if is_recipient_rejection(&e) => return Err(e),
+                Err(e) if final_answer(&e, copies) => return Err(e),
                 Err(_) => stats.failover(),
             }
             return match self.send_primary(&message).await {
@@ -223,14 +263,14 @@ impl Smtp {
         }
         match self.send_primary(&message).await {
             Ok(()) => Ok(Lane::Primary),
-            Err(e) if is_recipient_rejection(&e) => Err(e),
+            Err(e) if final_answer(&e, copies) => Err(e),
             Err(primary_err) => {
                 stats.failover();
                 tracing::warn!(error = %primary_err, "primary mail transport failed, trying the fallback");
                 match self.send_fallback(fb, &message).await {
                     Ok(()) => Ok(Lane::Fallback),
                     // The address is bad: tell the caller that, not the provider trouble.
-                    Err(e) if is_recipient_rejection(&e) => Err(e),
+                    Err(e) if final_answer(&e, copies) => Err(e),
                     Err(_) => Err(primary_err),
                 }
             }
@@ -240,8 +280,8 @@ impl Smtp {
     /// One try on the primary; feeds the breaker and the counters.
     async fn send_primary(&self, message: &Message) -> Result<(), NotifyError> {
         let breaker = &self.stats.shared().breaker;
-        match self.transport.send(message.clone()).await {
-            Ok(_) => {
+        match self.transport.send(message).await {
+            Ok(()) => {
                 if breaker.primary_ok() {
                     tracing::info!("mail: primary transport is back");
                 }
@@ -249,8 +289,7 @@ impl Smtp {
                 Ok(())
             }
             Err(e) => {
-                let e = map_error(&e);
-                if is_recipient_rejection(&e) {
+                if is_about_address(&e) {
                     // The provider answered: it is alive, the address is the problem.
                     breaker.primary_ok();
                     self.stats.rejected();
@@ -269,7 +308,7 @@ impl Smtp {
     /// One try on the fallback, under its own sender address when it has one.
     async fn send_fallback(&self, fb: &FallbackLane, message: &Message) -> Result<(), NotifyError> {
         let result = match &fb.from_address {
-            None => fb.transport.send(message.clone()).await.map(|_| ()),
+            None => fb.transport.send(message).await,
             Some(addr) => {
                 let mut m = message.clone();
                 let name = m
@@ -281,10 +320,7 @@ impl Smtp {
                 let envelope =
                     lettre::address::Envelope::new(Some(addr.clone()), m.envelope().to().to_vec())
                         .map_err(|_| NotifyError::BadResponse)?;
-                fb.transport
-                    .send_raw(&envelope, &m.formatted())
-                    .await
-                    .map(|_| ())
+                fb.transport.send_raw(&envelope, &m.formatted()).await
             }
         };
         match result {
@@ -293,8 +329,7 @@ impl Smtp {
                 Ok(())
             }
             Err(e) => {
-                let e = map_error(&e);
-                if is_recipient_rejection(&e) {
+                if is_about_address(&e) {
                     self.stats.rejected();
                 } else {
                     self.stats.failed(Lane::Fallback);
@@ -311,9 +346,9 @@ impl Smtp {
         self
     }
 
-    /// Reads the sender display name staff set in the brand settings on every send (decisions
-    /// §108). The address always stays `MAIL_FROM`. When the port has no name or fails, the
-    /// name from `MAIL_FROM_NAME` is used.
+    /// Reads the sender display name staff set in the brand settings on every send. The address
+    /// always stays `MAIL_FROM`. When the port has no name or fails, the name from `MAIL_FROM_NAME`
+    /// is used.
     #[must_use]
     pub fn with_sender_port(
         mut self,
@@ -362,6 +397,21 @@ impl Smtp {
 
     /// Sends a login code. `valid_minutes` is how long the code stays valid; `locale` decides
     /// which language comes first (`en`, otherwise Persian first).
+    ///
+    /// A server that stays silent is given up: after 10 seconds before the message, 20 after it.
+    /// The code then goes through the fallback, if there is one, even when the first may have
+    /// arrived.
+    ///
+    /// # Errors
+    ///
+    /// * [`NotifyError::BadRecipient`]: not an e-mail address, or a code that is not letters and
+    ///   digits.
+    /// * [`NotifyError::Provider`] with 550 to 553: the address was refused; any other code is
+    ///   about the account or the sender.
+    /// * [`NotifyError::Provider`] with 450: the server could not check the address for now (its
+    ///   domain has no answer); trying again may help.
+    /// * [`NotifyError::Unreachable`]: no server took it; trying again may help.
+    /// * [`NotifyError::BadResponse`]: TLS failed or the server lacks something the mail needs.
     pub async fn send_otp(
         &self,
         to_email: &str,
@@ -377,12 +427,17 @@ impl Smtp {
         let mut message =
             self.build_otp_message_with(&overrides, to_email, code, valid_minutes, locale)?;
         Self::set_from(&mut message, self.from_mailbox(locale).await);
-        let lane = self.dispatch(message).await?;
+        let lane = self.dispatch(message, Copies::Allowed).await?;
         tracing::info!(transport = lane.as_str(), "otp e-mail sent");
         Ok(())
     }
 
     /// The complete message (headers, multipart text + HTML). Pure: no network.
+    ///
+    /// # Errors
+    ///
+    /// [`NotifyError::BadRecipient`] for a bad address or a code that is not letters and digits,
+    /// [`NotifyError::BadResponse`] when the mail cannot be encoded.
     pub fn build_otp_message(
         &self,
         to_email: &str,
@@ -394,6 +449,10 @@ impl Smtp {
     }
 
     /// Like [`Smtp::build_otp_message`] with staff-edited templates applied.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Smtp::build_otp_message`].
     pub fn build_otp_message_with(
         &self,
         overrides: &Overrides,
@@ -402,7 +461,7 @@ impl Smtp {
         valid_minutes: u32,
         locale: &str,
     ) -> Result<Message, NotifyError> {
-        let to: Mailbox = to_email.parse().map_err(|_| NotifyError::BadRecipient)?;
+        let to = recipient(to_email)?;
         if code.is_empty() || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
             return Err(NotifyError::BadRecipient);
         }
@@ -424,6 +483,11 @@ impl Smtp {
     /// A marketing message: the ordinary one plus `List-Unsubscribe`, `List-Unsubscribe-Post`
     /// (RFC 8058 one click) and `Precedence: bulk`. The URL must be an http(s) address without
     /// spaces, quotes or angle brackets, so it can never break out of the header. Pure.
+    ///
+    /// # Errors
+    ///
+    /// [`NotifyError::BadRecipient`] for a bad address, [`NotifyError::BadResponse`] for a refused
+    /// URL or a mail that cannot be encoded.
     pub fn build_marketing_message(
         &self,
         to_email: &str,
@@ -433,7 +497,7 @@ impl Smtp {
         if !crate::markdown::safe_url(unsubscribe_url) {
             return Err(NotifyError::BadResponse);
         }
-        let to: Mailbox = to_email.parse().map_err(|_| NotifyError::BadRecipient)?;
+        let to = recipient(to_email)?;
         self.build_message_with(
             to,
             &mail.subject,
@@ -522,10 +586,10 @@ impl crate::mail::MailSink for Smtp {
         mail: &crate::mail::CustomerMail,
         locale: &str,
     ) -> Result<(), NotifyError> {
-        let to: Mailbox = to_email.parse().map_err(|_| NotifyError::BadRecipient)?;
+        let to = recipient(to_email)?;
         let message =
             self.build_message(to, &mail.subject, mail.text.clone(), mail.html.clone())?;
-        self.send_from(message, locale).await
+        self.send_from(message, locale, Copies::Allowed).await
     }
 
     async fn send_marketing_in(
@@ -536,7 +600,7 @@ impl crate::mail::MailSink for Smtp {
         locale: &str,
     ) -> Result<(), NotifyError> {
         let message = self.build_marketing_message(to_email, mail, unsubscribe_url)?;
-        self.send_from(message, locale).await
+        self.send_from(message, locale, Copies::Avoid).await
     }
 }
 
@@ -545,9 +609,14 @@ const DEFAULT_LOCALE: &str = "fa";
 
 impl Smtp {
     /// Sends `message` under the sender name of `locale`.
-    async fn send_from(&self, mut message: Message, locale: &str) -> Result<(), NotifyError> {
+    async fn send_from(
+        &self,
+        mut message: Message,
+        locale: &str,
+        copies: Copies,
+    ) -> Result<(), NotifyError> {
         Self::set_from(&mut message, self.from_mailbox(locale).await);
-        let lane = self.dispatch(message).await?;
+        let lane = self.dispatch(message, copies).await?;
         tracing::debug!(transport = lane.as_str(), "mail sent");
         Ok(())
     }
@@ -557,61 +626,55 @@ impl Smtp {
 impl Smtp {
     /// Test only: plaintext transports to local fake servers (production has none).
     pub(crate) fn plaintext_for_tests(mut self, primary: u16, fallback: Option<u16>) -> Self {
-        let plain = |port: u16| {
-            AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1")
-                .port(port)
-                .timeout(Some(Duration::from_secs(5)))
-                .build()
-        };
+        let plain = |port: u16| Transport::plaintext_for_tests(port, Duration::from_secs(5));
         self.transport = plain(primary);
         if let (Some(lane), Some(port)) = (self.fallback.as_mut(), fallback) {
             lane.transport = plain(port);
         }
         self
     }
+
+    /// Test only: a primary that is given up after `limit` per step.
+    pub(crate) fn impatient_for_tests(mut self, primary: u16, limit: Duration) -> Self {
+        self.transport = Transport::plaintext_for_tests(primary, limit);
+        self
+    }
 }
 
-/// One lettre transport; plaintext does not exist. `key` names the host variable in errors
-/// (never the value).
+/// Plaintext does not exist. `key` names the host variable in errors (never the value).
 fn build_transport(
     key: &str,
     host: &str,
     port: u16,
     tls: SmtpTls,
     credentials: Option<(&String, &Secret)>,
-) -> Result<AsyncSmtpTransport<Tokio1Executor>, String> {
-    let builder = match tls {
-        SmtpTls::Implicit => AsyncSmtpTransport::<Tokio1Executor>::relay(host),
-        SmtpTls::StartTls => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(host),
-    }
-    .map_err(|_| format!("{key} is not a valid host name"))?;
-    let mut builder = builder.port(port).timeout(Some(TIMEOUT));
-    if let Some((user, pass)) = credentials {
-        builder = builder.credentials(Credentials::new(user.clone(), pass.expose().to_owned()));
-    }
-    Ok(builder.build())
+) -> Result<Transport, String> {
+    let credentials =
+        credentials.map(|(user, pass)| Credentials::new(user.clone(), pass.expose().to_owned()));
+    Transport::new(host, port, tls, credentials)
+        .map_err(|_| format!("{key} is not a valid host name"))
 }
 
-/// Transient (4xx, connection, timeout) vs permanent (5xx) like the other adapters. The lettre
-/// error text is never forwarded: it may echo the recipient.
-fn map_error(e: &lettre::transport::smtp::Error) -> NotifyError {
-    if e.is_permanent() {
-        let code = e.status().map(|c| i64::from(u16::from(c))).unwrap_or(550);
-        NotifyError::Provider(code)
-    } else if e.is_transient() || e.is_timeout() || e.is_response() {
-        NotifyError::Unreachable
-    } else if e.is_client() || e.is_tls() {
-        NotifyError::BadResponse
-    } else {
-        NotifyError::Unreachable
-    }
+/// The address alone: the `name<address>` form would let a caller write one mailbox in many ways,
+/// past every limit that counts per address, and choose the name the mail shows.
+fn recipient(to_email: &str) -> Result<Mailbox, NotifyError> {
+    let address: lettre::Address = to_email.parse().map_err(|_| NotifyError::BadRecipient)?;
+    Ok(Mailbox::new(None, address))
+}
+
+/// Whether the other transport must not be asked after this error.
+fn final_answer(e: &NotifyError, copies: Copies) -> bool {
+    is_recipient_rejection(e) || (copies == Copies::Avoid && *e == NotifyError::Uncertain)
 }
 
 /// Subject, plain text and HTML of a login-code mail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OtpMail {
+    /// Subject line, taken from the template of the language shown first.
     pub subject: String,
+    /// Plain-text part with both language blocks.
     pub text: String,
+    /// HTML part with both language blocks, everything escaped.
     pub html: String,
 }
 
@@ -948,6 +1011,14 @@ mod tests {
     #[test]
     fn bad_recipient_or_code_is_refused() {
         let s = smtp(587);
+        for named in [
+            "x<user@example.org>",
+            "X <user@example.org>",
+            "<user@example.org>",
+        ] {
+            let built = s.build_otp_message(named, "123456", 2, "fa").map(|_| ());
+            assert_eq!(built, Err(NotifyError::BadRecipient), "{named}");
+        }
         assert_eq!(
             s.build_otp_message("not-an-address", "123456", 2, "fa")
                 .expect_err("must fail"),

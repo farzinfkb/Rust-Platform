@@ -1,4 +1,4 @@
-//! A small, safe renderer for campaign text (decisions §100). No raw HTML ever passes: every
+//! A small, safe renderer for campaign text. No raw HTML ever passes: every
 //! piece of text is escaped, and the only elements produced are the ones below. Supported
 //! markdown: paragraphs, `#`/`##`/`###` headings, `-`/`*` and `1.` lists, `---` rules, `**bold**`,
 //! `*italic*`, `` `code` `` and `[text](https://link)` (http and https only; any other target is
@@ -180,14 +180,13 @@ fn inline(src: &str) -> (String, String) {
     let chars: Vec<char> = src.chars().collect();
     let mut html = String::new();
     let mut text = String::new();
+    let mut links = Links::new(&chars);
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
         match c {
             '[' => {
-                if let Some((label, url, next)) = link_at(&chars, i)
-                    && safe_url(&url)
-                {
+                if let Some((label, url, next)) = links.at(i) {
                     let (lh, lt) = inline(&label);
                     html.push_str(&format!(
                         "<a href=\"{}\" style=\"{LINK_STYLE}\">{lh}</a>",
@@ -258,21 +257,73 @@ fn find_close(chars: &[char], from: usize, pat: &[char]) -> Option<usize> {
     None
 }
 
-/// `[label](url)` starting at `at`: the label, the url and the index after the closing `)`.
-fn link_at(chars: &[char], at: usize) -> Option<(String, String, usize)> {
-    let close = (at + 1..chars.len()).find(|j| chars[*j] == ']')?;
-    if chars.get(close + 1) != Some(&'(') {
-        return None;
+/// Finds links in one line in linear time: what was looked up for one `[` is kept for the next, so a
+/// line of brackets costs no more than a line of text.
+struct Links<'a> {
+    chars: &'a [char],
+    /// The last `]` found, and the safe target that follows it with the index after its `)`.
+    found: Option<(usize, Option<(String, usize)>)>,
+}
+
+impl<'a> Links<'a> {
+    fn new(chars: &'a [char]) -> Self {
+        Self { chars, found: None }
     }
-    let end = (close + 2..chars.len()).find(|j| chars[*j] == ')')?;
-    let label: String = chars[at + 1..close].iter().collect();
-    let url: String = chars[close + 2..end].iter().collect();
-    (!label.trim().is_empty()).then(|| (label, url.trim().to_owned(), end + 1))
+
+    /// `[label](url)` starting at `at`, with a safe url: the label, the url and the index after the
+    /// closing `)`. Calls come with growing `at`.
+    fn at(&mut self, at: usize) -> Option<(String, String, usize)> {
+        let known = self.found.as_ref().is_some_and(|(close, _)| *close > at);
+        if !known {
+            let close = (at + 1..self.chars.len())
+                .find(|j| self.chars[*j] == ']')
+                .unwrap_or(usize::MAX);
+            self.found = Some((close, self.target(close)));
+        }
+        let (close, target) = self.found.as_ref()?;
+        let (url, next) = target.as_ref()?;
+        let label: String = self.chars[at + 1..*close].iter().collect();
+        (!label.trim().is_empty()).then(|| (label, url.clone(), *next))
+    }
+
+    /// The `(url)` after the `]` at `close`. Brackets inside the url may come in pairs, as in
+    /// `/wiki/Rust_(language)`; when they do not, the first `)` ends it.
+    fn target(&self, close: usize) -> Option<(String, usize)> {
+        let open = close.checked_add(1)?;
+        if self.chars.get(open) != Some(&'(') {
+            return None;
+        }
+        let (mut depth, mut first, mut end) = (0_usize, None, None);
+        for (j, c) in self.chars.iter().enumerate().skip(open) {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    first = first.or(Some(j));
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(j);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let read = |end: usize| -> Option<(String, usize)> {
+            let url: String = self.chars[open + 1..end].iter().collect();
+            let url = url.trim();
+            safe_url(url).then(|| (url.to_owned(), end + 1))
+        };
+        end.and_then(read).or_else(|| first.and_then(read))
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        reason = "a failed test should panic"
+    )]
     use super::*;
 
     #[test]
@@ -307,6 +358,38 @@ mod tests {
         // A quote in the target can never leave the attribute.
         let q = render_markdown("[x](https://e.com/\"onmouseover=\"y)");
         assert!(!q.html.contains("<a "), "{}", q.html);
+    }
+
+    #[test]
+    fn a_link_target_may_hold_paired_brackets() {
+        let href = |src: &str| {
+            let html = render_markdown(src).html;
+            let start = html.find("href=\"").expect("a link") + 6;
+            html[start..].split('"').next().unwrap().to_owned()
+        };
+        for (src, url) in [
+            (
+                "[x](https://e.org/Rust_(language)) y",
+                "https://e.org/Rust_(language)",
+            ),
+            ("([x](https://e.org/a))", "https://e.org/a"),
+            // Not paired: the first bracket ends it, as before.
+            ("[x](https://e.org/(a) y", "https://e.org/(a"),
+            ("[a [x](https://e.org/b)", "https://e.org/b"),
+        ] {
+            assert_eq!(href(src), url, "{src}");
+        }
+        let two = render_markdown("[a](https://e.org/1)[b](https://e.org/2)").html;
+        assert_eq!(two.matches("<a ").count(), 2, "{two}");
+    }
+
+    #[test]
+    fn a_line_of_brackets_costs_no_more_than_text() {
+        // Quadratic work takes minutes here.
+        for tail in ["", "]", "](", "](x", "](ftp://e.org)"] {
+            let src = format!("{}{tail}", "[".repeat(1_000_000));
+            assert!(render_markdown(&src).text.starts_with("[["), "{tail}");
+        }
     }
 
     #[test]

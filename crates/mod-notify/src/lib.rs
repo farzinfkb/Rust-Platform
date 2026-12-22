@@ -1,21 +1,21 @@
-//! Outbound notifications (NOT-*, INT-05) and their editable message templates (NOT-12,
-//! decisions §43). Provider errors never carry recipients, codes or API keys: callers may log
-//! them as they are.
+//! Outbound notifications and their editable message templates. Provider errors never carry
+//! recipients, codes or API keys: callers may log them as they are.
 //!
 //! * Adapters: Kavenegar SMS, Telegram, SMTP e-mail (login codes).
 //! * Templates: the code owns the default text of every customisable message (event x channel x
 //!   locale): the module's login-code mail ([`OWN_ENTRIES`]) and the app's messages in its
-//!   [`NotifyCatalog`], with its preference categories. Staff may store an override in `notify.templates`; at render time
-//!   an enabled override replaces the default, deleting it restores the default. Templates are
-//!   plain text with `{{name}}` placeholders from a per-entry allow-list; nothing else is
-//!   interpreted. A login-code template must contain `{{code}}` and may not use it in the subject.
+//!   [`NotifyCatalog`], with its preference categories. Staff may store an override in
+//!   `notify.templates`; at render time an enabled override replaces the default, deleting it
+//!   restores the default. Templates are plain text with `{{name}}` placeholders from a per-entry
+//!   allow-list; nothing else is interpreted. A login-code template must contain `{{code}}` and may
+//!   not use it in the subject.
 //! * Staff API: `notifications.templates.view` (catalog, one template, audit) and
 //!   `notifications.templates.manage` (save, delete; `If-Match` on the version, `0` creates),
 //!   preview with sample values. Every change is audited and queues `notify.template_changed`.
-//! * Preferences (NOT-10, decisions §77): `GET`/`PATCH /api/v1/me/notification-preferences`, the
+//! * Preferences: `GET`/`PATCH /api/v1/me/notification-preferences`, the
 //!   matrix of categories x channels; transactional categories are locked on. [`decide`] is the
 //!   dispatcher's question before every customer message.
-//! * Marketing campaigns (NOT-13, decisions §100): staff drafts, an audience of customers who
+//! * Marketing campaigns: staff drafts, an audience of customers who
 //!   switched the `marketing` e-mail preference on, a background job that sends in rate-limited
 //!   batches with signed one-click unsubscribe links (RFC 8058), and counts-only stats.
 //! * Logs carry event keys and actor ids only, never template texts, values or addresses.
@@ -25,6 +25,7 @@ pub use audit_source::AuditService;
 mod admin;
 mod campaign;
 mod campaign_admin;
+mod campaign_audience;
 mod campaign_run;
 mod catalog;
 mod kavenegar;
@@ -36,6 +37,7 @@ mod model;
 mod preferences;
 mod render;
 mod smtp;
+mod smtp_transport;
 mod telegram;
 mod unsubscribe;
 mod util;
@@ -52,7 +54,8 @@ pub use campaign::{
     MarketingCampaignQuery, MarketingCampaignStats, MarketingCampaignSummary, MarketingFormat,
     MarketingSendBody, MarketingStatus, MarketingTestResult,
 };
-pub use campaign_run::{CAMPAIGNS_JOB, MAX_AUDIENCE, RunConfig, TickReport};
+pub use campaign_audience::MAX_AUDIENCE;
+pub use campaign_run::{CAMPAIGNS_JOB, RunConfig, TickReport};
 pub use catalog::{
     AUTH_OTP, Channel, Entry, MAX_BODY_CHARS, MAX_SUBJECT_CHARS, MAX_TELEGRAM_BODY_CHARS,
     NotifyCatalog, OWN_ENTRIES, Text, Var, check_catalog, text, var,
@@ -85,6 +88,7 @@ pub use unsubscribe::{SignerLabels, UnsubscribeResult, UnsubscribeSigner};
 /// action}` (no text, no actor), dedupe `notify.template_changed:<audit id>`.
 pub const CHANGED_EVENT: &str = "notify.template_changed";
 
+/// Forward-only migrations of the `notify` Postgres schema.
 pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
     schema: "notify",
     baseline: None,
@@ -104,6 +108,11 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             name: "campaigns",
             sql: include_str!("../migrations/0003_campaigns.sql"),
         },
+        Migration {
+            version: 4,
+            name: "campaign_delivery",
+            sql: include_str!("../migrations/0004_campaign_delivery.sql"),
+        },
     ],
 };
 
@@ -111,7 +120,7 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
 pub const PERMISSIONS: &[&str] = &[
     "notifications.templates.view",
     "notifications.templates.manage",
-    // Marketing campaigns (decisions §100), seeded for no role: drafts, counts and test mails;
+    // Marketing campaigns, seeded for no role: drafts, counts and test mails;
     // sending and cancelling.
     "campaigns.manage",
     "campaigns.send",
@@ -128,7 +137,7 @@ pub struct Notify(
     &'static NotifyCatalog,
 );
 
-/// What marketing campaigns need besides the database and the user directory (decisions §100).
+/// What marketing campaigns need besides the database and the user directory.
 #[derive(Clone)]
 pub struct CampaignDeps {
     pub(crate) sink: Option<Arc<dyn MailSink>>,
@@ -141,6 +150,8 @@ pub struct CampaignDeps {
 }
 
 impl CampaignDeps {
+    /// Dependencies for drafting and counting only: add [`CampaignDeps::with_sink`] to test or
+    /// send. Trailing slashes of `public_url` are removed.
     pub fn new(signer: UnsubscribeSigner, public_url: impl Into<String>) -> Self {
         CampaignDeps {
             sink: None,
@@ -166,6 +177,7 @@ impl CampaignDeps {
         self
     }
 
+    /// Replaces the default send pacing and retry limit of the campaigns job.
     #[must_use]
     pub fn with_run_config(mut self, run: RunConfig) -> Self {
         self.run = run;
@@ -215,6 +227,7 @@ impl Notify {
         self.3.as_deref()
     }
 
+    /// The database handle holding the `notify` schema.
     pub fn db(&self) -> &Db {
         &self.0
     }
@@ -246,6 +259,7 @@ const PREFERENCES_ERRORS: &[ErrorSpec] = &[
     err(422, "notification_locked"),
     err(422, "notification_channel_not_linked"),
 ];
+const LIST_ERRORS: &[ErrorSpec] = &[err(404, "not_found"), err(422, "validation_failed")];
 const CAMPAIGN_CREATE_ERRORS: &[ErrorSpec] = &[err(422, "validation_failed")];
 const CAMPAIGN_UPDATE_ERRORS: &[ErrorSpec] = &[
     err(404, "not_found"),
@@ -258,6 +272,7 @@ const CAMPAIGN_COUNT_ERRORS: &[ErrorSpec] = &[
     err(404, "not_found"),
     err(409, "audience_unavailable"),
     err(422, "validation_failed"),
+    err(429, "rate_limited"),
 ];
 const CAMPAIGN_TEST_ERRORS: &[ErrorSpec] = &[
     err(404, "not_found"),
@@ -274,14 +289,15 @@ const CAMPAIGN_SEND_ERRORS: &[ErrorSpec] = &[
     err(412, "precondition_failed"),
     err(422, "validation_failed"),
     err(428, "precondition_required"),
+    err(429, "rate_limited"),
 ];
 const CAMPAIGN_CANCEL_ERRORS: &[ErrorSpec] =
     &[err(404, "not_found"), err(409, "campaign_not_cancelable")];
 const UNSUBSCRIBE_ERRORS: &[ErrorSpec] = &[err(400, "invalid_unsubscribe_link")];
-const AUDIT_ERRORS: &[ErrorSpec] = &[err(404, "not_found"), err(422, "validation_failed")];
 
 /// The module's routes. Register last in the app-server list (the TS generator numbers clashing
 /// type names in route order).
+#[allow(clippy::too_many_lines, reason = "a flat table, one entry per route")]
 pub fn routes<S>() -> Vec<Route<S>>
 where
     Notify: FromRef<S>,
@@ -342,7 +358,7 @@ where
         )
         .query::<TemplateAuditQuery>()
         .returns::<kit_api::Page<TemplateAuditEntry>>(200, model::audit_example)
-        .errors(AUDIT_ERRORS),
+        .errors(LIST_ERRORS),
         Route::new(
             Method::Get,
             "/api/v1/admin/notification-templates/{event}/{channel}/{locale}",
@@ -402,7 +418,7 @@ where
         .returns::<TemplatePreview>(200, model::preview_example)
         .errors(PREVIEW_ERRORS),
 
-        // Marketing campaigns (decisions §100).
+        // Marketing campaigns.
         Route::new(
             Method::Get,
             "/api/v1/admin/campaigns",
@@ -415,7 +431,8 @@ where
             "Marketing e-mail campaigns, newest first, with delivery counts; filter status",
         )
         .query::<MarketingCampaignQuery>()
-        .returns::<kit_api::Page<MarketingCampaignSummary>>(200, campaign::list_example),
+        .returns::<kit_api::Page<MarketingCampaignSummary>>(200, campaign::list_example)
+        .errors(LIST_ERRORS),
         Route::new(
             Method::Post,
             "/api/v1/admin/campaigns",
@@ -552,8 +569,9 @@ where
         )
         .doc(
             "public-unsubscribe",
-            "One-click unsubscribe (RFC 8058): the signed token switches the customer's marketing e-mail consent off; idempotent; the body is ignored (mail clients send List-Unsubscribe=One-Click)",
+            "One-click unsubscribe (RFC 8058): the signed token switches the customer's marketing e-mail consent off; idempotent; mail clients send `List-Unsubscribe=One-Click`, and the page behind the link sends `confirm=1`, which is answered with a page",
         )
+        .no_csrf()
         .returns::<UnsubscribeResult>(200, unsubscribe::result_example)
         .errors(UNSUBSCRIBE_ERRORS)
         .no_mcp(),
@@ -571,8 +589,16 @@ pub enum NotifyError {
     Provider(i64),
     /// The response could not be understood.
     BadResponse,
+    /// The connection broke, or the server fell silent, after the text of a message was sent: it
+    /// may have been delivered.
+    /// Only [`MailSink::send_marketing`] reports this; elsewhere it is [`NotifyError::Unreachable`],
+    /// because a second login code does no harm and a missing one does.
+    Uncertain,
     /// The provider asks to wait before the next call (HTTP 429).
-    RateLimited { retry_after_secs: u64 },
+    RateLimited {
+        /// Seconds to wait, as the provider asked (or a default when it named none).
+        retry_after_secs: u64,
+    },
 }
 
 impl std::fmt::Display for NotifyError {
@@ -582,6 +608,7 @@ impl std::fmt::Display for NotifyError {
             NotifyError::Unreachable => f.write_str("provider unreachable"),
             NotifyError::Provider(code) => write!(f, "provider error status {code}"),
             NotifyError::BadResponse => f.write_str("unreadable provider response"),
+            NotifyError::Uncertain => f.write_str("connection lost while sending"),
             NotifyError::RateLimited { retry_after_secs } => {
                 write!(f, "provider rate limit, retry after {retry_after_secs}s")
             }
@@ -591,14 +618,31 @@ impl std::fmt::Display for NotifyError {
 
 impl std::error::Error for NotifyError {}
 
-/// `+989121234567` / `989121234567` / `09121234567` → `09121234567` (Kavenegar receptor form).
+/// `+989121234567` / `00989121234567` / `989121234567` / `09121234567` / `9121234567` →
+/// `09121234567` (Kavenegar receptor form). Spaces, dashes and brackets are ignored. `None` for
+/// anything else, other characters included: a number written with `+` or `00` must be Iranian, whatever its digits look like.
 pub fn iran_mobile_local(phone: &str) -> Option<String> {
     let digits: String = phone.chars().filter(char::is_ascii_digit).collect();
-    let national = digits
-        .strip_prefix("98")
-        .map(str::to_owned)
-        .or_else(|| digits.strip_prefix('0').map(str::to_owned))
-        .unwrap_or(digits);
+    let separator = |c: char| c.is_whitespace() || matches!(c, '-' | '(' | ')' | '[' | ']');
+    let odd = |c: char| !c.is_ascii_digit() && !separator(c);
+    // One `+` may come before the first digit.
+    let rest = phone.trim_start_matches(separator);
+    if rest.strip_prefix('+').unwrap_or(rest).contains(odd) {
+        return None;
+    }
+    let plus = phone.chars().find(|c| *c == '+' || c.is_ascii_digit()) == Some('+');
+    let abroad = if plus {
+        Some(digits.as_str())
+    } else {
+        digits.strip_prefix("00")
+    };
+    let national = match abroad {
+        Some(number) => number.strip_prefix("98")?,
+        None => digits
+            .strip_prefix("98")
+            .or_else(|| digits.strip_prefix('0'))
+            .unwrap_or(&digits),
+    };
     (national.len() == 10 && national.starts_with('9')).then(|| format!("0{national}"))
 }
 
@@ -606,14 +650,48 @@ pub fn iran_mobile_local(phone: &str) -> Option<String> {
 mod tests {
     #[test]
     fn mobile_forms() {
-        for p in ["+989121234567", "989121234567", "09121234567", "9121234567"] {
+        for p in [
+            "+989121234567",
+            "+98 912 123 4567",
+            "(+98) 912-123-4567",
+            "00989121234567",
+            "989121234567",
+            "09121234567",
+            "9121234567",
+        ] {
             assert_eq!(
                 super::iran_mobile_local(p).as_deref(),
                 Some("09121234567"),
                 "{p}"
             );
         }
-        assert_eq!(super::iran_mobile_local("+12025550123"), None);
-        assert_eq!(super::iran_mobile_local("0212223344"), None);
+        for p in [
+            // Ten digits that start with 9, but of another country.
+            "+9613123456",
+            "009613123456",
+            "+9121234567",
+            "+09121234567",
+            "+12025550123",
+            "0012025550123",
+            "0212223344",
+            "+",
+            "",
+            "0912abc1234567",
+            "09121234567\u{06F8}",
+            "0912+1234567",
+            "++989121234567",
+        ] {
+            assert_eq!(super::iran_mobile_local(p), None, "{p}");
+        }
+    }
+
+    /// `mod_auth::csrf_layer` lets this path prefix through; it goes by the path alone.
+    #[test]
+    fn the_unsubscribe_post_needs_no_csrf_header() {
+        let route = super::routes::<super::Notify>()
+            .into_iter()
+            .find(|r| r.operation_id == "unsubscribeMarketing")
+            .map(|r| (r.path, r.csrf));
+        assert_eq!(route, Some(("/api/v1/public/unsubscribe/{token}", false)));
     }
 }

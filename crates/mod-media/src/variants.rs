@@ -1,38 +1,40 @@
-//! AVIF and WebP renditions of public images (SEO-14, decisions §83).
+//! AVIF and WebP renditions of public images.
 //!
 //! * `POST /media/{id}/complete` queues [`VARIANTS_JOB`] for a ready, public, decodable image of
 //!   a site purpose (`MediaPurpose::is_site_asset`). A sweep ([`VARIANTS_SWEEP_JOB`]) queues the same for
 //!   uploads that were never looked at (images from before this feature, a lost job).
 //! * The job reads the original from storage, decodes it (limits first), encodes AVIF and
 //!   WebP at a few widths on a blocking thread and writes the renditions next to the original
-//!   (`<key without extension>_<width>w.<format>`). **A rendition that is not smaller than the
-//!   original file is dropped**, so the original stays the answer where nothing is gained.
+//!   (`<key without extension>_<width>w.<format>`). Every rendition is kept, also one larger than
+//!   the original, so both formats offer the same widths ([`RENDITION_POLICY`]).
 //! * Renditions are listed on `MediaView.variants` and on the public
 //!   `GET /api/v1/public/media/{id}`. The original is never changed or removed by this job.
 //! * Off unless the module has storage **and** a transcoder ([`Media::with_transcoder`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use axum::{
     Json,
-    extract::{FromRef, Path, State},
+    extract::{FromRef, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use chrono::Utc;
 use kit_db::Uuid;
-use kit_http::ApiError;
+use kit_http::{ApiError, Path};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 
-use crate::Media;
 use crate::config::MediaConfig;
 use crate::core::{MediaJobError, Row, fetch};
 use crate::model::{MediaStatus, MediaVariant, PublicMediaView, VariantsQueued};
 use crate::purpose::{MediaPurpose, Visibility};
-use crate::transcode::{ImageTranscoder, TranscodeError, VariantFormat, can_decode};
-use crate::util::{Caller, db_err, parse_id};
+use crate::transcode::{
+    EncodedVariant, ImageTranscoder, TranscodeError, Transcoded, VariantFormat, can_decode,
+};
+use crate::util::{Caller, db_err};
+use crate::{Media, Storage};
 
 /// Job kind: make the renditions of one upload. Payload `{media_id}`.
 pub const VARIANTS_JOB: &str = "media.variants";
@@ -40,8 +42,13 @@ pub const VARIANTS_JOB: &str = "media.variants";
 pub const VARIANTS_SWEEP_JOB: &str = "media.variants_sweep";
 
 /// Uploads one sweep queues.
-const SWEEP_BATCH: i64 = 25;
-/// One image encode at a time per process: an AVIF encode holds a full core for ~15 s
+const SWEEP_BATCH: usize = 25;
+/// Uploads one sweep looks at.
+const SWEEP_LOOK: i64 = 100;
+/// Runs without a result (five per job) after which the sweep gives an image up. Enough to outlast
+/// a few hours without storage.
+const MAX_TRIES: i32 = 25;
+/// One image load and encode at a time per process: an AVIF encode holds a full core for ~15 s
 /// (staging, 2400 px), and the job worker runs several jobs at once, so a sweep over many
 /// images would otherwise take every core from the API.
 static ENCODE_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -51,13 +58,16 @@ const PUBLIC_CACHE: &str = "public, max-age=60, stale-while-revalidate=300";
 /// What the job did with an upload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VariantsOutcome {
-    /// Renditions stored (`kept` may be 0: none was smaller than the original).
-    Done { kept: usize },
+    /// Renditions stored.
+    Done {
+        /// Number of renditions stored, counting each format and width.
+        kept: usize,
+    },
     /// Nothing to do: no transcoder, not a public ready image of a site purpose, already done.
     Skipped,
-    /// The file is gone (deleted meanwhile, or missing in storage).
+    /// The file is gone: deleted meanwhile, or missing in storage (final until a rebuild).
     Gone,
-    /// The bytes are not a decodable image, or too large to decode.
+    /// The bytes are not a decodable image, too large to decode, or a rendition cannot be encoded.
     Failed,
 }
 
@@ -74,9 +84,9 @@ fn variant_key(object_key: &str, width: u32, format: VariantFormat) -> String {
 
 /// Queues the job for one upload (in the caller's transaction); `true` when a job was added.
 ///
-/// The dedupe key names the rendition widths (decisions §124): kit-jobs keeps a finished job's
+/// The dedupe key names the rendition widths: kit-jobs keeps a finished job's
 /// key until retention archives it, so a key without them would block re-queuing an image whose
-/// widths changed (§122). `nonce` makes a repeated request a new job instead.
+/// widths changed. `nonce` makes a repeated request a new job instead.
 pub(crate) async fn enqueue(
     conn: &mut PgConnection,
     id: Uuid,
@@ -101,9 +111,11 @@ pub(crate) async fn enqueue(
 ///
 /// * v1 (no suffix): a rendition not smaller than the original was dropped, per format.
 /// * v2: every rendition is kept, so both formats have the same widths.
-pub const RENDITION_POLICY: &str = "v2";
+/// * v3: no rendition is wider than [`crate::MAX_RENDITION_WIDTH`]. Renditions made before stay
+///   valid, so no migration redoes them.
+pub const RENDITION_POLICY: &str = "v3";
 
-/// `media.variants:<id>:w128-256-512-1024:v2`: one job per image, set of widths and rendition
+/// `media.variants:<id>:w128-256-512-1024:v3`: one job per image, set of widths and rendition
 /// policy.
 pub(crate) fn dedupe_key(id: Uuid, purpose: impl MediaPurpose) -> String {
     let widths: Vec<String> = purpose.widths().iter().map(u32::to_string).collect();
@@ -176,29 +188,36 @@ impl<P: MediaPurpose> Media<P> {
 
     /// [`VARIANTS_JOB`]: makes the renditions of `id`. Safe to replay: a finished upload is
     /// skipped, storage keys are deterministic and a repeat overwrites the same objects.
-    /// Storage and database errors are retried by the worker; an undecodable file is final.
+    /// Storage and database errors are retried by the worker; an undecodable or missing file is
+    /// final.
     pub async fn make_variants(&self, id: Uuid) -> Result<VariantsOutcome, MediaJobError> {
         let (Some(storage), Some(transcoder)) = (&self.0.storage, &self.0.transcoder) else {
             return Ok(VariantsOutcome::Skipped);
         };
-        let row: Option<(String, String, String, Option<String>)> = sqlx::query_as(
-            "SELECT purpose, content_type, object_key, variants_state FROM media.media
-              WHERE id = $1 AND status = 'ready' AND visibility = 'public'",
+        // Counted before the work, so a run that takes the process down counts too.
+        let row: Option<(String, String, String)> = sqlx::query_as(
+            "UPDATE media.media
+                SET variants_tries = variants_tries + 1, variants_checked_at = now()
+              WHERE id = $1 AND status = 'ready' AND visibility = 'public'
+                AND variants_state IS NULL
+             RETURNING purpose, content_type, object_key",
         )
         .bind(id)
         .fetch_optional(self.db().pool())
         .await?;
-        let Some((purpose, content_type, key, state)) = row else {
-            return Ok(VariantsOutcome::Gone);
+        let Some((purpose, content_type, key)) = row else {
+            return self.nothing_to_make(id).await;
         };
-        if state.is_some() {
-            return Ok(VariantsOutcome::Skipped);
-        }
         let purpose = P::parse(&purpose).ok_or_else(|| MediaJobError("unknown purpose".into()))?;
         if !eligible(purpose, &content_type) {
             self.set_state(id, "skipped").await?;
             return Ok(VariantsOutcome::Skipped);
         }
+        // Before the source is loaded: waiting jobs would each hold a whole file in memory.
+        let slot = ENCODE_SLOT
+            .acquire()
+            .await
+            .map_err(|e| MediaJobError(format!("encode slot: {e}")))?;
         let src = storage
             .store
             .get(Visibility::Public, &key, purpose.rules().max_size)
@@ -206,99 +225,245 @@ impl<P: MediaPurpose> Media<P> {
             .map_err(|e| MediaJobError(e.to_string()))?;
         let Some(src) = src else {
             tracing::warn!(media_id = %id, "image variants: original is missing in storage");
+            self.set_state(id, "failed").await?;
             return Ok(VariantsOutcome::Gone);
         };
         let tc = transcoder.clone();
-        let ct = content_type.clone();
-        let slot = ENCODE_SLOT
-            .acquire()
-            .await
-            .map_err(|e| MediaJobError(format!("encode slot: {e}")))?;
         let widths = purpose.widths();
-        let result = tokio::task::spawn_blocking(move || tc.transcode(&src, &ct, widths))
-            .await
-            .map_err(|e| MediaJobError(format!("transcode task: {e}")));
-        drop(slot);
-        let result = result?;
-        let transcoded = match result {
-            Ok(t) => t,
-            Err(e @ (TranscodeError::Undecodable | TranscodeError::TooLarge)) => {
+        let result = tokio::task::spawn_blocking(move || {
+            // Held by the encode itself, which goes on when this job is aborted.
+            let _slot = slot;
+            tc.transcode(&src, &content_type, widths)
+        })
+        .await
+        .map_err(|e| MediaJobError(format!("transcode task: {e}")))?;
+        match result {
+            Ok(t) => self.store_renditions(storage, id, &key, t).await,
+            Err(
+                e @ (TranscodeError::Undecodable
+                | TranscodeError::TooLarge
+                | TranscodeError::Encode),
+            ) => {
                 tracing::warn!(media_id = %id, reason = ?e, "image variants: file not transcodable");
                 self.set_state(id, "failed").await?;
-                return Ok(VariantsOutcome::Failed);
+                Ok(VariantsOutcome::Failed)
             }
             Err(TranscodeError::Unsupported) => {
                 self.set_state(id, "skipped").await?;
-                return Ok(VariantsOutcome::Skipped);
+                Ok(VariantsOutcome::Skipped)
             }
-        };
+        }
+    }
+
+    /// The outcome for a row that is not waiting for renditions.
+    async fn nothing_to_make(&self, id: Uuid) -> Result<VariantsOutcome, MediaJobError> {
+        // An earlier run of this job may have written files after the purge.
+        self.reopen_purge(id).await?;
+        let live: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM media.media
+              WHERE id = $1 AND status = 'ready' AND visibility = 'public')",
+        )
+        .bind(id)
+        .fetch_one(self.db().pool())
+        .await?;
+        Ok(if live {
+            VariantsOutcome::Skipped
+        } else {
+            VariantsOutcome::Gone
+        })
+    }
+
+    /// Writes the renditions to storage, then lists them on the row and removes those of an
+    /// earlier run that were not made again.
+    async fn store_renditions(
+        &self,
+        storage: &Storage,
+        id: Uuid,
+        key: &str,
+        made: Transcoded,
+    ) -> Result<VariantsOutcome, MediaJobError> {
         // Every rendition is kept, also one larger than the original: each format must offer the
         // same widths, or a browser without one format picks from a shorter srcset (policy v2).
+        let files: Vec<(String, EncodedVariant)> = made
+            .variants
+            .into_iter()
+            .map(|v| (variant_key(key, v.width, v.format), v))
+            .collect();
+        // Recorded before the first write: the purge must find them if this run stops half-way.
+        let recorded = sqlx::query(
+            "UPDATE media.media
+                SET rendition_keys = ARRAY(
+                    SELECT unnest(rendition_keys) UNION SELECT unnest($2::text[]))
+              WHERE id = $1 AND status = 'ready'",
+        )
+        .bind(id)
+        .bind(files.iter().map(|f| f.0.as_str()).collect::<Vec<_>>())
+        .execute(self.db().pool())
+        .await?;
+        if recorded.rows_affected() == 0 {
+            return Ok(VariantsOutcome::Gone);
+        }
         let mut stored: Vec<(String, VariantFormat, u32, u32, i64)> = Vec::new();
-        for v in transcoded.variants {
-            let vkey = variant_key(&key, v.width, v.format);
+        for (vkey, v) in files {
             let len = i64::try_from(v.bytes.len()).unwrap_or(i64::MAX);
-            storage
+            if let Err(e) = storage
                 .store
                 .put(Visibility::Public, &vkey, v.format.content_type(), v.bytes)
                 .await
-                .map_err(|e| MediaJobError(e.to_string()))?;
+            {
+                self.reopen_purge(id).await?;
+                return Err(MediaJobError(e.to_string()));
+            }
             stored.push((vkey, v.format, v.width, v.height, len));
         }
 
         let mut tx = self.db().pool().begin().await?;
-        let status: Option<String> =
-            sqlx::query_scalar("SELECT status FROM media.media WHERE id = $1 FOR UPDATE")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        if status.as_deref() != Some("ready") {
+        let row: Option<(String, Vec<String>)> = sqlx::query_as(
+            "SELECT status, COALESCE(rendition_keys, '{}') FROM media.media
+              WHERE id = $1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((_, recorded)) = row.filter(|(status, _)| status == "ready") else {
             // Deleted while we worked: the purge job may already have run, so remove our files.
             tx.commit().await?;
-            for (vkey, ..) in &stored {
-                let _ = storage.store.delete(Visibility::Public, vkey).await;
+            let keys: Vec<String> = stored.into_iter().map(|s| s.0).collect();
+            if delete_renditions(storage, &keys).await.len() < keys.len() {
+                self.reopen_purge(id).await?;
             }
             return Ok(VariantsOutcome::Gone);
+        };
+        let listed: Vec<String> =
+            sqlx::query_scalar("SELECT object_key FROM media.variants WHERE media_id = $1")
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await?;
+        let known: BTreeSet<String> = listed.into_iter().chain(recorded).collect();
+        if stored.iter().any(|s| !known.contains(&s.0)) {
+            // A run with other widths ended meanwhile and removed files of this one.
+            self.start_over(&mut tx, id, &stored).await?;
+            tx.commit().await?;
+            return Err(MediaJobError("renditions removed by another run".into()));
         }
-        let old: Vec<String> = sqlx::query_scalar(
-            "DELETE FROM media.variants WHERE media_id = $1 RETURNING object_key",
-        )
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await?;
-        for (vkey, format, width, height, len) in &stored {
-            sqlx::query(
-                "INSERT INTO media.variants (media_id, format, width, height, object_key, size)
-                 VALUES ($1, $2, $3, $4, $5, $6)",
-            )
+        sqlx::query("DELETE FROM media.variants WHERE media_id = $1")
             .bind(id)
-            .bind(format.as_str())
-            .bind(i32::try_from(*width).unwrap_or(i32::MAX))
-            .bind(i32::try_from(*height).unwrap_or(i32::MAX))
-            .bind(vkey)
-            .bind(len)
             .execute(&mut *tx)
             .await?;
+        let mut stale = known;
+        for (vkey, ..) in &stored {
+            stale.remove(vkey);
         }
+        let stale: Vec<String> = stale.into_iter().collect();
+        let int = |n: u32| i32::try_from(n).unwrap_or(i32::MAX);
         sqlx::query(
-            "UPDATE media.media SET width = $2, height = $3, variants_state = 'done' WHERE id = $1",
+            "INSERT INTO media.variants (media_id, format, width, height, object_key, size)
+             SELECT $1, * FROM unnest($2::text[], $3::int4[], $4::int4[], $5::text[], $6::int8[])",
         )
         .bind(id)
-        .bind(i32::try_from(transcoded.width).unwrap_or(i32::MAX))
-        .bind(i32::try_from(transcoded.height).unwrap_or(i32::MAX))
+        .bind(stored.iter().map(|v| v.1.as_str()).collect::<Vec<_>>())
+        .bind(stored.iter().map(|v| int(v.2)).collect::<Vec<_>>())
+        .bind(stored.iter().map(|v| int(v.3)).collect::<Vec<_>>())
+        .bind(stored.iter().map(|v| v.0.as_str()).collect::<Vec<_>>())
+        .bind(stored.iter().map(|v| v.4).collect::<Vec<_>>())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE media.media
+                SET width = $2, height = $3, variants_state = 'done', variants_tries = 0,
+                    rendition_keys = NULLIF($4::text[], '{}')
+              WHERE id = $1",
+        )
+        .bind(id)
+        .bind(int(made.width))
+        .bind(int(made.height))
+        .bind(&stale)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        // Renditions of an earlier run that this run did not make again.
-        for vkey in old.iter().filter(|o| !stored.iter().any(|(k, ..)| k == *o)) {
-            let _ = storage.store.delete(Visibility::Public, vkey).await;
+        if !stale.is_empty() {
+            self.remove_stale(storage, id, stale).await?;
         }
         Ok(VariantsOutcome::Done { kept: stored.len() })
     }
 
+    /// Removes rendition files that no run needs any more. During a rolling deploy another run with
+    /// other widths may work on the same image, so the row stays locked while files go: that run
+    /// either listed its files before (they are kept) or finds them no longer recorded and starts
+    /// over. What cannot be removed stays recorded for the next run or the purge.
+    async fn remove_stale(
+        &self,
+        storage: &Storage,
+        id: Uuid,
+        stale: Vec<String>,
+    ) -> Result<(), sqlx::Error> {
+        let mut tx = self.db().pool().begin().await?;
+        sqlx::query("SELECT 1 FROM media.media WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        let unlisted: Vec<String> = sqlx::query_scalar(
+            "SELECT k FROM unnest($2::text[]) k
+              WHERE NOT EXISTS (SELECT 1 FROM media.variants
+                                 WHERE media_id = $1 AND object_key = k)",
+        )
+        .bind(id)
+        .bind(&stale)
+        .fetch_all(&mut *tx)
+        .await?;
+        let removed = delete_renditions(storage, &unlisted).await;
+        sqlx::query(
+            "UPDATE media.media
+                SET rendition_keys = NULLIF(ARRAY(
+                    SELECT unnest(rendition_keys) EXCEPT SELECT unnest($2::text[])), '{}')
+              WHERE id = $1",
+        )
+        .bind(id)
+        .bind(&removed)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await
+    }
+
+    /// Records the files of this run again, for the next run or the purge to remove, and lets the
+    /// job's retry make all renditions anew.
+    async fn start_over(
+        &self,
+        conn: &mut PgConnection,
+        id: Uuid,
+        stored: &[(String, VariantFormat, u32, u32, i64)],
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE media.media
+                SET variants_state = NULL,
+                    rendition_keys = ARRAY(
+                        SELECT unnest(rendition_keys) UNION SELECT unnest($2::text[]))
+              WHERE id = $1",
+        )
+        .bind(id)
+        .bind(stored.iter().map(|s| s.0.as_str()).collect::<Vec<_>>())
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Makes a deleted row due for another purge when renditions may have been written after the
+    /// last one. Does nothing to a live row.
+    async fn reopen_purge(&self, id: Uuid) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE media.media SET purged_at = NULL, purge_due_at = now()
+              WHERE id = $1 AND status = 'deleted' AND rendition_keys IS NOT NULL",
+        )
+        .bind(id)
+        .execute(self.db().pool())
+        .await?;
+        Ok(())
+    }
+
     async fn set_state(&self, id: Uuid, state: &str) -> Result<(), sqlx::Error> {
         sqlx::query(
-            "UPDATE media.media SET variants_state = $2 WHERE id = $1 AND variants_state IS NULL",
+            "UPDATE media.media SET variants_state = $2, variants_tries = 0
+              WHERE id = $1 AND variants_state IS NULL",
         )
         .bind(id)
         .bind(state)
@@ -307,44 +472,81 @@ impl<P: MediaPurpose> Media<P> {
         Ok(())
     }
 
-    /// [`VARIANTS_SWEEP_JOB`]: queues the job for up to 25 ready public images that were never
-    /// looked at (older than two minutes, so the upload's own job goes first). A no-op without
-    /// storage or a transcoder. Returns how many were queued.
+    /// [`VARIANTS_SWEEP_JOB`]: queues the job for up to 25 ready public images without a result
+    /// (older than two minutes, so the upload's own job goes first), the longest unattended
+    /// first. An image is looked at once an hour, and given up after 25 runs without a result;
+    /// the rebuild endpoint starts it over. A no-op without storage or a transcoder. Returns how
+    /// many were queued.
     pub async fn variants_sweep(&self) -> Result<u64, MediaJobError> {
         if !self.variants_enabled() {
             return Ok(0);
         }
         let mut tx = self.db().pool().begin().await?;
-        let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
-            "SELECT id, purpose, content_type FROM media.media
+        let rows: Vec<(Uuid, String, String, i32)> = sqlx::query_as(
+            "SELECT id, purpose, content_type, variants_tries FROM media.media
               WHERE status = 'ready' AND visibility = 'public' AND variants_state IS NULL
-                AND ready_at < now() - interval '2 minutes'
-              ORDER BY ready_at LIMIT $1 FOR UPDATE SKIP LOCKED",
+                AND COALESCE(variants_checked_at, ready_at) < now() - interval '2 minutes'
+                AND (variants_checked_at IS NULL
+                     OR variants_checked_at < now() - interval '1 hour')
+              ORDER BY COALESCE(variants_checked_at, ready_at)
+              LIMIT $1 FOR UPDATE SKIP LOCKED",
         )
-        .bind(SWEEP_BATCH * 4)
+        .bind(SWEEP_LOOK)
         .fetch_all(&mut *tx)
         .await?;
-        let mut queued = 0u64;
-        for (id, purpose, ct) in rows {
-            if queued >= SWEEP_BATCH.unsigned_abs() {
+        let mut queued = 0;
+        let mut seen: Vec<Uuid> = Vec::new();
+        let mut states: Vec<Option<&str>> = Vec::new();
+        for (id, purpose, ct, tries) in rows {
+            if queued == SWEEP_BATCH {
                 break;
             }
-            if let Some(p) = P::parse(&purpose).filter(|p| eligible(*p, &ct)) {
-                // Counts only jobs really added; one already waiting for this image is not.
-                if enqueue(&mut tx, id, p, None).await? {
-                    queued += 1;
+            let state = match P::parse(&purpose).filter(|p| eligible(*p, &ct)) {
+                None => Some("skipped"),
+                Some(_) if tries >= MAX_TRIES => {
+                    tracing::warn!(media_id = %id, tries, "image variants: given up");
+                    Some("failed")
                 }
-            } else {
-                // Never will be: mark it so the sweep does not read it again.
-                sqlx::query("UPDATE media.media SET variants_state = 'skipped' WHERE id = $1")
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
+                Some(p) => {
+                    // A job that already ran keeps its key while it is dead or not archived.
+                    let nonce = (tries > 0).then(|| Utc::now().timestamp_micros());
+                    // Counts only jobs really added; one already waiting for this image is not.
+                    if enqueue(&mut tx, id, p, nonce).await? {
+                        queued += 1;
+                    }
+                    None
+                }
+            };
+            seen.push(id);
+            states.push(state);
+        }
+        sqlx::query(
+            "UPDATE media.media m SET variants_state = s.state, variants_checked_at = now()
+               FROM unnest($1::uuid[], $2::text[]) AS s (id, state) WHERE m.id = s.id",
+        )
+        .bind(&seen)
+        .bind(&states)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(queued as u64)
+    }
+}
+
+/// Removes rendition files and returns the keys that are gone. Stops at the first failure: every
+/// call may wait for its timeout.
+async fn delete_renditions(storage: &Storage, keys: &[String]) -> Vec<String> {
+    let mut gone = Vec::new();
+    for key in keys {
+        match storage.store.delete(Visibility::Public, key).await {
+            Ok(()) => gone.push(key.clone()),
+            Err(e) => {
+                tracing::warn!(error = %e, "image variants: rendition not removed");
+                break;
             }
         }
-        tx.commit().await?;
-        Ok(queued)
     }
+    gone
 }
 
 /// `GET /public/media/{id}`: a public site image with its renditions, no sign-in. Anything
@@ -352,7 +554,7 @@ impl<P: MediaPurpose> Media<P> {
 pub(crate) async fn public_get<S, P>(
     State(state): State<S>,
     headers: HeaderMap,
-    Path(id): Path<String>,
+    Path(id): Path<Uuid>,
 ) -> Result<Response, ApiError>
 where
     P: MediaPurpose,
@@ -360,7 +562,6 @@ where
     S: Clone + Send + Sync + 'static,
 {
     let media = Media::<P>::from_ref(&state);
-    let id = parse_id(&id)?;
     let storage = media.storage()?;
     let mut conn = media.db().pool().acquire().await.map_err(db_err)?;
     let row: Row = fetch(&mut conn, id)
@@ -434,7 +635,7 @@ fn cached_json<T: serde::Serialize>(headers: &HeaderMap, body: &T) -> Result<Res
 pub(crate) async fn rebuild<S, P>(
     State(state): State<S>,
     caller: Caller,
-    Path(id): Path<String>,
+    Path(id): Path<Uuid>,
 ) -> Result<(StatusCode, Json<VariantsQueued>), ApiError>
 where
     P: MediaPurpose,
@@ -443,7 +644,6 @@ where
 {
     let media = Media::<P>::from_ref(&state);
     let actor = caller.user()?;
-    let id = parse_id(&id)?;
     media.storage()?;
     let mut tx = media.db().pool().begin().await.map_err(db_err)?;
     let row = fetch(&mut tx, id)
@@ -461,11 +661,16 @@ where
             "media_variants_unavailable",
         ));
     }
-    sqlx::query("UPDATE media.media SET variants_state = NULL WHERE id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+    // One counted try: the usual dedupe key is taken, so the sweep must use a fresh one.
+    sqlx::query(
+        "UPDATE media.media
+            SET variants_state = NULL, variants_tries = 1, variants_checked_at = now()
+          WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
     let purpose = P::parse(&row.purpose).ok_or_else(ApiError::not_found)?;
     enqueue(&mut tx, id, purpose, Some(Utc::now().timestamp_micros()))
         .await
@@ -487,11 +692,11 @@ mod widths_tests {
         let id = Uuid::nil();
         assert_eq!(
             dedupe_key(id, Toy::Logo),
-            format!("media.variants:{id}:w128-256-512-1024:v2")
+            format!("media.variants:{id}:w128-256-512-1024:v3")
         );
         assert_eq!(
             dedupe_key(id, Toy::Banner),
-            format!("media.variants:{id}:w480-960-1600:v2")
+            format!("media.variants:{id}:w480-960-1600:v3")
         );
     }
 

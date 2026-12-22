@@ -10,7 +10,7 @@ use crate::Backup;
 use crate::model::BackupList;
 
 /// Runs shown by `GET /admin/backups`.
-pub const LIST_LIMIT: i64 = 60;
+pub(crate) const LIST_LIMIT: i64 = 60;
 
 pub(crate) async fn list<S>(State(state): State<S>) -> Result<Json<BackupList>, ApiError>
 where

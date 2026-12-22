@@ -6,11 +6,11 @@
 
 use axum::{
     Json,
-    extract::{FromRef, Path, State},
+    extract::{FromRef, State},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use kit_http::ApiError;
+use kit_http::{ApiError, Path};
 use serde_json::json;
 
 use super::users::{Target, guard_staff, lock_target};

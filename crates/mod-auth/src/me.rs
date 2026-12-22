@@ -18,8 +18,8 @@ const LOCALES: &[&str] = &["fa", "en", "ar"];
 const NAME_MAX_CHARS: usize = 64;
 /// Media purpose of a profile picture (public, any signed-in user may upload one).
 const AVATAR_PURPOSE: &str = "avatar";
-/// Job kind: retire an avatar upload the user replaced or removed. Payload `{user_id, media_id}`
-/// (decisions §87). Run it with [`Auth::retire_replaced_avatar`].
+/// Job kind: retire an avatar upload the user replaced or removed. Payload `{user_id, media_id}`.
+/// Run it with [`Auth::retire_replaced_avatar`].
 pub const AVATAR_RETIRE_JOB: &str = "auth.avatar_retire";
 /// How long a replaced avatar stays readable, so caches and open pages keep working.
 const AVATAR_RETIRE_GRACE_SECS: u64 = 24 * 3600;
@@ -90,9 +90,21 @@ pub(crate) async fn avatar_urls(
     })
 }
 
-/// Trimmed display name: 1..=64 characters, no control characters and no bidi override or
-/// isolate characters (they could make a name spoof another in staff screens). The zero-width
-/// non-joiner stays: Persian names need it.
+/// Characters that never belong in a name: controls, and the bidi overrides and isolates that could
+/// make a name spoof another in staff screens. The zero-width non-joiner stays: Persian names need it.
+fn unwanted_in_name(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// The name a sign-in provider gives for a new account: unwanted characters dropped, trimmed, cut
+/// to 64 characters. `None` when nothing is left.
+pub(crate) fn provider_name(raw: &str) -> Option<String> {
+    let s: String = raw.chars().filter(|c| !unwanted_in_name(*c)).collect();
+    let s: String = s.trim().chars().take(NAME_MAX_CHARS).collect();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Trimmed display name: 1..=64 characters, none of them [`unwanted_in_name`].
 fn clean_name(raw: &str) -> Result<String, ApiError> {
     let name = raw.trim();
     let n = name.chars().count();
@@ -102,15 +114,13 @@ fn clean_name(raw: &str) -> Result<String, ApiError> {
     if n > NAME_MAX_CHARS {
         return Err(ApiError::validation().field("display_name", "field_too_long"));
     }
-    let bad =
-        |c: char| c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
-    if name.chars().any(bad) {
+    if name.chars().any(unwanted_in_name) {
         return Err(ApiError::validation().field("display_name", "field_invalid"));
     }
     Ok(name.to_owned())
 }
 
-/// `PATCH /me`: display name and locale only (an allow-list: unknown fields are 422 through
+/// `PATCH /me`: display name, locale and avatar only (an allow-list: unknown fields are 422 through
 /// `deny_unknown_fields`). Needs a cookie session; an API token has none.
 pub(crate) async fn update_me<S>(
     State(state): State<S>,
@@ -149,16 +159,17 @@ where
     };
     if name.is_some() || locale.is_some() || avatar.is_some() {
         let mut tx = auth.db().pool().begin().await.map_err(session::db_err)?;
-        // The avatar being replaced or removed; the row lock serialises two concurrent changes.
+        // An erasure may have ended this account since the session layer looked: nothing personal may
+        // be written back onto it.
+        session::lock_open(&mut tx, info.user_id, info.id).await?;
+        // The avatar being replaced or removed; the lock above serialises two concurrent changes.
         let old_avatar: Option<Uuid> = if avatar.is_some() {
-            kit_db::sqlx::query_scalar(
-                "SELECT avatar_media_id FROM auth.users WHERE id = $1 FOR UPDATE",
-            )
-            .bind(info.user_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(session::db_err)?
-            .flatten()
+            kit_db::sqlx::query_scalar("SELECT avatar_media_id FROM auth.users WHERE id = $1")
+                .bind(info.user_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(session::db_err)?
+                .flatten()
         } else {
             None
         };

@@ -1,5 +1,5 @@
 //! Realtime badge: `GET /notifications/stream` (SSE) and the Postgres `LISTEN/NOTIFY` fan-in
-//! behind it (decisions §35).
+//! behind it.
 //!
 //! * Every inbox write runs `pg_notify('inbox_changed', payload)` in its own transaction
 //!   ([`notify`]): `u:<user uuid>` for one user's personal notifications, `b` for a broadcast
@@ -8,6 +8,8 @@
 //!   [`Signal`]s and wakes the streams they concern: one user's, or all. Each SSE connection
 //!   debounces, recomputes its count with the same query as `unread-count` and sends an event
 //!   only when `(count, latest_at)` changed.
+//! * The same task also wakes every stream when a scheduled broadcast starts or ends
+//!   ([`boundary_loop`]): nothing is written at that moment, so nothing is announced.
 //! * What a caller may see is fixed when the stream opens, so a stream ends after
 //!   [`MAX_STREAM_AGE`]; the browser reconnects and is authorised again.
 //! * The stream never carries message bodies: the client refetches the list.
@@ -39,7 +41,7 @@ use crate::catalog::InboxCatalog;
 use crate::model::{InboxStreamEvent, UnreadCount};
 
 /// The Postgres channel the inbox writes announce on.
-pub(crate) const CHANNEL: &str = "inbox_changed";
+const CHANNEL: &str = "inbox_changed";
 /// The `type` of the one event kind the stream carries.
 pub(crate) const UNREAD_EVENT: &str = "notifications.unread";
 /// Concurrent streams one user may hold open; the next one answers 429.
@@ -54,6 +56,15 @@ const CLIENT_RETRY: Duration = Duration::from_secs(5);
 const MAX_STREAM_AGE: Duration = Duration::from_secs(20 * 60);
 /// A signal for everyone spreads the recomputes of all streams over this long.
 const SPREAD: Duration = Duration::from_secs(2);
+/// The next broadcast start or end is looked up again at least this often, so a clock step or a
+/// failed lookup delays a wake-up by no more than this.
+const MAX_BOUNDARY_SLEEP: Duration = Duration::from_secs(5 * 60);
+/// Pause after a failed lookup.
+const BOUNDARY_RETRY: Duration = Duration::from_secs(30);
+/// Pause after a failed recount (plus up to [`SPREAD`]); doubled after each further failure, up to
+/// [`RECOUNT_RETRY_MAX`].
+const RECOUNT_RETRY: Duration = Duration::from_secs(1);
+const RECOUNT_RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// What changed, as announced by a writer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +102,22 @@ pub(crate) async fn notify(conn: &mut PgConnection, signal: Signal) -> Result<()
     Ok(())
 }
 
+/// One [`Signal::User`] per listed user, in one statement.
+pub(crate) async fn notify_users(
+    conn: &mut PgConnection,
+    users: &[Uuid],
+) -> Result<(), sqlx::Error> {
+    if users.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("SELECT pg_notify($1, 'u:' || u::text) FROM unnest($2::uuid[]) AS u")
+        .bind(CHANNEL)
+        .bind(users)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// The open streams of one user and what wakes them. A `watch` never overflows: signals that come
 /// faster than a stream reads them merge into one.
 struct UserStreams {
@@ -105,6 +132,8 @@ pub(crate) struct Hub {
     all: watch::Sender<()>,
     /// `true` once the process is shutting down: every stream ends so graceful shutdown completes.
     closed: watch::Sender<bool>,
+    /// [`MAX_STREAM_AGE`], except in tests.
+    max_age: Duration,
 }
 
 impl Hub {
@@ -113,6 +142,7 @@ impl Hub {
             users: Mutex::new(HashMap::new()),
             all: watch::channel(()).0,
             closed: watch::channel(false).0,
+            max_age: MAX_STREAM_AGE,
         }
     }
 
@@ -182,8 +212,11 @@ impl Drop for Slot {
 impl<C> Inbox<C> {
     /// Starts this process's `LISTEN inbox_changed` task and returns once the first `LISTEN` is
     /// registered (so a write made afterwards is seen). The task reconnects with backoff and
-    /// treats every reconnect as "everything may have changed". When `shutdown` completes it
-    /// stops and ends all open streams.
+    /// treats every reconnect as "everything may have changed". It also wakes the streams when a
+    /// scheduled broadcast starts or ends. When `shutdown` completes it stops and ends all open
+    /// streams.
+    ///
+    /// It holds one connection of the pool for as long as it runs: count it in the pool's size.
     ///
     /// Without it the stream still works but only sends its initial event.
     pub async fn start_listener<F>(&self, shutdown: F) -> tokio::task::JoinHandle<()>
@@ -199,6 +232,7 @@ impl<C> Inbox<C> {
         tokio::spawn(async move {
             tokio::select! {
                 () = listen_loop(&pool, &hub, first.ok()) => {}
+                () = boundary_loop(&pool, &hub) => {}
                 () = shutdown => {}
             }
             hub.closed.send_replace(true);
@@ -250,6 +284,62 @@ async fn listen_loop(pool: &sqlx::PgPool, hub: &Hub, mut current: Option<PgListe
     }
 }
 
+/// The database time, and the first start or end of an active broadcast after `since` (after now
+/// when `None`).
+async fn next_boundary(
+    pool: &sqlx::PgPool,
+    since: Option<DateTime<Utc>>,
+) -> Result<(DateTime<Utc>, Option<DateTime<Utc>>), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT now(), LEAST(
+            (SELECT min(starts_at) FROM inbox.broadcasts
+              WHERE active AND starts_at > COALESCE($1, now())),
+            (SELECT min(ends_at) FROM inbox.broadcasts
+              WHERE active AND ends_at IS NOT NULL AND ends_at > COALESCE($1, now())))",
+    )
+    .bind(since)
+    .fetch_one(pool)
+    .await
+}
+
+/// Wakes every stream each time a broadcast starts or ends by its schedule. Never returns.
+async fn boundary_loop(pool: &sqlx::PgPool, hub: &Hub) {
+    // A changed broadcast may move the next boundary; that signal, and this loop's own, ends the
+    // sleep below.
+    let mut all = hub.all.subscribe();
+    // Database time up to which boundaries are announced, so none is lost between two lookups.
+    let mut since = None;
+    loop {
+        let sleep = match next_boundary(pool, since).await {
+            Ok((now, next)) => {
+                since = Some(now);
+                match next {
+                    Some(at) if at <= now => {
+                        hub.send(Signal::All);
+                        Duration::ZERO
+                    }
+                    // One more millisecond: the timer must not end just before the boundary.
+                    Some(at) => (at - now)
+                        .to_std()
+                        .unwrap_or_default()
+                        .saturating_add(Duration::from_millis(1))
+                        .min(MAX_BOUNDARY_SLEEP),
+                    None => MAX_BOUNDARY_SLEEP,
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "inbox broadcast schedule lookup failed");
+                BOUNDARY_RETRY
+            }
+        };
+        tokio::select! {
+            // The hub outlives this loop, so the channel cannot be closed.
+            _ = all.changed() => {}
+            () = tokio::time::sleep(sleep) => {}
+        }
+    }
+}
+
 /// One connection's state.
 struct Conn {
     pool: sqlx::PgPool,
@@ -274,21 +364,27 @@ fn spread(user: Uuid) -> Duration {
 }
 
 impl Conn {
-    /// The next event to send, or `None` when the stream ends (server shutdown).
+    /// The next event to send, or `None` when the stream ends (its age, or server shutdown).
     async fn next_event(&mut self) -> Option<Event> {
+        // Set while the last recount failed.
+        let mut retry: Option<Duration> = None;
         loop {
-            if self.last.is_some() {
+            if let Some(pause) = retry {
+                self.pause(pause + spread(self.viewer.user)).await?;
+            } else if self.last.is_some() {
                 self.wait_for_change().await?;
             }
             let count = match self.viewer.unread(&self.pool).await {
                 Ok(c) => c,
                 Err(_) => {
-                    // Already logged; keep the stream and wait for the next signal. Without a
-                    // first value there is nothing to wait for: end it so the client retries.
+                    // Already logged. Without a first value the client has nothing yet: end the
+                    // stream so it retries. Later the signal is used up, so count again soon.
                     self.last.as_ref()?;
+                    retry = Some(retry.map_or(RECOUNT_RETRY, |d| (d * 2).min(RECOUNT_RETRY_MAX)));
                     continue;
                 }
             };
+            retry = None;
             let key = (count.count, count.latest_at);
             if self.last == Some(key) {
                 continue;
@@ -299,7 +395,16 @@ impl Conn {
         }
     }
 
-    /// Waits for a signal that concerns this user, then debounces. `None` on shutdown.
+    /// Sleeps; `None` when the stream has to end before that.
+    async fn pause(&mut self, pause: Duration) -> Option<()> {
+        tokio::select! {
+            () = tokio::time::sleep(pause) => Some(()),
+            _ = self.closed.wait_for(|c| *c) => None,
+            () = tokio::time::sleep_until(self.ends) => None,
+        }
+    }
+
+    /// Waits for a signal that concerns this user, then debounces. `None` when the stream ends.
     async fn wait_for_change(&mut self) -> Option<()> {
         let everyone = tokio::select! {
             r = self.slot.wake.changed() => { r.ok()?; false }
@@ -312,10 +417,7 @@ impl Conn {
         } else {
             DEBOUNCE
         };
-        tokio::select! {
-            () = tokio::time::sleep(pause) => {}
-            _ = self.closed.wait_for(|c| *c) => return None,
-        }
+        self.pause(pause).await?;
         // Everything announced so far is covered by the recompute that follows; anything
         // announced after this point triggers the next round.
         self.slot.wake.mark_unchanged();
@@ -366,7 +468,7 @@ where
         all: inbox.hub.all.subscribe(),
         closed: inbox.hub.closed.subscribe(),
         pool: inbox.db().pool().clone(),
-        ends: tokio::time::Instant::now() + MAX_STREAM_AGE + spread(viewer.user),
+        ends: tokio::time::Instant::now() + inbox.hub.max_age + spread(viewer.user),
         viewer,
         last: None,
         slot,
@@ -415,7 +517,7 @@ mod tests {
     #[test]
     fn users_spread_within_the_window() {
         let at: std::collections::BTreeSet<_> =
-            (0..100).map(|_| spread(kit_db::Uuid::new_v4())).collect();
+            (0..100).map(|_| spread(kit_db::new_id())).collect();
         assert!(at.len() > 50 && at.iter().all(|d| *d < SPREAD));
     }
 
@@ -431,5 +533,67 @@ mod tests {
         drop(slots);
         assert_eq!(hub.open_for(u), 0);
         assert!(hub.acquire(u).is_some());
+    }
+
+    async fn open(inbox: &Inbox<crate::toy::Toy>, permissions: &[&str]) -> axum::body::Body {
+        use axum::extract::FromRequestParts;
+
+        let principal = kit_api::Principal {
+            // This id has a spread of one millisecond.
+            user_id: Some(Uuid::from_u128(1).to_string()),
+            permissions: permissions.iter().map(|p| (*p).to_owned()).collect(),
+            ..Default::default()
+        };
+        let (mut parts, ()) = axum::http::Request::builder()
+            .extension(principal)
+            .body(())
+            .expect("request")
+            .into_parts();
+        let caller = Caller::from_request_parts(&mut parts, &())
+            .await
+            .expect("caller");
+        stream::<_, crate::toy::Toy>(State(inbox.clone()), caller)
+            .await
+            .expect("stream")
+            .into_body()
+    }
+
+    /// What the caller may see is fixed when a stream opens; only its end makes a change of
+    /// permissions count.
+    #[tokio::test]
+    async fn a_stream_expires_and_the_next_one_is_authorised_again() {
+        use http_body_util::BodyExt;
+
+        let t = kit_db::testing::TestDb::new(&[&crate::MIGRATIONS]).await;
+        sqlx::query(
+            "INSERT INTO inbox.broadcasts (id, audience, title, body, created_by)
+             VALUES (gen_random_uuid(), 'vip', 'T', 'B', gen_random_uuid())",
+        )
+        .execute(t.db().pool())
+        .await
+        .expect("broadcast");
+        let age = Duration::from_millis(700);
+        let mut inbox = crate::toy::inbox(t.db().clone());
+        inbox.hub = Arc::new(Hub {
+            max_age: age,
+            ..Hub::new()
+        });
+        for (permissions, count) in [(&["vip"][..], 1), (&[], 0)] {
+            let opened = tokio::time::Instant::now();
+            let body = open(&inbox, permissions).await;
+            assert_eq!(inbox.hub.open_for(Uuid::from_u128(1)), 1);
+            // Reads to the end of the stream: nobody shuts the hub down.
+            let all = tokio::time::timeout(Duration::from_secs(20), body.collect())
+                .await
+                .expect("the stream ends by itself")
+                .expect("body")
+                .to_bytes();
+            assert!(opened.elapsed() >= age);
+            let text = String::from_utf8_lossy(&all);
+            assert_eq!(text.matches("event:").count(), 1, "{text}");
+            assert!(text.contains(&format!("\"count\":{count},")), "{text}");
+            assert_eq!(inbox.hub.open_for(Uuid::from_u128(1)), 0, "slot released");
+        }
+        t.cleanup().await;
     }
 }

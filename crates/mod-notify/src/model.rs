@@ -13,6 +13,7 @@ use crate::catalog::{Channel, Entry};
 pub struct TemplateVariable {
     /// Written as `{{name}}`.
     pub name: String,
+    /// What the value is, in the language of the request.
     pub description: String,
     /// Value used by the preview.
     pub sample: String,
@@ -27,33 +28,47 @@ pub struct TemplateVariable {
 pub struct TemplateText {
     /// E-mail only.
     pub subject: Option<String>,
+    /// Text of the message, with `{{variable}}` placeholders.
     pub body: String,
 }
 
 /// A staff-written replacement.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct TemplateOverride {
+    /// Replacement subject (e-mail only).
     pub subject: Option<String>,
+    /// Replacement text, with `{{variable}}` placeholders.
     pub body: String,
     /// A disabled override is kept but the default is sent.
     pub enabled: bool,
+    /// When the override was created.
     pub created_at: DateTime<Utc>,
+    /// When the override was last changed.
     pub updated_at: DateTime<Utc>,
+    /// Staff member who last changed it.
     pub updated_by: Uuid,
 }
 
 /// One customisable message: event x channel x locale.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct TemplateView {
+    /// Event the message is sent for.
     pub event: String,
+    /// Channel the message is sent on.
     pub channel: Channel,
+    /// Language of the message (`fa`, `en` or `ar`).
     pub locale: String,
+    /// What the message is, in the language of the request.
     pub description: String,
+    /// The only placeholders the subject and body may use.
     pub variables: Vec<TemplateVariable>,
     /// Whether the channel has a subject (e-mail).
     pub has_subject: bool,
+    /// Longest body accepted, in characters.
     pub max_body_length: u32,
+    /// Longest subject accepted, in characters (applies when `has_subject` is true).
     pub max_subject_length: u32,
+    /// The built-in text.
     pub default: TemplateText,
     /// The active replacement; `null` when the default is in use.
     #[serde(rename = "override")]
@@ -75,29 +90,39 @@ pub struct PutTemplateBody {
     pub enabled: Option<bool>,
 }
 
+/// A draft to validate and render.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PreviewBody {
+    /// Draft subject; required for e-mail, not allowed for other channels.
     pub subject: Option<String>,
+    /// Draft text, with `{{variable}}` placeholders.
     pub body: String,
 }
 
 /// The template rendered with the sample values (nothing is sent).
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct TemplatePreview {
+    /// Rendered subject; `null` for channels without one.
     pub subject: Option<String>,
+    /// Rendered text.
     pub body: String,
 }
 
+/// What a change did to an override.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum AuditAction {
+    /// An override was added where there was none.
     Create,
+    /// An existing override was changed.
     Update,
+    /// The override was removed, restoring the built-in text.
     Delete,
 }
 
 impl AuditAction {
+    /// Stable name, as serialized and stored.
     pub fn key(self) -> &'static str {
         match self {
             AuditAction::Create => "create",
@@ -106,6 +131,7 @@ impl AuditAction {
         }
     }
 
+    /// Inverse of [`AuditAction::key`]; `None` for any other string.
     pub fn parse(s: &str) -> Option<AuditAction> {
         match s {
             "create" => Some(AuditAction::Create),
@@ -116,34 +142,49 @@ impl AuditAction {
     }
 }
 
+/// Filters, order and paging of the template change trail. Filters match exactly and combine.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct TemplateAuditQuery {
+    /// Which page of the trail to return.
     #[serde(flatten)]
     pub page: kit_api::PageQuery,
+    /// Only changes to messages of this event.
     pub event: Option<String>,
+    /// Only changes to messages of this channel.
     pub channel: Option<Channel>,
+    /// Only changes to messages in this language.
     pub locale: Option<String>,
+    /// Only changes made by this staff member.
     pub actor_id: Option<Uuid>,
     /// `-at` (default, newest first) or `at`.
     pub ordering: Option<String>,
 }
 
+/// One recorded change of an override.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct TemplateAuditEntry {
+    /// Id of the entry.
     pub id: Uuid,
+    /// Event of the changed message.
     pub event: String,
+    /// Channel of the changed message.
     pub channel: Channel,
+    /// Language of the changed message.
     pub locale: String,
+    /// What the change did.
     pub action: AuditAction,
+    /// Staff member who made the change.
     pub actor_id: Uuid,
     /// Display name of `actor_id`; absent when it cannot be resolved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub actor_name: Option<String>,
     /// `{subject, body, enabled}` before and after; `null` before a create and after a delete.
     pub before: Option<Value>,
+    /// `{subject, body, enabled}` after the change; `null` after a delete.
     pub after: Option<Value>,
     /// Template version after the change (of the removed override for a delete).
     pub version: i32,
+    /// When the change was made.
     pub at: DateTime<Utc>,
 }
 

@@ -1,7 +1,11 @@
 //! The shop's catalog and planners, exactly as the app keeps them (the module's tests run
 //! against it). Every file here but this one is the app crate's source as is.
 
-#![allow(dead_code, unused_imports)]
+#![allow(
+    dead_code,
+    unused_imports,
+    reason = "shared by several test binaries, not all use everything"
+)]
 
 pub mod events;
 pub mod kind;

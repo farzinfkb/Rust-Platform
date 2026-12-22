@@ -1,4 +1,4 @@
-//! Per-staff saved list filters (decisions §95).
+//! Per-staff saved list filters.
 //!
 //! A filter is a name plus the panel's query params for one list. The server never interprets the
 //! query: it only checks its shape (flat `{key: string | [string]}`, key pattern, 4 KB) so a stored
@@ -11,18 +11,19 @@ use std::collections::BTreeMap;
 
 use axum::{
     Json,
-    extract::{FromRef, Path, State},
+    extract::{FromRef, State},
     http::StatusCode,
 };
 use chrono::{DateTime, Utc};
 use kit_db::Uuid;
-use kit_http::{ApiError, JsonBody};
+use kit_http::{ApiError, JsonBody, Path, Query};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sqlx::PgConnection;
 
 use crate::Settings;
-use crate::util::{Caller, Qs, db_err, staff_names};
+use crate::util::{Caller, db_err, staff_names};
 
 /// Filters one person may keep per list.
 pub(crate) const MAX_PER_LIST: i64 = 50;
@@ -73,14 +74,20 @@ impl SavedListMeta {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum FilterValue {
+    /// A single value of the parameter.
     One(String),
+    /// The values of a repeated parameter.
     Many(Vec<String>),
 }
 
+/// A saved list filter.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct SavedFilter {
+    /// Id of the filter.
     pub id: Uuid,
+    /// The list the filter applies to.
     pub list: SavedList,
+    /// Name chosen by the owner.
     pub name: String,
     /// The list's query params, replayed by the panel. Keys match `^[a-z_]{1,40}$`.
     pub query: BTreeMap<String, FilterValue>,
@@ -88,23 +95,28 @@ pub struct SavedFilter {
     pub shared: bool,
     /// The caller owns it (and so may edit or delete it).
     pub mine: bool,
+    /// User who owns the filter.
     pub owner_id: Uuid,
     /// The owner's display name when the staff directory is wired in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_name: Option<String>,
+    /// When the filter was saved.
     pub created_at: DateTime<Utc>,
+    /// When the filter was last changed.
     pub updated_at: DateTime<Utc>,
 }
 
+/// A new saved filter. The owner is the caller.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct SavedFilterCreate {
-    /// `tickets`, `customers`, `products`, `orders` or `invoices`.
+    /// Key of a list the application registers, for example `orders`.
     pub list: String,
     /// 1 to 60 characters, unique among your filters of this list (case-insensitive).
     pub name: String,
     /// A flat object of at most 4 KB: `{key: string | [string]}`, keys `^[a-z_]{1,40}$`.
     #[schemars(with = "BTreeMap<String, FilterValue>")]
     pub query: Value,
+    /// Also show it to other staff who may view the list. Defaults to false.
     #[serde(default)]
     pub shared: bool,
 }
@@ -112,15 +124,19 @@ pub struct SavedFilterCreate {
 /// A partial update: what is left out stays. The list never changes.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct SavedFilterUpdate {
+    /// New name, with the same rules as when creating.
     pub name: Option<String>,
+    /// New query parameters, replacing the stored ones as a whole.
     #[schemars(with = "Option<BTreeMap<String, FilterValue>>")]
     pub query: Option<Value>,
+    /// Whether other staff who may view the list see the filter.
     pub shared: Option<bool>,
 }
 
+/// Which saved filters to list.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct SavedFilterQuery {
-    /// Required: `tickets`, `customers`, `products`, `orders` or `invoices`.
+    /// Required: key of a list the application registers, for example `orders`.
     pub list: Option<String>,
 }
 
@@ -181,6 +197,11 @@ fn clean_query(v: &Value) -> Result<BTreeMap<String, FilterValue>, ApiError> {
     for (k, val) in obj {
         if !key_ok(k) {
             return Err(bad());
+        }
+        // JSON allows NUL in a string, jsonb does not.
+        let nul = |v: &Value| v.as_str().is_some_and(|s| s.contains('\0'));
+        if nul(val) || val.as_array().is_some_and(|items| items.iter().any(nul)) {
+            return Err(ApiError::validation().field("query", "field_invalid"));
         }
         let fv = match val {
             Value::String(s) => FilterValue::One(s.clone()),
@@ -252,16 +273,17 @@ impl Row {
 /// Filters one answer lists at most (the caller's own come first).
 const MAX_LISTED: i64 = 1_000;
 
-async fn one_view<C>(s: &Settings<C>, row: Row, me: Uuid) -> Result<SavedFilter, ApiError> {
-    let mut conn = s.db().pool().acquire().await.map_err(db_err)?;
-    let names = staff_names(s, &mut conn, vec![row.owner_id]).await;
-    drop(conn);
+/// The answer to a write, built on the write's own transaction: once it is committed nothing may
+/// fail any more.
+async fn one_view<C>(
+    s: &Settings<C>,
+    conn: &mut PgConnection,
+    row: Row,
+    me: Uuid,
+) -> Result<SavedFilter, ApiError> {
+    let names = staff_names(s, conn, vec![row.owner_id]).await;
     row.view(s.lists(), me, &names)
         .ok_or_else(ApiError::internal)
-}
-
-fn parse_id(s: &str) -> Result<Uuid, ApiError> {
-    Uuid::parse_str(s).map_err(|_| ApiError::not_found())
 }
 
 // ------------------------------------------------------------------ handlers
@@ -269,7 +291,7 @@ fn parse_id(s: &str) -> Result<Uuid, ApiError> {
 pub(crate) async fn list<S, C>(
     State(state): State<S>,
     caller: Caller,
-    Qs(q): Qs<SavedFilterQuery>,
+    Query(q): Query<SavedFilterQuery>,
 ) -> Result<Json<Vec<SavedFilter>>, ApiError>
 where
     C: crate::SettingsCatalog,
@@ -349,14 +371,15 @@ where
     .fetch_one(&mut *tx)
     .await
     .map_err(name_taken)?;
+    let view = one_view(&s, &mut tx, row, me).await?;
     tx.commit().await.map_err(db_err)?;
-    Ok((StatusCode::CREATED, Json(one_view(&s, row, me).await?)))
+    Ok((StatusCode::CREATED, Json(view)))
 }
 
 pub(crate) async fn update<S, C>(
     State(state): State<S>,
     caller: Caller,
-    Path(id): Path<String>,
+    Path(id): Path<Uuid>,
     JsonBody(body): JsonBody<SavedFilterUpdate>,
 ) -> Result<Json<SavedFilter>, ApiError>
 where
@@ -366,7 +389,6 @@ where
 {
     let s = Settings::<C>::from_ref(&state);
     let me = caller.user()?;
-    let id = parse_id(&id)?;
     // Someone else's filter (shared or not) is a 404: only the owner edits. Locked until the
     // commit: two partial edits at once must not undo each other.
     let mut tx = s.db().pool().begin().await.map_err(db_err)?;
@@ -382,7 +404,8 @@ where
     let list = SavedList(
         s.lists()
             .key(&current.list)
-            .ok_or_else(ApiError::internal)?,
+            // A list the app no longer has: its filters are not listed either.
+            .ok_or_else(ApiError::not_found)?,
     );
     require_view(s.lists(), &caller, list)?;
     let name = match &body.name {
@@ -407,14 +430,15 @@ where
     .await
     .map_err(name_taken)?
     .ok_or_else(ApiError::not_found)?;
+    let view = one_view(&s, &mut tx, row, me).await?;
     tx.commit().await.map_err(db_err)?;
-    Ok(Json(one_view(&s, row, me).await?))
+    Ok(Json(view))
 }
 
 pub(crate) async fn delete<S, C>(
     State(state): State<S>,
     caller: Caller,
-    Path(id): Path<String>,
+    Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError>
 where
     C: crate::SettingsCatalog,
@@ -423,7 +447,6 @@ where
 {
     let s = Settings::<C>::from_ref(&state);
     let me = caller.user()?;
-    let id = parse_id(&id)?;
     let n = sqlx::query("DELETE FROM settings.saved_filters WHERE id = $1 AND owner_id = $2")
         .bind(id)
         .bind(me)

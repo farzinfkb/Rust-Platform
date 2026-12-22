@@ -75,11 +75,13 @@ impl RolePort for RoleService {
 pub struct DefaultRole {
     /// Fixed id, so every installation (and a database migrated from older seeds) agrees.
     pub id: Uuid,
+    /// Unique role name; [`RoleService`] and staff creation refer to roles by it.
     pub name: &'static str,
     /// Staff roles apply to staff sessions; others to customer sessions.
     pub staff: bool,
+    /// Permission names the role grants, such as `users.view`.
     pub perms: &'static [&'static str],
-    /// Built-in roles cannot be renamed or deleted (decisions §37 of the source app).
+    /// Built-in roles cannot be renamed or deleted.
     pub built_in: bool,
 }
 

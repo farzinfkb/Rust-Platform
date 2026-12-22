@@ -1,4 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! Notifications, broadcasts, staff messages and the live stream through the API.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a failed test should panic"
+)]
 
 mod support;
 
@@ -464,7 +470,7 @@ async fn route_table_is_valid_and_messages_cover_every_code() {
     }
 }
 
-// ------------------------------------------------------------------ expiry (decisions §58)
+// ------------------------------------------------------------------ expiry
 
 fn reminder(number: &str, expires: &str, days_left: i64) -> ports::orders::ExpiryReminder {
     ports::orders::ExpiryReminder {
@@ -565,7 +571,7 @@ async fn expiry_reminders_become_localized_items_deduped_per_threshold_and_date(
     assert_eq!(link, None);
 }
 
-// ------------------------------------------------------------------ staff broadcasts (NOT-04)
+// ------------------------------------------------------------------ staff broadcasts
 
 const MANAGE: &str = "notifications.manage";
 const BASE: &str = "/api/v1/admin/notifications/broadcasts";
@@ -828,6 +834,86 @@ async fn staff_patch_list_and_deactivate() {
     .await
     .unwrap();
     assert!(actions.contains(&"deactivate".to_owned()) && actions.contains(&"update".to_owned()));
+}
+
+#[tokio::test]
+async fn unknown_broadcast_fields_are_refused() {
+    let t = db().await;
+    let s = staff(&t);
+    let mut b = plain("all", "First");
+    b["start_at"] = json!(Utc::now());
+    let (st, v) = send(&s, "POST", BASE, Some(b)).await;
+    assert!(st.is_client_error(), "{st} {v}");
+    let id = broadcast(&t, plain("all", "First")).await;
+    // The start cannot be changed: saying so beats answering 200 and keeping it.
+    let body = json!({"title": "Second", "starts_at": Utc::now()});
+    let (st, v) = send(&s, "PATCH", &format!("{BASE}/{id}"), Some(body)).await;
+    assert!(st.is_client_error(), "{st} {v}");
+    let (_, v) = send(&s, "GET", BASE, None).await;
+    assert_eq!(
+        (&v["count"], &v["results"][0]["title"]),
+        (&json!(1), &json!("First"))
+    );
+}
+
+#[tokio::test]
+async fn a_patch_that_changes_nothing_is_not_audited_and_wakes_nobody() {
+    use ports::audit::AuditSource as _;
+
+    let t = db().await;
+    let s = staff(&t);
+    let mut b = plain("all", "First");
+    b["ends_at"] = json!(Utc::now() + Duration::days(1));
+    let id = broadcast(&t, b).await;
+    let uri = format!("{BASE}/{id}");
+    let (_, before) = send(&s, "GET", BASE, None).await;
+    let before = &before["results"][0];
+    let mut heard = sqlx::postgres::PgListener::connect_with(t.db().pool())
+        .await
+        .unwrap();
+    heard.listen("inbox_changed").await.unwrap();
+    for same in [
+        json!({}),
+        json!({"title": " First ", "active": true, "link": null, "audience": "all",
+               "body": "Body text", "ends_at": before["ends_at"]}),
+    ] {
+        let (st, v) = send(&s, "PATCH", &uri, Some(same)).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(&v, before);
+    }
+    // Only real changes are named.
+    for change in [
+        json!({"title": "Second", "link": "/panel/wallet", "active": true}),
+        json!({"active": false, "title": "Second"}),
+        json!({"active": false, "title": "Third"}),
+    ] {
+        let (st, v) = send(&s, "PATCH", &uri, Some(change)).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+    for _ in 0..3 {
+        tokio::time::timeout(WAIT, heard.recv())
+            .await
+            .expect("a signal per change")
+            .unwrap();
+    }
+    let more = tokio::time::timeout(std::time::Duration::from_millis(300), heard.recv()).await;
+    assert!(more.is_err(), "a signal for nothing");
+    let mut conn = t.db().pool().acquire().await.unwrap();
+    let mut entries: Vec<(String, String)> = mod_inbox::AuditService
+        .entries(&mut conn, &ports::audit::AuditFilter::default(), None, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.action, e.summary))
+        .collect();
+    entries.reverse();
+    let want = [
+        ("inbox.create", "audience=all"),
+        ("inbox.update", "fields=title|link"),
+        ("inbox.deactivate", "fields=active"),
+        ("inbox.update", "fields=title"),
+    ];
+    assert_eq!(entries, want.map(|(a, s)| (a.to_owned(), s.to_owned())));
 }
 
 #[tokio::test]
@@ -1256,6 +1342,53 @@ async fn stream_follows_broadcasts_for_everyone() {
     assert_eq!(b.unread(WAIT).await.expect("b after")["count"], 0);
 }
 
+/// The signal is used up by the recount that failed, so the stream itself must try again.
+#[tokio::test]
+async fn stream_counts_again_after_a_failed_recount() {
+    let t = db().await;
+    let inbox = Inbox::new(t.db().clone(), Arc::new(Users(Some(long_ago()))));
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    inbox
+        .start_listener(async move {
+            let _ = stopped.await;
+        })
+        .await;
+    let mut sse = Sse::open(&router_for(&inbox, uid(1), &[])).await;
+    assert_eq!(sse.unread(WAIT).await.unwrap()["count"], 0);
+
+    // Counting fails while the table has another name.
+    exec(&t, "ALTER TABLE inbox.notifications RENAME TO away")
+        .await
+        .unwrap();
+    exec(
+        &t,
+        "WITH n AS (INSERT INTO inbox.away (id, user_id, kind, dedupe_key)
+             VALUES (gen_random_uuid(), '00000000-0000-0000-0000-000000000001', 'invoice_paid', 'k')
+             RETURNING user_id)
+         SELECT pg_notify('inbox_changed', 'u:' || user_id) FROM n",
+    )
+    .await
+    .unwrap();
+    assert!(sse.next(QUIET).await.is_none(), "nothing to say yet");
+    exec(&t, "ALTER TABLE inbox.away RENAME TO notifications")
+        .await
+        .unwrap();
+    // No further signal.
+    assert_eq!(sse.unread(WAIT).await.expect("counted again")["count"], 1);
+
+    // Shutdown does not wait for the retries.
+    exec(&t, "ALTER TABLE inbox.notifications RENAME TO away")
+        .await
+        .unwrap();
+    exec(&t, "SELECT pg_notify('inbox_changed', 'b')")
+        .await
+        .unwrap();
+    assert!(sse.next(QUIET * 2).await.is_none());
+    stop.send(()).unwrap();
+    let rest = tokio::time::timeout(QUIET, sse.body.collect()).await;
+    assert!(rest.is_ok(), "the stream must end at once");
+}
+
 #[tokio::test]
 async fn stream_caps_open_connections_per_user() {
     let t = db().await;
@@ -1469,7 +1602,7 @@ async fn referral_and_welcome_events_tell_the_right_people_once() {
     );
 }
 
-// ------------------------------------------------------------------ staff messages (decisions §90)
+// ------------------------------------------------------------------ staff messages
 
 const SEND_PERM: &str = "notifications.send";
 const SEND: &str = "/api/v1/admin/notifications/send";
@@ -1871,4 +2004,398 @@ async fn only_the_recipients_see_the_message_as_plain_text_and_the_audit_row_has
     assert_eq!(row.actor_id, Some(uid(900)));
     assert!(row.summary.contains('2'), "{}", row.summary);
     assert!(!row.summary.contains("outage"), "{}", row.summary);
+}
+
+// ------------------------------------------------------------------ stored data over time
+
+/// Read counts of all broadcasts as staff see them, by title.
+async fn read_counts(t: &TestDb) -> Vec<(String, i64)> {
+    let (st, v) = send(&staff(t), "GET", BASE, None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let mut out: Vec<_> = v["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            let title = b["title"].as_str().unwrap().to_owned();
+            (title, b["read_count"].as_i64().unwrap())
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+async fn exec(t: &TestDb, sql: &'static str) -> Result<u64, sqlx::Error> {
+    sqlx::query(sql)
+        .execute(t.db().pool())
+        .await
+        .map(|r| r.rows_affected())
+}
+
+#[tokio::test]
+async fn account_deletion_erases_only_that_users_inbox() {
+    use ports::account::AccountDataPort;
+
+    let t = db().await;
+    let inbox = dir_inbox(&t, vec![(uid(1), "active"), (uid(2), "active")]);
+    let app = router_for(&inbox, uid(900), &[SEND_PERM]);
+    let (st, v) = post_send(&app, Some("k"), msg(&[uid(1), uid(2)])).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let id = broadcast(&t, plain("all", "News")).await;
+    for user in [uid(1), uid(2)] {
+        let uri = format!("/api/v1/notifications/{id}/read");
+        let (st, _) = call(&router_for(&inbox, user, &[]), "POST", &uri, None).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    let left = async || -> (Vec<Uuid>, Vec<Uuid>) {
+        let users = |sql: &'static str| sqlx::query_scalar(sql).fetch_all(t.db().pool());
+        (
+            users("SELECT user_id FROM inbox.notifications ORDER BY 1")
+                .await
+                .unwrap(),
+            users("SELECT user_id FROM inbox.broadcast_reads ORDER BY 1")
+                .await
+                .unwrap(),
+        )
+    };
+
+    // Part of the caller's transaction: a rollback keeps everything.
+    let mut tx = t.db().pool().begin().await.unwrap();
+    let port = mod_inbox::AccountDataService;
+    port.anonymise(&mut tx, uid(1)).await.unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(left().await, (vec![uid(1), uid(2)], vec![uid(1), uid(2)]));
+
+    let mut tx = t.db().pool().begin().await.unwrap();
+    port.anonymise(&mut tx, uid(1)).await.unwrap();
+    port.anonymise(&mut tx, uid(1)).await.unwrap(); // idempotent
+    tx.commit().await.unwrap();
+    assert_eq!(left().await, (vec![uid(2)], vec![uid(2)]));
+    // The total is not personal data and stays.
+    assert_eq!(read_counts(&t).await, [("News".to_owned(), 2)]);
+}
+
+fn plan(user: Uuid, key: &str) -> mod_inbox::NewNotification<support::NotificationKind> {
+    mod_inbox::NewNotification {
+        user_id: user,
+        kind: support::NotificationKind::InvoicePaid,
+        params: json!({}),
+        link: None,
+        dedupe_key: key.to_owned(),
+    }
+}
+
+async fn erase(conn: &mut PgConnection, user: Uuid) {
+    use ports::account::AccountDataPort;
+    mod_inbox::AccountDataService
+        .anonymise(conn, user)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn nothing_is_stored_for_an_erased_account() {
+    let t = db().await;
+    let pool = t.db().pool();
+    let mut conn = pool.acquire().await.unwrap();
+    erase(&mut conn, uid(1)).await;
+    drop(conn);
+    // A late event of the erased user, alone and among others.
+    let insert = async |plans| mod_inbox::insert_plans::<support::Catalog>(pool, plans).await;
+    assert!(!insert(vec![plan(uid(1), "a")]).await.unwrap());
+    assert!(
+        insert(vec![plan(uid(1), "b"), plan(uid(2), "c")])
+            .await
+            .unwrap()
+    );
+    // A staff message, even when the directory still answers `active`.
+    let inbox = dir_inbox(&t, vec![(uid(1), "active"), (uid(2), "active")]);
+    let app = router_for(&inbox, uid(900), &[SEND_PERM]);
+    let (st, v) = post_send(&app, Some("k"), msg(&[uid(1), uid(2), uid(3)])).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(
+        [
+            &v["delivered"],
+            &v["skipped_deleted"],
+            &v["skipped_unknown"]
+        ],
+        [1, 1, 1]
+    );
+    let users: BTreeSet<Uuid> = sqlx::query_scalar("SELECT user_id FROM inbox.notifications")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(users, BTreeSet::from([uid(2)]));
+}
+
+/// Inserts that run while the account is being erased, on either side of its commit.
+#[tokio::test]
+async fn an_insert_during_the_erasure_leaves_nothing_behind() {
+    let t = db().await;
+    let pool = t.db().pool();
+    let inbox = dir_inbox(&t, vec![(uid(1), "active")]);
+    let app = router_for(&inbox, uid(900), &[SEND_PERM]);
+
+    // The erasure is not committed yet: the inserts must wait for it, not go by the old state.
+    let mut tx = pool.begin().await.unwrap();
+    erase(&mut tx, uid(1)).await;
+    let late = tokio::spawn({
+        let pool = pool.clone();
+        async move { mod_inbox::insert_plans::<support::Catalog>(&pool, vec![plan(uid(1), "a")]).await }
+    });
+    let message = tokio::spawn(async move { post_send(&app, Some("k"), msg(&[uid(1)])).await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!late.is_finished() && !message.is_finished());
+    tx.commit().await.unwrap();
+    assert!(!late.await.unwrap().unwrap());
+    let (st, v) = message.await.unwrap();
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["skipped_deleted"], 1);
+    assert_eq!(sqlx_count(&t).await, 0);
+
+    // The other way round: an insert in progress holds the erasure up, which then removes its row.
+    // Its last step waits for this lock on the key.
+    let mut block = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO inbox.notifications (id, user_id, kind, dedupe_key)
+         VALUES (gen_random_uuid(), gen_random_uuid(), 'invoice_paid', 'z')",
+    )
+    .execute(&mut *block)
+    .await
+    .unwrap();
+    let insert = tokio::spawn({
+        let pool = pool.clone();
+        let plans = vec![plan(uid(2), "y"), plan(uid(2), "z")];
+        async move { mod_inbox::insert_plans::<support::Catalog>(&pool, plans).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let erasure = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            erase(&mut tx, uid(2)).await;
+            tx.commit().await.unwrap();
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!insert.is_finished() && !erasure.is_finished());
+    block.rollback().await.unwrap();
+    assert!(insert.await.unwrap().unwrap());
+    erasure.await.unwrap();
+    assert_eq!(sqlx_count(&t).await, 0);
+}
+
+/// Processes of the release before store a read and know nothing of `read_count`.
+#[tokio::test]
+async fn reads_stored_by_an_older_process_are_counted() {
+    let t = db().await;
+    let mut ids = Vec::new();
+    for title in ["First", "Second"] {
+        ids.push(broadcast(&t, plain("all", title)).await);
+    }
+    for _ in 0..2 {
+        exec(
+            &t,
+            "INSERT INTO inbox.broadcast_reads (broadcast_id, user_id)
+             SELECT id, '00000000-0000-0000-0000-000000000001' FROM inbox.broadcasts
+             ON CONFLICT DO NOTHING",
+        )
+        .await
+        .unwrap();
+    }
+    let uri = format!("/api/v1/notifications/{}/read", ids[0]);
+    let (st, _) = call(&app(&t, uid(2)), "POST", &uri, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        read_counts(&t).await,
+        [("First".to_owned(), 2), ("Second".to_owned(), 1)]
+    );
+}
+
+#[tokio::test]
+async fn read_counts_follow_new_reads_only_and_survive_concurrent_read_alls() {
+    let t = db().await;
+    let first = broadcast(&t, plain("all", "First")).await;
+    for title in ["Second", "Third"] {
+        broadcast(&t, plain("all", title)).await;
+    }
+    let uri = format!("/api/v1/notifications/{first}/read");
+    for _ in 0..2 {
+        let (st, _) = call(&app(&t, uid(1)), "POST", &uri, None).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    // User 1 already read the first one; everyone reads the rest, twice.
+    let answers = futures_util::future::join_all((0..12u128).map(|i| {
+        let app = app(&t, uid(1 + i % 6));
+        async move { call(&app, "POST", "/api/v1/notifications/read-all", None).await }
+    }))
+    .await;
+    assert!(answers.iter().all(|(st, _)| *st == StatusCode::OK));
+    let updated: i64 = answers
+        .iter()
+        .map(|(_, v)| v["updated"].as_i64().unwrap())
+        .sum();
+    assert_eq!(updated, 6 * 3 - 1);
+    assert_eq!(
+        read_counts(&t).await,
+        ["First", "Second", "Third"].map(|t| (t.to_owned(), 6))
+    );
+}
+
+#[tokio::test]
+async fn existing_reads_are_counted_by_the_migration() {
+    let before = kit_db::ModuleMigrations::new("inbox", mod_inbox::MIGRATIONS.items.split_at(4).0);
+    let t = TestDb::new(&[&before]).await;
+    for (n, title) in [(1, "Read"), (2, "Unread")] {
+        sqlx::query(
+            "INSERT INTO inbox.broadcasts (id, audience, title, body, created_by)
+             VALUES ($1, 'all', $2, 'B', $1)",
+        )
+        .bind(uid(n))
+        .bind(title)
+        .execute(t.db().pool())
+        .await
+        .unwrap();
+    }
+    sqlx::query("INSERT INTO inbox.broadcast_reads (broadcast_id, user_id) SELECT $1, gen_random_uuid() FROM generate_series(1, 3)")
+        .bind(uid(1))
+        .execute(t.db().pool())
+        .await
+        .unwrap();
+    kit_db::migrate(t.db(), &[&mod_inbox::MIGRATIONS])
+        .await
+        .unwrap();
+    assert_eq!(
+        read_counts(&t).await,
+        [("Read".to_owned(), 3), ("Unread".to_owned(), 0)]
+    );
+}
+
+#[tokio::test]
+async fn the_broadcast_history_cannot_be_rewritten() {
+    let t = db().await;
+    broadcast(&t, plain("all", "News")).await;
+    for sql in [
+        "UPDATE inbox.broadcast_audit SET action = 'x'",
+        "DELETE FROM inbox.broadcast_audit",
+        "TRUNCATE inbox.broadcast_audit",
+    ] {
+        let e = exec(&t, sql).await.unwrap_err();
+        assert!(e.to_string().contains("append-only"), "{sql}: {e}");
+    }
+}
+
+/// A kind written by a newer version: the list cannot show it, so nothing may count it or mark it
+/// as read, and it is still unread once this version knows it.
+#[tokio::test]
+async fn an_unknown_stored_kind_is_neither_listed_counted_nor_read() {
+    let t = db().await;
+    let user = uid(1);
+    assert!(invoice_paid(&t, user, 1, "100").await);
+    sqlx::query(
+        "INSERT INTO inbox.notifications (id, user_id, kind, dedupe_key, created_at)
+         VALUES ($1, $2, 'from_the_future', 'future', now() + interval '1 hour')",
+    )
+    .bind(uid(77))
+    .bind(user)
+    .execute(t.db().pool())
+    .await
+    .unwrap();
+    let a = app(&t, user);
+    for uri in [
+        "/api/v1/notifications",
+        "/api/v1/notifications?unread=true",
+        "/api/v1/notifications?page_size=1",
+    ] {
+        let (_, v) = call(&a, "GET", uri, None).await;
+        assert_eq!(v["count"], 1, "{uri}: {v}");
+        assert_eq!(v["results"].as_array().unwrap().len(), 1, "{uri}: {v}");
+    }
+    let (_, list) = call(&a, "GET", "/api/v1/notifications", None).await;
+    let (_, c) = call(&a, "GET", "/api/v1/notifications/unread-count", None).await;
+    assert_eq!(c["count"], 1);
+    assert_eq!(c["latest_at"], list["results"][0]["created_at"]);
+
+    let uri = format!("/api/v1/notifications/{}/read", uid(77));
+    let (st, _) = call(&a, "POST", &uri, None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (_, all) = call(&a, "POST", "/api/v1/notifications/read-all", None).await;
+    assert_eq!(all["updated"], 1);
+    let unread: Vec<String> =
+        sqlx::query_scalar("SELECT kind FROM inbox.notifications WHERE read_at IS NULL")
+            .fetch_all(t.db().pool())
+            .await
+            .unwrap();
+    assert_eq!(unread, ["from_the_future"]);
+}
+
+/// Nothing is written when a scheduled broadcast starts or ends, yet an open stream must follow.
+#[tokio::test]
+async fn stream_follows_the_schedule_of_a_broadcast() {
+    let t = db().await;
+    let inbox = live(&t).await;
+    let mut sse = Sse::open(&router_for(&inbox, uid(1), &[])).await;
+    assert_eq!(sse.unread(WAIT).await.unwrap()["count"], 0);
+
+    let now = Utc::now();
+    let mut b = plain("all", "Scheduled");
+    b["starts_at"] = json!(now + Duration::seconds(5));
+    b["ends_at"] = json!(now + Duration::seconds(12));
+    broadcast(&t, b).await;
+    let wait = WAIT * 2;
+    assert_eq!(sse.unread(wait).await.expect("it started")["count"], 1);
+    assert!(Utc::now() >= now + Duration::seconds(5));
+    assert_eq!(sse.unread(wait).await.expect("it ended")["count"], 0);
+}
+
+#[tokio::test]
+async fn planned_notifications_announce_all_users_in_one_statement() {
+    let t = db().await;
+    // One connection, so its prepared statements show everything that ran.
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(t.connect_options())
+        .await
+        .unwrap();
+    let mut heard = sqlx::postgres::PgListener::connect_with(t.db().pool())
+        .await
+        .unwrap();
+    heard.listen("inbox_changed").await.unwrap();
+    // Three users, the first one with two notifications.
+    let plans = [1u128, 1, 2, 3]
+        .into_iter()
+        .enumerate()
+        .map(|(i, user)| mod_inbox::NewNotification {
+            user_id: uid(user),
+            kind: support::NotificationKind::InvoicePaid,
+            params: json!({}),
+            link: None,
+            dedupe_key: format!("plan:{i}"),
+        })
+        .collect();
+    assert!(
+        mod_inbox::insert_plans::<support::Catalog>(&pool, plans)
+            .await
+            .unwrap()
+    );
+    let runs: i64 = sqlx::query_scalar(
+        "SELECT sum(generic_plans + custom_plans)::bigint FROM pg_prepared_statements
+          WHERE statement LIKE 'SELECT pg_notify(%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(runs, 1);
+    let mut got = Vec::new();
+    for _ in 0..3 {
+        let n = tokio::time::timeout(WAIT, heard.recv())
+            .await
+            .expect("a signal per user")
+            .unwrap();
+        got.push(n.payload().to_owned());
+    }
+    got.sort();
+    assert_eq!(got, [1, 2, 3].map(|n| format!("u:{}", uid(n))));
 }

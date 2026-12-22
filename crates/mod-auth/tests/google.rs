@@ -1,4 +1,4 @@
-//! Google sign-in (AUTH-05, decisions §63) against a local fake IdP: our own RSA keys, a JWKS
+//! Google sign-in against a local fake IdP: our own RSA keys, a JWKS
 //! and token endpoint served through the injectable `GoogleHttp` seam, no network.
 
 #[path = "support/source_roles.rs"]
@@ -97,6 +97,8 @@ impl GoogleHttp for FakeIdp {
     async fn get(&self, url: &str) -> Result<HttpReply, String> {
         assert_eq!(url, mod_auth::GoogleConfig::new("", "", "").jwks_uri);
         self.jwks_calls.fetch_add(1, SeqCst);
+        // Long enough for a second sign-in to arrive during the fetch.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let st = self.state.lock().expect("lock");
         if st.jwks_down {
             return Err("unreachable".into());
@@ -191,11 +193,22 @@ struct Env {
     sender: Arc<MemorySender>,
 }
 
+/// A KYC port that gives everybody the same level.
+struct KycLevel(u8);
+
+#[async_trait]
+impl ports::kyc::KycPort for KycLevel {
+    async fn level(&self, _: &mut ports::PgConnection, _: Uuid) -> Result<u8, ports::PortError> {
+        Ok(self.0)
+    }
+}
+
 #[derive(Clone)]
 struct Opts {
     channels: Vec<&'static str>,
     google: bool,
     telegram: bool,
+    kyc_level: Option<u8>,
     refetch_secs: Option<u64>,
 }
 
@@ -205,6 +218,7 @@ impl Default for Opts {
             channels: vec!["email", "sms"],
             google: true,
             telegram: false,
+            kyc_level: None,
             refetch_secs: None,
         }
     }
@@ -241,6 +255,9 @@ async fn env_with(o: Opts) -> Env {
     let idp = Arc::new(FakeIdp::default());
     idp.serve_key(KID1, google_keys::KEY1_N_B64URL);
     let mut auth = Auth::new(db.db().clone(), cfg, sender.clone()).expect("auth");
+    if let Some(level) = o.kyc_level {
+        auth = auth.with_kyc(Arc::new(KycLevel(level)));
+    }
     if o.google {
         let mut g = GoogleConfig::new(CLIENT_ID, CLIENT_SECRET, REDIRECT);
         if let Some(s) = o.refetch_secs {
@@ -701,6 +718,9 @@ async fn unsafe_next_values_are_dropped() {
         "https://evil.example/x",
         "/\\evil.example",
         "panel",
+        "/.//evil.example",
+        "/a/..//evil.example",
+        "/%2E//evil.example",
     ]
     .into_iter()
     .enumerate()
@@ -1102,69 +1122,81 @@ async fn token_endpoint_failures_and_wrong_pkce_are_refused() {
     assert_eq!(count(&e, "SELECT count(*) FROM auth.users").await, 0);
 }
 
+/// A sign-in as `sub` whose token is signed with `key` and names `kid`.
+async fn with_kid(e: &Env, kid: &str, key: &str, sub: &str) -> Answer {
+    let mut c = Client::default();
+    let (flow, _) = start(e, &mut c, "/api/v1/auth/google/start").await;
+    let token = sign(
+        key,
+        kid,
+        "RS256",
+        &claims(&flow.nonce, sub, &format!("{sub}@example.com")),
+    );
+    let code = code_for(&flow, &token, e);
+    c.get(
+        e,
+        &format!(
+            "/api/v1/auth/google/callback?code={code}&state={}",
+            flow.state
+        ),
+    )
+    .await
+}
+
 #[tokio::test]
-async fn jwks_is_cached_and_rotation_refetches_at_most_once_per_interval() {
+async fn jwks_is_cached_and_an_unknown_kid_does_not_refetch_within_the_interval() {
     let e = env_with(Opts {
-        // Wide enough that a loaded test machine stays inside it between the first fetch and
-        // the throttled step.
-        refetch_secs: Some(4),
+        refetch_secs: Some(3600),
         ..Opts::default()
     })
     .await;
-    let mut c1 = Client::default();
-    assert_signed_in(&login(&e, &mut c1, "sub-a", "a@example.com").await);
-    let mut c2 = Client::default();
-    assert_signed_in(&login(&e, &mut c2, "sub-b", "b@example.com").await);
-    assert_eq!(
-        e.idp.jwks_calls.load(SeqCst),
-        1,
-        "second sign-in used the cache"
-    );
-
-    async fn with_kid(e: &Env, kid: &str, key: &str, sub: &str) -> Answer {
+    for sub in ["sub-a", "sub-b"] {
         let mut c = Client::default();
-        let (flow, _) = start(e, &mut c, "/api/v1/auth/google/start").await;
-        let token = sign(
-            key,
-            kid,
-            "RS256",
-            &claims(&flow.nonce, sub, &format!("{sub}@example.com")),
-        );
-        let code = code_for(&flow, &token, e);
-        c.get(
-            e,
-            &format!(
-                "/api/v1/auth/google/callback?code={code}&state={}",
-                flow.state
-            ),
-        )
-        .await
+        assert_signed_in(&login(&e, &mut c, sub, &format!("{sub}@example.com")).await);
     }
-
-    // Google rotates, but an unknown kid right after a fetch does not hit Google again.
+    assert_eq!(e.idp.jwks_calls.load(SeqCst), 1, "the cache was used");
+    // Google rotates, but an unknown kid right after a fetch does not hit Google again, however
+    // many tokens name one.
     e.idp.serve_key(KID2, google_keys::KEY2_N_B64URL);
-    let a = with_kid(&e, KID2, google_keys::KEY2_PKCS8_B64, "sub-c").await;
-    assert_refused(&a, "google_failed");
-    assert_eq!(e.idp.jwks_calls.load(SeqCst), 1, "refetch is throttled");
-
-    // After the interval the new kid triggers one refetch and the token is accepted.
-    tokio::time::sleep(std::time::Duration::from_millis(4100)).await;
-    let a = with_kid(&e, KID2, google_keys::KEY2_PKCS8_B64, "sub-d").await;
-    assert_signed_in(&a);
-    assert_eq!(e.idp.jwks_calls.load(SeqCst), 2);
-    // Both keys are cached now.
-    assert_signed_in(&with_kid(&e, KID1, google_keys::KEY1_PKCS8_B64, "sub-e").await);
-    assert_eq!(e.idp.jwks_calls.load(SeqCst), 2);
-
-    // A kid nobody published: refused, and spamming them costs Google at most one call per
-    // interval (two bogus tokens back to back make no more than one extra fetch).
-    tokio::time::sleep(std::time::Duration::from_millis(4100)).await;
-    let before = e.idp.jwks_calls.load(SeqCst);
-    for sub in ["sub-f", "sub-g"] {
-        let a = with_kid(&e, "kid-never-published", google_keys::KEY1_PKCS8_B64, sub).await;
+    for (kid, sub) in [(KID2, "sub-c"), ("kid-never-published", "sub-d")] {
+        let a = with_kid(&e, kid, google_keys::KEY2_PKCS8_B64, sub).await;
         assert_refused(&a, "google_failed");
     }
-    assert_eq!(e.idp.jwks_calls.load(SeqCst), before + 1);
+    assert_eq!(e.idp.jwks_calls.load(SeqCst), 1, "refetch is throttled");
+}
+
+#[tokio::test]
+async fn sign_ins_during_the_first_key_fetch_wait_for_it() {
+    let e = env().await;
+    let (mut a, mut b, mut c) = (Client::default(), Client::default(), Client::default());
+    let (x, y, z) = tokio::join!(
+        login(&e, &mut a, "sub-a", "a@example.com"),
+        login(&e, &mut b, "sub-b", "b@example.com"),
+        login(&e, &mut c, "sub-c", "c@example.com"),
+    );
+    for answer in [x, y, z] {
+        assert_signed_in(&answer);
+    }
+    assert_eq!(e.idp.jwks_calls.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_rotated_key_is_fetched_once_after_the_interval() {
+    let e = env_with(Opts {
+        refetch_secs: Some(1),
+        ..Opts::default()
+    })
+    .await;
+    let mut c = Client::default();
+    assert_signed_in(&login(&e, &mut c, "sub-a", "a@example.com").await);
+    e.idp.serve_key(KID2, google_keys::KEY2_N_B64URL);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    // The new kid triggers one refetch; after it both keys are cached.
+    assert_signed_in(&with_kid(&e, KID2, google_keys::KEY2_PKCS8_B64, "sub-b").await);
+    assert_eq!(e.idp.jwks_calls.load(SeqCst), 2);
+    assert_signed_in(&with_kid(&e, KID1, google_keys::KEY1_PKCS8_B64, "sub-c").await);
+    assert_signed_in(&with_kid(&e, KID2, google_keys::KEY2_PKCS8_B64, "sub-d").await);
+    assert_eq!(e.idp.jwks_calls.load(SeqCst), 2);
 }
 
 #[tokio::test]
@@ -1176,6 +1208,35 @@ async fn jwks_outage_fails_closed_without_a_cache() {
         &login(&e, &mut c, "sub-a", "a@example.com").await,
         "google_failed",
     );
+    assert_eq!(count(&e, "SELECT count(*) FROM auth.users").await, 0);
+}
+
+#[tokio::test]
+async fn a_failed_key_fetch_is_retried_soon_but_not_at_once() {
+    // The default interval: a minute.
+    let e = env().await;
+    e.idp.state.lock().expect("lock").jwks_down = true;
+    let mut c = Client::default();
+    let first = login(&e, &mut c, "sub-a", "a@example.com").await;
+    assert_refused(&first, "google_failed");
+    e.idp.state.lock().expect("lock").jwks_down = false;
+    let second = login(&e, &mut c, "sub-a", "a@example.com").await;
+    assert_refused(&second, "google_failed");
+    assert_eq!(e.idp.jwks_calls.load(SeqCst), 1, "no call per sign-in");
+    tokio::time::sleep(std::time::Duration::from_millis(3100)).await;
+    assert_signed_in(&login(&e, &mut c, "sub-a", "a@example.com").await);
+    assert_eq!(e.idp.jwks_calls.load(SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_sign_in_whose_session_cannot_be_stored_creates_no_account() {
+    let e = env().await;
+    kit_db::sqlx::query("ALTER TABLE auth.sessions ADD CONSTRAINT refuse CHECK (false) NOT VALID")
+        .execute(e.db.db().pool())
+        .await
+        .expect("refuse");
+    let a = login(&e, &mut Client::default(), "sub-a", "a@example.com").await;
+    assert_refused(&a, "google_failed");
     assert_eq!(count(&e, "SELECT count(*) FROM auth.users").await, 0);
 }
 
@@ -1250,6 +1311,101 @@ async fn an_existing_email_is_never_linked_silently() {
     assert_signed_in(&a);
     let me = g.get(&e, "/api/v1/me").await;
     assert_eq!(me.body["user"]["id"], existing.to_string());
+}
+
+/// Starts a link in `s` and lets Google answer; returns the callback URL, not yet opened.
+async fn link_answer(e: &Env, s: &mut Client, sub: &str) -> String {
+    let (flow, _) = start(e, s, "/api/v1/auth/google/link").await;
+    let token = sign(
+        google_keys::KEY1_PKCS8_B64,
+        KID1,
+        "RS256",
+        &claims(&flow.nonce, sub, "g@gmail.example"),
+    );
+    let code = code_for(&flow, &token, e);
+    format!(
+        "/api/v1/auth/google/callback?code={code}&state={}",
+        flow.state
+    )
+}
+
+#[tokio::test]
+async fn a_session_that_ends_during_the_link_links_nothing() {
+    let e = env().await;
+    let ana = customer(&e, "ana@example.com", "active").await;
+    let mut s = Client::default();
+    open_session(&e, &mut s, ana, "customer").await;
+    let url = link_answer(&e, &mut s, "sub-thief").await;
+    // The owner signs everything out while the callback talks to Google.
+    let mut hold = e.db.db().pool().begin().await.expect("tx");
+    kit_db::sqlx::query("SELECT 1 FROM auth.users WHERE id = $1 FOR UPDATE")
+        .bind(ana)
+        .execute(&mut *hold)
+        .await
+        .expect("hold");
+    kit_db::sqlx::query("UPDATE auth.sessions SET revoked_at = now() WHERE user_id = $1")
+        .bind(ana)
+        .execute(&mut *hold)
+        .await
+        .expect("end");
+    let (a, ()) = tokio::join!(s.get(&e, &url), async {
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        hold.commit().await.expect("release");
+    });
+    assert_eq!(
+        a.location(),
+        "/panel/profile?google_error=google_state_invalid"
+    );
+    assert_eq!(user_for(&e, "google", "sub-thief").await, None);
+}
+
+#[tokio::test]
+async fn a_link_tells_the_email_on_file_and_needs_an_unlocked_account() {
+    let locked = env_with(Opts {
+        kyc_level: Some(2),
+        ..Opts::default()
+    })
+    .await;
+    let ana = customer(&locked, "ana@example.com", "active").await;
+    let mut s = Client::default();
+    open_session(&locked, &mut s, ana, "customer").await;
+    let url = link_answer(&locked, &mut s, "sub-ana").await;
+    assert_eq!(
+        s.get(&locked, &url).await.location(),
+        "/panel/profile?google_error=kyc_locked"
+    );
+    assert_eq!(user_for(&locked, "google", "sub-ana").await, None);
+
+    let e = env_with(Opts {
+        kyc_level: Some(1),
+        ..Opts::default()
+    })
+    .await;
+    let ana = customer(&e, "ana@example.com", "active").await;
+    let mut s = Client::default();
+    open_session(&e, &mut s, ana, "customer").await;
+    let url = link_answer(&e, &mut s, "sub-ana").await;
+    assert_eq!(
+        s.get(&e, &url).await.location(),
+        "/panel/profile?google=linked"
+    );
+    let notice: (Uuid, String, Option<String>) =
+        kit_db::sqlx::query_as("SELECT id, kind, email FROM auth.contact_notices")
+            .fetch_one(e.db.db().pool())
+            .await
+            .expect("one notice");
+    assert_eq!(notice.1, "google");
+    assert_eq!(notice.2.as_deref(), Some("ana@example.com"));
+    let event: Value =
+        kit_db::sqlx::query_scalar("SELECT payload FROM kit_jobs.jobs WHERE kind = $1")
+            .bind(mod_auth::CONTACT_CHANGED)
+            .fetch_one(e.db.db().pool())
+            .await
+            .expect("one event");
+    assert_eq!(
+        event,
+        json!({"notice_id": notice.0, "user_id": ana, "kind": "google"})
+    );
 }
 
 #[tokio::test]

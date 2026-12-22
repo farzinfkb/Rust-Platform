@@ -7,11 +7,11 @@ use axum::{
 use chrono::{DateTime, Utc};
 use kit_api::PageQuery;
 use kit_db::Uuid;
-use kit_http::ApiError;
+use kit_http::{ApiError, Query};
 use serde_json::Value;
 
 use super::{
-    AdminAuditEntry, AdminAuditPage, AdminAuditQuery, Caller, Qs, ROLES_MANAGE, STAFF_MANAGE,
+    AdminAuditEntry, AdminAuditPage, AdminAuditQuery, Caller, ROLES_MANAGE, STAFF_MANAGE, no_nul,
 };
 use crate::{Auth, session::db_err};
 
@@ -20,7 +20,7 @@ type Row = (Uuid, Uuid, String, String, Uuid, Value, DateTime<Utc>);
 pub(crate) async fn list<S>(
     State(s): State<S>,
     caller: Caller,
-    Qs(q): Qs<AdminAuditQuery>,
+    Query(q): Query<AdminAuditQuery>,
 ) -> Result<Json<AdminAuditPage>, ApiError>
 where
     Auth: FromRef<S>,
@@ -32,8 +32,15 @@ where
         page: q.page,
         page_size: q.page_size,
     };
-    let filter = "($1::text IS NULL OR action = $1) AND ($2::uuid IS NULL OR actor_id = $2)
-        AND ($3::uuid IS NULL OR target_id = $3)";
+    no_nul("action", q.action.as_deref().unwrap_or_default())?;
+    // Only the filters in use: `$1 IS NULL OR ...` could not use an index once the plan is cached.
+    let part = |used: bool, on: &'static str, off: &'static str| if used { on } else { off };
+    let filter = [
+        part(q.action.is_some(), "action = $1", "$1::text IS NULL"),
+        part(q.actor_id.is_some(), "actor_id = $2", "$2::uuid IS NULL"),
+        part(q.target_id.is_some(), "target_id = $3", "$3::uuid IS NULL"),
+    ]
+    .join(" AND ");
     let count: i64 = kit_db::sqlx::query_scalar(kit_db::sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM auth.admin_audit WHERE {filter}"
     )))

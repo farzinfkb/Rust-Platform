@@ -2,17 +2,15 @@
 
 use axum::{
     Json,
-    extract::{FromRef, FromRequestParts, Query, State},
-    http::request::Parts,
+    extract::{FromRef, State},
     response::Response,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, SecondsFormat, Utc};
-use kit_api::Principal;
+use kit_api::{Principal, cursor::in_range};
 use kit_db::Uuid;
-use kit_http::{ApiError, csv};
+use kit_http::{ApiError, Query, csv};
 use ports::audit::{AuditCursor, AuditEntry, AuditFilter};
-use serde::de::DeserializeOwned;
 
 use crate::{
     Audit, DEFAULT_LIMIT, EXPORT_MAX_ROWS, MAX_LIMIT,
@@ -22,20 +20,6 @@ use crate::{
         HttpLogItem, HttpLogPage, HttpLogQuery,
     },
 };
-
-/// `axum::extract::Query` with rejections in the error envelope.
-pub(crate) struct Qs<T>(pub T);
-
-impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for Qs<T> {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        match Query::<T>::from_request_parts(parts, state).await {
-            Ok(Query(v)) => Ok(Qs(v)),
-            Err(_) => Err(ApiError::validation().field("query", "field_invalid")),
-        }
-    }
-}
 
 fn bad(field: &'static str) -> ApiError {
     ApiError::validation().field(field, "field_invalid")
@@ -53,13 +37,24 @@ fn ident(s: &str, max: usize, dots: bool) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || (dots && c == '.'))
 }
 
+/// Refuses times the database cannot hold and an empty or reversed range.
+fn check_range(from: Option<DateTime<Utc>>, to: Option<DateTime<Utc>>) -> Result<(), ApiError> {
+    if from.is_some_and(|t| !in_range(t)) {
+        return Err(bad("from"));
+    }
+    if to.is_some_and(|t| !in_range(t) || from.is_some_and(|f| f >= t)) {
+        return Err(bad("to"));
+    }
+    Ok(())
+}
+
 /// A parsed set of filters.
 pub(crate) struct Parsed {
     pub filter: AuditFilter,
     pub sources: Vec<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one argument per query filter")]
 pub(crate) fn parse(
     audit: &Audit,
     from: Option<DateTime<Utc>>,
@@ -69,11 +64,7 @@ pub(crate) fn parse(
     action: Option<&str>,
     object: Option<&str>,
 ) -> Result<Parsed, ApiError> {
-    if let (Some(f), Some(t)) = (from, to)
-        && f >= t
-    {
-        return Err(bad("to"));
-    }
+    check_range(from, to)?;
     let known = audit.source_names();
     let mut sources = Vec::new();
     if let Some(s) = source.map(str::trim).filter(|s| !s.is_empty()) {
@@ -131,7 +122,9 @@ pub(crate) fn decode_cursor(s: &str) -> Result<AuditCursor, ApiError> {
     let (micros, id) = raw.split_once('.').ok_or_else(|| bad("cursor"))?;
     let micros: i64 = micros.parse().map_err(|_| bad("cursor"))?;
     Ok(AuditCursor {
-        at: DateTime::from_timestamp_micros(micros).ok_or_else(|| bad("cursor"))?,
+        at: DateTime::from_timestamp_micros(micros)
+            .filter(|at| in_range(*at))
+            .ok_or_else(|| bad("cursor"))?,
         id: Uuid::parse_str(id).map_err(|_| bad("cursor"))?,
     })
 }
@@ -165,7 +158,7 @@ fn actor_ids(entries: &[AuditEntry]) -> Vec<Uuid> {
 
 pub(crate) async fn list<S>(
     State(state): State<S>,
-    Qs(q): Qs<AuditQuery>,
+    Query(q): Query<AuditQuery>,
 ) -> Result<Json<AuditPage>, ApiError>
 where
     Audit: FromRef<S>,
@@ -237,6 +230,15 @@ const EXPORT_BATCH: usize = 500;
 pub(crate) const CSV_HEADER: &str =
     "id,source,at,actor_id,actor_name,action,object_kind,object_id,summary";
 
+/// The last row of an export that stopped at [`EXPORT_MAX_ROWS`] with older rows left.
+fn cut_row() -> Vec<String> {
+    let mut row = vec![String::new(); CSV_HEADER.split(',').count() - 1];
+    row.push(csv::text(&format!(
+        "Not complete: only the newest {EXPORT_MAX_ROWS} rows are in this file. For more export again with `to` one microsecond after the oldest time above; rows of that time may repeat."
+    )));
+    row
+}
+
 pub(crate) fn csv_row(i: &AuditItem) -> Vec<String> {
     vec![
         i.id.to_string(),
@@ -251,10 +253,71 @@ pub(crate) fn csv_row(i: &AuditItem) -> Vec<String> {
     ]
 }
 
+/// How an export stopped.
+#[derive(Clone, Copy)]
+enum End {
+    Complete,
+    /// [`EXPORT_MAX_ROWS`] written with older rows left.
+    RowLimit,
+    /// The client went away or stopped reading.
+    ClientGone,
+    Failed,
+}
+
+impl End {
+    fn name(self) -> &'static str {
+        match self {
+            End::Complete => "complete",
+            End::RowLimit => "row_limit",
+            End::ClientGone => "client_gone",
+            End::Failed => "failed",
+        }
+    }
+}
+
+/// Writes the matching rows, newest first, at most [`EXPORT_MAX_ROWS`].
+async fn write_rows(audit: &Audit, p: &Parsed, sink: &mut csv::Sink) -> End {
+    let failed = |e: String| {
+        tracing::error!(error = %e, "audit export failed");
+        End::Failed
+    };
+    let mut after: Option<AuditCursor> = None;
+    let mut written = 0usize;
+    // Few people act in many rows: ask for each name once per export.
+    let mut names = std::collections::BTreeMap::new();
+    while written < EXPORT_MAX_ROWS {
+        let take = EXPORT_BATCH.min(EXPORT_MAX_ROWS - written);
+        let batch = match audit
+            .merged(&p.filter, &p.sources, after.as_ref(), take)
+            .await
+        {
+            Ok(m) => m,
+            Err(e) => return failed(e),
+        };
+        let mut unknown = actor_ids(&batch.entries);
+        unknown.retain(|id| !names.contains_key(id));
+        match audit.actor_names(&unknown).await {
+            Ok(n) => names.extend(n),
+            Err(e) => return failed(e),
+        }
+        written += batch.entries.len();
+        for item in items(batch.entries, &names) {
+            if !sink.row(&csv_row(&item)).await {
+                return End::ClientGone;
+            }
+        }
+        after = batch.next;
+        if after.is_none() {
+            return End::Complete;
+        }
+    }
+    End::RowLimit
+}
+
 pub(crate) async fn export<S>(
     State(state): State<S>,
     parts_principal: Option<axum::Extension<Principal>>,
-    Qs(q): Qs<AuditExportQuery>,
+    Query(q): Query<AuditExportQuery>,
 ) -> Result<Response, ApiError>
 where
     Audit: FromRef<S>,
@@ -271,6 +334,15 @@ where
         q.action.as_deref(),
         q.object.as_deref(),
     )?;
+    // Each export reads up to 50,000 rows from every source: a few at a time per process.
+    let slot = audit.exports.clone().try_acquire_owned().map_err(|_| {
+        ApiError::new(
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many exports are running",
+        )
+        .retry_after(30)
+    })?;
     let who = parts_principal
         .and_then(|e| e.0.user_id.clone())
         .unwrap_or_default();
@@ -280,42 +352,23 @@ where
         CSV_HEADER,
         &today,
         move |mut sink| async move {
-            let mut after: Option<AuditCursor> = None;
-            let mut written = 0usize;
-            while written < EXPORT_MAX_ROWS {
-                let take = EXPORT_BATCH.min(EXPORT_MAX_ROWS - written);
-                let batch = match audit
-                    .merged(&p.filter, &p.sources, after.as_ref(), take)
-                    .await
-                {
-                    Ok(m) => m,
-                    Err(e) => {
-                        tracing::error!(error = %e, "audit export failed");
-                        sink.abort().await;
-                        return;
-                    }
-                };
-                let names = match audit.actor_names(&actor_ids(&batch.entries)).await {
-                    Ok(n) => n,
-                    Err(e) => {
-                        tracing::error!(error = %e, "audit export failed");
-                        sink.abort().await;
-                        return;
-                    }
-                };
-                written += batch.entries.len();
-                for item in items(batch.entries, &names) {
-                    if !sink.row(&csv_row(&item)).await {
-                        return; // the client went away
-                    }
+            let _slot = slot;
+            let mut end = write_rows(&audit, &p, &mut sink).await;
+            let rows = sink.rows();
+            match end {
+                End::Complete => {
+                    sink.finish().await;
                 }
-                match batch.next {
-                    Some(c) => after = Some(c),
-                    None => break,
+                End::RowLimit => {
+                    if !sink.row(&cut_row()).await {
+                        end = End::ClientGone;
+                    }
+                    sink.finish().await;
                 }
+                End::ClientGone => drop(sink),
+                End::Failed => sink.abort().await,
             }
-            let rows = sink.finish().await;
-            tracing::info!(actor = %who, rows, "audit exported");
+            tracing::info!(actor = %who, rows, outcome = end.name(), "audit export ended");
         },
     ))
 }
@@ -335,11 +388,7 @@ fn parse_status(s: &str) -> Option<(i16, i16)> {
 }
 
 fn parse_http(q: &HttpLogQuery) -> Result<HttpFilter, ApiError> {
-    if let (Some(f), Some(t)) = (q.from, q.to)
-        && f >= t
-    {
-        return Err(bad("to"));
-    }
+    check_range(q.from, q.to)?;
     let kind = match q.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         None => None,
         Some(k @ ("staff" | "customer" | "token")) => Some(k.to_owned()),
@@ -385,7 +434,7 @@ fn parse_http(q: &HttpLogQuery) -> Result<HttpFilter, ApiError> {
 
 pub(crate) async fn list_http<S>(
     State(state): State<S>,
-    Qs(q): Qs<HttpLogQuery>,
+    Query(q): Query<HttpLogQuery>,
 ) -> Result<Json<HttpLogPage>, ApiError>
 where
     Audit: FromRef<S>,

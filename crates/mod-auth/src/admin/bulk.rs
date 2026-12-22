@@ -1,4 +1,4 @@
-//! Bulk customer edits (CRM-09, decisions §114): block and unblock for up to 100 accounts.
+//! Bulk customer edits: block and unblock for up to 100 accounts.
 //!
 //! Every account runs in its own transaction through `change_status_in_tx`, the code of the
 //! single block / unblock routes (same checks, session revocation and audit rows), so one failure

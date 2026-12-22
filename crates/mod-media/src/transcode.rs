@@ -4,6 +4,7 @@
 //! and stores what comes out. It runs on a blocking thread, with limits that stop decompression
 //! bombs (dimensions, pixel count, allocation) before any pixel is decoded.
 
+use std::borrow::Cow;
 use std::io::Cursor;
 
 use image::{
@@ -17,6 +18,9 @@ use serde::{Deserialize, Serialize};
 pub const MAX_SOURCE_SIDE: u32 = 8000;
 /// Most pixels (width times height) of a source image.
 pub const MAX_SOURCE_PIXELS: u64 = 40_000_000;
+/// Widest rendition, in pixels: a full-size AVIF of a larger source would hold the encoder for
+/// minutes and no screen needs it.
+pub const MAX_RENDITION_WIDTH: u32 = 2560;
 /// Memory the decoder may allocate.
 const MAX_ALLOC: u64 = 512 * 1024 * 1024;
 /// AVIF encoder speed (1 slowest, 10 fastest) and quality (1 worst, 100 best).
@@ -39,11 +43,14 @@ const AVIF_QUALITY: u8 = 60;
 )]
 #[serde(rename_all = "snake_case")]
 pub enum VariantFormat {
+    /// AVIF image (`image/avif`).
     Avif,
+    /// WebP image (`image/webp`).
     Webp,
 }
 
 impl VariantFormat {
+    /// Lower-case name, also the file extension of the rendition: `avif` or `webp`.
     pub fn as_str(self) -> &'static str {
         match self {
             VariantFormat::Avif => "avif",
@@ -51,6 +58,7 @@ impl VariantFormat {
         }
     }
 
+    /// MIME type of the format.
     pub fn content_type(self) -> &'static str {
         match self {
             VariantFormat::Avif => "image/avif",
@@ -70,17 +78,24 @@ impl VariantFormat {
 /// One encoded rendition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedVariant {
+    /// Encoding of `bytes`.
     pub format: VariantFormat,
+    /// Width in pixels.
     pub width: u32,
+    /// Height in pixels.
     pub height: u32,
+    /// The complete encoded file.
     pub bytes: Vec<u8>,
 }
 
 /// What came out of one source image (the source's own size is after EXIF rotation).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transcoded {
+    /// Width of the source in pixels.
     pub width: u32,
+    /// Height of the source in pixels.
     pub height: u32,
+    /// The renditions made, at most one per format and width.
     pub variants: Vec<EncodedVariant>,
 }
 
@@ -89,18 +104,21 @@ pub struct Transcoded {
 pub enum TranscodeError {
     /// A type that is not decoded here (AVIF, GIF, icons).
     Unsupported,
-    /// The bytes are not a valid image of the declared type.
+    /// The bytes are not a valid JPEG, PNG or WebP image.
     Undecodable,
     /// Larger than [`MAX_SOURCE_SIDE`] or [`MAX_SOURCE_PIXELS`].
     TooLarge,
+    /// A rendition could not be encoded.
+    Encode,
 }
 
 /// Makes the renditions of an image. Production uses [`ImageCrateTranscoder`]; tests plug in a
 /// fake so they do not pay for AVIF encoding.
 pub trait ImageTranscoder: Send + Sync {
-    /// Decodes `src` (declared `content_type`) and encodes every format at every width in
-    /// `widths` that is narrower than the source, plus the source's own width. `widths` is
-    /// ascending. The caller decides which results are worth keeping.
+    /// Decodes `src` and encodes every format at every width in
+    /// `widths` that is narrower than the source, plus the source's own width (at most
+    /// [`MAX_RENDITION_WIDTH`]). `widths` is ascending. `content_type` is what the uploader
+    /// declared; the bytes may be of another image format (a renamed file).
     fn transcode(
         &self,
         src: &[u8],
@@ -110,22 +128,23 @@ pub trait ImageTranscoder: Send + Sync {
 }
 
 /// The `image` crate (pure Rust): JPEG, PNG and WebP in; AVIF (lossy, rav1e) and WebP
-/// (lossless: the crate has no lossy WebP encoder) out.
+/// (lossless: the crate has no lossy WebP encoder) out. The declared type must be one of the three;
+/// which one it really is comes from the bytes.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ImageCrateTranscoder;
 
-fn format_of(content_type: &str) -> Option<ImageFormat> {
-    match content_type {
-        "image/jpeg" => Some(ImageFormat::Jpeg),
-        "image/png" => Some(ImageFormat::Png),
-        "image/webp" => Some(ImageFormat::WebP),
-        _ => None,
-    }
+/// True for the source types [`ImageCrateTranscoder`] can decode.
+pub(crate) fn can_decode(content_type: &str) -> bool {
+    matches!(content_type, "image/jpeg" | "image/png" | "image/webp")
 }
 
-/// True for the source types [`ImageCrateTranscoder`] can decode.
-pub fn can_decode(content_type: &str) -> bool {
-    format_of(content_type).is_some()
+/// The format the bytes are in. Browsers declare a type by the file name, so a renamed JPEG arrives
+/// as a PNG.
+fn detect(src: &[u8]) -> Result<ImageFormat, TranscodeError> {
+    match image::guess_format(src) {
+        Ok(f @ (ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP)) => Ok(f),
+        _ => Err(TranscodeError::Undecodable),
+    }
 }
 
 fn decode(src: &[u8], format: ImageFormat) -> Result<DynamicImage, TranscodeError> {
@@ -157,26 +176,29 @@ fn decode(src: &[u8], format: ImageFormat) -> Result<DynamicImage, TranscodeErro
     Ok(img)
 }
 
-fn encode(img: &DynamicImage, format: VariantFormat) -> Option<Vec<u8>> {
+fn encode(img: &DynamicImage, format: VariantFormat) -> Result<Vec<u8>, TranscodeError> {
     let (w, h) = (img.width(), img.height());
     let alpha = img.color().has_alpha();
-    let (raw, color) = if alpha {
-        (img.to_rgba8().into_raw(), ExtendedColorType::Rgba8)
-    } else {
-        (img.to_rgb8().into_raw(), ExtendedColorType::Rgb8)
+    // 8-bit pixels are encoded in place; only other layouts are converted (a second copy).
+    let (raw, color): (Cow<'_, [u8]>, _) = match img {
+        DynamicImage::ImageRgba8(i) => (Cow::Borrowed(i.as_raw()), ExtendedColorType::Rgba8),
+        DynamicImage::ImageRgb8(i) => (Cow::Borrowed(i.as_raw()), ExtendedColorType::Rgb8),
+        i if alpha => (
+            Cow::Owned(i.to_rgba8().into_raw()),
+            ExtendedColorType::Rgba8,
+        ),
+        i => (Cow::Owned(i.to_rgb8().into_raw()), ExtendedColorType::Rgb8),
     };
     let mut out = Vec::new();
     match format {
         VariantFormat::Avif => {
             AvifEncoder::new_with_speed_quality(&mut out, AVIF_SPEED, AVIF_QUALITY)
                 .write_image(&raw, w, h, color)
-                .ok()?
         }
-        VariantFormat::Webp => WebPEncoder::new_lossless(&mut out)
-            .write_image(&raw, w, h, color)
-            .ok()?,
+        VariantFormat::Webp => WebPEncoder::new_lossless(&mut out).write_image(&raw, w, h, color),
     }
-    Some(out)
+    .map_err(|_| TranscodeError::Encode)?;
+    Ok(out)
 }
 
 impl ImageTranscoder for ImageCrateTranscoder {
@@ -186,52 +208,58 @@ impl ImageTranscoder for ImageCrateTranscoder {
         content_type: &str,
         widths: &[u32],
     ) -> Result<Transcoded, TranscodeError> {
-        let format = format_of(content_type).ok_or(TranscodeError::Unsupported)?;
-        let img = decode(src, format)?;
-        let (w, h) = (img.width(), img.height());
-        let mut targets: Vec<u32> = widths
-            .iter()
-            .copied()
-            .filter(|t| *t > 0 && *t < w)
-            .collect();
-        targets.push(w);
-        // A width listed twice would store the same rendition twice.
-        targets.sort_unstable();
-        targets.dedup();
-        let mut variants = Vec::new();
-        for width in targets {
-            let height = if width == w {
-                h
-            } else {
-                // Rounded, never zero.
-                u32::try_from((u64::from(h) * u64::from(width) + u64::from(w) / 2) / u64::from(w))
-                    .unwrap_or(h)
-                    .max(1)
-            };
-            let scaled;
-            let view = if width == w {
-                &img
-            } else {
-                scaled = img.resize_exact(width, height, FilterType::Lanczos3);
-                &scaled
-            };
-            for f in [VariantFormat::Avif, VariantFormat::Webp] {
-                if let Some(bytes) = encode(view, f) {
-                    variants.push(EncodedVariant {
-                        format: f,
-                        width,
-                        height,
-                        bytes,
-                    });
-                }
-            }
+        if !can_decode(content_type) {
+            return Err(TranscodeError::Unsupported);
         }
-        Ok(Transcoded {
-            width: w,
-            height: h,
-            variants,
-        })
+        render(&decode(src, detect(src)?)?, widths)
     }
+}
+
+/// Every format at every target width; a missing one would leave the formats with different widths.
+fn render(img: &DynamicImage, widths: &[u32]) -> Result<Transcoded, TranscodeError> {
+    let (w, h) = (img.width(), img.height());
+    let mut targets: Vec<u32> = widths
+        .iter()
+        .copied()
+        .filter(|t| *t > 0 && *t < w)
+        .chain([w])
+        .map(|t| t.min(MAX_RENDITION_WIDTH))
+        .collect();
+    targets.dedup();
+    // A width listed twice would store the same rendition twice.
+    targets.sort_unstable();
+    targets.dedup();
+    let mut variants = Vec::new();
+    for width in targets {
+        let height = if width == w {
+            h
+        } else {
+            // Rounded, never zero.
+            u32::try_from((u64::from(h) * u64::from(width) + u64::from(w) / 2) / u64::from(w))
+                .unwrap_or(h)
+                .max(1)
+        };
+        let scaled;
+        let view = if width == w {
+            img
+        } else {
+            scaled = img.resize_exact(width, height, FilterType::Lanczos3);
+            &scaled
+        };
+        for f in [VariantFormat::Avif, VariantFormat::Webp] {
+            variants.push(EncodedVariant {
+                format: f,
+                width,
+                height,
+                bytes: encode(view, f)?,
+            });
+        }
+    }
+    Ok(Transcoded {
+        width: w,
+        height: h,
+        variants,
+    })
 }
 
 #[cfg(test)]
@@ -256,6 +284,18 @@ mod tests {
         img.write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
             .unwrap();
         out
+    }
+
+    #[test]
+    fn a_wide_source_is_capped() {
+        // One pixel high, so the test does not pay for encoding a large picture.
+        let src = png(MAX_RENDITION_WIDTH + 700, 1, false);
+        let t = ImageCrateTranscoder
+            .transcode(&src, "image/png", &[MAX_RENDITION_WIDTH + 100])
+            .unwrap();
+        assert_eq!(t.width, MAX_RENDITION_WIDTH + 700, "the source's own size");
+        let widths: Vec<u32> = t.variants.iter().map(|v| v.width).collect();
+        assert_eq!(widths, [MAX_RENDITION_WIDTH; 2], "once per format");
     }
 
     #[test]
@@ -290,6 +330,13 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_encode_is_an_error_not_a_missing_rendition() {
+        // Higher than a WebP can be.
+        let img = DynamicImage::ImageRgb8(image::RgbImage::new(1, 16_500));
+        assert_eq!(render(&img, &[]), Err(TranscodeError::Encode));
+    }
+
+    #[test]
     fn exif_orientation_is_applied_to_the_renditions() {
         // Little-endian TIFF with one tag: Orientation = 6 (rotate 90 degrees clockwise).
         let exif = vec![
@@ -316,6 +363,32 @@ mod tests {
             .unwrap();
         assert!(t.variants.iter().all(|v| v.width == 64 && v.height == 32));
         assert_eq!(t.variants.len(), 2);
+    }
+
+    #[test]
+    fn a_renamed_image_is_decoded_as_what_it_is() {
+        let img = DynamicImage::ImageRgb8(image::RgbImage::new(16, 8));
+        for real in [ImageFormat::Jpeg, ImageFormat::Png, ImageFormat::WebP] {
+            let mut src = Vec::new();
+            img.write_to(&mut Cursor::new(&mut src), real).unwrap();
+            for declared in ["image/jpeg", "image/png", "image/webp"] {
+                let t = ImageCrateTranscoder
+                    .transcode(&src, declared, &[])
+                    .unwrap_or_else(|e| panic!("{real:?} declared {declared}: {e:?}"));
+                assert_eq!((t.width, t.height), (16, 8));
+            }
+        }
+        // Other formats stay out, whatever they are called.
+        for other in [
+            &b"GIF89a\x01\0\x01\0"[..],
+            b"BM\0\0\0\0",
+            b"\0\0\0\x20ftypavif",
+        ] {
+            assert_eq!(
+                ImageCrateTranscoder.transcode(other, "image/png", &[]),
+                Err(TranscodeError::Undecodable)
+            );
+        }
     }
 
     #[test]

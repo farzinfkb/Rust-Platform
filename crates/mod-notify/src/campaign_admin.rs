@@ -1,20 +1,19 @@
-//! Staff endpoints of the marketing campaigns (decisions §100): `campaigns.manage` for drafts, the
+//! Staff endpoints of the marketing campaigns: `campaigns.manage` for drafts, the
 //! audience count and the test mail, `campaigns.send` for sending and cancelling.
 
 use std::collections::HashMap;
 
 use axum::{
     Json,
-    extract::{FromRef, Path, State},
+    extract::{FromRef, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
 use kit_api::{Page, PageQuery};
 use kit_db::Uuid;
-use kit_http::{ApiError, JsonBody};
+use kit_http::{ApiError, JsonBody, Path, Query};
 use serde_json::{Value, json};
-use sqlx::PgPool;
 
 use crate::Notify;
 use crate::campaign::{
@@ -23,8 +22,9 @@ use crate::campaign::{
     MarketingSendBody, MarketingStatus, MarketingTestResult, Problems, render_mail, validate,
     validate_audience,
 };
-use crate::campaign_run::{AudienceError, MAX_AUDIENCE, evaluate, unsubscribe_url};
-use crate::util::{Caller, Qs, db_err, etag, if_match, precondition_failed};
+use crate::campaign_audience::{AudienceError, Evaluated, evaluate};
+use crate::campaign_run::unsubscribe_url;
+use crate::util::{Caller, db_err, etag, if_match, precondition_failed};
 use crate::{CAMPAIGNS_JOB, NotifyError};
 
 /// Test mails one staff member may send per hour.
@@ -116,23 +116,33 @@ impl Row {
     }
 }
 
-/// Delivery counts per campaign, one grouped query.
+/// Delivery counts per campaign, one query. A closed campaign has them stored; only one that is
+/// still open is counted.
 pub(crate) async fn stats_of(
-    pool: &PgPool,
+    conn: &mut sqlx::PgConnection,
     ids: &[Uuid],
 ) -> Result<HashMap<Uuid, MarketingCampaignStats>, sqlx::Error> {
     let rows: Vec<(Uuid, i64, i64, i64, i64, i64, i64)> = sqlx::query_as(
-        "SELECT campaign_id,
-                count(*),
-                count(*) FILTER (WHERE status IN ('pending', 'claimed')),
-                count(*) FILTER (WHERE status = 'sent'),
-                count(*) FILTER (WHERE status = 'failed'),
-                count(*) FILTER (WHERE status = 'skipped'),
-                count(unsubscribed_at)
-           FROM notify.campaign_recipients WHERE campaign_id = ANY($1) GROUP BY campaign_id",
+        "SELECT id, total, total - sent - failed - skipped, sent, failed, skipped, unsubscribed
+           FROM (SELECT c.id,
+                        COALESCE(c.total_count, live.total) AS total,
+                        COALESCE(c.sent_count, live.sent) AS sent,
+                        COALESCE(c.failed_count, live.failed) AS failed,
+                        COALESCE(c.skipped_count, live.skipped) AS skipped,
+                        (SELECT count(*) FROM notify.campaign_recipients u
+                          WHERE u.campaign_id = c.id AND u.unsubscribed_at IS NOT NULL) AS unsubscribed
+                   FROM notify.campaigns c
+                  CROSS JOIN LATERAL (
+                        SELECT count(*) AS total,
+                               count(*) FILTER (WHERE status = 'sent') AS sent,
+                               count(*) FILTER (WHERE status = 'failed') AS failed,
+                               count(*) FILTER (WHERE status = 'skipped') AS skipped
+                          FROM notify.campaign_recipients r
+                         WHERE r.campaign_id = c.id AND c.total_count IS NULL) live
+                  WHERE c.id = ANY($1)) s",
     )
     .bind(ids)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
     Ok(rows
         .into_iter()
@@ -220,8 +230,7 @@ async fn full(n: &Notify, id: Uuid) -> Result<MarketingCampaign, ApiError> {
         .await
         .map_err(db_err)?
         .ok_or_else(ApiError::not_found)?;
-    drop(conn);
-    let stats = stats_of(n.db().pool(), &[id])
+    let stats = stats_of(&mut conn, &[id])
         .await
         .map_err(db_err)?
         .remove(&id)
@@ -231,7 +240,7 @@ async fn full(n: &Notify, id: Uuid) -> Result<MarketingCampaign, ApiError> {
 
 pub(crate) async fn list<S>(
     State(s): State<S>,
-    Qs(q): Qs<MarketingCampaignQuery>,
+    Query(q): Query<MarketingCampaignQuery>,
 ) -> Result<Json<Page<MarketingCampaignSummary>>, ApiError>
 where
     Notify: FromRef<S>,
@@ -264,7 +273,8 @@ where
     .await
     .map_err(db_err)?;
     let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
-    let mut stats = stats_of(n.db().pool(), &ids).await.map_err(db_err)?;
+    let mut conn = n.db().pool().acquire().await.map_err(db_err)?;
+    let mut stats = stats_of(&mut conn, &ids).await.map_err(db_err)?;
     let results = rows
         .into_iter()
         .map(|r| {
@@ -398,15 +408,37 @@ where
     Ok(with_etag(StatusCode::OK, view.version, view))
 }
 
+/// Counts running at once in this process: each reads the whole consenting audience.
+static COUNTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// How long a request waits for one of the slots, without a database connection.
+const COUNT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn count_audience(
+    n: &Notify,
+    locale: Option<&str>,
+    paid: Option<i32>,
+) -> Result<Evaluated, ApiError> {
+    let Ok(Ok(_slot)) = tokio::time::timeout(COUNT_WAIT, COUNTS.acquire()).await else {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Other audience counts are running; try again shortly",
+        )
+        .retry_after(5));
+    };
+    let mut conn = n.db().pool().acquire().await.map_err(db_err)?;
+    evaluate(n, &mut conn, locale, paid, false)
+        .await
+        .map_err(audience_error)
+}
+
 async fn count_for(
     n: &Notify,
     locale: Option<&str>,
     paid: Option<i32>,
 ) -> Result<Json<MarketingAudienceCount>, ApiError> {
-    let mut conn = n.db().pool().acquire().await.map_err(db_err)?;
-    let e = evaluate(n, &mut conn, locale, paid, false)
-        .await
-        .map_err(audience_error)?;
+    let e = count_audience(n, locale, paid).await?;
     Ok(Json(MarketingAudienceCount {
         consented: e.consented,
         recipients: e.recipients,
@@ -492,12 +524,22 @@ where
             "Your account has no verified e-mail address to send the test to",
         ));
     };
+    let url = unsubscribe_url(&n, actor, id).ok_or_else(mail_not_configured)?;
+    drop(conn);
+    // Counted before the send, failed ones too, one request of a person at a time: neither
+    // parallel requests nor a failing provider get past the limit.
+    let mut tx = n.db().pool().begin().await.map_err(db_err)?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 63))")
+        .bind(actor.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
     let recent: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM notify.campaign_audit
           WHERE action = 'test_sent' AND actor_id = $1 AND at > now() - interval '1 hour'",
     )
     .bind(actor)
-    .fetch_one(&mut *conn)
+    .fetch_one(&mut *tx)
     .await
     .map_err(db_err)?;
     if recent >= TEST_MAILS_PER_HOUR {
@@ -508,7 +550,11 @@ where
         )
         .retry_after(3600));
     }
-    let url = unsubscribe_url(&n, actor, id).ok_or_else(mail_not_configured)?;
+    audit(&mut tx, id, "test_sent", actor, json!({}))
+        .await
+        .map_err(db_err)?;
+    // The provider may take many seconds: do not hold a pooled connection meanwhile.
+    tx.commit().await.map_err(db_err)?;
     let mail = render_mail(
         &Content {
             subject: &row.subject,
@@ -519,8 +565,6 @@ where
         &url,
         true,
     );
-    // The provider may take many seconds: do not hold a pooled connection meanwhile.
-    drop(conn);
     match sink
         .send_marketing_in(&address, &mail, &url, &row.locale)
         .await
@@ -541,10 +585,6 @@ where
             ));
         }
     }
-    let mut conn = n.db().pool().acquire().await.map_err(db_err)?;
-    audit(&mut conn, id, "test_sent", actor, json!({}))
-        .await
-        .map_err(db_err)?;
     tracing::info!(campaign = %id, "campaign test mail sent");
     Ok(Json(MarketingTestResult { sent: true }))
 }
@@ -565,6 +605,20 @@ fn required_key(headers: &HeaderMap) -> Result<String, ApiError> {
         Ok(s) if !s.is_empty() && s.len() <= MAX_KEY => Ok(s.to_owned()),
         _ => Err(ApiError::validation().field("Idempotency-Key", "field_invalid")),
     }
+}
+
+/// Whether this request sends the campaign now: `false` when the same request already did.
+fn may_send(row: &Row, key: &str, version: i32) -> Result<bool, ApiError> {
+    if row.send_key.as_deref() == Some(key) {
+        return Ok(false);
+    }
+    if row.status() != MarketingStatus::Draft {
+        return Err(conflict("campaign_not_draft", "Only a draft can be sent"));
+    }
+    if row.version != version {
+        return Err(precondition_failed());
+    }
+    Ok(true)
 }
 
 /// `POST /admin/campaigns/{id}/send`: draft to scheduled (now or later). One send per campaign;
@@ -604,38 +658,32 @@ where
         }
         Some(t) => t.max(now),
     };
+    let mut conn = n.db().pool().acquire().await.map_err(db_err)?;
+    let row = load(&mut conn, id, false)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(ApiError::not_found)?;
+    drop(conn);
+    if !may_send(&row, &key, version)? {
+        let view = full(&n, id).await?;
+        return Ok(with_etag(StatusCode::OK, view.version, view));
+    }
+    if n.campaign_deps().and_then(|d| d.sink.as_ref()).is_none() {
+        return Err(mail_not_configured());
+    }
+    // The audience must be countable and within bounds before the send is accepted. That can take
+    // long, so it happens before the row is locked; the version, checked again under the lock, says
+    // that the filter is still the one counted.
+    let count = count_audience(&n, row.audience_locale.as_deref(), row.audience_paid_days).await?;
     let mut tx = n.db().pool().begin().await.map_err(db_err)?;
     let row = load(&mut tx, id, true)
         .await
         .map_err(db_err)?
         .ok_or_else(ApiError::not_found)?;
-    if row.send_key.as_deref() == Some(key.as_str()) {
-        // A replay: the first send already happened.
+    if !may_send(&row, &key, version)? {
         drop(tx);
         let view = full(&n, id).await?;
         return Ok(with_etag(StatusCode::OK, view.version, view));
-    }
-    if row.status() != MarketingStatus::Draft {
-        return Err(conflict("campaign_not_draft", "Only a draft can be sent"));
-    }
-    if row.version != version {
-        return Err(precondition_failed());
-    }
-    if n.campaign_deps().and_then(|d| d.sink.as_ref()).is_none() {
-        return Err(mail_not_configured());
-    }
-    // The audience must be countable and within bounds before the send is accepted.
-    let count = evaluate(
-        &n,
-        &mut tx,
-        row.audience_locale.as_deref(),
-        row.audience_paid_days,
-        false,
-    )
-    .await
-    .map_err(audience_error)?;
-    if usize::try_from(count.recipients).unwrap_or(usize::MAX) > MAX_AUDIENCE {
-        return Err(ApiError::validation().field("audience", "audience_too_large"));
     }
     let immediate = when <= now + chrono::Duration::seconds(1);
     sqlx::query(

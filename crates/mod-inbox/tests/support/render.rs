@@ -107,7 +107,7 @@ pub fn render(kind: NotificationKind, params: &Value, locale: Locale) -> (String
             };
             vars.push(("contact", word.to_owned()));
         }
-        // Staff names and ISO dates, written by mod-hr when the event was handled (§101).
+        // Staff names and ISO dates, written by mod-hr when the event was handled.
         NotificationKind::HrLeaveRequested | NotificationKind::HrLeaveCancelled => {
             vars.push(("name", param(params, "name").to_owned()));
             vars.push(("from", param(params, "starts_on").to_owned()));
@@ -151,7 +151,7 @@ pub fn render(kind: NotificationKind, params: &Value, locale: Locale) -> (String
         }
         // Broadcasts carry their own text and never reach this renderer (see api.rs).
         NotificationKind::Broadcast => return (String::new(), String::new()),
-        // The author's plain text, stored in the params when it was sent (decisions §90).
+        // The author's plain text, stored in the params when it was sent.
         NotificationKind::StaffMessage => {
             return (
                 param(params, "title").to_owned(),

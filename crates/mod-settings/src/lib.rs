@@ -1,10 +1,10 @@
-//! Site settings engine (decisions §42 of the source app; platform decisions §9). **Never secrets.**
+//! Site settings engine (platform decisions §9). **Never secrets.**
 //!
 //! * The app supplies a [`SettingsCatalog`]: its groups, their typed documents, validation and
 //!   the admin and public views. This module stores one JSON document per group in
 //!   `settings.groups` (`key`, `value`, `version`, `updated_at`, `updated_by`), keeps the change
 //!   trail in `settings.audit` and serves the routes.
-//! * Public: `GET /api/v1/settings/public` (cacheable, the catalog's `ETag`, 304).
+//! * Public: `GET /api/v1/settings/public` (cacheable for a minute, the catalog's `ETag`, 304).
 //! * Staff: `settings.view` reads all groups with versions and the audit trail;
 //!   `settings.manage` replaces one group with `If-Match` (428 absent, 412 stale), audited, and
 //!   queues the outbox event [`CHANGED_EVENT`] `settings.changed` `{group}`.
@@ -43,6 +43,8 @@ pub use saved_filters::{
 /// `settings.changed:<group>:<new version>`.
 pub const CHANGED_EVENT: &str = "settings.changed";
 
+/// Migrations of the `settings` schema. New databases are built from a baseline that has no fixed
+/// group keys or list names.
 pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
     schema: "settings",
     items: &[
@@ -55,6 +57,11 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             version: 2,
             name: "saved_filters",
             sql: include_str!("../migrations/0002_saved_filters.sql"),
+        },
+        Migration {
+            version: 3,
+            name: "audit_append_only",
+            sql: include_str!("../migrations/0003_audit_append_only.sql"),
         },
     ],
     // New databases skip the source app's group keys, seeded rows and list CHECKs.
@@ -109,16 +116,18 @@ impl<C> Settings<C> {
     /// When the state was already cloned.
     #[must_use]
     pub fn with_user_directory(mut self, users: Arc<dyn UserDirectoryPort>) -> Self {
-        #[allow(clippy::expect_used)]
+        #[allow(clippy::expect_used, reason = "a wiring mistake must stop the start")]
         let inner = Arc::get_mut(&mut self.0).expect("with_user_directory before cloning");
         inner.users = Some(users);
         self
     }
 
+    /// The database the module was built with.
     pub fn db(&self) -> &Db {
         &self.0.db
     }
 
+    /// The app's catalog.
     pub fn catalog(&self) -> &C {
         &self.0.catalog
     }
@@ -169,7 +178,7 @@ where
         )
         .doc(
             "settings",
-            "Brand, contact and the public commerce switches (maintenance, orders paused, announcement); cacheable, ETag from the versions, 304 on If-None-Match",
+            "The public part of the site settings; cacheable for a minute, ETag from the versions, 304 on If-None-Match",
         )
         .returns::<C::Public>(200, C::public_example),
         Route::new(
@@ -183,8 +192,8 @@ where
             "admin-settings",
             "Every settings group with its version (send it as If-Match when saving)",
         )
-        .describe("Needs settings.view. Read-only; each group carries its `version` and who saved it last (`updated_by_name`).")
-        .returns::<C::Admin>(200, C::admin_example)
+        .describe("Needs settings.view. Read-only; each group carries its `version` and who saved it last (`updated_by_name`). A group whose stored document no longer fits its type is shown with its defaults and named in `broken_groups`; save it with its `version` to repair it.")
+        .returns::<admin::AdminView<C::Admin, C::Group>>(200, C::admin_example)
         .errors(GET_ERRORS),
         // Registered before `{group}`: the literal path wins either way, this keeps it readable.
         Route::new(
@@ -210,14 +219,14 @@ where
         )
         .doc(
             "admin-settings",
-            "Replace one group (brand, contact or commerce) with its whole document; If-Match carries the group version; audited, queues settings.changed. The answer is every group, ETag is the new version",
+            "Replace one of the groups the application defines with its whole document; If-Match carries the group version; audited, queues settings.changed. The answer is every group (as in the list, with `broken_groups` when others need a repair), ETag is the new version",
         )
         .body::<C::Body>()
-        .returns::<C::Admin>(200, C::admin_example)
+        .returns::<admin::AdminView<C::Admin, C::Group>>(200, C::admin_example)
         .errors(PUT_ERRORS)
         .if_match()
         .dangerous(true),
-        // ---- per-staff saved list filters (decisions §95)
+        // ---- per-staff saved list filters
         Route::new(
             Method::Get,
             "/api/v1/admin/saved-filters",
@@ -227,7 +236,7 @@ where
         )
         .doc(
             "admin-saved-filters",
-            "Your saved filters of one list plus other staff's shared ones (needs the list's view permission); query list = tickets, customers, products, orders or invoices",
+            "Your saved filters of one list plus other staff's shared ones (needs the list's view permission); query list = one of the lists the application registers; at most 1,000, your own first",
         )
         .query::<SavedFilterQuery>()
         .returns::<Vec<SavedFilter>>(200, saved_filters::examples)

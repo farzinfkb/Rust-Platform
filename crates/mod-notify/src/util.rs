@@ -3,13 +3,12 @@
 use std::collections::{HashMap, HashSet};
 
 use axum::{
-    extract::{FromRequestParts, Query},
+    extract::FromRequestParts,
     http::{HeaderMap, StatusCode, header, request::Parts},
 };
 use kit_api::Principal;
 use kit_db::Uuid;
 use kit_http::ApiError;
-use serde::de::DeserializeOwned;
 
 /// The signed-in staff member as the auth layer resolved it.
 pub(crate) struct Caller {
@@ -18,7 +17,7 @@ pub(crate) struct Caller {
 
 impl Caller {
     /// The user id (401 otherwise; the routes already enforce a permission).
-    pub fn user(&self) -> Result<Uuid, ApiError> {
+    pub(crate) fn user(&self) -> Result<Uuid, ApiError> {
         self.user.ok_or_else(|| {
             ApiError::new(
                 StatusCode::UNAUTHORIZED,
@@ -42,20 +41,6 @@ impl<S: Send + Sync> FromRequestParts<S> for Caller {
     }
 }
 
-/// `axum::extract::Query` with rejections in the error envelope.
-pub(crate) struct Qs<T>(pub T);
-
-impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for Qs<T> {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        match Query::<T>::from_request_parts(parts, state).await {
-            Ok(Query(v)) => Ok(Qs(v)),
-            Err(_) => Err(ApiError::validation().field("query", "template_invalid")),
-        }
-    }
-}
-
 /// Database failures are logged without parameters (template texts are not logged).
 pub(crate) fn db_err(e: sqlx::Error) -> ApiError {
     tracing::error!(error = %e, "notify database error");
@@ -66,7 +51,7 @@ pub(crate) fn precondition_failed() -> ApiError {
     ApiError::new(
         StatusCode::PRECONDITION_FAILED,
         "precondition_failed",
-        "The template changed meanwhile; reload it.",
+        "It changed meanwhile; reload it.",
     )
 }
 

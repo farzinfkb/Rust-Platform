@@ -1,6 +1,7 @@
-//! Object storage access: presigned URLs for browsers, and the server's own HEAD/DELETE calls
-//! behind a small trait (tests plug in a fake; production signs requests and sends them through
-//! kit-egress). The API server never carries file bytes.
+//! Object storage access: presigned URLs for browsers, and the server's own calls behind a small
+//! trait (tests plug in a fake; production signs requests and sends them through kit-egress).
+//! Uploads and downloads of users never pass through the server. It reads the first bytes of an
+//! upload to check it, and moves whole files only for imports and renditions.
 
 use std::{fmt, sync::Arc, time::Duration};
 
@@ -15,7 +16,9 @@ use crate::sigv4::{self, Credentials, Presign};
 /// What the storage reports about an object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectHead {
+    /// Size in bytes.
     pub size: u64,
+    /// Stored `Content-Type`; `None` when the store reports none.
     pub content_type: Option<String>,
 }
 
@@ -118,7 +121,7 @@ impl MediaConfig {
     }
 
     /// [`MediaConfig::presign`] with extra signed query parameters.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "one argument per query filter")]
     pub(crate) fn presign_with(
         &self,
         internal: bool,
@@ -166,6 +169,8 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
 
 impl S3Store {
+    /// A store that signs its own requests from `config`, addressed to
+    /// [`MediaConfig::internal_endpoint`], and sends them through `egress`.
     pub fn new(config: MediaConfig, egress: Arc<Egress>) -> Self {
         Self { config, egress }
     }
@@ -335,24 +340,18 @@ impl ObjectStore for S3Store {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        reason = "a failed test should panic"
+    )]
     use super::*;
 
-    /// The URL of every storage call is a working credential for a minute or two: no error may
-    /// carry it (errors reach logs and `kit_jobs.jobs.last_error`).
-    #[tokio::test]
-    async fn errors_never_carry_the_presigned_url() {
-        // A port nobody listens on.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let base = format!("http://127.0.0.1:{port}");
+    fn store(base: &str) -> S3Store {
         let config = MediaConfig::from_lookup(
             &|k: &str| {
                 Some(match k {
-                    "MEDIA_S3_ENDPOINT" => base.clone(),
+                    "MEDIA_S3_ENDPOINT" => base.to_owned(),
                     "MEDIA_S3_BUCKET_PUBLIC" => "public".into(),
                     "MEDIA_S3_BUCKET_PRIVATE" => "private".into(),
                     "MEDIA_S3_ACCESS_KEY_ID" => "GKexample".into(),
@@ -366,7 +365,109 @@ mod tests {
         .unwrap()
         .unwrap();
         let egress = Egress::new(kit_egress::EgressConfig::default()).unwrap();
-        let store = S3Store::new(config, Arc::new(egress));
+        S3Store::new(config, Arc::new(egress))
+    }
+
+    /// A store in front of a server that answers one request with `answer` as it stands and closes
+    /// the connection. The handle gives the head of the request.
+    fn answering(answer: impl Into<Vec<u8>>) -> (S3Store, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+
+        let answer = answer.into();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let store = store(&format!("http://{}", listener.local_addr().unwrap()));
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") && conn.read(&mut byte).unwrap() == 1 {
+                head.push(byte[0]);
+            }
+            // The client may hang up as soon as it has seen enough.
+            let _ = conn.write_all(&answer);
+            String::from_utf8(head).unwrap()
+        });
+        (store, server)
+    }
+
+    fn status(line: &str) -> String {
+        format!("HTTP/1.1 {line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+
+    const V: Visibility = Visibility::Private;
+
+    #[tokio::test]
+    async fn a_missing_object_is_none_and_deleting_it_succeeds() {
+        let (s, _) = answering(status("404 Not Found"));
+        assert_eq!(s.head(V, "k").await.unwrap(), None);
+        let (s, _) = answering(status("404 Not Found"));
+        assert_eq!(s.get(V, "k", 10).await.unwrap(), None);
+        let (s, server) = answering(status("404 Not Found"));
+        s.delete(V, "k").await.unwrap();
+        assert!(server.join().unwrap().starts_with("DELETE /private/k?"));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_an_error_not_a_missing_object() {
+        let refused = || answering(status("403 Forbidden")).0;
+        assert!(refused().head(V, "k").await.is_err());
+        assert!(refused().get(V, "k", 10).await.is_err());
+        assert!(refused().first_bytes(V, "k", 10).await.is_err());
+        assert!(refused().delete(V, "k").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn head_needs_the_length() {
+        let (s, _) = answering(
+            "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nContent-Type: image/png\r\nConnection: close\r\n\r\n",
+        );
+        let head = s.head(V, "k").await.unwrap().unwrap();
+        assert_eq!(
+            (head.size, head.content_type.as_deref()),
+            (7, Some("image/png"))
+        );
+        let (s, _) = answering("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+        let e = s.head(V, "k").await.unwrap_err();
+        assert!(e.0.contains("content-length"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn get_stops_at_the_cap_with_and_without_a_length() {
+        let sized = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n12345678";
+        let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                       4\r\n1234\r\n4\r\n5678\r\n0\r\n\r\n";
+        for answer in [sized, chunked] {
+            let (s, _) = answering(answer);
+            assert_eq!(s.get(V, "k", 8).await.unwrap().unwrap(), b"12345678");
+            let (s, _) = answering(answer);
+            let e = s.get(V, "k", 7).await.unwrap_err();
+            assert!(e.0.contains("larger than allowed"), "{e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn first_bytes_asks_for_a_range_and_copes_with_a_store_that_ignores_it() {
+        for line in ["206 Partial Content", "200 OK"] {
+            let (s, server) = answering(format!(
+                "HTTP/1.1 {line}\r\nContent-Length: 8\r\nConnection: close\r\n\r\n12345678"
+            ));
+            assert_eq!(s.first_bytes(V, "k", 4).await.unwrap().unwrap(), b"1234");
+            let head = server.join().unwrap().to_ascii_lowercase();
+            assert!(head.contains("\r\nrange: bytes=0-3\r\n"), "{head}");
+        }
+    }
+
+    /// The URL of every storage call is a working credential for a minute or two: no error may
+    /// carry it (errors reach logs and `kit_jobs.jobs.last_error`).
+    #[tokio::test]
+    async fn errors_never_carry_the_presigned_url() {
+        // A port nobody listens on.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let store = store(&format!("http://127.0.0.1:{port}"));
         let v = Visibility::Private;
         let errors = [
             store.head(v, "kyc/secret-key").await.unwrap_err(),

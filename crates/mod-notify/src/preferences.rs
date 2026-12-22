@@ -1,4 +1,4 @@
-//! Per-user notification preferences (NOT-10, decisions §77).
+//! Per-user notification preferences.
 //!
 //! A preference is `(user, category, channel) -> enabled`. Only explicit choices are stored; a
 //! missing row means the default (in-app and e-mail on, SMS and Telegram off). Transactional
@@ -30,14 +30,18 @@ use crate::util::{Caller, db_err};
 )]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryChannel {
+    /// Notification inside the app.
     InApp,
+    /// E-mail.
     Email,
+    /// Text message.
     Sms,
     /// Shown only to users who linked Telegram.
     Telegram,
 }
 
 impl DeliveryChannel {
+    /// Every channel, in the column order of the preference matrix.
     pub const ALL: [DeliveryChannel; 4] = [
         DeliveryChannel::InApp,
         DeliveryChannel::Email,
@@ -45,6 +49,7 @@ impl DeliveryChannel {
         DeliveryChannel::Telegram,
     ];
 
+    /// Stable name, as serialized and stored.
     pub fn key(self) -> &'static str {
         match self {
             DeliveryChannel::InApp => "in_app",
@@ -66,30 +71,37 @@ impl DeliveryChannel {
 
 /// A group of messages a user can switch as one.
 pub struct CategoryDef {
+    /// Stable id of the category, stored with the user's choices; at most 32 bytes (checked by
+    /// [`check_catalog`](crate::check_catalog)).
     pub key: &'static str,
     /// Transactional: always delivered on every channel, cannot be switched off.
     pub locked: bool,
+    /// What the category covers, shown to the user.
     pub description: Text,
-    /// Off on every channel until the customer switches it on (marketing consent, decisions §100).
+    /// Off on every channel until the customer switches it on (marketing consent).
     pub opt_in: bool,
 }
 
 /// Account security (login codes, contact changes): the module's login-code mail uses it. Every
 /// app catalog has it, locked.
 pub const CAT_SECURITY: &str = "security";
-/// Promotional e-mail (campaigns, decisions §100): the audience is who switched it on. Every app
+/// Promotional e-mail (campaigns): the audience is who switched it on. Every app
 /// catalog has it, opt-in and not locked.
 pub const CAT_MARKETING: &str = "marketing";
 
 /// Which delivery channels have a configured provider. In-app always has one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Providers {
+    /// E-mail can be sent.
     pub email: bool,
+    /// SMS can be sent.
     pub sms: bool,
+    /// Telegram messages can be sent.
     pub telegram: bool,
 }
 
 impl Providers {
+    /// Whether messages can be delivered on `channel`.
     pub fn has(self, channel: DeliveryChannel) -> bool {
         match channel {
             DeliveryChannel::InApp => true,
@@ -103,6 +115,7 @@ impl Providers {
 /// What the dispatcher does with one message on one channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
+    /// Deliver the message.
     Send,
     /// The user switched this category off on this channel.
     Disabled,
@@ -111,6 +124,14 @@ pub enum Decision {
 }
 
 /// Whether `user` wants `category` on `channel` (locked categories always do).
+///
+/// # Errors
+///
+/// * [`sqlx::Error::InvalidArgument`] when `catalog` has no such category. That is a mistake in the
+///   app, and neither answer is safe: a misspelt marketing category must not be sent, a misspelt
+///   payment notice must not vanish. A job that fails with it can be run again once it is fixed.
+///   Staff events have no category: do not ask about them.
+/// * The database error of the lookup.
 pub async fn is_enabled(
     pool: &PgPool,
     catalog: &NotifyCatalog,
@@ -119,8 +140,10 @@ pub async fn is_enabled(
     channel: DeliveryChannel,
 ) -> Result<bool, sqlx::Error> {
     let Some(def) = catalog.category(category) else {
-        // Not a customer category: nothing to opt out of.
-        return Ok(true);
+        tracing::error!(category, "notification category is not in the catalog");
+        return Err(sqlx::Error::InvalidArgument(format!(
+            "unknown notification category {category:?}"
+        )));
     };
     if def.locked {
         return Ok(true);
@@ -139,6 +162,11 @@ pub async fn is_enabled(
 
 /// The dispatcher's question before a customer message: a channel without a provider is skipped
 /// first (no preference read), then the user's choice decides.
+///
+/// # Errors
+///
+/// Those of [`is_enabled`], an unknown category included. Not checked for a channel without a
+/// provider.
 pub async fn decide(
     pool: &PgPool,
     catalog: &NotifyCatalog,
@@ -161,6 +189,16 @@ pub async fn decide(
 
 /// Claims `(dedupe_key, channel)` for delivery: `true` the first time, `false` for a replay.
 /// Release it with [`release_delivery`] when sending failed and the job will retry.
+///
+/// **At most once.** The claim is stored before the message is sent, so a process that dies between
+/// the two loses the message: the retried job finds the claim and skips it. That is the price of
+/// never sending twice. For a message that must arrive, even twice, send without a claim. Claims
+/// are deleted after 180 days by the campaigns job.
+///
+/// # Errors
+///
+/// The database error of the insert, also for a `dedupe_key` that is empty or longer than 100
+/// characters. Nothing was claimed; do not send.
 pub async fn claim_delivery(
     pool: &PgPool,
     dedupe_key: &str,
@@ -177,6 +215,12 @@ pub async fn claim_delivery(
     Ok(r.rows_affected() == 1)
 }
 
+/// Removes the claim made by [`claim_delivery`], so a retry may send again. Releasing a claim that
+/// does not exist is not an error.
+///
+/// # Errors
+///
+/// The database error of the delete.
 pub async fn release_delivery(
     pool: &PgPool,
     dedupe_key: &str,
@@ -195,6 +239,7 @@ pub async fn release_delivery(
 /// A channel and whether messages can be delivered on it right now.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ChannelInfo {
+    /// The channel described.
     pub channel: DeliveryChannel,
     /// False while no provider is configured (SMS today): choices are kept but nothing is sent.
     pub available: bool,
@@ -203,7 +248,9 @@ pub struct ChannelInfo {
 /// One cell of the matrix.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct PreferenceCell {
+    /// Channel of the cell.
     pub channel: DeliveryChannel,
+    /// Whether the user receives this category on this channel (their choice, else the default).
     pub enabled: bool,
     /// True for transactional categories: always on, cannot be changed.
     pub locked: bool,
@@ -211,27 +258,37 @@ pub struct PreferenceCell {
     pub available: bool,
 }
 
+/// One row of the matrix: a category and its cell per channel.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct PreferenceCategory {
-    /// `security`, `payment`, `kyc`, `orders`, `tickets`, `referral` or `marketing`.
+    /// Category key, for example `security` or `marketing`; the application defines the list.
     pub category: String,
+    /// What the category covers, in the language of the request.
     pub description: String,
+    /// True for transactional categories: always on, cannot be changed.
     pub locked: bool,
+    /// One cell per listed channel.
     pub channels: Vec<PreferenceCell>,
 }
 
 /// The full matrix of categories x channels. Telegram is listed only for a user who linked it.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct PreferenceMatrix {
+    /// The columns: every channel listed for this user.
     pub channels: Vec<ChannelInfo>,
+    /// The rows, in display order.
     pub categories: Vec<PreferenceCategory>,
 }
 
+/// A new value for one cell of the matrix.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PreferenceChange {
+    /// Category key, as listed in the matrix.
     pub category: String,
+    /// Channel of the cell.
     pub channel: DeliveryChannel,
+    /// Whether to receive the category on the channel.
     pub enabled: bool,
 }
 
@@ -240,6 +297,7 @@ pub struct PreferenceChange {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PreferencesPatch {
+    /// Cells to change; when one cell appears more than once, the last value wins.
     pub preferences: Vec<PreferenceChange>,
 }
 

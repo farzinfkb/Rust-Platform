@@ -1,10 +1,16 @@
-//! A signed-in customer changes their own phone or e-mail (AUTH-16, SEC-30): a one-time code to
+//! A signed-in customer changes their own phone or e-mail: a one-time code to
 //! the NEW identifier proves possession, then the identity of that kind is replaced.
 //!
 //! A user at KYC level 2 cannot change either (403 `kyc_locked`: the verified identity is tied to
-//! the contact data; support does it, decisions §44.1). With no KYC port wired nothing is locked
+//! the contact data; support does it). With no KYC port wired nothing is locked
 //! (tests, development); a failing port refuses (503 `kyc_unavailable`). The lock is checked
-//! before a code is sent, before one is consumed and again inside the transaction that writes.
+//! before a code is sent, before one is consumed and again before the change is written.
+//!
+//! The new contact is a way into the account, so a change made from a stolen session must not go
+//! unnoticed: every other session of the user ends, and the old e-mail (after a phone change, the
+//! e-mail on file) gets a notice through `auth.contact_changed`, whose `notice_id` the mailer
+//! hands to `ContactNoticePort`. The change runs with the user row locked, so two changes, or a
+//! change and an erasure, happen one after the other.
 
 use axum::{
     Json,
@@ -19,28 +25,13 @@ use crate::{
     session,
 };
 
-/// The caller's customer session. A staff session is refused: its e-mail is also kept in
+/// Refuses a staff account whatever kind of session it uses: its e-mail is also kept in
 /// `staff_credentials`, and changing only the identity would desync the two.
-fn session_of(req: &Request) -> Result<SessionInfo, ApiError> {
-    let s = req
-        .extensions()
-        .get::<SessionInfo>()
-        .cloned()
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "not_authenticated",
-                "Sign in required",
-            )
-        })?;
-    if s.kind != "customer" {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "customer_session_required",
-            "customer_session_required",
-        ));
+async fn ensure_customer(conn: &mut PgConnection, user: Uuid) -> Result<(), ApiError> {
+    if crate::deletion::is_staff(conn, user).await? {
+        return Err(session::customer_required());
     }
-    Ok(s)
+    Ok(())
 }
 
 /// Refuses a verified (level 2) user; a KYC failure refuses too.
@@ -101,14 +92,15 @@ where
     S: Clone + Send + Sync + 'static,
 {
     let auth = Auth::from_ref(&state);
-    let me = session_of(&req)?;
+    let me = session::customer(&req)?;
     let body = read_body::<OtpIdentifier>(req).await?;
     let id = parse(&body)?;
     {
         let mut conn = auth.db().pool().acquire().await.map_err(session::db_err)?;
+        ensure_customer(&mut conn, me.user_id).await?;
         ensure_unlocked(&auth, &mut conn, me.user_id).await?;
     }
-    otp::issue(&auth, &headers, &id, otp::CONTACT_CHANGE)
+    otp::issue(&auth, &headers, &id, otp::CONTACT_CHANGE, Some(me.user_id))
         .await
         .map(Json)
 }
@@ -125,15 +117,11 @@ where
     S: Clone + Send + Sync + 'static,
 {
     let auth = Auth::from_ref(&state);
-    let who = session_of(&req)?;
+    let who = session::customer(&req)?;
     let body = read_body::<OtpVerify>(req).await?;
     let id = parse(&body.identifier)?;
-    {
-        let mut conn = auth.db().pool().acquire().await.map_err(session::db_err)?;
-        ensure_unlocked(&auth, &mut conn, who.user_id).await?;
-    }
     let p = auth.config().otp.clone();
-    let ip = session::client_ip(&auth, &headers);
+    let ip = ratelimit::client_tag(&auth, &headers);
     ratelimit::hit(
         auth.db(),
         &format!("otp-verify-ip:{ip}"),
@@ -142,9 +130,21 @@ where
     )
     .await?;
 
-    let tx = auth.db().pool().begin().await.map_err(session::db_err)?;
-    let mut tx = otp::consume(&auth, tx, &id, &body.code, otp::CONTACT_CHANGE).await?;
-    // Again, on the writing transaction: a verification that landed since the first check wins.
+    let mut tx = auth.db().pool().begin().await.map_err(session::db_err)?;
+    session::lock_open(&mut tx, who.user_id, who.id).await?;
+    ensure_customer(&mut tx, who.user_id).await?;
+    ensure_unlocked(&auth, &mut tx, who.user_id).await?;
+    let mut tx = otp::consume(
+        &auth,
+        &headers,
+        tx,
+        &id,
+        &body.code,
+        otp::CONTACT_CHANGE,
+        Some(who.user_id),
+    )
+    .await?;
+    // Again: a verification that landed while the code was checked wins.
     ensure_unlocked(&auth, &mut tx, who.user_id).await?;
 
     let owner: Option<Uuid> = kit_db::sqlx::query_scalar(
@@ -156,53 +156,136 @@ where
     .await
     .map_err(session::db_err)?;
     match owner {
-        Some(o) if o == who.user_id => {}
-        Some(_) => return Err(in_use()),
-        None => {
-            kit_db::sqlx::query("DELETE FROM auth.identities WHERE user_id = $1 AND kind = $2")
-                .bind(who.user_id)
-                .bind(id.kind())
-                .execute(&mut *tx)
-                .await
-                .map_err(session::db_err)?;
-            let identity = kit_db::new_id();
-            let inserted = kit_db::sqlx::query(
-                "INSERT INTO auth.identities (id, user_id, kind, value, verified_at)
-                 VALUES ($1, $2, $3, $4, now())",
+        // Already theirs, perhaps never proven (an imported account): now it is.
+        Some(o) if o == who.user_id => {
+            kit_db::sqlx::query(
+                "UPDATE auth.identities SET verified_at = now()
+                  WHERE kind = $1 AND value = $2 AND verified_at IS NULL",
             )
-            .bind(identity)
-            .bind(who.user_id)
             .bind(id.kind())
             .bind(id.value())
             .execute(&mut *tx)
-            .await;
-            if let Err(e) = inserted {
-                // A concurrent claim of the same identifier hits the UNIQUE (kind, value).
-                if e.as_database_error().and_then(|d| d.code()).as_deref() == Some("23505") {
-                    return Err(in_use());
-                }
-                return Err(session::db_err(e));
-            }
-            // Outbox, same transaction: the event exists exactly when the change does. It
-            // names the user and the kind only, never an identifier value.
-            kit_jobs::enqueue(
-                &mut *tx,
-                kit_jobs::Job::new(
-                    CONTACT_CHANGED,
-                    serde_json::json!({"user_id": who.user_id, "kind": id.kind()}),
-                )
-                .dedupe_key(format!("{CONTACT_CHANGED}:{identity}")),
-            )
             .await
             .map_err(session::db_err)?;
         }
+        Some(_) => return Err(in_use()),
+        None => replace_identity(&mut tx, &who, &id).await?,
     }
     tx.commit().await.map_err(session::db_err)?;
     tracing::info!(user_id = %who.user_id, kind = id.kind(), "contact changed");
     Ok(Json(me::build_me(&auth, who.user_id, &who.kind).await?))
 }
 
-/// Outbox event kind enqueued when a customer changes their phone or e-mail.
+/// Makes `id` the caller's identity of its kind, ends their other sessions and queues the notice.
+/// The caller holds the user row's lock.
+async fn replace_identity(
+    conn: &mut PgConnection,
+    who: &SessionInfo,
+    id: &Identifier,
+) -> Result<(), ApiError> {
+    let db = session::db_err;
+    let user = who.user_id;
+    let old: Vec<String> = kit_db::sqlx::query_scalar(
+        "DELETE FROM auth.identities WHERE user_id = $1 AND kind = $2 RETURNING value",
+    )
+    .bind(user)
+    .bind(id.kind())
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db)?;
+    let inserted = kit_db::sqlx::query(
+        "INSERT INTO auth.identities (id, user_id, kind, value, verified_at)
+         VALUES ($1, $2, $3, $4, now())",
+    )
+    .bind(kit_db::new_id())
+    .bind(user)
+    .bind(id.kind())
+    .bind(id.value())
+    .execute(&mut *conn)
+    .await;
+    if let Err(e) = inserted {
+        // A concurrent claim of the same identifier hits the UNIQUE (kind, value).
+        if crate::admin::is_unique_violation(&e) {
+            return Err(in_use());
+        }
+        return Err(db(e));
+    }
+    kit_db::sqlx::query(
+        "UPDATE auth.sessions SET revoked_at = now()
+          WHERE user_id = $1 AND id <> $2 AND revoked_at IS NULL",
+    )
+    .bind(user)
+    .bind(who.id)
+    .execute(&mut *conn)
+    .await
+    .map_err(db)?;
+    queue_notice(conn, user, id.kind(), old.into_iter().next()).await
+}
+
+/// Stores the notice about a change of `kind` (`phone`, `email` or `google`) and queues
+/// [`CONTACT_CHANGED`] for it, on the change's transaction.
+pub(crate) async fn queue_notice(
+    conn: &mut PgConnection,
+    user: Uuid,
+    kind: &str,
+    old: Option<String>,
+) -> Result<(), ApiError> {
+    let (notice, _) = store_notice(conn, user, kind, old).await?;
+    // Outbox, same transaction: the event exists exactly when the change does. It holds ids and
+    // the kind only, never an identifier value.
+    kit_jobs::enqueue(
+        &mut *conn,
+        kit_jobs::Job::new(
+            CONTACT_CHANGED,
+            serde_json::json!({"notice_id": notice, "user_id": user, "kind": kind}),
+        )
+        .dedupe_key(format!("{CONTACT_CHANGED}:{notice}")),
+    )
+    .await
+    .map_err(session::db_err)?;
+    Ok(())
+}
+
+/// Stores who is told about a contact change of `user` and returns the notice id and whether there
+/// is an address. After an e-mail change that is the old e-mail (`old`). An old phone cannot be
+/// reached until SMS notices exist, so after any other change the e-mail on file is told, if any.
+pub(crate) async fn store_notice(
+    conn: &mut PgConnection,
+    user: Uuid,
+    kind: &str,
+    old: Option<String>,
+) -> Result<(Uuid, bool), ApiError> {
+    let email: Option<String> = if kind == "email" {
+        old
+    } else {
+        kit_db::sqlx::query_scalar(
+            "SELECT value FROM auth.identities
+              WHERE user_id = $1 AND kind = 'email' AND verified_at IS NOT NULL
+              ORDER BY created_at LIMIT 1",
+        )
+        .bind(user)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(session::db_err)?
+    };
+    let notice = kit_db::new_id();
+    kit_db::sqlx::query(
+        "INSERT INTO auth.contact_notices (id, user_id, kind, email) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(notice)
+    .bind(user)
+    .bind(kind)
+    .bind(&email)
+    .execute(&mut *conn)
+    .await
+    .map_err(session::db_err)?;
+    Ok((notice, email.is_some()))
+}
+
+/// Outbox event kind enqueued when a customer changes their phone or e-mail or links a Google
+/// account. Payload `{notice_id, user_id, kind}` (`kind` is `phone`, `email` or `google`; never a
+/// value). The host mails the notice to the
+/// address `ContactNoticePort::pending` gives for `notice_id`, then calls `complete`.
 pub const CONTACT_CHANGED: &str = "auth.contact_changed";
 
 fn in_use() -> ApiError {

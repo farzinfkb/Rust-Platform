@@ -3,14 +3,14 @@
 
 use axum::{
     Json,
-    extract::{FromRef, Path, State},
+    extract::{FromRef, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
 use kit_api::{Page, PageQuery};
 use kit_db::Uuid;
-use kit_http::{ApiError, JsonBody};
+use kit_http::{ApiError, JsonBody, Path, Query};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 
@@ -20,7 +20,7 @@ use crate::model::{
     AuditAction, PreviewBody, PutTemplateBody, TemplateAuditEntry, TemplateAuditQuery,
     TemplateOverride, TemplatePreview, TemplateText, TemplateView, variables_of,
 };
-use crate::util::{Caller, Qs, db_err, etag, if_match, precondition_failed, staff_names};
+use crate::util::{Caller, db_err, etag, if_match, precondition_failed, staff_names};
 
 #[derive(sqlx::FromRow)]
 struct Row {
@@ -444,7 +444,7 @@ struct AuditRow {
 
 pub(crate) async fn audit<S>(
     State(state): State<S>,
-    Qs(q): Qs<TemplateAuditQuery>,
+    Query(q): Query<TemplateAuditQuery>,
 ) -> Result<Json<Page<TemplateAuditEntry>>, ApiError>
 where
     Notify: FromRef<S>,
@@ -458,7 +458,7 @@ where
     let order_by = match q.ordering.as_deref().unwrap_or("-at") {
         "-at" => "at DESC, id DESC",
         "at" => "at ASC, id ASC",
-        _ => return Err(ApiError::validation().field("ordering", "template_invalid")),
+        _ => return Err(ApiError::validation().field("ordering", "field_invalid")),
     };
     let channel = q.channel.map(Channel::key);
     const FILTER: &str = "($1::text IS NULL OR event = $1) AND ($2::text IS NULL OR channel = $2)

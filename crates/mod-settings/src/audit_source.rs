@@ -1,4 +1,4 @@
-//! Read-only audit source over this module's own audit tables (decisions §80). Summaries are
+//! Read-only audit source over this module's own audit tables. Summaries are
 //! masked: only allow-listed keys and identifier-shaped values, never reasons, notes or contact data.
 
 use async_trait::async_trait;

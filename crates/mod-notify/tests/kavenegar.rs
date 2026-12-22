@@ -1,3 +1,5 @@
+//! The Kavenegar SMS adapter against a mock server.
+
 use std::sync::{Arc, Mutex};
 
 use axum::{Router, extract::Path, routing::post};
@@ -65,4 +67,23 @@ async fn provider_errors_are_safe() {
     let e = down.send_otp("+989121234567", "1").await.expect_err("down");
     assert_eq!(e, NotifyError::Unreachable);
     assert!(!e.to_string().contains("test-key"));
+}
+
+#[tokio::test]
+async fn a_gateway_error_page_can_be_retried() {
+    let app = Router::new().fallback(|| async {
+        (
+            axum::http::StatusCode::BAD_GATEWAY,
+            "<html>bad gateway</html>",
+        )
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+    assert_eq!(
+        client(base).send_otp("+989121234567", "48213").await,
+        Err(NotifyError::Unreachable)
+    );
 }

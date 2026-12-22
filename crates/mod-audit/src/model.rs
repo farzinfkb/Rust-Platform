@@ -39,36 +39,46 @@ pub struct AuditQuery {
 /// Filters of `GET /admin/audit/export` (no paging: the export is capped at 50 000 rows).
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct AuditExportQuery {
+    /// Rows at or after this instant (RFC 3339).
     #[serde(default)]
     pub from: Option<DateTime<Utc>>,
+    /// Rows before this instant (RFC 3339, exclusive).
     #[serde(default)]
     pub to: Option<DateTime<Utc>>,
+    /// The user who acted.
     #[serde(default)]
     pub actor: Option<Uuid>,
+    /// Module names, comma separated; default all.
     #[serde(default)]
     pub source: Option<String>,
+    /// Action prefix; lowercase, digits, `_` and `.` only.
     #[serde(default)]
     pub action: Option<String>,
+    /// `kind` or `kind:<uuid>`.
     #[serde(default)]
     pub object: Option<String>,
 }
 
+/// One audit trail entry.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct AuditItem {
     /// The source row's id (unique across modules).
     pub id: Uuid,
     /// The module the row came from.
     pub source: String,
+    /// When the action happened (RFC 3339).
     pub at: DateTime<Utc>,
     /// Absent for system actions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor_id: Option<Uuid>,
-    /// Display name (never e-mail or phone); `#<8 hex>` when unnamed.
+    /// Display name (never e-mail or phone); `#` and the end of the id when unnamed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor_name: Option<String>,
     /// Namespaced action such as `orders.transition`.
     pub action: String,
+    /// Kind of object acted on, such as `order`.
     pub object_kind: String,
+    /// Id of the object acted on; absent when the entry names no particular object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object_id: Option<Uuid>,
     /// One masked line: allow-listed facts (statuses, field names, ids, counts), never values,
@@ -76,8 +86,10 @@ pub struct AuditItem {
     pub summary: String,
 }
 
+/// One page of the merged audit trail.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct AuditPage {
+    /// Newest first.
     pub results: Vec<AuditItem>,
     /// Pass as `cursor` for the next page; absent on the last page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -87,12 +99,14 @@ pub struct AuditPage {
 /// One user in the actor picker.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct AuditActor {
+    /// User id, usable as the `actor` filter.
     pub id: Uuid,
-    /// Display name (never e-mail or phone); `#<8 hex>` when unnamed.
+    /// Display name (never e-mail or phone); `#` and the end of the id when unnamed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 }
 
+/// The users the `actor` filter can be set to.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct AuditActorList {
     /// At most 500, ordered by name.
@@ -174,27 +188,36 @@ pub struct HttpLogQuery {
 /// One authenticated mutating call. No body, query string or header is ever stored.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct HttpLogItem {
+    /// Id of the log entry.
     pub id: Uuid,
+    /// When the call was made (RFC 3339).
     pub at: DateTime<Utc>,
+    /// The user (or token owner) who made the call.
     pub principal_id: Uuid,
-    /// Display name (never e-mail or phone); `#<8 hex>` when unnamed.
+    /// Display name (never e-mail or phone); `#` and the end of the id when unnamed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal_name: Option<String>,
     /// `staff`, `customer` or `token`.
     pub principal_kind: String,
+    /// `POST`, `PUT`, `PATCH` or `DELETE`.
     pub method: String,
     /// The matched route template (`/api/v1/admin/orders/{id}`), never the raw path.
     pub route: String,
+    /// HTTP response status code.
     pub status: u16,
+    /// Time the call took, in milliseconds.
     pub duration_ms: u32,
+    /// Request id, for correlating with server logs.
     pub request_id: String,
     /// Caller network: IPv4 `/24` or IPv6 `/48`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ip_prefix: Option<String>,
 }
 
+/// One page of the HTTP log.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct HttpLogPage {
+    /// Newest first.
     pub results: Vec<HttpLogItem>,
     /// Pass as `cursor` for the next page; absent on the last page.
     #[serde(default, skip_serializing_if = "Option::is_none")]

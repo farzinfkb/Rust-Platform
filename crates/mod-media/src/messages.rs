@@ -2,6 +2,8 @@
 
 use kit_http::i18n::Message;
 
+/// Persian, Arabic and English texts of the module's error and field codes, for the app to register
+/// with `kit_http::i18n`.
 pub static MESSAGES: &[Message] = &[
     Message {
         code: "media_unavailable",

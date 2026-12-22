@@ -10,22 +10,30 @@ use axum::{
 };
 use chrono::{DateTime, Duration, Utc};
 use kit_api::Principal;
-use kit_db::Uuid;
+use kit_db::{Uuid, sqlx::PgConnection};
 use kit_http::ApiError;
 
 use crate::{Auth, api_tokens, crypto};
 
+/// Cookie that carries the raw session token (`HttpOnly`, `SameSite=Lax`, `Secure` when
+/// [`AuthConfig::secure_cookies`](crate::AuthConfig::secure_cookies) is on). The server stores only
+/// a SHA-256 of the token.
 pub const SESSION_COOKIE: &str = "sessionid";
+/// Cookie holding the CSRF token. It is readable by scripts on purpose: unsafe requests must echo
+/// it in the `X-CSRFToken` header (see [`csrf_layer`]). A new one is set at each sign-in.
 pub const CSRF_COOKIE: &str = "csrftoken";
-pub const CSRF_HEADER: &str = "x-csrftoken";
+pub(crate) const CSRF_HEADER: &str = "x-csrftoken";
 /// Longer bearer values are refused before hashing (real tokens are 47 characters).
 const MAX_TOKEN_LEN: usize = 128;
 
 /// The current session, in request extensions next to [`Principal`].
 #[derive(Debug, Clone)]
 pub struct SessionInfo {
+    /// Id of the session record; not the cookie token.
     pub id: Uuid,
+    /// The signed-in user.
     pub user_id: Uuid,
+    /// `customer` or `staff`. A staff session is one opened with a password and a second factor.
     pub kind: String,
 }
 
@@ -46,6 +54,7 @@ pub(crate) fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> 
         .filter(|v| !v.is_empty())
 }
 
+#[allow(clippy::expect_used, reason = "name, token and attributes are ASCII")]
 pub(crate) fn set_cookie(
     auth: &Auth,
     name: &str,
@@ -81,8 +90,11 @@ pub(crate) fn session_cookies(
     ])
 }
 
-/// Opens a session; returns the raw token for the cookie.
+/// Opens a session on the caller's transaction, so it exists exactly when the sign-in that earned
+/// it is committed; returns the raw token for the cookie. The caller holds a lock on the user row
+/// (at least `FOR SHARE`): a block or an erasure that runs at the same time then also ends it.
 pub(crate) async fn create(
+    conn: &mut PgConnection,
     auth: &Auth,
     user_id: Uuid,
     kind: &str,
@@ -94,7 +106,11 @@ pub(crate) async fn create(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.chars().take(300).collect());
     let ip_prefix = crate::devices::mask_ip(&client_ip(auth, headers));
-    let expires = Utc::now() + Duration::days(auth.config().session_days);
+    let days = auth
+        .config()
+        .session_days
+        .min(auth.0.session_limits.max_days(kind));
+    let expires = Utc::now() + Duration::days(days);
     kit_db::sqlx::query(
         "INSERT INTO auth.sessions (id, token_hash, user_id, kind, user_agent, ip_prefix, expires_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7)",
@@ -106,10 +122,66 @@ pub(crate) async fn create(
     .bind(ua)
     .bind(ip_prefix)
     .bind(expires)
-    .execute(auth.db().pool())
+    .execute(&mut *conn)
     .await
     .map_err(db_err)?;
     Ok(token)
+}
+
+/// 401: no open session.
+pub(crate) fn signed_out() -> ApiError {
+    ApiError::new(
+        StatusCode::UNAUTHORIZED,
+        "not_authenticated",
+        "Sign in required",
+    )
+}
+
+/// 403: the route is for customers, not for staff accounts or API tokens.
+pub(crate) fn customer_required() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "customer_session_required",
+        "Customer session required",
+    )
+}
+
+/// The caller's customer session.
+pub(crate) fn customer(req: &Request) -> Result<SessionInfo, ApiError> {
+    let s = req
+        .extensions()
+        .get::<SessionInfo>()
+        .cloned()
+        .ok_or_else(signed_out)?;
+    if s.kind == "customer" {
+        Ok(s)
+    } else {
+        Err(customer_required())
+    }
+}
+
+/// Locks the caller's user row and checks that the account is active and this session still open.
+/// Another request may have ended it since the session layer looked: the answer is the one the
+/// caller's next request would get. Every change that adds a way into the account starts here.
+pub(crate) async fn lock_open(
+    conn: &mut PgConnection,
+    user: Uuid,
+    session: Uuid,
+) -> Result<(), ApiError> {
+    if crate::deletion::lock_user(conn, user).await? != "active" {
+        return Err(signed_out());
+    }
+    let open: bool = kit_db::sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM auth.sessions
+                         WHERE id = $1 AND user_id = $2
+                           AND revoked_at IS NULL AND expires_at > now())",
+    )
+    .bind(session)
+    .bind(user)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if open { Ok(()) } else { Err(signed_out()) }
 }
 
 /// Permissions of a user for a session kind. Customer sessions never get staff-role permissions.
@@ -141,17 +213,27 @@ pub(crate) async fn permissions(
     Ok((roles, perms))
 }
 
+/// Days for `make_interval`; a value past its range is as good as "never".
+fn days_i32(days: i64) -> i32 {
+    // 100 years: further back or ahead would leave the range of dates that make sense here.
+    i32::try_from(days.clamp(0, 36_500)).unwrap_or(36_500)
+}
+
 pub(crate) async fn lookup(
     auth: &Auth,
     token: &str,
     headers: &HeaderMap,
 ) -> Result<Option<(SessionInfo, Principal)>, ApiError> {
+    let limits = auth.0.session_limits;
     let row: Option<(Uuid, Uuid, String, DateTime<Utc>)> = kit_db::sqlx::query_as(
         "SELECT s.id, s.user_id, s.kind, s.last_seen_at FROM auth.sessions s
          JOIN auth.users u ON u.id = s.user_id
-         WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > now() AND u.status = 'active'",
+         WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > now() AND u.status = 'active'
+           AND s.created_at > now() - make_interval(days => CASE s.kind WHEN 'staff' THEN $2 ELSE $3 END)",
     )
     .bind(crypto::sha256(token.as_bytes()))
+    .bind(days_i32(limits.staff_max_days))
+    .bind(days_i32(limits.customer_max_days))
     .fetch_optional(auth.db().pool())
     .await
     .map_err(db_err)?;
@@ -159,15 +241,19 @@ pub(crate) async fn lookup(
         return Ok(None);
     };
     if Utc::now() - last_seen > Duration::minutes(5) {
-        // Sliding expiry and the masked network, written together at most every 5 minutes.
+        // Sliding expiry (never past the maximum age) and the masked network, written together at
+        // most every 5 minutes.
         kit_db::sqlx::query(
-            "UPDATE auth.sessions SET last_seen_at = now(), expires_at = now() + make_interval(days => $2),
+            "UPDATE auth.sessions SET last_seen_at = now(),
+                    expires_at = LEAST(now() + make_interval(days => $2),
+                                       created_at + make_interval(days => $4)),
                     ip_prefix = COALESCE($3, ip_prefix)
              WHERE id = $1",
         )
         .bind(id)
-        .bind(i32::try_from(auth.config().session_days).unwrap_or(30))
+        .bind(days_i32(auth.config().session_days))
         .bind(crate::devices::mask_ip(&client_ip(auth, headers)))
+        .bind(days_i32(limits.max_days(&kind)))
         .execute(auth.db().pool())
         .await
         .map_err(db_err)?;
@@ -272,16 +358,21 @@ pub async fn session_layer(State(auth): State<Auth>, mut req: Request, next: Nex
 /// Middleware: unsafe methods from cookie clients must echo the `csrftoken` cookie in
 /// `X-CSRFToken`. Bearer clients are exempt **only when the request has no session cookie**
 /// (nothing ambient for a third site to ride on; cookie + Bearer is refused by the session layer).
+/// Webhooks (`/api/v1/webhooks/...`) and unsubscribe links (`/api/v1/public/unsubscribe/...`) prove
+/// themselves and are exempt too.
 pub async fn csrf_layer(req: Request, next: Next) -> Result<Response, ApiError> {
     let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     let bearer =
         bearer(req.headers())?.is_some() && cookie(req.headers(), SESSION_COOKIE).is_none();
     // Webhooks authenticate themselves (signature or secret header) and never use cookies.
-    // The external order manager's webhook (decisions §109) is signed the same way; it lives
+    // The external order manager's webhook is signed the same way; it lives
     // outside `/webhooks/` (exact path match only).
-    let webhook = req.uri().path().starts_with("/api/v1/webhooks/")
-        || req.uri().path() == "/api/v1/fulfillment/webhook";
-    if !safe && !bearer && !webhook {
+    let path = req.uri().path();
+    let webhook = path.starts_with("/api/v1/webhooks/") || path == "/api/v1/fulfillment/webhook";
+    // The signed token in the path is the permission; mail programs post here without any cookie
+    // (RFC 8058), and the page behind the link is a plain form, which cannot send a header.
+    let unsubscribe = path.starts_with("/api/v1/public/unsubscribe/");
+    if !safe && !bearer && !webhook && !unsubscribe {
         let c = cookie(req.headers(), CSRF_COOKIE);
         let h = req.headers().get(CSRF_HEADER).and_then(|v| v.to_str().ok());
         let ok = matches!((c, h), (Some(c), Some(h)) if crypto::ct_eq(c.as_bytes(), h.as_bytes()));

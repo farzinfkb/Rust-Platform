@@ -1,4 +1,4 @@
-//! Staff passkeys and security keys as an alternative second factor (AUTH-30, decisions §99).
+//! Staff passkeys and security keys as an alternative second factor.
 //!
 //! All cryptography is `webauthn-rs`; this file only stores state, binds ceremonies and decides
 //! who may do what. Security model, in one place:
@@ -12,8 +12,9 @@
 //!   login to the password-step challenge of that sign-in.
 //! - Adding or removing a passkey needs a fresh TOTP code (the step-up; a code step already used
 //!   is refused) on top of the staff session, so a hijacked session cannot plant a second factor.
-//! - A failed passkey login counts against the same 5 attempts as TOTP on the sign-in challenge,
-//!   and every route has a per-IP limit.
+//! - A failed passkey login counts against the same 5 attempts as TOTP on the sign-in challenge
+//!   and the same daily limit per account. The sign-in routes are limited per IP, the step-up per
+//!   account; the other routes need a staff session.
 //! - Resetting TOTP (panel or CLI) also removes every passkey: the reset is the recovery from a
 //!   lost or suspected account, so nothing the old holder registered survives it.
 //! - Responses and audit rows carry ids and flags only, never a credential id, a public key or
@@ -21,13 +22,13 @@
 
 use axum::{
     Json,
-    extract::{FromRef, Path, State},
+    extract::{FromRef, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
 use kit_db::Uuid;
-use kit_http::{ApiError, JsonBody};
+use kit_http::{ApiError, JsonBody, Path};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -38,7 +39,7 @@ use webauthn_rs::prelude::{
 
 use crate::admin::audit;
 use crate::api_tokens::{StaffSession, bad_name};
-use crate::staff::CHALLENGE_ATTEMPTS;
+use crate::staff::{check_totp, lock_sign_in, totp_invalid};
 use crate::{Auth, crypto, me, ratelimit, session};
 
 const TTL_SECONDS: f64 = 300.0;
@@ -52,12 +53,17 @@ type Conn = kit_db::sqlx::PgConnection;
 /// credential only works for this pair, so changing either one invalidates every passkey.
 #[derive(Debug, Clone)]
 pub struct WebauthnConfig {
+    /// Relying party id: the panel's host or its registrable domain.
     pub rp_id: String,
+    /// Exact origin of the panel in the browser, `https://host[:port]` with no path.
     pub origin: String,
+    /// Site name handed to the browser for the passkey dialog.
     pub rp_name: String,
 }
 
 impl WebauthnConfig {
+    /// Trims surrounding spaces from `rp_id` and `origin`, and trailing slashes from `origin`.
+    /// Nothing is validated here; see [`validate`](Self::validate).
     pub fn new(rp_id: &str, origin: &str, rp_name: &str) -> Self {
         Self {
             rp_id: rp_id.trim().to_owned(),
@@ -67,6 +73,10 @@ impl WebauthnConfig {
     }
 
     /// Checks the settings without keeping the result (startup validation).
+    ///
+    /// # Errors
+    /// When the origin is not https (http only for localhost outside `production`), has a path, or
+    /// does not belong to the relying party id.
     pub fn validate(&self, production: bool) -> Result<(), String> {
         self.build(production).map(|_| ())
     }
@@ -100,15 +110,15 @@ fn engine(auth: &Auth) -> Result<&Webauthn, ApiError> {
 // ---- bodies and views ---------------------------------------------------------------------------
 
 /// A fresh authenticator code: the step-up for adding or removing a passkey.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct PasskeyStepUp {
+#[derive(Clone, Deserialize, JsonSchema)]
+pub(crate) struct PasskeyStepUp {
     /// Current TOTP code; a code already used (for sign-in too) is refused, wait for the next one.
     pub code: String,
 }
 
 /// The browser options of a ceremony and the id to send back with its answer.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct PasskeyOptions {
+pub(crate) struct PasskeyOptions {
     /// Single use, valid 5 minutes.
     pub challenge_id: String,
     /// `PublicKeyCredentialCreationOptions` (registration) or `PublicKeyCredentialRequestOptions`
@@ -118,7 +128,7 @@ pub struct PasskeyOptions {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct PasskeyRegisterFinish {
+pub(crate) struct PasskeyRegisterFinish {
     pub challenge_id: String,
     /// Shown in the list; 1 to 80 characters. Free text: never logged or audited.
     pub nickname: String,
@@ -127,18 +137,18 @@ pub struct PasskeyRegisterFinish {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct PasskeyRename {
+pub(crate) struct PasskeyRename {
     pub nickname: String,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct StaffPasskeyBegin {
+#[derive(Clone, Deserialize, JsonSchema)]
+pub(crate) struct StaffPasskeyBegin {
     /// The `challenge` of the password step (`POST /auth/staff/login`).
     pub challenge: String,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct StaffPasskeyFinish {
+#[derive(Clone, Deserialize, JsonSchema)]
+pub(crate) struct StaffPasskeyFinish {
     /// The `challenge` of the password step.
     pub challenge: String,
     pub challenge_id: String,
@@ -146,9 +156,15 @@ pub struct StaffPasskeyFinish {
     pub credential: Value,
 }
 
+crate::model::redacted_debug! {
+    PasskeyStepUp {}
+    StaffPasskeyBegin {}
+    StaffPasskeyFinish { challenge_id }
+}
+
 /// A registered passkey as listed: no credential id, no key material.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct PasskeyView {
+pub(crate) struct PasskeyView {
     pub id: Uuid,
     pub nickname: String,
     pub created_at: DateTime<Utc>,
@@ -160,7 +176,7 @@ pub struct PasskeyView {
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct PasskeyList {
+pub(crate) struct PasskeyList {
     pub results: Vec<PasskeyView>,
     pub count: i64,
 }
@@ -292,11 +308,14 @@ async fn store_challenge(
 ) -> Result<String, ApiError> {
     let db = session::db_err;
     kit_db::sqlx::query(
-        "DELETE FROM auth.webauthn_challenges WHERE expires_at < now()
-            OR (user_id = $1 AND purpose = $2)",
+        "DELETE FROM auth.webauthn_challenges
+          WHERE user_id = $1 AND purpose = $2 AND session_id IS NOT DISTINCT FROM $3
+            AND staff_challenge_hash IS NOT DISTINCT FROM $4",
     )
     .bind(user)
     .bind(purpose)
+    .bind(session_id)
+    .bind(&staff_challenge_hash)
     .execute(&mut *conn)
     .await
     .map_err(db)?;
@@ -351,11 +370,13 @@ async fn take_challenge(
     }
 }
 
-/// Locks the account's credential row (serializes step-ups, deletes and counter updates) and
-/// returns the sealed TOTP secret and the last used step.
+/// Locks the account's credential row (serializes step-ups, deletes and counter updates; the user
+/// row first, as everywhere) and returns the sealed TOTP secret and the last used step.
 async fn lock_credentials(conn: &mut Conn, user: Uuid) -> Result<(Vec<u8>, i64), ApiError> {
     kit_db::sqlx::query_as(
-        "SELECT totp_sealed, totp_last_step FROM auth.staff_credentials WHERE user_id = $1 FOR UPDATE",
+        "SELECT c.totp_sealed, c.totp_last_step
+           FROM auth.users u JOIN auth.staff_credentials c ON c.user_id = u.id
+          WHERE u.id = $1 FOR SHARE OF u FOR UPDATE OF c",
     )
     .bind(user)
     .fetch_one(&mut *conn)
@@ -373,29 +394,11 @@ async fn verify_code(
     last_step: i64,
     code: &str,
 ) -> Result<(), ApiError> {
-    let secret = crypto::unseal(&auth.config().server_key, sealed).ok_or_else(|| {
-        tracing::error!("cannot unseal a TOTP secret (server key changed?)");
-        ApiError::internal()
-    })?;
-    let unix = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
-    let code: String = code.chars().filter(char::is_ascii_digit).collect();
-    let Some(step) =
-        crypto::totp_verify(&secret, &code, unix, u64::try_from(last_step).unwrap_or(0))
-    else {
-        return Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "totp_invalid",
-            "Invalid code",
-        )
-        .field("code", "totp_invalid"));
-    };
-    kit_db::sqlx::query("UPDATE auth.staff_credentials SET totp_last_step = $2 WHERE user_id = $1")
-        .bind(user)
-        .bind(i64::try_from(step).unwrap_or(i64::MAX))
-        .execute(&mut *conn)
-        .await
-        .map_err(session::db_err)?;
-    Ok(())
+    if check_totp(auth, conn, user, sealed, last_step, code).await? {
+        Ok(())
+    } else {
+        Err(totp_invalid())
+    }
 }
 
 async fn step_up_limit(auth: &Auth, user: Uuid) -> Result<(), ApiError> {
@@ -417,6 +420,7 @@ where
     let wa = engine(&auth)?;
     step_up_limit(&auth, who.user).await?;
     let mut tx = auth.db().pool().begin().await.map_err(session::db_err)?;
+    session::lock_open(&mut tx, who.user, who.session).await?;
     let (sealed, last_step) = lock_credentials(&mut tx, who.user).await?;
     verify_code(&auth, &mut tx, who.user, &sealed, last_step, &body.code).await?;
     let email: String =
@@ -480,6 +484,9 @@ where
     let credential: RegisterPublicKeyCredential =
         serde_json::from_value(body.credential).map_err(|_| invalid())?;
     let mut tx = auth.db().pool().begin().await.map_err(session::db_err)?;
+    // The user row before the ceremony, as a block and a reset do. It also serializes the
+    // registrations of one account, so the cap cannot be raced past.
+    session::lock_open(&mut tx, who.user, who.session).await?;
     let stored = take_challenge(
         &mut tx,
         &body.challenge_id,
@@ -499,8 +506,6 @@ where
             return Err(invalid());
         }
     };
-    // Serializes registrations of one account so the cap cannot be raced past.
-    lock_credentials(&mut tx, who.user).await?;
     let count: i64 = kit_db::sqlx::query_scalar(
         "SELECT count(*) FROM auth.webauthn_credentials WHERE user_id = $1",
     )
@@ -623,6 +628,7 @@ where
     let id: Uuid = id.parse().map_err(|_| ApiError::not_found())?;
     step_up_limit(&auth, who.user).await?;
     let mut tx = auth.db().pool().begin().await.map_err(session::db_err)?;
+    session::lock_open(&mut tx, who.user, who.session).await?;
     let (sealed, last_step) = lock_credentials(&mut tx, who.user).await?;
     let own: Option<(Uuid,)> = kit_db::sqlx::query_as(
         "SELECT id FROM auth.webauthn_credentials WHERE id = $1 AND user_id = $2",
@@ -635,7 +641,7 @@ where
     if own.is_none() {
         return Err(ApiError::not_found());
     }
-    // Staff two-factor is mandatory (decisions §8): never remove the last second factor. TOTP
+    // Staff two-factor is mandatory: never remove the last second factor. TOTP
     // counts while its secret exists; the other passkeys count one each.
     let others: i64 = kit_db::sqlx::query_scalar(
         "SELECT count(*) FROM auth.webauthn_credentials WHERE user_id = $1 AND id <> $2",
@@ -673,8 +679,6 @@ where
 
 // ---- sign-in as the second factor ------------------------------------------------------------------
 
-type StaffChallengeRow = (Uuid, i32, DateTime<Utc>);
-
 pub(crate) async fn login_begin<S>(
     State(state): State<S>,
     headers: HeaderMap,
@@ -686,23 +690,10 @@ where
 {
     let auth = Auth::from_ref(&state);
     let wa = engine(&auth)?;
-    let ip = session::client_ip(&auth, &headers);
+    let ip = ratelimit::client_tag(&auth, &headers);
     ratelimit::hit(auth.db(), &format!("staff-wa-begin-ip:{ip}"), 3600, 60).await?;
-    let challenge_hash = crypto::sha256(body.challenge.as_bytes());
     let mut tx = auth.db().pool().begin().await.map_err(session::db_err)?;
-    let row: Option<StaffChallengeRow> = kit_db::sqlx::query_as(
-        "SELECT user_id, attempts, expires_at FROM auth.staff_challenges WHERE token_hash = $1",
-    )
-    .bind(&challenge_hash)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(session::db_err)?;
-    let Some((user, attempts, expires_at)) = row else {
-        return Err(sign_in_expired());
-    };
-    if expires_at <= Utc::now() || attempts >= CHALLENGE_ATTEMPTS {
-        return Err(sign_in_expired());
-    }
+    let user = lock_sign_in(&mut tx, &body.challenge).await?.user;
     let stored: Vec<(Value,)> = kit_db::sqlx::query_as(
         "SELECT passkey FROM auth.webauthn_credentials WHERE user_id = $1 ORDER BY created_at, id",
     )
@@ -730,7 +721,7 @@ where
         user,
         "login",
         None,
-        Some(challenge_hash),
+        Some(crypto::sha256(body.challenge.as_bytes())),
         to_json(&auth_state)?,
     )
     .await?;
@@ -739,14 +730,6 @@ where
         challenge_id,
         options: to_json(&rcr)?,
     }))
-}
-
-fn sign_in_expired() -> ApiError {
-    ApiError::new(
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "challenge_expired",
-        "Challenge expired",
-    )
 }
 
 pub(crate) async fn login_finish<S>(
@@ -760,37 +743,21 @@ where
 {
     let auth = Auth::from_ref(&state);
     let wa = engine(&auth)?;
-    let ip = session::client_ip(&auth, &headers);
+    let ip = ratelimit::client_tag(&auth, &headers);
     ratelimit::hit(auth.db(), &format!("staff-wa-ip:{ip}"), 3600, 60).await?;
     let credential: PublicKeyCredential =
         serde_json::from_value(body.credential).map_err(|_| invalid())?;
-    let challenge_hash = crypto::sha256(body.challenge.as_bytes());
-
     let mut tx = auth.db().pool().begin().await.map_err(session::db_err)?;
-    // The password-step challenge is locked first: concurrent answers for one sign-in queue here.
-    let row: Option<StaffChallengeRow> = kit_db::sqlx::query_as(
-        "SELECT ch.user_id, ch.attempts, ch.expires_at
-           FROM auth.staff_challenges ch
-           JOIN auth.users u ON u.id = ch.user_id AND u.status = 'active'
-          WHERE ch.token_hash = $1 FOR UPDATE OF ch",
-    )
-    .bind(&challenge_hash)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(session::db_err)?;
-    let Some((user, attempts, expires_at)) = row else {
-        return Err(sign_in_expired());
-    };
-    if expires_at <= Utc::now() || attempts >= CHALLENGE_ATTEMPTS {
-        return Err(sign_in_expired());
-    }
+    // Concurrent answers for one sign-in, and for one account, queue here.
+    let pending = lock_sign_in(&mut tx, &body.challenge).await?;
+    let user = pending.user;
     let stored = take_challenge(
         &mut tx,
         &body.challenge_id,
         user,
         "login",
         None,
-        Some(challenge_hash.clone()),
+        Some(crypto::sha256(body.challenge.as_bytes())),
     )
     .await?;
     let ceremony: PasskeyAuthentication = from_json(stored)?;
@@ -805,21 +772,10 @@ where
         }
     };
     let Some(passkey_id) = verified else {
-        kit_db::sqlx::query(
-            "UPDATE auth.staff_challenges SET attempts = attempts + 1 WHERE token_hash = $1",
-        )
-        .bind(&challenge_hash)
-        .execute(&mut *tx)
-        .await
-        .map_err(session::db_err)?;
+        pending.failed(&mut tx).await?;
         tx.commit().await.map_err(session::db_err)?;
         return Err(invalid());
     };
-    kit_db::sqlx::query("DELETE FROM auth.staff_challenges WHERE token_hash = $1")
-        .bind(&challenge_hash)
-        .execute(&mut *tx)
-        .await
-        .map_err(session::db_err)?;
     audit(
         &mut tx,
         user,
@@ -829,9 +785,8 @@ where
         json!({"passkey_id": passkey_id}),
     )
     .await?;
+    let token = pending.succeed(&mut tx, &auth, &headers).await?;
     tx.commit().await.map_err(session::db_err)?;
-
-    let token = session::create(&auth, user, "staff", &headers).await?;
     let me = me::build_me(&auth, user, "staff").await?;
     Ok((session::session_cookies(&auth, &token), Json(me)).into_response())
 }

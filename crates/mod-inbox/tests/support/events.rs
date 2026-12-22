@@ -17,7 +17,7 @@ pub const ORDER_STATUS_CHANGED_EVENT: &str = "orders.order_status_changed";
 pub const DELIVERY_UPDATED_EVENT: &str = "orders.delivery_updated";
 pub const ORDER_REFUNDED_EVENT: &str = "orders.order_refunded";
 /// Not in [`EVENT_KINDS`]: the customer is also e-mailed, and the order must be re-read before
-/// either (decisions §58), so the app-server owns the handler.
+/// either, so the app-server owns the handler.
 pub const ORDER_EXPIRY_REMINDER_EVENT: &str = "orders.expiry_reminder";
 pub const PAYMENT_SUCCEEDED_EVENT: &str = "payments.succeeded";
 
@@ -25,19 +25,19 @@ pub const FX_PAID_EVENT: &str = "fx.request.paid";
 pub const FX_DONE_EVENT: &str = "fx.request.done";
 pub const FX_FAILED_EVENT: &str = "fx.request.failed";
 
-/// The FX request events (payload `{request_id, user_id}`, decisions §54). Not in [`EVENT_KINDS`]:
+/// The FX request events (payload `{request_id, user_id}`). Not in [`EVENT_KINDS`]:
 /// the customer is also e-mailed about them (kit-jobs keeps one handler per kind), so the
 /// app-server registers one handler per kind that calls [`handle_event`] and then the mailer.
 pub const FX_EVENT_KINDS: [&str; 3] = [FX_PAID_EVENT, FX_DONE_EVENT, FX_FAILED_EVENT];
 
-/// Staff replaced a customer's phone or e-mail (payload `{notice_id, user_id, kind}`, decisions
-/// §64). Not in [`EVENT_KINDS`]: the old contact is also e-mailed (kit-jobs keeps one handler per
-/// kind), so the app-server registers one handler that calls [`handle_event`] and then the mailer.
+/// Staff replaced a customer's phone or e-mail (payload `{notice_id, user_id, kind}`). Not in
+/// [`EVENT_KINDS`]: the old contact is also e-mailed (kit-jobs keeps one handler per kind), so the
+/// app-server registers one handler that calls [`handle_event`] and then the mailer.
 pub const CONTACT_CHANGED_BY_STAFF_EVENT: &str = "auth.contact_changed_by_staff";
 
 pub const REFERRAL_REWARDED_EVENT: &str = "referral.rewarded";
 /// A proposal was applied, failed, rejected by someone else or expired (payload `{proposal_id,
-/// user_id (the proposer), status, proposal_kind}`, decisions §107).
+/// user_id (the proposer), status, proposal_kind}`).
 pub const PROPOSAL_DECIDED_EVENT: &str = "proposals.decided";
 
 pub const WELCOME_GRANTED_EVENT: &str = "vouchers.welcome_granted";
@@ -47,7 +47,7 @@ pub const WELCOME_GRANTED_EVENT: &str = "vouchers.welcome_granted";
 /// from it. Only `by = "staff"` produces a notification.
 pub const TICKET_REPLIED_EVENT: &str = "tickets.replied";
 
-/// The HR outbox events (decisions §101). Their recipients are resolved by `mod_hr` (who holds
+/// The HR outbox events. Their recipients are resolved by `mod_hr` (who holds
 /// `hr.manage`, who is staff), so the app-server owns the handlers and calls [`plan_hr`].
 pub const HR_LEAVE_REQUESTED_EVENT: &str = "hr.leave_requested";
 pub const HR_LEAVE_CANCELLED_EVENT: &str = "hr.leave_cancelled";
@@ -67,7 +67,7 @@ pub const EVENT_KINDS: [&str; 7] = [
 
 /// Order statuses a customer is told about. `unpaid` and `awaiting_review` come from payment
 /// (covered by `invoice_paid`) and `refunded` has its own event. `expired` (a completed order
-/// past its expiry, by the sweep or by staff) is told too since decisions §58; the reminders
+/// past its expiry, by the sweep or by staff) is told too; the reminders
 /// before it are a separate event.
 const NOTIFIED_STATUSES: [&str; 5] = [
     "in_progress",
@@ -117,7 +117,7 @@ pub fn link_for(
         NotificationKind::ContactChangedByStaff => Some(panel_link(&["profile"])),
         NotificationKind::ReferralInviterRewarded => Some(panel_link(&["referral"])),
         NotificationKind::ReferralRefereeRewarded => Some(panel_link(&["wallet"])),
-        // The vouchers page of the panel (FrontEnd to add; decisions §55).
+        // The vouchers page of the panel (FrontEnd to add).
         NotificationKind::WelcomeVoucher => Some(panel_link(&["vouchers"])),
         // `invoice_id` is the FX request id (an FX request is its own payable).
         NotificationKind::FxPaid | NotificationKind::FxDone | NotificationKind::FxFailed => {
@@ -125,12 +125,12 @@ pub fn link_for(
         }
         // Broadcast links are written by staff and validated on write.
         NotificationKind::Broadcast | NotificationKind::StaffMessage => None,
-        // Staff-panel items: the panel maps the kind to its HR screen (decisions §101).
+        // Staff-panel items: the panel maps the kind to its HR screen.
         NotificationKind::HrLeaveRequested
         | NotificationKind::HrLeaveCancelled
         | NotificationKind::HrLeaveDecided
         | NotificationKind::HrAnnouncement => None,
-        // The panel maps the kind to its proposals screen (decisions §107).
+        // The panel maps the kind to its proposals screen.
         NotificationKind::ProposalDecided => None,
     }
 }
@@ -383,13 +383,13 @@ pub async fn handle_event(
 }
 
 /// Inserts the notifications in one transaction; `Ok(true)` when at least one was new. The
-/// dispatcher (app-server, decisions §77) filters [`plan_all`] by the user's in-app preferences
+/// dispatcher (app-server) filters [`plan_all`] by the user's in-app preferences
 /// and inserts what is left through this.
 pub async fn insert_plans(pool: &PgPool, plans: Vec<NewNotification>) -> Result<bool, sqlx::Error> {
     mod_inbox::insert_plans::<Catalog>(pool, plans).await
 }
 
-/// The in-app item for an order expiry reminder (decisions §58). The dedupe key is the reminder's
+/// The in-app item for an order expiry reminder. The dedupe key is the reminder's
 /// own identity (order, threshold, expiry date), so a retried or replayed job never doubles it.
 pub fn plan_expiry_reminder(
     user_id: Uuid,
@@ -463,7 +463,7 @@ mod tests {
                     | NotificationKind::HrAnnouncement
                     | NotificationKind::ProposalDecided
             ) {
-                continue; // staff-written or staff-panel items carry no link (decisions §90, §101)
+                continue; // staff-written or staff-panel items carry no link
             }
             let link = link_for(kind, Some(id), Some("12345678")).expect("link");
             assert!(link.starts_with("/panel/"), "{link}");

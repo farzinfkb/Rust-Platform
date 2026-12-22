@@ -1,3 +1,5 @@
+//! The Telegram adapter against a mock server.
+
 use std::sync::{Arc, Mutex};
 
 use axum::{Router, extract::Path, http::StatusCode, response::IntoResponse, routing::post};
@@ -114,5 +116,15 @@ async fn errors_never_carry_token_or_chat() {
     assert_eq!(
         down.send_message(" ", "x").await,
         Err(NotifyError::BadRecipient)
+    );
+}
+
+#[tokio::test]
+async fn an_oversized_answer_is_not_read_to_the_end() {
+    let padding = "x".repeat(70 * 1024);
+    let (base, _) = mock(200, serde_json::json!({"ok": true, "padding": padding})).await;
+    assert_eq!(
+        client(base).send_message("1", "x").await,
+        Err(NotifyError::Unreachable)
     );
 }

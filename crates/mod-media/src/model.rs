@@ -23,6 +23,7 @@ pub enum MediaStatus {
 }
 
 impl MediaStatus {
+    /// The stored and serialized form: `pending`, `ready` or `deleted`.
     pub fn as_str(self) -> &'static str {
         match self {
             MediaStatus::Pending => "pending",
@@ -46,6 +47,7 @@ impl MediaStatus {
 #[serde(bound = "P: MediaPurpose")]
 #[schemars(rename = "UploadRequest", bound = "P: MediaPurpose")]
 pub struct UploadRequest<P> {
+    /// What the file is for; decides the allowed types, size limit, visibility and permission.
     pub purpose: P,
     /// The user's file name, kept for display only (1..=255 characters); the stored object key
     /// never contains it.
@@ -59,48 +61,60 @@ pub struct UploadRequest<P> {
 /// A presigned upload: send the file with one HTTP request, then call `complete`.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct UploadTicket {
+    /// Id of the new file; use it to confirm the upload and to read the file.
     pub id: Uuid,
+    /// Always `pending` until the upload is confirmed.
     pub status: MediaStatus,
     /// Always `PUT`.
     pub method: String,
     /// Presigned URL on the storage endpoint; the body is the raw file.
     pub url: String,
-    /// Headers the request must carry exactly (`Content-Type`). `Content-Length` is signed too;
-    /// browsers set it from the body.
+    /// Headers the request must carry exactly: `Content-Type`, and `If-None-Match` when upload URLs
+    /// work only once. `Content-Length` is signed too; browsers set it from the body.
     pub headers: BTreeMap<String, String>,
     /// The URL stops working after this time (10 minutes).
     pub expires_at: DateTime<Utc>,
 }
 
+/// A file of the media library with its current URL.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 #[serde(bound = "P: MediaPurpose")]
 #[schemars(rename = "MediaView", bound = "P: MediaPurpose")]
 pub struct MediaView<P> {
+    /// Id of the file.
     pub id: Uuid,
+    /// What the file was uploaded for.
     pub purpose: P,
+    /// Whether the URL is public and permanent or presigned and short-lived.
     pub visibility: Visibility,
+    /// Upload state; only `ready` files have a URL.
     pub status: MediaStatus,
     /// The uploader's file name (display only).
     pub filename: String,
+    /// MIME type, lower case and without parameters.
     pub content_type: String,
     /// Bytes.
     pub size: i64,
+    /// User who uploaded the file.
     pub owner_id: Uuid,
     /// Public objects: the permanent URL. Private objects: a presigned GET URL, only for people
     /// allowed to read them. `null` until the object is `ready`.
     pub url: Option<String>,
     /// When a presigned `url` stops working; `null` for permanent URLs.
     pub url_expires_at: Option<DateTime<Utc>>,
+    /// When the upload was requested.
     pub created_at: DateTime<Utc>,
+    /// When the upload was confirmed; `null` if it never was.
     pub ready_at: Option<DateTime<Utc>>,
     /// Pixel size of a decoded image (after EXIF rotation); absent until the variant job has
     /// looked at the file, and for files that are not decodable images.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
+    /// Height in pixels; present under the same conditions as `width`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
     /// AVIF / WebP renditions of a public image, smallest first; absent when there are none
-    /// (private files, uploads not processed yet, images no rendition of which is smaller).
+    /// (private files, uploads not processed yet, types that are not converted).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variants: Vec<MediaVariant>,
 }
@@ -108,10 +122,13 @@ pub struct MediaView<P> {
 /// One AVIF or WebP rendition of an image. The original stays the fallback.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct MediaVariant {
+    /// Image format of the rendition.
     pub format: crate::VariantFormat,
     /// `image/avif` or `image/webp`.
     pub content_type: String,
+    /// Width in pixels.
     pub width: u32,
+    /// Height in pixels.
     pub height: u32,
     /// Bytes.
     pub size: i64,
@@ -123,14 +140,19 @@ pub struct MediaVariant {
 /// (`GET /api/v1/public/media/{id}`).
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct PublicMediaView {
+    /// Id of the file.
     pub id: Uuid,
     /// The original file's permanent URL.
     pub url: String,
+    /// MIME type of the original file.
     pub content_type: String,
+    /// Width of the original in pixels (after EXIF rotation); absent until the image is processed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
+    /// Height of the original in pixels; present under the same conditions as `width`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    /// AVIF and WebP renditions, smallest width first; absent when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variants: Vec<MediaVariant>,
 }
@@ -147,10 +169,14 @@ pub struct VariantsQueued {
 #[serde(bound = "P: MediaPurpose")]
 #[schemars(rename = "MediaQuery", bound = "P: MediaPurpose")]
 pub struct MediaQuery<P> {
+    /// Page number and page size.
     #[serde(flatten)]
     pub page: kit_api::PageQuery,
+    /// Only files of this purpose.
     pub purpose: Option<P>,
+    /// Only files uploaded by this user.
     pub owner_id: Option<Uuid>,
+    /// Only files in this state; `deleted` lists removed files.
     pub status: Option<MediaStatus>,
 }
 

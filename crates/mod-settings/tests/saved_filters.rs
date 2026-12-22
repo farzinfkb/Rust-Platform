@@ -1,4 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! Saved list filters: ownership, sharing and validation.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a failed test should panic"
+)]
 
 use std::collections::BTreeSet;
 
@@ -495,4 +501,96 @@ async fn new_codes_are_translated() {
             "{code}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_nul_character_in_a_value_is_a_field_error() {
+    let env = Env::new().await;
+    let a = env.staff(10);
+    let ok = create(&a, "orders", "ok", json!({"q": "x"}), false).await;
+    let uri = format!("{URL}/{}", ok.json["id"].as_str().unwrap());
+    let invalid = kit_http::i18n::lookup("field_invalid", kit_http::i18n::Locale::En)
+        .unwrap_or("field_invalid");
+    for q in [json!({"q": "a\u{0}b"}), json!({"q": ["a", "\u{0}"]})] {
+        let created = create(&a, "orders", "bad", q.clone(), false).await;
+        let updated = call(&a, "PUT", &uri, Some(json!({"query": q}))).await;
+        for r in [created, updated] {
+            assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.json);
+            assert_eq!(r.json["error"]["fields"]["query"], json!([invalid]));
+        }
+    }
+    assert_eq!(names(&a, "orders").await, ["ok"]);
+}
+
+#[tokio::test]
+async fn concurrent_creates_stop_at_the_cap() {
+    let env = Env::new().await;
+    let a = env.staff(10);
+    for i in 0..48 {
+        let r = create(&a, "orders", &format!("f{i}"), json!({}), false).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    }
+    let new = async |name: &str| create(&a, "orders", name, json!({}), false).await.status;
+    let (r1, r2, r3, r4) = tokio::join!(new("a"), new("b"), new("c"), new("d"));
+    let created = [r1, r2, r3, r4]
+        .iter()
+        .filter(|s| **s == StatusCode::CREATED)
+        .count();
+    assert_eq!(created, 2);
+    assert_eq!(names(&a, "orders").await.len(), 50);
+}
+
+/// A second connection after the commit could fail and answer 500 for a stored change.
+#[tokio::test]
+async fn a_write_and_its_answer_use_one_connection() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut env = Env::new().await;
+    let taken = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&taken);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        // Runs each time the (already open) connection is handed out.
+        .before_acquire(move |_, _| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(true) })
+        })
+        .connect_with(env._t.connect_options())
+        .await
+        .unwrap();
+    env.state = Settings::new(kit_db::Db::from_pool(pool), Toy, support::lists());
+    let a = env.staff(10);
+    // The first use may take the connection the pool opened with, uncounted.
+    names(&a, "orders").await;
+
+    taken.store(0, Ordering::SeqCst);
+    let r = create(&a, "orders", "one", json!({}), false).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    assert_eq!(taken.swap(0, Ordering::SeqCst), 1);
+    let uri = format!("{URL}/{}", r.json["id"].as_str().unwrap());
+    let r = call(&a, "PUT", &uri, Some(json!({"name": "two"}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(taken.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_filter_of_a_list_the_app_dropped_is_not_found_but_can_be_deleted() {
+    let env = Env::new().await;
+    let a = env.staff(10);
+    let id = Uuid::from_u128(77);
+    sqlx::query(
+        "INSERT INTO settings.saved_filters (id, owner_id, list, name, query)
+         VALUES ($1, $2, 'dropped', 'Old', '{}')",
+    )
+    .bind(id)
+    .bind(Uuid::from_u128(10))
+    .execute(env.state.db().pool())
+    .await
+    .unwrap();
+    let uri = format!("{URL}/{id}");
+    let r = call(&a, "PUT", &uri, Some(json!({"name": "New"}))).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.json);
+    let r = call(&a, "DELETE", &uri, None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.json);
 }

@@ -1,6 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a failed test should panic"
+)]
 
-//! `UserDirectoryPort::search_ids` against the real auth schema (staff order search, §81).
+//! `UserDirectoryPort::search_ids` against the real auth schema (staff order search).
 
 #[path = "support/source_roles.rs"]
 mod source_roles;
@@ -71,8 +75,11 @@ async fn search_matches_name_email_and_phone_in_any_notation_and_nothing_else() 
     }
     assert_eq!(find("0935").await, vec![sara]);
     assert!(!find("9121234567").await.contains(&tg));
+    // Words in any order, and a dotted e-mail by any of its parts.
+    assert_eq!(find("rez al").await, vec![ali]);
+    assert_eq!(find("كريمي").await, vec![sara], "Arabic letters");
     // Nothing matches by accident; wildcards are literal.
-    for n in ["zzz", "%", "_", "r_zaei", "a%i"] {
+    for n in ["zzz", "%", "_", "r_zaei", "a%i", "ezaei", "ali zzz"] {
         assert!(find(n).await.is_empty(), "{n}");
     }
     // The limit holds.
@@ -82,4 +89,32 @@ async fn search_matches_name_email_and_phone_in_any_notation_and_nothing_else() 
         .await
         .unwrap();
     assert_eq!(limited.len(), 1);
+}
+
+#[tokio::test]
+async fn the_actor_and_customer_lists_can_use_their_indexes() {
+    let db = source_roles::test_db().await;
+    let mut tx = db.db().pool().begin().await.unwrap();
+    kit_db::sqlx::query("SET LOCAL enable_seqscan = off")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for (sql, index) in [
+        (
+            "SELECT actor_id FROM auth.admin_audit WHERE actor_id > gen_random_uuid() ORDER BY actor_id LIMIT 1",
+            "admin_audit_actor",
+        ),
+        (
+            "SELECT id FROM auth.users u ORDER BY u.created_at DESC, u.id DESC LIMIT 20",
+            "users_recent",
+        ),
+    ] {
+        let plan: Vec<String> =
+            kit_db::sqlx::query_scalar(kit_db::sqlx::AssertSqlSafe(format!("EXPLAIN {sql}")))
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap();
+        let plan = plan.join("\n");
+        assert!(plan.contains(index), "{index}:\n{plan}");
+    }
 }

@@ -1,14 +1,20 @@
 //! Auth module: users and identities, OTP sign-in (first verify creates the account), cookie
 //! sessions with double-submit CSRF, staff password + mandatory TOTP, roles and permissions.
 //!
-//! Contract: decisions.md §6, §8, §16, §19. Security notes:
+//! Security notes:
 //! - OTP codes are HMAC'ed with the server key, expire, are attempt-capped and rate limited; the
 //!   request answer is the same for known and unknown identifiers.
-//! - Staff API tokens (`pat_...`, decisions §41) authenticate as scopes ∩ the owner's current
+//! - Staff API tokens (`pat_...`) authenticate as scopes ∩ the owner's current
 //!   permissions and can never manage tokens.
 //! - Session tokens are stored as SHA-256 only. Customer sessions never carry staff-role
-//!   permissions; staff permissions need a session opened with password + TOTP.
-//! - TOTP secrets are sealed (ChaCha20-Poly1305) with the server key; used steps cannot be replayed.
+//!   permissions; staff permissions need a session opened with a password and a
+//!   second factor (TOTP or passkey).
+//! - TOTP secrets are sealed (ChaCha20-Poly1305) with a key derived from the server key and bound
+//!   to their account; used steps cannot be replayed.
+//! - A session ends after some days without use and, in any case, at its maximum age
+//!   ([`SessionLimits`]).
+//! - Rate-limit keys hold keyed hashes, never an address, a phone number or an e-mail.
+//! - Hosts schedule [`prune`] (daily) to delete what is dead.
 
 mod audit_source;
 pub use audit_source::AuditService;
@@ -27,8 +33,11 @@ mod me;
 mod messages;
 mod model;
 mod otp;
+mod prune;
 mod ratelimit;
 mod roles;
+mod routes;
+mod search;
 mod sender;
 mod session;
 mod staff;
@@ -38,8 +47,6 @@ mod webauthn;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use axum::extract::FromRef;
-use kit_api::{Access, ErrorSpec, Method, Route};
 use kit_db::{Db, Migration, ModuleMigrations};
 
 pub use account::{CUSTOMER_REGISTERED, TELEGRAM_LINKED, TELEGRAM_UNLINKED};
@@ -66,14 +73,31 @@ pub use ident::{Identifier, normalize_email, normalize_phone};
 pub use me::AVATAR_RETIRE_JOB;
 pub use messages::MESSAGES;
 pub use model::*;
+pub use prune::{Pruned, prune};
 pub use ratelimit::hit as rate_limit_hit;
 pub use roles::{DefaultRole, RoleService, apply_default_roles};
+pub use routes::routes;
 pub use sender::{MemorySender, OtpSender};
 pub use session::{CSRF_COOKIE, SESSION_COOKIE, SessionInfo, csrf_layer, session_layer};
 pub use staff::{StaffCreated, create_staff};
 pub use telegram::{TelegramConfig, TelegramStarted, TelegramStatus};
 pub use webauthn::WebauthnConfig;
 
+/// Permissions this module checks or grants in the panel.
+pub const PERMISSIONS: &[&str] = &[
+    "admin.access",
+    "users.view",
+    "users.manage",
+    // Replace a customer's phone or e-mail; in no seeded role.
+    "users.contact.manage",
+    // Approve or reject account deletion requests; in no seeded role.
+    "users.delete.manage",
+    "staff.manage",
+    "roles.manage",
+];
+
+/// Migrations of the `auth` schema, to be registered with the app's migration runner. A new
+/// database starts from a baseline snapshot and applies only the migrations after it.
 pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
     schema: "auth",
     items: &[
@@ -147,10 +171,65 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             name: "webauthn",
             sql: include_str!("../migrations/0014_webauthn.sql"),
         },
-        kit_db::Migration {
+        Migration {
             version: 15,
             name: "sessions_last_seen",
             sql: include_str!("../migrations/0015_sessions_last_seen.sql"),
+        },
+        Migration {
+            version: 16,
+            name: "sign_in_hardening",
+            sql: include_str!("../migrations/0016_sign_in_hardening.sql"),
+        },
+        Migration {
+            version: 17,
+            name: "sessions_expiry",
+            sql: include_str!("../migrations/0017_sessions_expiry.sql"),
+        },
+        Migration {
+            version: 18,
+            name: "otp_challenges_user",
+            sql: include_str!("../migrations/0018_otp_challenges_user.sql"),
+        },
+        Migration {
+            version: 19,
+            name: "otp_challenges_expiry",
+            sql: include_str!("../migrations/0019_otp_challenges_expiry.sql"),
+        },
+        Migration {
+            version: 20,
+            name: "rate_limits_window",
+            sql: include_str!("../migrations/0020_rate_limits_window.sql"),
+        },
+        Migration {
+            version: 21,
+            name: "users_name_words",
+            sql: include_str!("../migrations/0021_users_name_words.sql"),
+        },
+        Migration {
+            version: 22,
+            name: "identities_email_words",
+            sql: include_str!("../migrations/0022_identities_email_words.sql"),
+        },
+        Migration {
+            version: 23,
+            name: "identities_phone_start",
+            sql: include_str!("../migrations/0023_identities_phone_start.sql"),
+        },
+        Migration {
+            version: 24,
+            name: "identities_phone_end",
+            sql: include_str!("../migrations/0024_identities_phone_end.sql"),
+        },
+        Migration {
+            version: 25,
+            name: "admin_audit_actor",
+            sql: include_str!("../migrations/0025_admin_audit_actor.sql"),
+        },
+        Migration {
+            version: 26,
+            name: "users_recent",
+            sql: include_str!("../migrations/0026_users_recent.sql"),
         },
     ],
     // New databases get today's schema with only the module's own roles (owner, customer).
@@ -160,18 +239,32 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
     }),
 };
 
-/// OTP policy.
+/// OTP policy. Besides these limits, 50 wrong codes a day for one identifier are the most that
+/// networks unknown to its account get.
 #[derive(Debug, Clone)]
 pub struct OtpPolicy {
+    /// Number of digits of a generated code.
     pub length: usize,
+    /// Seconds a code stays valid.
     pub ttl_seconds: i64,
+    /// Seconds before another code can be requested for the same identifier from the same network.
     pub cooldown_seconds: i64,
+    /// Wrong entries after which a code is dead. Entries from the network that asked for the code
+    /// and entries from all others are counted apart, so a stranger cannot use up the owner's.
     pub max_attempts: i32,
+    /// Code requests allowed for one identifier per one-hour window from one network (IPv4 `/24`,
+    /// IPv6 `/48`); from all networks the account never had a session from, three times as many
+    /// together.
     pub per_identifier_per_hour: i64,
+    /// Code requests allowed from one client IP per one-hour window. Code checks get their own
+    /// limit of four times this value.
     pub per_ip_per_hour: i64,
     /// Development only: every code is this value (refused when `production`).
     pub fixed_code: Option<String>,
 }
+
+/// Fewer digits can be guessed within the attempt limits; zero would accept an empty code.
+const MIN_CODE_DIGITS: usize = 4;
 
 impl Default for OtpPolicy {
     fn default() -> Self {
@@ -192,17 +285,28 @@ impl Default for OtpPolicy {
 pub struct AuthConfig {
     /// 32-byte server key: OTP HMAC and TOTP sealing. From a secret file/env in production.
     pub server_key: [u8; 32],
+    /// Enables the startup checks for a live deployment: a fixed OTP code and non-`Secure` cookies
+    /// are refused, and Google sign-in and passkeys require https URLs.
     pub production: bool,
     /// `Secure` attribute on cookies (off only for plain-http local dev).
     pub secure_cookies: bool,
+    /// Days a session lives without being used, and the `Max-Age` of its cookie. The server-side
+    /// expiry moves forward while the session is in use, up to its maximum age ([`SessionLimits`]);
+    /// the cookie is not re-issued.
     pub session_days: i64,
+    /// One-time code rules.
     pub otp: OtpPolicy,
     /// Customer OTP channels in priority order (`email`, `sms`); others answer 422
     /// `channel_unavailable`.
     pub otp_channels: Vec<String>,
+    /// Name and version reported to clients in `/public/config` and `/me`.
     pub app: AppMeta,
+    /// Name and logo reported to clients; the name is also the issuer shown in authenticator apps.
     pub branding: Branding,
+    /// Languages reported to clients, the default first. `PATCH /me` accepts `fa`, `en` and `ar`
+    /// whatever is listed here.
     pub locales: Vec<String>,
+    /// Feature flags passed to clients in `/me`; the module does not act on them.
     pub features: BTreeMap<String, bool>,
     /// Every permission the API declares (granted to `all_perms` roles, listed in `/me`).
     pub known_permissions: Vec<String>,
@@ -228,21 +332,51 @@ impl std::fmt::Debug for AuthConfig {
     }
 }
 
+/// The longest a session can live after its sign-in, however busy it is. Without it a stolen cookie
+/// that is used once a month never dies. See [`Auth::with_session_limits`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionLimits {
+    /// Days for a customer session; default 90.
+    pub customer_max_days: i64,
+    /// Days for a staff session; default 7.
+    pub staff_max_days: i64,
+}
+
+impl Default for SessionLimits {
+    fn default() -> Self {
+        Self {
+            customer_max_days: 90,
+            staff_max_days: 7,
+        }
+    }
+}
+
+impl SessionLimits {
+    pub(crate) fn max_days(self, kind: &str) -> i64 {
+        if kind == "staff" {
+            self.staff_max_days
+        } else {
+            self.customer_max_days
+        }
+    }
+}
+
 pub(crate) struct Inner {
     pub db: Db,
     pub cfg: AuthConfig,
     pub sender: Arc<dyn OtpSender>,
+    pub session_limits: SessionLimits,
     pub kyc: Option<Arc<dyn ports::kyc::KycPort>>,
-    /// Google sign-in; off when `None` (decisions §63).
+    /// Google sign-in; off when `None`.
     pub google: Option<google::GoogleState>,
-    /// Modules that hold customer data: deletion blockers, anonymisation, export (decisions §79).
+    /// Modules that hold customer data: deletion blockers, anonymisation, export.
     pub account_data: Vec<Arc<dyn ports::account::AccountDataPort>>,
-    /// Checks and resolves the profile avatar (decisions §87); without it avatars cannot be set
+    /// Checks and resolves the profile avatar; without it avatars cannot be set
     /// and `/me` shows none.
     pub media: Option<Arc<dyn ports::media::MediaLookupPort>>,
-    /// Staff passkeys (decisions §99); off when `None`.
+    /// Staff passkeys; off when `None`.
     pub webauthn: Option<webauthn_rs::Webauthn>,
-    /// Telegram support channel (decisions §115); off when `None`.
+    /// Telegram support channel; off when `None`.
     pub support: Option<telegram::SupportHook>,
     /// Catalogue descriptions of the app's permissions (auth's own are built in).
     pub permission_descriptions: Vec<(&'static str, &'static str)>,
@@ -255,9 +389,24 @@ pub(crate) struct Inner {
 pub struct Auth(pub(crate) Arc<Inner>);
 
 impl Auth {
+    /// Builds the module state with every optional integration off; add them with the `with_*`
+    /// methods before the state is cloned. `sender` delivers the one-time codes.
+    ///
+    /// # Errors
+    /// When `cfg` is unsafe: a fixed OTP code or non-secure cookies in production, codes of fewer
+    /// than four digits, a code lifetime or attempt limit below one, or a Telegram configuration
+    /// with an empty webhook secret.
     pub fn new(db: Db, cfg: AuthConfig, sender: Arc<dyn OtpSender>) -> Result<Self, String> {
         if cfg.production && cfg.otp.fixed_code.is_some() {
             return Err("fixed OTP code is not allowed in production".into());
+        }
+        if cfg.otp.length < MIN_CODE_DIGITS {
+            return Err(format!(
+                "one-time codes need at least {MIN_CODE_DIGITS} digits"
+            ));
+        }
+        if cfg.otp.ttl_seconds < 1 || cfg.otp.max_attempts < 1 {
+            return Err("the OTP lifetime and attempt limit must be at least 1".into());
         }
         if cfg
             .telegram
@@ -273,6 +422,7 @@ impl Auth {
             db,
             cfg,
             sender,
+            session_limits: SessionLimits::default(),
             kyc: None,
             google: None,
             account_data: Vec::new(),
@@ -286,6 +436,9 @@ impl Auth {
 
     /// Descriptions the permission catalogue shows for the app's permissions (auth's own are
     /// built in). Call while building the state, before cloning.
+    ///
+    /// # Panics
+    /// When the state was already cloned (the setting would not reach the clones).
     pub fn with_permission_descriptions(
         mut self,
         descriptions: &[(&'static str, &'static str)],
@@ -307,6 +460,23 @@ impl Auth {
             .not_delegable
             .extend_from_slice(perms);
         self
+    }
+
+    /// Replaces the maximum session ages ([`SessionLimits`]; 90 days for customers and 7 for staff
+    /// without this call). A session past its age is refused at once, also one opened before the
+    /// limit was lowered. Call while building the state, before cloning.
+    ///
+    /// # Errors
+    /// When a value is below one day.
+    ///
+    /// # Panics
+    /// When the state was already cloned (the setting would not reach the clones).
+    pub fn with_session_limits(mut self, limits: SessionLimits) -> Result<Self, String> {
+        if limits.customer_max_days < 1 || limits.staff_max_days < 1 {
+            return Err("a session must be allowed to live for at least one day".into());
+        }
+        self.building("with_session_limits").session_limits = limits;
+        Ok(self)
     }
 
     /// The state while it is being built. A builder call after the state was cloned would change
@@ -336,15 +506,22 @@ impl Auth {
     /// Locks the phone and e-mail of a user at KYC level 2 against self-service changes (403
     /// `kyc_locked`); a failing port refuses too (503 `kyc_unavailable`). Without this call
     /// nothing is locked (tests, development). Call while building the state, before cloning.
+    ///
+    /// # Panics
+    /// When the state was already cloned (the setting would not reach the clones).
     pub fn with_kyc(mut self, kyc: Arc<dyn ports::kyc::KycPort>) -> Self {
         self.building("with_kyc").kyc = Some(kyc);
         self
     }
 
-    /// Turns on Google sign-in (customers only; decisions §63). `http` reaches Google: kit-egress
-    /// in production ([`EgressGoogleHttp`]), a fake IdP in tests. Without this call every Google
-    /// route answers 503 `google_unavailable` and `GET /public/config` says `auth.google = false`.
+    /// Turns on Google sign-in (customers only). `http` reaches Google: kit-egress
+    /// in production ([`EgressGoogleHttp`]), a fake IdP in tests. Without this call start and link
+    /// redirect back with `google_unavailable`, the callback and the unlink answer 503 with that
+    /// code, `GET /me/google` says `enabled: false` and `GET /public/config` `auth.google = false`.
     /// Call while building the state, before cloning.
+    ///
+    /// # Errors
+    /// When `cfg` is not valid ([`GoogleConfig::validate`]) or the state was already cloned.
     pub fn with_google(
         mut self,
         cfg: GoogleConfig,
@@ -357,18 +534,24 @@ impl Auth {
         Ok(self)
     }
 
-    /// Turns on the profile avatar (decisions §87): `PATCH /me` may set an `avatar` upload of the
+    /// Turns on the profile avatar: `PATCH /me` may set an `avatar` upload of the
     /// caller and `/me` shows its public URL. Call while building the state, before cloning.
+    ///
+    /// # Panics
+    /// When the state was already cloned (the setting would not reach the clones).
     pub fn with_media(mut self, media: Arc<dyn ports::media::MediaLookupPort>) -> Self {
         self.building("with_media").media = Some(media);
         self
     }
 
-    /// Turns on the Telegram support channel (decisions §115): private bot messages other than
+    /// Turns on the Telegram support channel: private bot messages other than
     /// the `/start <token>` sign-in go to `port` (the ticket module). `login_url` is the page where
     /// a customer signs in with Telegram; the bot sends it to a sender whose Telegram is not linked.
     /// Needs `AuthConfig.telegram`; without it the webhook does not exist. Call while building
     /// the state, before cloning.
+    ///
+    /// # Panics
+    /// When the state was already cloned (the setting would not reach the clones).
     pub fn with_support(
         mut self,
         port: Arc<dyn ports::support::SupportChannelPort>,
@@ -378,9 +561,12 @@ impl Auth {
         self
     }
 
-    /// Turns on staff passkeys (decisions §99). Without this call every passkey route answers 503
+    /// Turns on staff passkeys. Without this call every passkey route answers 503
     /// `webauthn_unavailable` and staff sign in with TOTP only. Call while building the state,
     /// before cloning.
+    ///
+    /// # Errors
+    /// When `cfg` is not valid ([`WebauthnConfig::validate`]) or the state was already cloned.
     pub fn with_webauthn(mut self, cfg: &WebauthnConfig) -> Result<Self, String> {
         let wa = cfg.build(self.0.cfg.production)?;
         let inner = Arc::get_mut(&mut self.0)
@@ -389,688 +575,13 @@ impl Auth {
         Ok(self)
     }
 
+    /// The database the module was built with.
     pub fn db(&self) -> &Db {
         &self.0.db
     }
 
+    /// The configuration the module was built with.
     pub fn config(&self) -> &AuthConfig {
         &self.0.cfg
     }
-}
-
-/// Permissions this module checks or grants in the panel.
-pub const PERMISSIONS: &[&str] = &[
-    "admin.access",
-    "users.view",
-    "users.manage",
-    // Replace a customer's phone or e-mail (decisions §64); in no seeded role.
-    "users.contact.manage",
-    // Approve or reject account deletion requests (decisions §79); in no seeded role.
-    "users.delete.manage",
-    "staff.manage",
-    "roles.manage",
-];
-
-const OTP_ERRORS: &[ErrorSpec] = &[
-    ErrorSpec {
-        status: 422,
-        code: "identifier_invalid",
-    },
-    ErrorSpec {
-        status: 422,
-        code: "channel_unavailable",
-    },
-    ErrorSpec {
-        status: 429,
-        code: "rate_limited",
-    },
-];
-const VERIFY_ERRORS: &[ErrorSpec] = &[
-    ErrorSpec {
-        status: 422,
-        code: "identifier_invalid",
-    },
-    ErrorSpec {
-        status: 422,
-        code: "otp_invalid",
-    },
-    ErrorSpec {
-        status: 422,
-        code: "otp_expired",
-    },
-    ErrorSpec {
-        status: 429,
-        code: "rate_limited",
-    },
-];
-const CONTACT_OTP_ERRORS: &[ErrorSpec] = &[
-    ErrorSpec {
-        status: 403,
-        code: "customer_session_required",
-    },
-    ErrorSpec {
-        status: 403,
-        code: "kyc_locked",
-    },
-    ErrorSpec {
-        status: 422,
-        code: "identifier_invalid",
-    },
-    ErrorSpec {
-        status: 422,
-        code: "channel_unavailable",
-    },
-    ErrorSpec {
-        status: 429,
-        code: "rate_limited",
-    },
-    ErrorSpec {
-        status: 503,
-        code: "kyc_unavailable",
-    },
-];
-const CONTACT_VERIFY_ERRORS: &[ErrorSpec] = &[
-    ErrorSpec {
-        status: 403,
-        code: "customer_session_required",
-    },
-    ErrorSpec {
-        status: 403,
-        code: "kyc_locked",
-    },
-    ErrorSpec {
-        status: 409,
-        code: "identifier_in_use",
-    },
-    ErrorSpec {
-        status: 422,
-        code: "identifier_invalid",
-    },
-    ErrorSpec {
-        status: 422,
-        code: "otp_invalid",
-    },
-    ErrorSpec {
-        status: 422,
-        code: "otp_expired",
-    },
-    ErrorSpec {
-        status: 429,
-        code: "rate_limited",
-    },
-    ErrorSpec {
-        status: 503,
-        code: "kyc_unavailable",
-    },
-];
-const STAFF_ERRORS: &[ErrorSpec] = &[
-    ErrorSpec {
-        status: 422,
-        code: "credentials_invalid",
-    },
-    ErrorSpec {
-        status: 429,
-        code: "rate_limited",
-    },
-];
-const TOTP_ERRORS: &[ErrorSpec] = &[
-    ErrorSpec {
-        status: 422,
-        code: "totp_invalid",
-    },
-    ErrorSpec {
-        status: 422,
-        code: "challenge_expired",
-    },
-    ErrorSpec {
-        status: 429,
-        code: "rate_limited",
-    },
-];
-
-const WEBAUTHN_UNAVAILABLE: ErrorSpec = ErrorSpec {
-    status: 503,
-    code: "webauthn_unavailable",
-};
-const PASSKEY_STEP_UP_ERRORS: &[ErrorSpec] = &[
-    ErrorSpec {
-        status: 403,
-        code: "session_required",
-    },
-    ErrorSpec {
-        status: 422,
-        code: "totp_invalid",
-    },
-    ErrorSpec {
-        status: 429,
-        code: "rate_limited",
-    },
-    WEBAUTHN_UNAVAILABLE,
-];
-const PASSKEY_REGISTER_ERRORS: &[ErrorSpec] = &[
-    ErrorSpec {
-        status: 403,
-        code: "session_required",
-    },
-    ErrorSpec {
-        status: 409,
-        code: "passkey_exists",
-    },
-    ErrorSpec {
-        status: 409,
-        code: "passkey_limit",
-    },
-    ErrorSpec {
-        status: 422,
-        code: "validation_failed",
-    },
-    ErrorSpec {
-        status: 422,
-        code: "webauthn_invalid",
-    },
-    ErrorSpec {
-        status: 422,
-        code: "webauthn_challenge_expired",
-    },
-    WEBAUTHN_UNAVAILABLE,
-];
-const PASSKEY_OWN_ERRORS: &[ErrorSpec] = &[
-    ErrorSpec {
-        status: 403,
-        code: "session_required",
-    },
-    ErrorSpec {
-        status: 404,
-        code: "not_found",
-    },
-    ErrorSpec {
-        status: 422,
-        code: "validation_failed",
-    },
-];
-const PASSKEY_DELETE_ERRORS: &[ErrorSpec] = &[
-    ErrorSpec {
-        status: 403,
-        code: "session_required",
-    },
-    ErrorSpec {
-        status: 404,
-        code: "not_found",
-    },
-    ErrorSpec {
-        status: 409,
-        code: "last_second_factor",
-    },
-    ErrorSpec {
-        status: 422,
-        code: "totp_invalid",
-    },
-    ErrorSpec {
-        status: 429,
-        code: "rate_limited",
-    },
-];
-const PASSKEY_LOGIN_BEGIN_ERRORS: &[ErrorSpec] = &[
-    ErrorSpec {
-        status: 422,
-        code: "challenge_expired",
-    },
-    ErrorSpec {
-        status: 422,
-        code: "passkey_none",
-    },
-    ErrorSpec {
-        status: 429,
-        code: "rate_limited",
-    },
-    WEBAUTHN_UNAVAILABLE,
-];
-const PASSKEY_LOGIN_ERRORS: &[ErrorSpec] = &[
-    ErrorSpec {
-        status: 422,
-        code: "challenge_expired",
-    },
-    ErrorSpec {
-        status: 422,
-        code: "webauthn_invalid",
-    },
-    ErrorSpec {
-        status: 422,
-        code: "webauthn_challenge_expired",
-    },
-    ErrorSpec {
-        status: 429,
-        code: "rate_limited",
-    },
-    WEBAUTHN_UNAVAILABLE,
-];
-
-const TELEGRAM_START_ERRORS: &[ErrorSpec] = &[
-    ErrorSpec {
-        status: 503,
-        code: "telegram_unavailable",
-    },
-    ErrorSpec {
-        status: 429,
-        code: "rate_limited",
-    },
-];
-const TELEGRAM_STATUS_ERRORS: &[ErrorSpec] = &[
-    ErrorSpec {
-        status: 410,
-        code: "telegram_login_expired",
-    },
-    ErrorSpec {
-        status: 403,
-        code: "account_blocked",
-    },
-    ErrorSpec {
-        status: 503,
-        code: "telegram_unavailable",
-    },
-];
-
-const GOOGLE_START_ERRORS: &[ErrorSpec] = &[ErrorSpec {
-    status: 503,
-    code: "google_unavailable",
-}];
-const GOOGLE_LINK_ERRORS: &[ErrorSpec] = &[
-    ErrorSpec {
-        status: 403,
-        code: "customer_session_required",
-    },
-    ErrorSpec {
-        status: 503,
-        code: "google_unavailable",
-    },
-];
-const GOOGLE_STATUS_ERRORS: &[ErrorSpec] = &[ErrorSpec {
-    status: 403,
-    code: "customer_session_required",
-}];
-const GOOGLE_UNLINK_ERRORS: &[ErrorSpec] = &[
-    ErrorSpec {
-        status: 403,
-        code: "customer_session_required",
-    },
-    ErrorSpec {
-        status: 404,
-        code: "not_found",
-    },
-    ErrorSpec {
-        status: 409,
-        code: "last_sign_in_method",
-    },
-    ErrorSpec {
-        status: 503,
-        code: "google_unavailable",
-    },
-];
-
-const PROFILE_ERRORS: &[ErrorSpec] = &[
-    ErrorSpec {
-        status: 422,
-        code: "validation_failed",
-    },
-    ErrorSpec {
-        status: 503,
-        code: "media_unavailable",
-    },
-];
-
-const DELETION_OTP_ERRORS: &[ErrorSpec] = &[
-    ErrorSpec {
-        status: 403,
-        code: "customer_session_required",
-    },
-    ErrorSpec {
-        status: 403,
-        code: "deletion_staff_account",
-    },
-    ErrorSpec {
-        status: 409,
-        code: "deletion_already_requested",
-    },
-    ErrorSpec {
-        status: 409,
-        code: "deletion_open_orders",
-    },
-    ErrorSpec {
-        status: 409,
-        code: "deletion_unpaid_invoices",
-    },
-    ErrorSpec {
-        status: 409,
-        code: "deletion_wallet_balance",
-    },
-    ErrorSpec {
-        status: 409,
-        code: "deletion_reseller_debt",
-    },
-    ErrorSpec {
-        status: 422,
-        code: "channel_unavailable",
-    },
-    ErrorSpec {
-        status: 429,
-        code: "rate_limited",
-    },
-    ErrorSpec {
-        status: 503,
-        code: "deletion_unavailable",
-    },
-];
-const DELETION_CREATE_ERRORS: &[ErrorSpec] = &[
-    ErrorSpec {
-        status: 403,
-        code: "customer_session_required",
-    },
-    ErrorSpec {
-        status: 403,
-        code: "deletion_staff_account",
-    },
-    ErrorSpec {
-        status: 403,
-        code: "account_blocked",
-    },
-    ErrorSpec {
-        status: 409,
-        code: "deletion_already_requested",
-    },
-    ErrorSpec {
-        status: 409,
-        code: "deletion_open_orders",
-    },
-    ErrorSpec {
-        status: 409,
-        code: "deletion_unpaid_invoices",
-    },
-    ErrorSpec {
-        status: 409,
-        code: "deletion_wallet_balance",
-    },
-    ErrorSpec {
-        status: 409,
-        code: "deletion_reseller_debt",
-    },
-    ErrorSpec {
-        status: 422,
-        code: "otp_invalid",
-    },
-    ErrorSpec {
-        status: 422,
-        code: "otp_expired",
-    },
-    ErrorSpec {
-        status: 422,
-        code: "channel_unavailable",
-    },
-    ErrorSpec {
-        status: 429,
-        code: "rate_limited",
-    },
-    ErrorSpec {
-        status: 503,
-        code: "deletion_unavailable",
-    },
-];
-const DELETION_CUSTOMER_ERRORS: &[ErrorSpec] = &[ErrorSpec {
-    status: 403,
-    code: "customer_session_required",
-}];
-const DELETION_CANCEL_ERRORS: &[ErrorSpec] = &[
-    ErrorSpec {
-        status: 403,
-        code: "customer_session_required",
-    },
-    ErrorSpec {
-        status: 404,
-        code: "not_found",
-    },
-];
-const EXPORT_ERRORS: &[ErrorSpec] = &[
-    ErrorSpec {
-        status: 403,
-        code: "customer_session_required",
-    },
-    ErrorSpec {
-        status: 429,
-        code: "rate_limited",
-    },
-];
-
-const REVOKE_SESSION_ERRORS: &[ErrorSpec] = &[ErrorSpec {
-    status: 409,
-    code: "session_current",
-}];
-
-const TOKEN_CREATE_ERRORS: &[ErrorSpec] = &[
-    ErrorSpec {
-        status: 403,
-        code: "session_required",
-    },
-    ErrorSpec {
-        status: 403,
-        code: "escalation_denied",
-    },
-    ErrorSpec {
-        status: 409,
-        code: "token_limit_reached",
-    },
-    ErrorSpec {
-        status: 422,
-        code: "validation_failed",
-    },
-];
-const TOKEN_SESSION_ERRORS: &[ErrorSpec] = &[
-    ErrorSpec {
-        status: 403,
-        code: "session_required",
-    },
-    ErrorSpec {
-        status: 404,
-        code: "not_found",
-    },
-];
-
-/// The module's routes.
-pub fn routes<S>() -> Vec<Route<S>>
-where
-    Auth: FromRef<S>,
-    S: Clone + Send + Sync + 'static,
-{
-    use axum::routing::{delete, get, patch, post};
-    let mut routes = vec![
-        Route::new(Method::Get, "/api/v1/public/config", "getPublicConfig", Access::Public, get(me::public_config::<S>))
-            .doc("auth", "Public site configuration; sets the csrftoken cookie")
-            .returns::<PublicConfig>(200, me::public_config_example),
-        Route::new(Method::Get, "/api/v1/me", "getMe", Access::Authenticated, get(me::get_me::<S>))
-            .doc("auth", "The signed-in user, roles, permissions, features and branding")
-            .describe("Needs a cookie session: a request with an API token is 401 not_authenticated. The answer follows the session kind (customer or staff), and the apps load it after sign-in to decide what to show.")
-            .returns::<Me>(200, me::me_example),
-        Route::new(Method::Patch, "/api/v1/me", "updateMe", Access::Authenticated, patch(me::update_me::<S>))
-            .doc("auth", "Change your own display name, locale and avatar (the only editable profile fields; phone and e-mail change through the contact flow). `avatar_media_id` is an own, ready upload of purpose avatar; null clears it")
-            .body::<ProfilePatch>()
-            .returns::<Me>(200, me::me_example)
-            .errors(PROFILE_ERRORS)
-            .no_mcp(),
-        Route::new(Method::Post, "/api/v1/auth/otp/request", "requestOtp", Access::Public, post(otp::request::<S>))
-            .doc("auth", "Send a one-time code to a phone (SMS) or e-mail; same answer for unknown identifiers")
-            .body::<OtpRequest>()
-            .returns::<OtpRequested>(200, otp::requested_example)
-            .errors(OTP_ERRORS),
-        Route::new(Method::Post, "/api/v1/auth/telegram/start", "startTelegramLogin", Access::Public, post(telegram::start::<S>))
-            .doc("auth", "Start Telegram sign-in: returns the bot deep link and sets a binding cookie")
-            .returns::<TelegramStarted>(200, telegram::started_example)
-            .errors(TELEGRAM_START_ERRORS),
-        Route::new(Method::Get, "/api/v1/auth/telegram/status", "getTelegramLoginStatus", Access::Public, get(telegram::status::<S>))
-            .doc("auth", "Poll a Telegram sign-in (same browser only); `done` sets the session cookie")
-            .query::<telegram::StatusQuery>()
-            .returns::<TelegramStatus>(200, telegram::status_example)
-            .errors(TELEGRAM_STATUS_ERRORS),
-        Route::new(Method::Post, "/api/v1/webhooks/telegram", "telegramWebhook", Access::Public, post(telegram::webhook::<S>))
-            .doc("auth", "Telegram bot webhook (secret header; not for browsers)")
-            .returns::<serde_json::Value>(200, telegram::webhook_example),
-        Route::new(Method::Get, "/api/v1/auth/google/start", "startGoogleLogin", Access::Public, get(google::start::<S>))
-            .doc("auth", "Start Google sign-in: 302 to Google (code flow, PKCE S256, state and nonce kept server-side) and sets the short-lived g_login binding cookie; 503 when Google sign-in is off")
-            .query::<google::StartQuery>()
-            .redirect()
-            .errors(GOOGLE_START_ERRORS)
-            .no_mcp(),
-        Route::new(Method::Get, "/api/v1/auth/google/callback", "googleLoginCallback", Access::Public, get(google::callback::<S>))
-            .doc("auth", "Google redirects back here; on success sets the session cookie and 302s to /panel/login/done (or back to the profile after a link); every failure is a 302 with an error code in the query, never a token")
-            .query::<google::CallbackQuery>()
-            .redirect()
-            .errors(GOOGLE_START_ERRORS)
-            .no_mcp(),
-        Route::new(Method::Get, "/api/v1/auth/google/link", "startGoogleLink", Access::Authenticated, get(google::link_start::<S>))
-            .doc("auth", "Start linking a Google account to the signed-in customer: 302 to Google; the result returns to `next` (or the profile) with google=linked or google_error=<code>")
-            .query::<google::StartQuery>()
-            .redirect()
-            .errors(GOOGLE_LINK_ERRORS)
-            .no_mcp(),
-        Route::new(Method::Get, "/api/v1/me/google", "getMyGoogleLink", Access::Authenticated, get(google::status::<S>))
-            .doc("auth", "Whether Google sign-in is on, whether a Google account is linked and whether it can be unlinked")
-            .returns::<GoogleLinkStatus>(200, google::status_example)
-            .errors(GOOGLE_STATUS_ERRORS),
-        Route::new(Method::Delete, "/api/v1/me/google", "unlinkMyGoogle", Access::Authenticated, delete(google::unlink::<S>))
-            .doc("auth", "Unlink the customer's Google account; 409 last_sign_in_method when it is the only way left to sign in")
-            .no_content()
-            .errors(GOOGLE_UNLINK_ERRORS)
-            .no_mcp(),
-        Route::new(Method::Post, "/api/v1/auth/otp/verify", "verifyOtp", Access::Public, post(otp::verify::<S>))
-            .doc("auth", "Check the code; signs in (first verify creates the account) and sets the session cookie")
-            .body::<OtpVerify>()
-            .returns::<Me>(200, me::me_example)
-            .errors(VERIFY_ERRORS),
-        Route::new(Method::Post, "/api/v1/me/contact/otp", "requestContactChangeOtp", Access::Authenticated, post(contact::request::<S>))
-            .doc("auth", "Send a one-time code to a NEW phone or e-mail to change your own contact data; 403 kyc_locked at KYC level 2")
-            .body::<OtpRequest>()
-            .returns::<OtpRequested>(200, otp::requested_example)
-            .errors(CONTACT_OTP_ERRORS),
-        Route::new(Method::Post, "/api/v1/me/contact/verify", "verifyContactChange", Access::Authenticated, post(contact::verify::<S>))
-            .doc("auth", "Check the code and replace your phone or e-mail with the new one; 403 kyc_locked at KYC level 2, 409 identifier_in_use")
-            .body::<OtpVerify>()
-            .returns::<Me>(200, me::me_example)
-            .errors(CONTACT_VERIFY_ERRORS),
-        Route::new(Method::Post, "/api/v1/me/deletion-request/otp", "requestDeletionOtp", Access::Authenticated, post(deletion::request_otp::<S>))
-            .doc("auth", "Send the confirmation code for an account deletion request to one of your own verified contacts; refused up front while an open order, an unpaid invoice, a wallet balance or a reseller credit debt exists")
-            .returns::<OtpRequested>(200, otp::requested_example)
-            .errors(DELETION_OTP_ERRORS)
-            .no_mcp(),
-        Route::new(Method::Post, "/api/v1/me/deletion-request", "requestAccountDeletion", Access::Authenticated, post(deletion::create::<S>))
-            .doc("auth", "Ask staff to delete your account: needs a fresh code from /me/deletion-request/otp; nothing is erased until staff approve. Refused (409, one code per reason) while an open order, an unpaid invoice, a wallet balance or a reseller credit debt exists")
-            .body::<DeletionRequestCreate>()
-            .returns::<DeletionRequestStatus>(201, deletion::status_example)
-            .errors(DELETION_CREATE_ERRORS)
-            .no_mcp(),
-        Route::new(Method::Get, "/api/v1/me/deletion-request", "getAccountDeletionRequest", Access::Authenticated, get(deletion::get::<S>))
-            .doc("auth", "The state of your deletion request: none, pending or rejected (with the staff reason)")
-            .returns::<DeletionRequestStatus>(200, deletion::status_example)
-            .errors(DELETION_CUSTOMER_ERRORS)
-            .no_mcp(),
-        Route::new(Method::Delete, "/api/v1/me/deletion-request", "cancelAccountDeletionRequest", Access::Authenticated, delete(deletion::cancel::<S>))
-            .doc("auth", "Withdraw your open deletion request; 404 when none is pending")
-            .no_content()
-            .errors(DELETION_CANCEL_ERRORS)
-            .no_mcp(),
-        Route::new(Method::Get, "/api/v1/me/export", "exportMyData", Access::Authenticated, get(deletion::export::<S>))
-            .doc("auth", "Download your own data as JSON (profile, orders, invoices, wallet ledger, tickets, KYC status without documents, saved cards masked); once per hour (429 with Retry-After)")
-            .returns::<AccountExport>(200, deletion::export_example)
-            .errors(EXPORT_ERRORS)
-            .no_mcp(),
-        Route::new(Method::Post, "/api/v1/auth/logout", "logout", Access::Authenticated, post(session::logout::<S>))
-            .doc("auth", "End the current session")
-            .describe("Revokes the cookie session the request came with and clears the session cookie. A request authenticated by an API token has no session to end: it still answers 204, and the token stays valid.")
-            .no_content(),
-        Route::new(Method::Get, "/api/v1/me/sessions", "listMySessions", Access::Authenticated, get(devices::list::<S>))
-            .doc("auth", "The caller's signed-in devices (active sessions), current first")
-            .describe("Needs a cookie session: a request with an API token is 401 not_authenticated. Unrevoked, unexpired sessions with device label, IP prefix and times; the current one first (`current: true`), then by last activity, at most 100.")
-            .returns::<Vec<SessionView>>(200, devices::sessions_example),
-        Route::new(Method::Post, "/api/v1/me/sessions/{id}/revoke", "revokeMySession", Access::Authenticated, post(devices::revoke::<S>))
-            .doc("auth", "Sign out one of the caller's other devices (409 for the current one: use logout)")
-            .no_content()
-            .errors(REVOKE_SESSION_ERRORS)
-            .no_mcp(),
-        Route::new(Method::Delete, "/api/v1/me/sessions/{id}", "deleteMySession", Access::Authenticated, delete(devices::revoke::<S>))
-            .doc("auth", "Sign out one of the caller's other devices (same as POST .../revoke; 404 for any id that is not the caller's, 409 for the current one)")
-            .no_content()
-            .errors(REVOKE_SESSION_ERRORS)
-            .no_mcp(),
-        Route::new(Method::Post, "/api/v1/me/sessions/revoke-others", "revokeMyOtherSessions", Access::Authenticated, post(devices::revoke_others::<S>))
-            .doc("auth", "Sign out every device except this one")
-            .describe("Needs a cookie session: a request with an API token is 401 not_authenticated. Revokes every other session of the caller and answers how many; the current session stays signed in and API tokens are not touched.")
-            .returns::<Revoked>(200, devices::revoked_example)
-            .no_mcp(),
-        Route::new(Method::Post, "/api/v1/auth/staff/login", "staffLogin", Access::Public, post(staff::login::<S>))
-            .doc("auth", "Staff step 1: e-mail + password; answers with a TOTP challenge")
-            .body::<StaffLogin>()
-            .returns::<StaffChallenge>(200, staff::challenge_example)
-            .errors(STAFF_ERRORS),
-        Route::new(Method::Post, "/api/v1/auth/staff/totp", "staffTotp", Access::Public, post(staff::totp::<S>))
-            .doc("auth", "Staff step 2: TOTP code; signs in and sets the session cookie")
-            .body::<StaffTotp>()
-            .returns::<Me>(200, me::me_example)
-            .errors(TOTP_ERRORS),
-        Route::new(Method::Post, "/api/v1/auth/staff/webauthn/begin", "staffWebauthnBegin", Access::Public, post(webauthn::login_begin::<S>))
-            .doc("auth", "Staff step 2 with a passkey or security key instead of TOTP: send the password-step `challenge`; answers with the browser options for navigator.credentials.get (single use, 5 minutes)")
-            .body::<webauthn::StaffPasskeyBegin>()
-            .returns::<webauthn::PasskeyOptions>(200, webauthn::options_example)
-            .errors(PASSKEY_LOGIN_BEGIN_ERRORS)
-            .no_mcp(),
-        Route::new(Method::Post, "/api/v1/auth/staff/webauthn/finish", "staffWebauthnFinish", Access::Public, post(webauthn::login_finish::<S>))
-            .doc("auth", "Staff step 2 with a passkey: the browser's assertion; signs in and sets the session cookie. A wrong answer spends one of the 5 attempts of the sign-in")
-            .body::<webauthn::StaffPasskeyFinish>()
-            .returns::<Me>(200, me::me_example)
-            .errors(PASSKEY_LOGIN_ERRORS)
-            .no_mcp(),
-        Route::new(Method::Post, "/api/v1/me/passkeys/register/begin", "beginMyPasskeyRegistration", Access::Authenticated, post(webauthn::register_begin::<S>))
-            .doc("auth", "Start adding a passkey or security key (staff session only). Needs a fresh TOTP code; answers with the browser options for navigator.credentials.create (single use, 5 minutes, bound to this session)")
-            .body::<webauthn::PasskeyStepUp>()
-            .returns::<webauthn::PasskeyOptions>(200, webauthn::options_example)
-            .errors(PASSKEY_STEP_UP_ERRORS)
-            .no_mcp(),
-        Route::new(Method::Post, "/api/v1/me/passkeys/register/finish", "finishMyPasskeyRegistration", Access::Authenticated, post(webauthn::register_finish::<S>))
-            .doc("auth", "Finish adding a passkey with the browser's attestation and a nickname (staff session only)")
-            .body::<webauthn::PasskeyRegisterFinish>()
-            .returns::<webauthn::PasskeyView>(201, webauthn::view_example)
-            .errors(PASSKEY_REGISTER_ERRORS)
-            .no_mcp(),
-        Route::new(Method::Get, "/api/v1/me/passkeys", "listMyPasskeys", Access::Authenticated, get(webauthn::list::<S>))
-            .doc("auth", "Your passkeys: nickname, dates and backup flags, never key material (staff session only)")
-            .returns::<webauthn::PasskeyList>(200, webauthn::list_example)
-            .errors(PASSKEY_OWN_ERRORS)
-            .no_mcp(),
-        Route::new(Method::Patch, "/api/v1/me/passkeys/{id}", "renameMyPasskey", Access::Authenticated, patch(webauthn::rename::<S>))
-            .doc("auth", "Rename one of your passkeys (staff session only)")
-            .body::<webauthn::PasskeyRename>()
-            .describe("Needs a staff cookie session (403 session_required otherwise). `nickname` is trimmed and must be 1 to 80 characters without control characters (422 field_required, field_too_long or field_invalid on `nickname`). A passkey of another account is 404 not_found, like a missing one.")
-            .returns::<webauthn::PasskeyView>(200, webauthn::view_example)
-            .errors(PASSKEY_OWN_ERRORS)
-            .no_mcp(),
-        Route::new(Method::Post, "/api/v1/me/passkeys/{id}/delete", "deleteMyPasskey", Access::Authenticated, post(webauthn::delete::<S>))
-            .doc("auth", "Remove one of your passkeys (staff session only). Needs a fresh TOTP code; 409 last_second_factor if it would leave the account without a second factor")
-            .body::<webauthn::PasskeyStepUp>()
-            .no_content()
-            .errors(PASSKEY_DELETE_ERRORS)
-            .no_mcp(),
-        Route::new(Method::Post, "/api/v1/me/api-tokens", "createMyApiToken", Access::Authenticated, post(api_tokens::create::<S>))
-            .doc("auth", "Create an API token limited to a subset of your permissions; the secret is in this answer only (staff session only)")
-            .body::<ApiTokenCreate>()
-            .returns::<ApiTokenCreated>(201, api_tokens::created_example)
-            .errors(TOKEN_CREATE_ERRORS)
-            .no_mcp(),
-        Route::new(Method::Get, "/api/v1/me/api-tokens", "listMyApiTokens", Access::Authenticated, get(api_tokens::list::<S>))
-            .doc("auth", "Your API tokens: prefix, scopes, last use and expiry, never the secret (staff session only)")
-            .returns::<ApiTokenList>(200, api_tokens::list_example)
-            .errors(TOKEN_SESSION_ERRORS)
-            .no_mcp(),
-        Route::new(Method::Delete, "/api/v1/me/api-tokens/{id}", "revokeMyApiToken", Access::Authenticated, delete(api_tokens::revoke::<S>))
-            .doc("auth", "Revoke one of your API tokens (idempotent; staff session only)")
-            .no_content()
-            .errors(TOKEN_SESSION_ERRORS)
-            .no_mcp(),
-    ];
-    routes.extend(admin::routes::<S>());
-    routes
 }

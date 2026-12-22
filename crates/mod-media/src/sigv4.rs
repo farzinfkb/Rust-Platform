@@ -1,6 +1,6 @@
 //! AWS Signature Version 4 for S3, written out (no AWS SDK): query-string presigning of
-//! `UNSIGNED-PAYLOAD` requests, which is all the module needs (PUT/GET for browsers, HEAD/DELETE
-//! for the server). Checked against the published AWS test vectors in the tests below.
+//! `UNSIGNED-PAYLOAD` requests, which is all the module needs (PUT/GET for browsers, HEAD, GET,
+//! PUT and DELETE for the server). Checked against the published AWS test vectors in the tests below.
 
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
@@ -13,9 +13,9 @@ const SERVICE: &str = "s3";
 type HmacSha256 = Hmac<Sha256>;
 
 /// Longest validity SigV4 allows (seven days).
-pub const MAX_EXPIRES_SECS: u32 = 604_800;
+pub(crate) const MAX_EXPIRES_SECS: u32 = 604_800;
 
-pub struct Credentials<'a> {
+pub(crate) struct Credentials<'a> {
     pub access_key_id: &'a str,
     pub secret_key: &'a str,
     pub region: &'a str,
@@ -23,7 +23,7 @@ pub struct Credentials<'a> {
 
 /// One request to presign. `path` is the raw (unencoded) absolute path, e.g. `/bucket/a b.txt`;
 /// `host` includes the port when it is not the scheme's default.
-pub struct Presign<'a> {
+pub(crate) struct Presign<'a> {
     pub method: &'a str,
     pub scheme: &'a str,
     pub host: &'a str,
@@ -37,7 +37,7 @@ pub struct Presign<'a> {
 }
 
 /// The complete presigned URL.
-pub fn presign(creds: &Credentials<'_>, req: &Presign<'_>) -> String {
+pub(crate) fn presign(creds: &Credentials<'_>, req: &Presign<'_>) -> String {
     let amz_date = req.now.format("%Y%m%dT%H%M%SZ").to_string();
     let date = &amz_date[..8];
     let scope = format!("{date}/{}/{SERVICE}/aws4_request", creds.region);

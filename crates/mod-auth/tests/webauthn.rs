@@ -1,4 +1,4 @@
-//! Staff passkeys (decisions §99, AUTH-30). The authenticator is `SoftPasskey` from
+//! Staff passkeys. The authenticator is `SoftPasskey` from
 //! webauthn-authenticator-rs: it signs real attestations and assertions, so every check of
 //! webauthn-rs runs for real. Requests go through the real router, layers included.
 
@@ -750,6 +750,26 @@ async fn sign_in_assertion_cannot_be_replayed_or_used_on_another_sign_in() {
 }
 
 #[tokio::test]
+async fn an_account_blocked_after_the_password_step_cannot_finish_with_a_passkey() {
+    let e = env().await;
+    let s = e.staff("boss@example.com").await;
+    let mut soft = SoftPasskey::new(true);
+    e.register(&s, &mut soft, "key").await;
+    let (challenge, id, cred) = e.assertion(&s, &mut soft).await;
+    kit_db::sqlx::query("UPDATE auth.users SET status = 'blocked' WHERE id = $1")
+        .bind(s.id)
+        .execute(e.pool())
+        .await
+        .expect("block");
+    let (st, v, cookies) = e.login_finish(&challenge, &id, cred).await;
+    assert_eq!(
+        (st, code_of(&v)),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("challenge_expired"))
+    );
+    assert!(cookies.iter().all(|c| !c.starts_with("sessionid=")));
+}
+
+#[tokio::test]
 async fn failed_passkey_attempts_share_the_five_attempt_cap_with_totp() {
     let e = env().await;
     let s = e.staff("boss@example.com").await;
@@ -807,6 +827,73 @@ async fn failed_passkey_attempts_share_the_five_attempt_cap_with_totp() {
         (st, code_of(&v)),
         (StatusCode::UNPROCESSABLE_ENTITY, Some("challenge_expired"))
     );
+}
+
+#[tokio::test]
+async fn failed_passkeys_count_against_the_account_over_sign_ins() {
+    let e = env().await;
+    let s = e.staff("boss@example.com").await;
+    let mut soft = SoftPasskey::new(true);
+    e.register(&s, &mut soft, "k").await;
+    // Four sign-ins with five wrong answers each.
+    for _ in 0..4 {
+        let challenge = e.password_step(&s).await["challenge"]
+            .as_str()
+            .expect("c")
+            .to_owned();
+        for _ in 0..5 {
+            let (st, begin) = e.login_begin(&challenge).await;
+            assert_eq!(st, StatusCode::OK, "{begin}");
+            let answer = soft
+                .do_authentication(origin(), request(&begin))
+                .expect("assertion");
+            let mut forged = serde_json::to_value(&answer).expect("json");
+            let sig = forged["response"]["signature"]
+                .as_str()
+                .expect("sig")
+                .to_owned();
+            forged["response"]["signature"] = json!(format!("{}AAAA", &sig[..sig.len() - 4]));
+            let (st, _, _) = e
+                .login_finish(&challenge, &begin["challenge_id"], forged)
+                .await;
+            assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        // The limits per client address are not what this test is about.
+        kit_db::sqlx::query("DELETE FROM auth.rate_limits WHERE key NOT LIKE 'staff-2fa:%'")
+            .execute(e.pool())
+            .await
+            .expect("limits");
+    }
+    // The right passkey and the right code are refused alike now.
+    let challenge = e.password_step(&s).await["challenge"]
+        .as_str()
+        .expect("c")
+        .to_owned();
+    let (st, begin) = e.login_begin(&challenge).await;
+    let st = if st == StatusCode::OK {
+        let answer = soft
+            .do_authentication(origin(), request(&begin))
+            .expect("assertion");
+        e.login_finish(
+            &challenge,
+            &begin["challenge_id"],
+            serde_json::to_value(&answer).expect("json"),
+        )
+        .await
+        .0
+    } else {
+        st
+    };
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    let (st, _, _) = e
+        .call(
+            "POST",
+            "/api/v1/auth/staff/totp",
+            Some(json!({"challenge": challenge, "code": e.code(&s).await})),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
 }
 
 // ---- who may finish a ceremony --------------------------------------------------------------------
@@ -887,14 +974,14 @@ async fn ceremonies_are_bound_to_the_user_and_the_session() {
         )
     );
     assert!(cookies.iter().all(|c| !c.starts_with("sessionid=")));
-    // B's own ceremony is still there for B.
+    // B's ceremonies, one for each of B's sign-ins, are still there for B.
     assert_eq!(
         e.count(
             "SELECT count(*) FROM auth.webauthn_challenges WHERE user_id = $1",
             b.id
         )
         .await,
-        1
+        2
     );
 }
 
@@ -1073,7 +1160,7 @@ async fn delete_needs_a_fresh_code_and_is_audited() {
         .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     // Sign-in with no passkey left.
-    // Absent means false (decisions §99).
+    // Absent means false.
     assert!(
         e.password_step(&s)
             .await
@@ -1195,7 +1282,7 @@ async fn without_configuration_passkeys_are_off_and_totp_login_is_unchanged() {
             Some("webauthn_unavailable")
         )
     );
-    // Absent means false (decisions §99).
+    // Absent means false.
     assert!(
         e.password_step(&s)
             .await
@@ -1253,4 +1340,122 @@ async fn messages_exist_in_every_language() {
             "{code}"
         );
     }
+}
+
+// ---- caps, duplicates and concurrency ---------------------------------------------------------------
+
+async fn raw_passkey(e: &Env, user: Uuid, credential_id: &[u8]) {
+    kit_db::sqlx::query(
+        "INSERT INTO auth.webauthn_credentials
+           (id, user_id, credential_id, nickname, passkey, backup_eligible, backup_state)
+         VALUES ($1, $2, $3, 'raw', '{}', false, false)",
+    )
+    .bind(kit_db::new_id())
+    .bind(user)
+    .bind(credential_id)
+    .execute(e.pool())
+    .await
+    .expect("passkey");
+}
+
+#[tokio::test]
+async fn an_account_has_at_most_ten_passkeys_and_each_authenticator_once() {
+    let e = env().await;
+    let s = e.staff("boss@example.com").await;
+    let mut soft = SoftPasskey::new(true);
+    let path = "/api/v1/me/passkeys/register/finish";
+    let answer = |begin: &Value, soft: &mut SoftPasskey| {
+        let cred = soft
+            .do_registration(origin(), creation(begin))
+            .expect("soft register");
+        let raw: &[u8] = cred.raw_id.as_ref();
+        let id = raw.to_vec();
+        (
+            id,
+            json!({"challenge_id": begin["challenge_id"], "nickname": "k",
+                   "credential": serde_json::to_value(&cred).expect("json")}),
+        )
+    };
+
+    let (_, begin, _) = e.begin_register(&s, &s.session).await;
+    let (id, body) = answer(&begin, &mut soft);
+    raw_passkey(&e, s.id, &id).await;
+    let (st, v, _) = e.call("POST", path, Some(body), Some(&s.session)).await;
+    assert_eq!(
+        (st, code_of(&v)),
+        (StatusCode::CONFLICT, Some("passkey_exists"))
+    );
+
+    for n in 0..8u8 {
+        raw_passkey(&e, s.id, &[n]).await;
+    }
+    // Nine: a ceremony starts, but the tenth passkey gets there first.
+    let (st, begin, _) = e.begin_register(&s, &s.session).await;
+    assert_eq!(st, StatusCode::OK, "{begin}");
+    let (_, body) = answer(&begin, &mut soft);
+    raw_passkey(&e, s.id, &[200]).await;
+    let (st, v, _) = e.call("POST", path, Some(body), Some(&s.session)).await;
+    assert_eq!(
+        (st, code_of(&v)),
+        (StatusCode::CONFLICT, Some("passkey_limit"))
+    );
+    let (st, v, _) = e.begin_register(&s, &s.session).await;
+    assert_eq!(
+        (st, code_of(&v)),
+        (StatusCode::CONFLICT, Some("passkey_limit"))
+    );
+}
+
+#[tokio::test]
+async fn a_block_and_a_registration_at_once_do_not_deadlock() {
+    let e = env().await;
+    let s = e.staff("boss@example.com").await;
+    let mut soft = SoftPasskey::new(true);
+    let (_, begin, _) = e.begin_register(&s, &s.session).await;
+    let cred = soft
+        .do_registration(origin(), creation(&begin))
+        .expect("soft register");
+    let body = json!({"challenge_id": begin["challenge_id"], "nickname": "k",
+                      "credential": serde_json::to_value(&cred).expect("json")});
+    // What a block does: the user row, then the sessions, then the open ceremonies.
+    let mut block = e.pool().begin().await.expect("tx");
+    kit_db::sqlx::query("UPDATE auth.users SET status = 'blocked' WHERE id = $1")
+        .bind(s.id)
+        .execute(&mut *block)
+        .await
+        .expect("block");
+    let ((st, v, _), ()) = tokio::join!(
+        e.call(
+            "POST",
+            "/api/v1/me/passkeys/register/finish",
+            Some(body),
+            Some(&s.session),
+        ),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            kit_db::sqlx::query("DELETE FROM auth.webauthn_challenges WHERE user_id = $1")
+                .bind(s.id)
+                .execute(&mut *block)
+                .await
+                .expect("no deadlock");
+            block.commit().await.expect("release");
+        }
+    );
+    assert_eq!(
+        (st, code_of(&v)),
+        (StatusCode::UNAUTHORIZED, Some("not_authenticated"))
+    );
+}
+
+#[tokio::test]
+async fn two_sign_ins_of_one_account_keep_their_own_ceremonies() {
+    let e = env().await;
+    let s = e.staff("boss@example.com").await;
+    let mut soft = SoftPasskey::new(true);
+    e.register(&s, &mut soft, "k").await;
+    let (challenge, id, cred) = e.assertion(&s, &mut soft).await;
+    // Somebody who knows the password starts another sign-in: the first one goes on.
+    e.assertion(&s, &mut soft).await;
+    let (st, v, _) = e.login_finish(&challenge, &id, cred).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
 }

@@ -1,3 +1,5 @@
+//! Sign-in, sessions, roles and staff access through the API.
+
 #[path = "support/source_roles.rs"]
 mod source_roles;
 
@@ -438,6 +440,11 @@ async fn otp_attempts_are_capped_and_identifiers_validated() {
 }
 
 fn totp_now(uri: &str) -> String {
+    hmac_test::totp(&base32_decode(uri))
+}
+
+/// The secret of an `otpauth://` URI.
+fn base32_decode(uri: &str) -> Vec<u8> {
     let secret_b32 = uri
         .split("secret=")
         .nth(1)
@@ -461,8 +468,7 @@ fn totp_now(uri: &str) -> String {
             bits -= 8;
         }
     }
-    use hmac_test::totp;
-    totp(&secret)
+    secret
 }
 
 mod hmac_test {
@@ -550,7 +556,11 @@ async fn staff_password_then_totp_and_customer_sessions_get_no_staff_perms() {
     }
     assert_eq!(v["error"]["code"], "totp_invalid");
 
-    let code = totp_now(&created.otpauth_uri);
+    // Typed on a Persian keyboard.
+    let code: String = totp_now(&created.otpauth_uri)
+        .chars()
+        .map(|c| char::from_u32(0x06F0 + c as u32 - '0' as u32).expect("digit"))
+        .collect();
     let (st, me, _) = c
         .call(
             &e.app,
@@ -608,6 +618,42 @@ async fn staff_password_then_totp_and_customer_sessions_get_no_staff_perms() {
     assert_eq!(me["roles"], json!([]));
 }
 
+fn press(data: &Value, from: i64) -> Value {
+    json!({"update_id": 2, "callback_query": {"id": "q1", "data": data,
+        "from": {"id": from, "is_bot": false, "first_name": "Sara"},
+        "message": {"message_id": 9, "chat": {"id": from, "type": "private"}}}})
+}
+
+/// The callback data of the button that shows `text`.
+fn button(reply: &Value, text: &str) -> Value {
+    reply["reply_markup"]["inline_keyboard"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|row| row.as_array().into_iter().flatten())
+        .find(|b| b["text"] == text)
+        .map(|b| b["callback_data"].clone())
+        .unwrap_or_else(|| panic!("no button {text}: {reply}"))
+}
+
+/// The number the sign-in page of the newest login shows.
+async fn shown_number(e: &Env) -> String {
+    let n: i16 = kit_db::sqlx::query_scalar(
+        "SELECT match_code FROM auth.telegram_logins ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(e.auth.db().pool())
+    .await
+    .expect("number");
+    n.to_string()
+}
+
+/// `/start <token>` of the newest login as `from`; returns the data of the right button.
+async fn open_link(e: &Env, token: &str, from: i64) -> Value {
+    let (st, reply) = webhook(&e.app, "hook-secret", start_update(token, from)).await;
+    assert_eq!(st, StatusCode::OK);
+    button(&reply, &shown_number(e).await)
+}
+
 async fn webhook(app: &Router, secret: &str, update: Value) -> (StatusCode, Value) {
     let req = Request::builder()
         .method("POST")
@@ -656,18 +702,65 @@ async fn telegram_sign_in_via_bot() {
     let (st, _, _) = thief.call(&e.app, "GET", &status, None).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 
-    // Webhook: wrong secret refused (and needs no CSRF token), right secret confirms.
+    // Webhook: wrong secret refused (and needs no CSRF token), right secret asks to confirm.
     let (st, _) = webhook(&e.app, "nope", start_update(&token, 777)).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
     let (st, reply) = webhook(&e.app, "hook-secret", start_update(&token, 777)).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(reply["method"], "sendMessage");
     assert_eq!(reply["chat_id"], 777);
-    let (_, reply) = webhook(&e.app, "hook-secret", start_update(&token, 888)).await;
+    let text = reply["text"].as_str().expect("text");
     assert!(
-        reply["text"].as_str().unwrap_or("").contains("منقضی"),
-        "token is single-use: {reply}"
+        text.contains("Test Brand") && text.contains("تأیید نکنید"),
+        "{text}"
     );
+    let number = started["match_code"].as_str().expect("number");
+    assert!(!text.contains(number), "the message does not tell: {text}");
+    assert_eq!(
+        reply["reply_markup"]["inline_keyboard"][0]
+            .as_array()
+            .map(Vec::len),
+        Some(3)
+    );
+    let old_button = button(&reply, number);
+    let data = old_button.as_str().expect("button");
+    assert!(data.len() <= 64 && !data.contains(&token), "{data}");
+
+    // Opening the link signs nobody in.
+    let (st, v, _) = c.call(&e.app, "GET", &status, None).await;
+    assert_eq!(
+        (st, v["status"].as_str()),
+        (StatusCode::OK, Some("pending"))
+    );
+    // The login belongs to 777 now: nobody else can claim it or press its button.
+    let is_expired = |r: &Value| r["text"].as_str().unwrap_or("").contains("منقضی");
+    let (_, reply) = webhook(&e.app, "hook-secret", start_update(&token, 888)).await;
+    assert!(is_expired(&reply), "claimed by another user: {reply}");
+    // 777 opens it again: only the newest button works, and only for 777.
+    let right = open_link(&e, &token, 777).await;
+    for (data, from) in [
+        (&old_button, 777),
+        (&right, 888),
+        (&json!(format!("login:guess:{number}")), 777),
+    ] {
+        let (_, reply) = webhook(&e.app, "hook-secret", press(data, from)).await;
+        assert!(is_expired(&reply), "{data} by {from}: {reply}");
+    }
+    let (_, v, _) = c.call(&e.app, "GET", &status, None).await;
+    assert_eq!(v["status"], "pending");
+    // A button that is not ours is acknowledged and nothing else.
+    let (st, reply) = webhook(&e.app, "hook-secret", press(&json!("other:1"), 777)).await;
+    assert_eq!((st, reply), (StatusCode::OK, Value::Null));
+
+    let (_, reply) = webhook(&e.app, "hook-secret", press(&right, 777)).await;
+    assert_eq!(reply["method"], "editMessageText", "{reply}");
+    assert_eq!(
+        (&reply["chat_id"], &reply["message_id"]),
+        (&json!(777), &json!(9))
+    );
+    assert!(reply["text"].as_str().unwrap_or("").contains("تأیید شد"));
+    let (_, reply) = webhook(&e.app, "hook-secret", press(&right, 777)).await;
+    assert!(is_expired(&reply), "single use: {reply}");
 
     let (st, v, _) = c.call(&e.app, "GET", &status, None).await;
     assert_eq!((st, v["status"].as_str()), (StatusCode::OK, Some("done")));
@@ -685,7 +778,8 @@ async fn telegram_sign_in_via_bot() {
         .call(&e.app, "POST", "/api/v1/auth/telegram/start", None)
         .await;
     let t2 = started["token"].as_str().expect("token").to_owned();
-    webhook(&e.app, "hook-secret", start_update(&t2, 777)).await;
+    let button = open_link(&e, &t2, 777).await;
+    webhook(&e.app, "hook-secret", press(&button, 777)).await;
     c.call(
         &e.app,
         "GET",
@@ -699,7 +793,7 @@ async fn telegram_sign_in_via_bot() {
             .await
             .expect("count");
     assert_eq!(users, 1);
-    // One link event for the one new account (decisions §112): ids only, no Telegram id.
+    // One link event for the one new account: ids only, no Telegram id.
     let events: Vec<kit_db::sqlx::types::JsonValue> = kit_db::sqlx::query_scalar(
         "SELECT payload FROM kit_jobs.jobs WHERE kind = 'auth.telegram_linked'",
     )
@@ -1392,7 +1486,7 @@ async fn role_port_grants_and_revokes_without_a_new_session_and_refuses_staff_ro
     assert_eq!(held, 0);
 }
 
-// ------------------------------------------------------------------ contact change (AUTH-16)
+// ------------------------------------------------------------------ contact change
 
 const OLD_PHONE: &str = "09121234567";
 const OLD_INTL: &str = "+989121234567";
@@ -1764,7 +1858,13 @@ async fn a_contact_change_emits_one_event_without_identifier_values() {
     let (st, _) = contact_verify(&e, &mut c, json!({"phone": "09351112233"}), &code).await;
     assert_eq!(st, StatusCode::OK);
     let events = contact_events(&e).await;
-    assert_eq!(events, vec![json!({"user_id": user, "kind": "phone"})]);
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        (&events[0]["user_id"], &events[0]["kind"]),
+        (&json!(user), &json!("phone"))
+    );
+    assert!(events[0]["notice_id"].is_string());
+    assert_eq!(events[0].as_object().map(serde_json::Map::len), Some(3));
     let text = events[0].to_string();
     assert!(!text.contains("9351112233") && !text.contains("9121234567"));
 
@@ -1934,7 +2034,11 @@ async fn patch_me_sets_and_clears_the_avatar() {
         let (st, v) = patch_me(&e, &mut c, json!({"avatar_media_id": bad, "locale": "ar"})).await;
         assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad} {v}");
         assert_eq!(
-            v["error"]["fields"]["avatar_media_id"][0], "field_invalid",
+            v["error"]["fields"]["avatar_media_id"][0],
+            json!(kit_http::i18n::lookup(
+                "field_invalid",
+                kit_http::i18n::Locale::Fa
+            )),
             "{v}"
         );
         answers.push(v);
@@ -2210,8 +2314,1105 @@ async fn secrets_stay_out_of_debug_and_an_empty_webhook_secret_is_refused() {
         serde_json::from_value(json!({"email": "a@b.co", "password": "hunter2hunter2"}))
             .expect("login");
     assert!(!format!("{login:?}").contains("hunter2"));
+    let typed: mod_auth::OtpIdentifier =
+        serde_json::from_value(json!({"phone": OLD_PHONE})).expect("phone");
+    let parsed = Identifier::Phone(OLD_INTL.into());
+    let shown = format!("{typed:?} {parsed:?}");
+    assert!(
+        !shown.contains(OLD_PHONE) && !shown.contains(OLD_INTL),
+        "{shown}"
+    );
+    // Policies that would accept an empty or guessable code.
+    for (length, ttl_seconds, max_attempts, ok) in [
+        (0, 120, 5, false),
+        (3, 120, 5, false),
+        (6, 0, 5, false),
+        (6, 120, 0, false),
+        (4, 1, 1, true),
+    ] {
+        let mut cfg = cfg.clone();
+        cfg.otp = OtpPolicy {
+            length,
+            ttl_seconds,
+            max_attempts,
+            ..OtpPolicy::default()
+        };
+        let built = Auth::new(e.auth.db().clone(), cfg, e.sender.clone());
+        assert_eq!(built.is_ok(), ok, "{length} {ttl_seconds} {max_attempts}");
+    }
     if let Some(t) = cfg.telegram.as_mut() {
         t.webhook_secret.clear();
     }
     assert!(Auth::new(e.auth.db().clone(), cfg, e.sender.clone()).is_err());
+}
+
+// ------------------------------------------------------------------ Telegram confirmation
+
+/// Starts a Telegram sign-in in a new browser; the browser, the token and the status path.
+async fn telegram_login(e: &Env) -> (Client, String, String) {
+    let mut c = Client::default();
+    c.call(&e.app, "GET", "/api/v1/public/config", None).await;
+    let (st, started, _) = c
+        .call(&e.app, "POST", "/api/v1/auth/telegram/start", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{started}");
+    let token = started["token"].as_str().expect("token").to_owned();
+    let status = format!("/api/v1/auth/telegram/status?token={token}");
+    (c, token, status)
+}
+
+#[tokio::test]
+async fn the_bot_warns_before_the_sign_in_in_the_senders_language() {
+    let e = env().await;
+    for (lang, warning, done) in [
+        ("en", "do not confirm", "Sign-in confirmed"),
+        ("ar", "فلا تؤكد", "تم تأكيد الدخول"),
+        ("fa", "تأیید نکنید", "ورود تأیید شد"),
+    ] {
+        let (_, token, _) = telegram_login(&e).await;
+        let mut update = start_update(&token, 777);
+        update["message"]["from"]["language_code"] = json!(lang);
+        let (_, reply) = webhook(&e.app, "hook-secret", update).await;
+        assert!(
+            reply["text"].as_str().unwrap_or("").contains(warning),
+            "{reply}"
+        );
+        let right = button(&reply, &shown_number(&e).await);
+        // A message too old to edit: the answer is a notification.
+        let mut update = press(&right, 777);
+        update["callback_query"]["from"]["language_code"] = json!(lang);
+        update["callback_query"]["message"] = Value::Null;
+        let (_, reply) = webhook(&e.app, "hook-secret", update).await;
+        assert_eq!(reply["method"], "answerCallbackQuery");
+        assert_eq!(reply["callback_query_id"], "q1");
+        assert!(
+            reply["text"].as_str().unwrap_or("").contains(done),
+            "{reply}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_wrong_number_or_not_me_ends_the_telegram_login() {
+    let e = env().await;
+    for wrong in [true, false] {
+        let (mut c, token, status) = telegram_login(&e).await;
+        let (_, reply) = webhook(&e.app, "hook-secret", start_update(&token, 777)).await;
+        let number = shown_number(&e).await;
+        let keys = &reply["reply_markup"]["inline_keyboard"];
+        let pressed = if wrong {
+            keys[0]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|b| b["text"] != number.as_str())
+                .map(|b| b["callback_data"].clone())
+                .expect("another number")
+        } else {
+            keys[1][0]["callback_data"].clone()
+        };
+        let (_, answer) = webhook(&e.app, "hook-secret", press(&pressed, 777)).await;
+        assert!(
+            answer["text"].as_str().unwrap_or("").contains("لغو شد"),
+            "{answer}"
+        );
+        // Neither the right button nor the link works after that.
+        let right = button(&reply, &number);
+        webhook(&e.app, "hook-secret", press(&right, 777)).await;
+        let (_, again) = webhook(&e.app, "hook-secret", start_update(&token, 777)).await;
+        assert!(again["reply_markup"].is_null(), "{again}");
+        let (st, v, _) = c.call(&e.app, "GET", &status, None).await;
+        assert_eq!(
+            (st, v["error"]["code"].as_str()),
+            (StatusCode::GONE, Some("telegram_login_expired"))
+        );
+        assert!(!c.cookies.contains_key("sessionid"));
+    }
+}
+
+#[tokio::test]
+async fn a_host_that_never_delivers_button_presses_lets_nobody_in() {
+    let e = env().await;
+    let (mut c, token, status) = telegram_login(&e).await;
+    // `/start` arrives, more than once; the press of the button never does.
+    for _ in 0..3 {
+        open_link(&e, &token, 777).await;
+        let (st, v, _) = c.call(&e.app, "GET", &status, None).await;
+        assert_eq!(
+            (st, v["status"].as_str()),
+            (StatusCode::OK, Some("pending"))
+        );
+    }
+    kit_db::sqlx::query("UPDATE auth.telegram_logins SET expires_at = now() - interval '1 second'")
+        .execute(e.auth.db().pool())
+        .await
+        .expect("expire");
+    let (_, reply) = webhook(&e.app, "hook-secret", start_update(&token, 777)).await;
+    assert!(reply["reply_markup"].is_null(), "no button after expiry");
+    let (st, v, _) = c.call(&e.app, "GET", &status, None).await;
+    assert_eq!(
+        (st, v["error"]["code"].as_str()),
+        (StatusCode::GONE, Some("telegram_login_expired"))
+    );
+    assert!(!c.cookies.contains_key("sessionid"));
+    let rows: (i64, i64) = kit_db::sqlx::query_as(
+        "SELECT (SELECT count(*) FROM auth.sessions), (SELECT count(*) FROM auth.users)",
+    )
+    .fetch_one(e.auth.db().pool())
+    .await
+    .expect("counts");
+    assert_eq!(rows, (0, 0));
+}
+
+#[tokio::test]
+async fn a_malformed_query_or_path_answers_with_the_error_envelope() {
+    let (e, mut c, _) = customer(None).await;
+    for path in [
+        "/api/v1/auth/telegram/status",
+        "/api/v1/auth/google/callback?state=a&state=b",
+    ] {
+        let (st, v, _) = c.call(&e.app, "GET", path, None).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{path}");
+        assert_eq!(v["error"]["code"], "validation_failed", "{path}");
+        assert!(v["error"]["fields"]["query"].is_array(), "{path}: {v}");
+    }
+    for id in ["not-an-id", "%FF"] {
+        let path = format!("/api/v1/me/sessions/{id}");
+        let (st, v, _) = c.call(&e.app, "DELETE", &path, None).await;
+        assert_eq!(
+            (st, v["error"]["code"].as_str()),
+            (StatusCode::NOT_FOUND, Some("not_found")),
+            "{id}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_confirmed_telegram_login_that_was_not_collected_expires() {
+    let e = env().await;
+    let (mut c, token, status) = telegram_login(&e).await;
+    let button = open_link(&e, &token, 777).await;
+    webhook(&e.app, "hook-secret", press(&button, 777)).await;
+    kit_db::sqlx::query("UPDATE auth.telegram_logins SET expires_at = now() - interval '1 second'")
+        .execute(e.auth.db().pool())
+        .await
+        .expect("expire");
+    let (st, v, _) = c.call(&e.app, "GET", &status, None).await;
+    assert_eq!(
+        (st, v["error"]["code"].as_str()),
+        (StatusCode::GONE, Some("telegram_login_expired"))
+    );
+    assert!(!c.cookies.contains_key("sessionid"));
+}
+
+#[tokio::test]
+async fn a_telegram_name_loses_control_and_direction_characters() {
+    let e = env().await;
+    let (mut c, token, status) = telegram_login(&e).await;
+    let mut update = start_update(&token, 777);
+    update["message"]["from"]["first_name"] = json!("\u{202E}Sa\u{0007}ra\u{2066}");
+    let (_, reply) = webhook(&e.app, "hook-secret", update).await;
+    let right = button(&reply, &shown_number(&e).await);
+    webhook(&e.app, "hook-secret", press(&right, 777)).await;
+    let (st, _, _) = c.call(&e.app, "GET", &status, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, me, _) = c.call(&e.app, "GET", "/api/v1/me", None).await;
+    assert_eq!(me["user"]["name"], "Sara K");
+}
+
+// ------------------------------------------------------------------ sessions and their sign-in
+
+/// Makes every new session fail to be stored until [`allow_sessions`].
+async fn refuse_sessions(e: &Env) {
+    kit_db::sqlx::query("ALTER TABLE auth.sessions ADD CONSTRAINT refuse CHECK (false) NOT VALID")
+        .execute(e.auth.db().pool())
+        .await
+        .expect("refuse");
+}
+
+async fn allow_sessions(e: &Env) {
+    kit_db::sqlx::query("ALTER TABLE auth.sessions DROP CONSTRAINT refuse")
+        .execute(e.auth.db().pool())
+        .await
+        .expect("allow");
+}
+
+#[tokio::test]
+async fn a_sign_in_whose_session_cannot_be_stored_uses_nothing_up() {
+    let e = env().await;
+    // One-time code.
+    let mut c = Client::default();
+    c.call(&e.app, "GET", "/api/v1/public/config", None).await;
+    c.call(
+        &e.app,
+        "POST",
+        "/api/v1/auth/otp/request",
+        Some(json!({"phone": OLD_PHONE})),
+    )
+    .await;
+    let body =
+        json!({"phone": OLD_PHONE, "code": code_for(&e, Identifier::Phone(OLD_INTL.into()))});
+    // Telegram.
+    let (mut t, token, status) = telegram_login(&e).await;
+    let button = open_link(&e, &token, 777).await;
+    webhook(&e.app, "hook-secret", press(&button, 777)).await;
+    // Staff.
+    let (mut s, created) = staff_client(&e).await;
+    let (_, ch) = staff_login(&e, &mut s, "correct horse battery").await;
+    let totp = json!({"challenge": ch["challenge"], "code": totp_now(&created.otpauth_uri)});
+
+    for expected in [StatusCode::INTERNAL_SERVER_ERROR, StatusCode::OK] {
+        if expected == StatusCode::OK {
+            allow_sessions(&e).await;
+        } else {
+            refuse_sessions(&e).await;
+        }
+        let (st, v, _) = c
+            .call(
+                &e.app,
+                "POST",
+                "/api/v1/auth/otp/verify",
+                Some(body.clone()),
+            )
+            .await;
+        assert_eq!(st, expected, "code: {v}");
+        let (st, v, _) = t.call(&e.app, "GET", &status, None).await;
+        assert_eq!(st, expected, "telegram: {v}");
+        let (st, v, _) = s
+            .call(
+                &e.app,
+                "POST",
+                "/api/v1/auth/staff/totp",
+                Some(totp.clone()),
+            )
+            .await;
+        assert_eq!(st, expected, "staff: {v}");
+    }
+}
+
+#[tokio::test]
+async fn a_session_ends_at_its_maximum_age_however_busy_it_is() {
+    let (e, mut c, _) = customer(None).await;
+    let age = async |days: i32| {
+        kit_db::sqlx::query(
+            "UPDATE auth.sessions SET created_at = now() - make_interval(days => $1),
+                    last_seen_at = now() - interval '10 minutes'",
+        )
+        .bind(days)
+        .execute(e.auth.db().pool())
+        .await
+        .expect("age");
+    };
+    // Near the end the sliding expiry stops at the maximum age.
+    age(89).await;
+    assert_eq!(
+        c.call(&e.app, "GET", "/api/v1/me", None).await.0,
+        StatusCode::OK
+    );
+    let capped: bool = kit_db::sqlx::query_scalar(
+        "SELECT expires_at <= created_at + interval '90 days' FROM auth.sessions",
+    )
+    .fetch_one(e.auth.db().pool())
+    .await
+    .expect("expiry");
+    assert!(capped);
+    // Past it the session is refused although its expiry is in the future.
+    age(91).await;
+    assert_eq!(
+        c.call(&e.app, "GET", "/api/v1/me", None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    // Staff sessions live shorter.
+    age(8).await;
+    assert_eq!(
+        c.call(&e.app, "GET", "/api/v1/me", None).await.0,
+        StatusCode::OK
+    );
+    kit_db::sqlx::query("UPDATE auth.sessions SET kind = 'staff'")
+        .execute(e.auth.db().pool())
+        .await
+        .expect("kind");
+    assert_eq!(
+        c.call(&e.app, "GET", "/api/v1/me", None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let limits = mod_auth::SessionLimits {
+        staff_max_days: 0,
+        ..mod_auth::SessionLimits::default()
+    };
+    let fresh = Auth::new(
+        e.auth.db().clone(),
+        e.auth.config().clone(),
+        e.sender.clone(),
+    )
+    .expect("auth");
+    assert!(fresh.with_session_limits(limits).is_err());
+}
+
+// ------------------------------------------------------------------ one-time codes
+
+#[tokio::test]
+async fn a_new_code_request_leaves_the_earlier_code_valid_but_gives_no_extra_guesses() {
+    let e = env().await;
+    let mut c = Client::default();
+    c.call(&e.app, "GET", "/api/v1/public/config", None).await;
+    let id = || Identifier::Phone(OLD_INTL.into());
+    let mut codes = Vec::new();
+    let request = async |c: &mut Client| {
+        clear_limits(&e).await;
+        let (st, _, _) = c
+            .call(
+                &e.app,
+                "POST",
+                "/api/v1/auth/otp/request",
+                Some(json!({"phone": OLD_PHONE})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        code_for(&e, id())
+    };
+    let verify = async |c: &mut Client, code: &str| {
+        let (st, v, _) = c
+            .call(
+                &e.app,
+                "POST",
+                "/api/v1/auth/otp/verify",
+                Some(json!({"phone": OLD_PHONE, "code": code})),
+            )
+            .await;
+        (st, v["error"]["code"].as_str().map(str::to_owned))
+    };
+    // Somebody else asks for a code right after the owner did.
+    codes.push(request(&mut c).await);
+    codes.push(request(&mut c).await);
+    assert_eq!(verify(&mut c, &codes[0]).await.0, StatusCode::OK);
+    // The sign-in used both up.
+    assert_eq!(
+        verify(&mut c, &codes[1]).await.1.as_deref(),
+        Some("otp_expired")
+    );
+
+    // Wrong guesses count on every open code: five in total, not five each.
+    let a = request(&mut c).await;
+    let b = request(&mut c).await;
+    let wrong = ["000000", "111111", "222222"]
+        .into_iter()
+        .find(|w| *w != a && *w != b)
+        .expect("a wrong code");
+    for _ in 0..5 {
+        assert_eq!(
+            verify(&mut c, wrong).await.1.as_deref(),
+            Some("otp_invalid")
+        );
+    }
+    for code in [&a, &b] {
+        assert_eq!(verify(&mut c, code).await.1.as_deref(), Some("otp_expired"));
+    }
+}
+
+// ------------------------------------------------------------------ contact change and the account
+
+async fn change_phone(e: &Env, c: &mut Client, phone: &str) -> (StatusCode, Value) {
+    let (st, v) = contact_otp(e, c, json!({"phone": phone})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let code = code_for(e, Identifier::Phone(phone.replacen('0', "+98", 1)));
+    contact_verify(e, c, json!({"phone": phone}), &code).await
+}
+
+#[tokio::test]
+async fn a_contact_change_ends_the_other_sessions_and_tells_the_old_email() {
+    let (e, mut c, me) = customer(None).await;
+    let user: kit_db::Uuid = me["user"]["id"]
+        .as_str()
+        .expect("id")
+        .parse()
+        .expect("uuid");
+    let mut other = Client::default();
+    sign_in(&e, &mut other, OLD_PHONE, OLD_INTL, "Safari").await;
+    for email in ["old@example.com", "new@example.com"] {
+        let (st, _) = contact_otp(&e, &mut c, json!({"email": email})).await;
+        assert_eq!(st, StatusCode::OK);
+        let code = code_for(&e, Identifier::Email(email.into()));
+        let (st, v) = contact_verify(&e, &mut c, json!({"email": email}), &code).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+    let (st, _, _) = other.call(&e.app, "GET", "/api/v1/me", None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "the other device is out");
+    let (st, _, _) = c.call(&e.app, "GET", "/api/v1/me", None).await;
+    assert_eq!(st, StatusCode::OK, "this one stays");
+    assert_eq!(
+        change_phone(&e, &mut c, "09351112233").await.0,
+        StatusCode::OK
+    );
+
+    // First e-mail: nobody to tell. Then the old e-mail; after a phone change the e-mail on file.
+    use ports::users::ContactNoticePort;
+    let mut conn = e.auth.db().pool().acquire().await.expect("conn");
+    let mut told = Vec::new();
+    for event in contact_events(&e).await {
+        let id = event["notice_id"]
+            .as_str()
+            .expect("notice")
+            .parse()
+            .expect("uuid");
+        let notice = mod_auth::ContactNotices
+            .pending(&mut conn, id, user)
+            .await
+            .expect("port")
+            .expect("pending");
+        told.push((notice.kind, notice.email));
+        assert!(!event.to_string().contains("example.com"));
+    }
+    let of = |kind: &str, email: Option<&str>| (kind.to_owned(), email.map(str::to_owned));
+    assert_eq!(
+        told,
+        vec![
+            of("email", None),
+            of("email", Some("old@example.com")),
+            of("phone", Some("new@example.com")),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_staff_account_cannot_change_contacts_from_a_customer_session() {
+    let e = env().await;
+    staff_client(&e).await;
+    let mut c = Client::default();
+    c.call(&e.app, "GET", "/api/v1/public/config", None).await;
+    let email = json!({"email": "boss@example.com"});
+    c.call(
+        &e.app,
+        "POST",
+        "/api/v1/auth/otp/request",
+        Some(email.clone()),
+    )
+    .await;
+    let mut body = email;
+    body["code"] = json!(code_for(&e, Identifier::Email("boss@example.com".into())));
+    let (st, me, _) = c
+        .call(&e.app, "POST", "/api/v1/auth/otp/verify", Some(body))
+        .await;
+    assert_eq!(
+        (st, &me["session_kind"]),
+        (StatusCode::OK, &json!("customer"))
+    );
+    let refused = (
+        StatusCode::FORBIDDEN,
+        Some("customer_session_required".to_owned()),
+    );
+    let (st, v) = contact_otp(&e, &mut c, json!({"email": "x@example.com"})).await;
+    let code = |v: &Value| v["error"]["code"].as_str().map(str::to_owned);
+    assert_eq!((st, code(&v)), refused);
+    let (st, v) = contact_verify(&e, &mut c, json!({"email": "x@example.com"}), "123456").await;
+    assert_eq!((st, code(&v)), refused);
+}
+
+/// Sends two contact verifications at once while another transaction holds the old identity, so
+/// both are inside their transaction before either can write.
+async fn race(
+    e: &Env,
+    (a, body_a): (&mut Client, Value),
+    (b, body_b): (&mut Client, Value),
+) -> [StatusCode; 2] {
+    clear_limits(e).await;
+    let mut hold = e.auth.db().pool().begin().await.expect("tx");
+    kit_db::sqlx::query("SELECT 1 FROM auth.identities FOR UPDATE")
+        .execute(&mut *hold)
+        .await
+        .expect("hold");
+    let path = "/api/v1/me/contact/verify";
+    let (x, y, ()) = tokio::join!(
+        a.call(&e.app, "POST", path, Some(body_a)),
+        b.call(&e.app, "POST", path, Some(body_b)),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            hold.commit().await.expect("release");
+        }
+    );
+    [x.0, y.0]
+}
+
+async fn phone_code(e: &Env, c: &mut Client, phone: &str) -> Value {
+    let (st, v) = contact_otp(e, c, json!({"phone": phone})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let code = code_for(e, Identifier::Phone(phone.replacen('0', "+98", 1)));
+    json!({"phone": phone, "code": code})
+}
+
+#[tokio::test]
+async fn two_concurrent_contact_changes_run_one_after_the_other() {
+    let (e, mut c, me) = customer(None).await;
+    let user = me["user"]["id"].as_str().expect("id").to_owned();
+    let a = phone_code(&e, &mut c, "09351112233").await;
+    let b = phone_code(&e, &mut c, "09361112233").await;
+    // The same session twice: both succeed, and one phone is left, not two.
+    let mut c2 = Client {
+        cookies: c.cookies.clone(),
+        ip: None,
+    };
+    assert_eq!(
+        race(&e, (&mut c, a), (&mut c2, b)).await,
+        [StatusCode::OK; 2]
+    );
+    let left = identities_of(&e, &user).await;
+    assert_eq!(left.len(), 1, "{left:?}");
+
+    // Two sessions: the first change ends the other session, whose change then does nothing.
+    let phone = left[0].1.clone();
+    let mut other = Client::default();
+    sign_in(
+        &e,
+        &mut other,
+        &phone.replacen("+98", "0", 1),
+        &phone,
+        "Safari",
+    )
+    .await;
+    let a = phone_code(&e, &mut c, "09371112233").await;
+    let b = phone_code(&e, &mut other, "09381112233").await;
+    let mut got = race(&e, (&mut c, a), (&mut other, b)).await;
+    got.sort();
+    assert_eq!(got, [StatusCode::OK, StatusCode::UNAUTHORIZED]);
+    assert_eq!(identities_of(&e, &user).await.len(), 1);
+}
+
+// ------------------------------------------------------------------ guessing and lockout
+
+#[tokio::test]
+async fn wrong_passwords_from_one_network_do_not_lock_the_owner_out() {
+    let e = env().await;
+    let (mut attacker, _) = staff_client(&e).await;
+    attacker.ip = Some("203.0.113.7".into());
+    for _ in 0..10 {
+        assert_eq!(
+            staff_login(&e, &mut attacker, "wrong password!").await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    // The network is throttled as a whole; the owner elsewhere signs in.
+    attacker.ip = Some("203.0.113.99".into());
+    assert_eq!(
+        staff_login(&e, &mut attacker, "wrong password!").await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let mut owner = Client {
+        cookies: attacker.cookies.clone(),
+        ip: Some("198.51.100.1".into()),
+    };
+    let (st, v) = staff_login(&e, &mut owner, "correct horse battery").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    // Over many networks the ceiling of the e-mail still holds.
+    let mut last = StatusCode::OK;
+    for net in 0..100 {
+        attacker.ip = Some(format!("192.0.{net}.1"));
+        last = staff_login(&e, &mut attacker, "wrong password!").await.0;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+
+    // No key tells an address or an e-mail.
+    let keys: Vec<String> = kit_db::sqlx::query_scalar("SELECT key FROM auth.rate_limits")
+        .fetch_all(e.auth.db().pool())
+        .await
+        .expect("keys");
+    assert!(keys.len() > 100);
+    for k in &keys {
+        assert!(
+            !k.contains("203.0") && !k.contains("192.0") && !k.contains('@'),
+            "{k}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_second_factors_are_limited_per_account_over_sign_ins_and_networks() {
+    let e = env().await;
+    let (mut c, created) = staff_client(&e).await;
+    let totp = async |c: &mut Client, challenge: &Value, code: &str| {
+        let (st, v, _) = c
+            .call(
+                &e.app,
+                "POST",
+                "/api/v1/auth/staff/totp",
+                Some(json!({"challenge": challenge, "code": code})),
+            )
+            .await;
+        (st, v["error"]["code"].as_str().map(str::to_owned))
+    };
+    // Without the password nobody adds to the count.
+    for _ in 0..30 {
+        let (_, code) = totp(&mut c, &json!("made-up"), "000000").await;
+        assert_eq!(code.as_deref(), Some("challenge_expired"));
+    }
+    for round in 0..4 {
+        c.ip = Some(format!("198.51.{round}.1"));
+        let (st, ch) = staff_login(&e, &mut c, "correct horse battery").await;
+        assert_eq!(st, StatusCode::OK);
+        for _ in 0..5 {
+            let (_, code) = totp(&mut c, &ch["challenge"], "000000").await;
+            assert_eq!(code.as_deref(), Some("totp_invalid"));
+        }
+    }
+    c.ip = Some("198.51.100.1".into());
+    let (_, ch) = staff_login(&e, &mut c, "correct horse battery").await;
+    let good = totp_now(&created.otpauth_uri);
+    let (st, code) = totp(&mut c, &ch["challenge"], &good).await;
+    assert_eq!(
+        (st, code.as_deref()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("rate_limited"))
+    );
+    // The operator clears it.
+    let r = mod_auth::unlock_staff(&e.auth, "boss@example.com", false)
+        .await
+        .expect("unlock");
+    assert!(r.throttle_cleared);
+    let (st, _) = totp(&mut c, &ch["challenge"], &good).await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_totp_secret_sealed_the_old_way_works_and_is_sealed_again() {
+    use chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::Aead};
+    let e = env().await;
+    let (mut c, created) = staff_client(&e).await;
+    // nonce || ciphertext under the raw server key: what rows held before.
+    let secret = base32_decode(&created.otpauth_uri);
+    let nonce = [3u8; 12];
+    let mut old = nonce.to_vec();
+    old.extend(
+        ChaCha20Poly1305::new((&e.auth.config().server_key).into())
+            .encrypt((&nonce).into(), secret.as_slice())
+            .expect("seal"),
+    );
+    kit_db::sqlx::query("UPDATE auth.staff_credentials SET totp_sealed = $1")
+        .bind(&old)
+        .execute(e.auth.db().pool())
+        .await
+        .expect("old value");
+    let (_, ch) = staff_login(&e, &mut c, "correct horse battery").await;
+    let (st, v, _) = c
+        .call(
+            &e.app,
+            "POST",
+            "/api/v1/auth/staff/totp",
+            Some(json!({"challenge": ch["challenge"], "code": totp_now(&created.otpauth_uri)})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let sealed: Vec<u8> =
+        kit_db::sqlx::query_scalar("SELECT totp_sealed FROM auth.staff_credentials")
+            .fetch_one(e.auth.db().pool())
+            .await
+            .expect("sealed");
+    assert!(sealed.starts_with(b"v2:"));
+
+    // The new form still signs in.
+    kit_db::sqlx::query("UPDATE auth.staff_credentials SET totp_last_step = 0")
+        .execute(e.auth.db().pool())
+        .await
+        .expect("step");
+    let (_, ch) = staff_login(&e, &mut c, "correct horse battery").await;
+    let (st, v, _) = c
+        .call(
+            &e.app,
+            "POST",
+            "/api/v1/auth/staff/totp",
+            Some(json!({"challenge": ch["challenge"], "code": totp_now(&created.otpauth_uri)})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+}
+
+// ------------------------------------------------------------------ housekeeping
+
+#[tokio::test]
+async fn housekeeping_deletes_only_dead_rows() {
+    let (e, mut c, me) = customer(None).await;
+    let user = me["user"]["id"].as_str().expect("id").to_owned();
+    // Each statement adds one dead row and one that must stay.
+    let rows = [
+        "INSERT INTO auth.otp_challenges (id, kind, value, code_hash, expires_at)
+         SELECT gen_random_uuid(), 'phone', 'prune', '\\x00', now() + d
+           FROM unnest(ARRAY['-2 days', '-1 hour']::interval[]) d",
+        "INSERT INTO auth.telegram_logins (id, token_hash, browser_hash, expires_at)
+         SELECT gen_random_uuid(), d::text::bytea, '\\x00', now() + d
+           FROM unnest(ARRAY['-2 days', '-1 hour']::interval[]) d",
+        "INSERT INTO auth.google_logins (id, state_hash, browser_hash, nonce_hash, verifier_sealed, purpose, expires_at)
+         SELECT gen_random_uuid(), d::text::bytea, '\\x00', '\\x00', '\\x00', 'login', now() + d
+           FROM unnest(ARRAY['-2 days', '-1 hour']::interval[]) d",
+        "INSERT INTO auth.staff_challenges (token_hash, user_id, expires_at)
+         SELECT d::text::bytea, (SELECT id FROM auth.users LIMIT 1), now() + d
+           FROM unnest(ARRAY['-2 days', '-1 hour']::interval[]) d",
+        "INSERT INTO auth.webauthn_challenges (token_hash, user_id, purpose, staff_challenge_hash, state, expires_at)
+         SELECT d::text::bytea, (SELECT id FROM auth.users LIMIT 1), 'login', '\\x00', '{}', now() + d
+           FROM unnest(ARRAY['-2 days', '-1 hour']::interval[]) d",
+        "INSERT INTO auth.rate_limits (key, window_start, count)
+         VALUES ('prune-old', now() - interval '8 days', 1), ('prune-new', now() - interval '6 days', 1)",
+        "INSERT INTO auth.contact_notices (id, user_id, kind, email, created_at)
+         SELECT gen_random_uuid(), (SELECT id FROM auth.users LIMIT 1), 'email', 'a@example.com', now() + d
+           FROM unnest(ARRAY['-31 days', '-29 days']::interval[]) d",
+        "INSERT INTO auth.sessions (id, token_hash, user_id, kind, last_seen_at, expires_at)
+         SELECT gen_random_uuid(), d::text::bytea, (SELECT id FROM auth.users LIMIT 1), 'customer', now() + d, now() + d
+           FROM unnest(ARRAY['-91 days', '-89 days']::interval[]) d",
+    ];
+    for sql in rows {
+        kit_db::sqlx::query(sql)
+            .execute(e.auth.db().pool())
+            .await
+            .expect(sql);
+    }
+    // More dead rows than one batch.
+    kit_db::sqlx::query(
+        "INSERT INTO auth.otp_challenges (id, kind, value, code_hash, expires_at)
+         SELECT gen_random_uuid(), 'phone', 'bulk', '\\x00', now() - interval '3 days'
+           FROM generate_series(1, 1500)",
+    )
+    .execute(e.auth.db().pool())
+    .await
+    .expect("bulk");
+    // Somebody who has been away for a year keeps the session that says when.
+    kit_db::sqlx::raw_sql(
+        "WITH u AS (INSERT INTO auth.users (id) VALUES (gen_random_uuid()) RETURNING id)
+         INSERT INTO auth.sessions (id, token_hash, user_id, kind, last_seen_at, expires_at)
+         SELECT gen_random_uuid(), 'away', id, 'customer', now() - interval '1 year', now() - interval '11 months'
+           FROM u",
+    )
+    .execute(e.auth.db().pool())
+    .await
+    .expect("away");
+
+    let got = mod_auth::prune(&e.auth).await.expect("prune");
+    assert_eq!(
+        got,
+        mod_auth::Pruned {
+            otp_codes: 1501,
+            telegram_logins: 1,
+            google_logins: 1,
+            staff_challenges: 1,
+            passkey_ceremonies: 1,
+            sessions: 1,
+            rate_limits: 1,
+            notice_addresses: 1,
+        }
+    );
+    assert_eq!(
+        mod_auth::prune(&e.auth).await.expect("again"),
+        mod_auth::Pruned::default()
+    );
+    let (st, again, _) = c.call(&e.app, "GET", "/api/v1/me", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(again["user"]["id"], json!(user));
+}
+
+#[tokio::test]
+async fn a_password_replaced_during_the_sign_in_does_not_open_it() {
+    let e = env().await;
+    let (mut c, staff) = staff_client(&e).await;
+    // The new password is written but not committed: the sign-in still reads and checks the old one.
+    let mut hold = e.auth.db().pool().begin().await.expect("tx");
+    kit_db::sqlx::query("SELECT 1 FROM auth.users WHERE id = $1 FOR UPDATE")
+        .bind(staff.user_id)
+        .execute(&mut *hold)
+        .await
+        .expect("hold");
+    kit_db::sqlx::query(
+        "UPDATE auth.staff_credentials SET password_hash = 'another' WHERE user_id = $1",
+    )
+    .bind(staff.user_id)
+    .execute(&mut *hold)
+    .await
+    .expect("replace");
+    let (mut login, ()) = (
+        Box::pin(staff_login(&e, &mut c, "correct horse battery")),
+        (),
+    );
+    // Released only once the sign-in waits for the row: the hash can take long on a busy machine.
+    let waiting = async {
+        loop {
+            let n: i64 = kit_db::sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity
+                  WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .fetch_one(e.auth.db().pool())
+            .await
+            .expect("activity");
+            if n > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        r = &mut login => panic!("answered before the new password was committed: {r:?}"),
+        () = waiting => {}
+    }
+    hold.commit().await.expect("release");
+    let (st, v) = login.await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(v["error"]["code"], "credentials_invalid");
+    let open: i64 = kit_db::sqlx::query_scalar("SELECT count(*) FROM auth.staff_challenges")
+        .fetch_one(e.auth.db().pool())
+        .await
+        .expect("count");
+    assert_eq!(open, 0);
+}
+
+#[tokio::test]
+async fn a_stranger_cannot_use_up_the_codes_or_the_guesses_of_a_phone_number() {
+    let e = env().await;
+    let mut owner = Client {
+        ip: Some("198.51.100.1".into()),
+        ..Client::default()
+    };
+    owner
+        .call(&e.app, "GET", "/api/v1/public/config", None)
+        .await;
+    let mut stranger = Client {
+        cookies: owner.cookies.clone(),
+        ip: Some("203.0.113.7".into()),
+    };
+    let request = async |c: &mut Client| {
+        // The wait between two requests is not what this test is about.
+        kit_db::sqlx::query("DELETE FROM auth.rate_limits WHERE key LIKE 'otp-cool:%'")
+            .execute(e.auth.db().pool())
+            .await
+            .expect("cooldown");
+        let body = json!({"phone": OLD_PHONE});
+        c.call(&e.app, "POST", "/api/v1/auth/otp/request", Some(body))
+            .await
+            .0
+    };
+    let verify = async |c: &mut Client, code: &str| {
+        let body = json!({"phone": OLD_PHONE, "code": code});
+        let (st, v, _) = c
+            .call(&e.app, "POST", "/api/v1/auth/otp/verify", Some(body))
+            .await;
+        (st, v["error"]["code"].as_str().map(str::to_owned))
+    };
+    for _ in 0..6 {
+        assert_eq!(request(&mut stranger).await, StatusCode::OK);
+    }
+    // Refused requests do not count towards the ceiling over all networks either.
+    for _ in 0..20 {
+        assert_eq!(request(&mut stranger).await, StatusCode::TOO_MANY_REQUESTS);
+    }
+    assert_eq!(request(&mut owner).await, StatusCode::OK);
+    let code = code_for(&e, Identifier::Phone(OLD_INTL.into()));
+
+    let wrong = if code == "000000" { "111111" } else { "000000" };
+    for _ in 0..5 {
+        assert_eq!(
+            verify(&mut stranger, wrong).await.1.as_deref(),
+            Some("otp_invalid")
+        );
+    }
+    // The stranger is out of guesses, for the right code too; the owner is not.
+    assert_eq!(
+        verify(&mut stranger, &code).await.1.as_deref(),
+        Some("otp_expired")
+    );
+    assert_eq!(verify(&mut owner, &code).await.0, StatusCode::OK);
+
+    // From many networks together the ceiling holds.
+    let mut last = StatusCode::OK;
+    for net in 0..18 {
+        stranger.ip = Some(format!("192.0.{net}.1"));
+        last = request(&mut stranger).await;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+}
+
+async fn request_code(e: &Env, c: &mut Client, phone: &str) -> StatusCode {
+    kit_db::sqlx::query("DELETE FROM auth.rate_limits WHERE key LIKE 'otp-cool:%'")
+        .execute(e.auth.db().pool())
+        .await
+        .expect("cooldown");
+    let body = json!({"phone": phone});
+    c.call(&e.app, "POST", "/api/v1/auth/otp/request", Some(body))
+        .await
+        .0
+}
+
+async fn verify_code(e: &Env, c: &mut Client, code: &str) -> StatusCode {
+    let body = json!({"phone": OLD_PHONE, "code": code});
+    c.call(&e.app, "POST", "/api/v1/auth/otp/verify", Some(body))
+        .await
+        .0
+}
+
+/// Fills the counters whose key starts with `prefix`, as many requests would.
+async fn fill(e: &Env, prefix: &str, count: i32) {
+    let n =
+        kit_db::sqlx::query("UPDATE auth.rate_limits SET count = $2 WHERE starts_with(key, $1)")
+            .bind(prefix)
+            .bind(count)
+            .execute(e.auth.db().pool())
+            .await
+            .expect("fill")
+            .rows_affected();
+    assert!(n > 0, "no counter {prefix}");
+}
+
+#[tokio::test]
+async fn wrong_codes_are_limited_over_all_codes_but_not_for_a_network_the_owner_uses() {
+    let e = env().await;
+    let mut owner = Client {
+        ip: Some("198.51.100.1".into()),
+        ..Client::default()
+    };
+    sign_in(&e, &mut owner, OLD_PHONE, OLD_INTL, "Chrome").await;
+    clear_limits(&e).await;
+    let mut stranger = Client {
+        cookies: BTreeMap::from([("csrftoken".into(), owner.cookies["csrftoken"].clone())]),
+        ip: Some("203.0.113.7".into()),
+    };
+    assert_eq!(
+        request_code(&e, &mut stranger, OLD_PHONE).await,
+        StatusCode::OK
+    );
+    let code = code_for(&e, Identifier::Phone(OLD_INTL.into()));
+    let wrong = if code == "000000" { "111111" } else { "000000" };
+    assert_eq!(
+        verify_code(&e, &mut stranger, wrong).await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    fill(&e, "otp-guess:", 50).await;
+    // Every request over all networks is used up as well.
+    fill(&e, "otp-id:", 1000).await;
+
+    // The right code does not help, not even a fresh one from another network.
+    assert_eq!(
+        verify_code(&e, &mut stranger, &code).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    stranger.ip = Some("192.0.2.1".into());
+    assert_eq!(
+        verify_code(&e, &mut stranger, &code).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        request_code(&e, &mut stranger, OLD_PHONE).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // The owner, where they have signed in before, notices nothing.
+    owner.cookies.remove("sessionid");
+    owner.ip = Some("198.51.100.77".into());
+    assert_eq!(
+        request_code(&e, &mut owner, OLD_PHONE).await,
+        StatusCode::OK
+    );
+    let code = code_for(&e, Identifier::Phone(OLD_INTL.into()));
+    assert_eq!(verify_code(&e, &mut owner, &code).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn one_ipv6_network_cannot_ask_for_codes_without_end() {
+    let e = env().await;
+    let mut c = Client {
+        ip: Some("2001:db8:1:1::1".into()),
+        ..Client::default()
+    };
+    c.call(&e.app, "GET", "/api/v1/public/config", None).await;
+    assert_eq!(request_code(&e, &mut c, OLD_PHONE).await, StatusCode::OK);
+    fill(&e, "otp-net:", 600).await;
+    c.ip = Some("2001:db8:1:2::1".into());
+    assert_eq!(
+        request_code(&e, &mut c, "09351112233").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    for other in ["2001:db8:2:1::1", "203.0.113.9"] {
+        c.ip = Some(other.into());
+        assert_eq!(
+            request_code(&e, &mut c, "09351112233").await,
+            StatusCode::OK,
+            "{other}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn proving_a_contact_that_was_imported_unverified_verifies_it() {
+    let (e, mut c, me) = customer(None).await;
+    let user = me["user"]["id"].as_str().expect("id").to_owned();
+    kit_db::sqlx::query(
+        "INSERT INTO auth.identities (id, user_id, kind, value)
+         VALUES ($1, $2::uuid, 'email', 'sara@example.com')",
+    )
+    .bind(kit_db::new_id())
+    .bind(&user)
+    .execute(e.auth.db().pool())
+    .await
+    .expect("import");
+    let (_, me, _) = c.call(&e.app, "GET", "/api/v1/me", None).await;
+    assert!(me["user"]["email"].is_null());
+    let body = json!({"email": "sara@example.com"});
+    assert_eq!(
+        contact_otp(&e, &mut c, body.clone()).await.0,
+        StatusCode::OK
+    );
+    let code = code_for(&e, Identifier::Email("sara@example.com".into()));
+    let (st, me) = contact_verify(&e, &mut c, body, &code).await;
+    assert_eq!(st, StatusCode::OK, "{me}");
+    assert_eq!(me["user"]["email"], "sara@example.com");
+}
+
+#[tokio::test]
+async fn the_telegram_cookie_outlives_the_login_so_expiry_is_told() {
+    let e = env().await;
+    let mut c = Client::default();
+    c.call(&e.app, "GET", "/api/v1/public/config", None).await;
+    let (_, started, resp) = c
+        .call(&e.app, "POST", "/api/v1/auth/telegram/start", None)
+        .await;
+    let age: i64 = resp
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok()?.strip_prefix("tg_login="))
+        .find_map(|v| v.split("Max-Age=").nth(1)?.split(';').next()?.parse().ok())
+        .expect("max-age");
+    assert!(age >= started["expires_in"].as_i64().expect("expires_in") + 600);
+}
+
+#[tokio::test]
+async fn an_unknown_staff_email_writes_as_much_as_a_wrong_password() {
+    let e = env().await;
+    let mut c = Client::default();
+    c.call(&e.app, "GET", "/api/v1/public/config", None).await;
+    let (st, _) = staff_login(&e, &mut c, "correct horse battery").await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    let written: i64 = kit_db::sqlx::query_scalar(
+        "SELECT count(*) FROM auth.rate_limits WHERE key LIKE '%:unknown'",
+    )
+    .fetch_one(e.auth.db().pool())
+    .await
+    .expect("count");
+    assert_eq!(written, 1);
+}
+
+#[tokio::test]
+async fn unsubscribe_links_pass_the_csrf_check_and_nothing_near_them_does() {
+    let app = Router::new()
+        .fallback(|| async { StatusCode::OK })
+        .layer(middleware::from_fn(mod_auth::csrf_layer));
+    for (path, passes) in [
+        ("/api/v1/public/unsubscribe/u1.a.b", true),
+        ("/api/v1/webhooks/telegram", true),
+        ("/api/v1/public/unsubscribe", false),
+        ("/api/v1/public/unsubscribed/x", false),
+        ("/api/v1/me", false),
+    ] {
+        let req = Request::post(path)
+            .header(header::COOKIE, "sessionid=x; csrftoken=y")
+            .body(Body::from("List-Unsubscribe=One-Click"))
+            .expect("request");
+        let status = app.clone().oneshot(req).await.expect("answer").status();
+        let expected = if passes {
+            StatusCode::OK
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        assert_eq!(status, expected, "{path}");
+    }
 }

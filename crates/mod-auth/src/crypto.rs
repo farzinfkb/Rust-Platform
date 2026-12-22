@@ -6,26 +6,42 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit},
 };
 use hmac::{Hmac, Mac};
+use kit_db::Uuid;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-pub fn random_bytes<const N: usize>() -> [u8; N] {
+#[allow(
+    clippy::expect_used,
+    reason = "no secret can be made without OS randomness"
+)]
+pub(crate) fn random_bytes<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
     getrandom::fill(&mut b).expect("OS randomness");
     b
 }
 
 /// A random URL-safe token (256 bits).
-pub fn new_token() -> String {
+pub(crate) fn new_token() -> String {
     URL_SAFE_NO_PAD.encode(random_bytes::<32>())
 }
 
-pub fn sha256(data: &[u8]) -> Vec<u8> {
+/// Lower-case hex of the first 16 bytes of [`keyed_hash`]: a stable name for a value that must not
+/// be stored itself (rate-limit keys).
+pub(crate) fn keyed_tag(key: &[u8], parts: &[&[u8]]) -> String {
+    keyed_hash(key, parts)
+        .iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+pub(crate) fn sha256(data: &[u8]) -> Vec<u8> {
     Sha256::digest(data).to_vec()
 }
 
 /// HMAC-SHA256 with the server key (used for OTP codes, so a database leak alone reveals nothing).
-pub fn keyed_hash(key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+#[allow(clippy::expect_used, reason = "HMAC takes a key of any length")]
+pub(crate) fn keyed_hash(key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("any key length");
     for p in parts {
         mac.update(&(p.len() as u64).to_be_bytes());
@@ -34,12 +50,12 @@ pub fn keyed_hash(key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
-pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
 /// A uniformly random numeric code of `len` digits.
-pub fn numeric_code(len: usize) -> String {
+pub(crate) fn numeric_code(len: usize) -> String {
     let mut out = String::with_capacity(len);
     while out.len() < len {
         let b = random_bytes::<1>()[0];
@@ -51,7 +67,8 @@ pub fn numeric_code(len: usize) -> String {
 }
 
 /// Seals a secret with ChaCha20-Poly1305 (output: nonce || ciphertext).
-pub fn seal(key: &[u8; 32], plain: &[u8]) -> Vec<u8> {
+#[allow(clippy::expect_used, reason = "fails only for messages of 256 GB")]
+pub(crate) fn seal(key: &[u8; 32], plain: &[u8]) -> Vec<u8> {
     let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
     let nonce = random_bytes::<12>();
     let mut out = nonce.to_vec();
@@ -63,7 +80,7 @@ pub fn seal(key: &[u8; 32], plain: &[u8]) -> Vec<u8> {
     out
 }
 
-pub fn unseal(key: &[u8; 32], sealed: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn unseal(key: &[u8; 32], sealed: &[u8]) -> Option<Vec<u8>> {
     if sealed.len() < 12 {
         return None;
     }
@@ -73,8 +90,55 @@ pub fn unseal(key: &[u8; 32], sealed: &[u8]) -> Option<Vec<u8>> {
         .ok()
 }
 
+/// First bytes of a TOTP secret sealed by [`seal_totp`]; older rows have none.
+const TOTP_V2: &[u8] = b"v2:";
+
+/// The key and associated data of a sealed TOTP secret. The data names the row, so a value copied
+/// to another account does not open there.
+fn totp_context(server_key: &[u8; 32], user: Uuid) -> (kit_crypto::Key, Vec<u8>) {
+    let key = kit_crypto::Key::from_bytes(*server_key).derive("auth.totp.seal.v2");
+    let aad = [b"auth.staff_credentials.totp:", user.as_bytes().as_slice()].concat();
+    (key, aad)
+}
+
+/// Seals the TOTP secret of `user`.
+pub(crate) fn seal_totp(
+    server_key: &[u8; 32],
+    user: Uuid,
+    secret: &[u8],
+) -> Result<Vec<u8>, kit_crypto::CryptoError> {
+    let (key, aad) = totp_context(server_key, user);
+    Ok([TOTP_V2, &kit_crypto::seal(&key, &aad, secret)?].concat())
+}
+
+/// An opened TOTP secret.
+pub(crate) struct TotpSecret {
+    pub secret: Vec<u8>,
+    /// Stored in the older form (raw server key, not bound to the account): seal it again.
+    pub outdated: bool,
+}
+
+/// Opens the sealed TOTP secret of `user`, in the current or the older form.
+pub(crate) fn open_totp(server_key: &[u8; 32], user: Uuid, sealed: &[u8]) -> Option<TotpSecret> {
+    if let Some(v2) = sealed.strip_prefix(TOTP_V2) {
+        let (key, aad) = totp_context(server_key, user);
+        if let Ok(secret) = kit_crypto::open(&key, &aad, v2) {
+            return Some(TotpSecret {
+                secret,
+                outdated: false,
+            });
+        }
+        // An older value starts with a random nonce, which may happen to look like the marker.
+    }
+    unseal(server_key, sealed).map(|secret| TotpSecret {
+        secret,
+        outdated: true,
+    })
+}
+
 /// RFC 6238 TOTP (SHA-1, 6 digits, 30 s) for time step `step`.
-pub fn totp_at(secret: &[u8], step: u64) -> String {
+#[allow(clippy::expect_used, reason = "HMAC takes a key of any length")]
+pub(crate) fn totp_at(secret: &[u8], step: u64) -> String {
     let mut mac = <Hmac<sha1::Sha1> as Mac>::new_from_slice(secret).expect("any key length");
     mac.update(&step.to_be_bytes());
     let h = mac.finalize().into_bytes();
@@ -88,7 +152,7 @@ pub fn totp_at(secret: &[u8], step: u64) -> String {
 
 /// Checks a TOTP code at `unix` seconds with ±1 step drift; returns the matched step.
 /// `last_step` prevents replay of an already used code.
-pub fn totp_verify(secret: &[u8], code: &str, unix: u64, last_step: u64) -> Option<u64> {
+pub(crate) fn totp_verify(secret: &[u8], code: &str, unix: u64, last_step: u64) -> Option<u64> {
     let now = unix / 30;
     [now.saturating_sub(1), now, now + 1]
         .into_iter()
@@ -97,7 +161,7 @@ pub fn totp_verify(secret: &[u8], code: &str, unix: u64, last_step: u64) -> Opti
 }
 
 /// Base32 (RFC 4648, no padding) for otpauth URIs.
-pub fn base32(data: &[u8]) -> String {
+pub(crate) fn base32(data: &[u8]) -> String {
     const A: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
     let mut out = String::new();
     let (mut buf, mut bits) = (0u32, 0u32);
@@ -137,6 +201,23 @@ mod tests {
         let s = seal(&k, b"secret");
         assert_eq!(unseal(&k, &s).as_deref(), Some(&b"secret"[..]));
         assert_eq!(unseal(&random_bytes::<32>(), &s), None);
+    }
+
+    #[test]
+    fn a_totp_secret_opens_only_for_its_account_and_old_values_still_open() {
+        let k = random_bytes::<32>();
+        let (a, b) = (kit_db::new_id(), kit_db::new_id());
+        let sealed = seal_totp(&k, a, b"secret").expect("seal");
+        let opened = open_totp(&k, a, &sealed).expect("open");
+        assert_eq!(
+            (&opened.secret[..], opened.outdated),
+            (&b"secret"[..], false)
+        );
+        assert!(open_totp(&k, b, &sealed).is_none(), "copied to another row");
+        assert!(open_totp(&random_bytes::<32>(), a, &sealed).is_none());
+        // A value from before the marker existed.
+        let opened = open_totp(&k, a, &seal(&k, b"old")).expect("open old");
+        assert_eq!((&opened.secret[..], opened.outdated), (&b"old"[..], true));
     }
 
     #[test]

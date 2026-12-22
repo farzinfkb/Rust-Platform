@@ -2,15 +2,21 @@
 
 use std::{sync::Arc, time::Duration};
 
-use kit_egress::{Egress, Secret};
+use kit_egress::{Egress, ResponseExt as _, Secret};
 use serde_json::Value;
 
 use crate::{NotifyError, iran_mobile_local};
 
+/// Production origin of the Kavenegar API.
 pub const DEFAULT_BASE_URL: &str = "https://api.kavenegar.com";
 
+/// Largest answer read from the API.
+const MAX_ANSWER: usize = 64 * 1024;
+
+/// Settings of the Kavenegar adapter.
 #[derive(Clone)]
 pub struct KavenegarConfig {
+    /// API key. It is part of the request path, so request URLs are secret too.
     pub api_key: Secret,
     /// Template used for login codes.
     pub otp_template: String,
@@ -18,6 +24,7 @@ pub struct KavenegarConfig {
     pub base_url: String,
 }
 
+/// Sends SMS template messages through Kavenegar.
 #[derive(Clone)]
 pub struct Kavenegar {
     cfg: KavenegarConfig,
@@ -25,16 +32,29 @@ pub struct Kavenegar {
 }
 
 impl Kavenegar {
+    /// An adapter that sends its requests through `egress`.
     pub fn new(cfg: KavenegarConfig, egress: Arc<Egress>) -> Self {
         Kavenegar { cfg, egress }
     }
 
     /// Sends a login code with the OTP template.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Kavenegar::lookup`].
     pub async fn send_otp(&self, phone: &str, code: &str) -> Result<(), NotifyError> {
         self.lookup(phone, &self.cfg.otp_template, &[code]).await
     }
 
     /// Template message with up to three tokens (`token`, `token2`, `token3`).
+    ///
+    /// # Errors
+    ///
+    /// * [`NotifyError::BadRecipient`]: not an Iranian mobile number, no token, more than three, or
+    ///   one that is empty or has white space.
+    /// * [`NotifyError::Unreachable`]: no answer, a gateway's error page, or an answer over 64 KB.
+    /// * [`NotifyError::Provider`]: the API's own status code.
+    /// * [`NotifyError::BadResponse`]: an answer that is not the API's JSON.
     pub async fn lookup(
         &self,
         phone: &str,
@@ -74,8 +94,19 @@ impl Kavenegar {
             .send()
             .await
             .map_err(|_| NotifyError::Unreachable)?;
-        let bytes = resp.bytes().await.map_err(|_| NotifyError::Unreachable)?;
-        let v: Value = serde_json::from_slice(&bytes).map_err(|_| NotifyError::BadResponse)?;
+        let down = resp.status().is_server_error();
+        let bytes = resp
+            .bytes_capped(MAX_ANSWER)
+            .await
+            .map_err(|_| NotifyError::Unreachable)?;
+        let v: Value = serde_json::from_slice(&bytes).map_err(|_| {
+            // A gateway's error page, not an answer of the API: trying again may help.
+            if down {
+                NotifyError::Unreachable
+            } else {
+                NotifyError::BadResponse
+            }
+        })?;
         match v.pointer("/return/status").and_then(Value::as_i64) {
             Some(200) => {
                 tracing::info!(template, "sms sent");

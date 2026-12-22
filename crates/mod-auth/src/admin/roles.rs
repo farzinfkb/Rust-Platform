@@ -10,20 +10,21 @@ use std::collections::BTreeSet;
 
 use axum::{
     Json,
-    extract::{FromRef, Path, State},
+    extract::{FromRef, State},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
 use kit_db::Uuid;
-use kit_http::{ApiError, JsonBody};
+use kit_http::{ApiError, JsonBody, Path};
 use serde_json::json;
 
 use super::users::lock_target;
 use super::{
     Caller, Conn, PermissionPage, PermissionView, ROLES_MANAGE, RoleCreate, RoleGrant, RolePage,
-    RolePatch, RoleView, STAFF_MANAGE, audit, conflict, is_unique_violation, last_owner,
-    lock_owner_roles, other_active_owners, parse_id, permissions_of, self_denied,
+    RolePatch, RoleView, STAFF_MANAGE, audit, conflict, declared, is_foreign_key_violation,
+    is_unique_violation, last_owner, lock_owner_roles, other_active_owners, parse_id,
+    permissions_of, self_denied,
 };
 use crate::{Auth, session::db_err};
 
@@ -75,7 +76,12 @@ pub(super) async fn by_names(
     conn: &mut Conn,
     names: &BTreeSet<String>,
 ) -> Result<Vec<RoleRow>, ApiError> {
-    let names: Vec<String> = names.iter().cloned().collect();
+    // No role has a NUL in its name, and Postgres refuses a text with one.
+    let names: Vec<String> = names
+        .iter()
+        .filter(|n| !n.contains('\0'))
+        .cloned()
+        .collect();
     let rows: Vec<Tuple> = kit_db::sqlx::query_as(kit_db::sqlx::AssertSqlSafe(format!(
         "{SELECT} WHERE r.name = ANY($1)"
     )))
@@ -100,11 +106,7 @@ async fn by_id(conn: &mut Conn, id: Uuid, lock: bool) -> Result<RoleRow, ApiErro
 
 /// What holding this role gives (an all-permissions role is every declared permission).
 pub(super) fn effective(auth: &Auth, r: &RoleRow) -> BTreeSet<String> {
-    let mut out: BTreeSet<String> = r.perms.iter().cloned().collect();
-    if r.all_perms {
-        out.extend(auth.config().known_permissions.iter().cloned());
-    }
-    out
+    declared(auth, r.all_perms, &r.perms)
 }
 
 fn view(auth: &Auth, r: &RoleRow) -> RoleView {
@@ -411,14 +413,22 @@ where
         return Err(immutable());
     }
     guard_own_role(&auth, &mut tx, &caller, &role).await?;
+    let in_use = || conflict("role_in_use", "The role still has members");
     if role.members > 0 {
-        return Err(conflict("role_in_use", "The role still has members"));
+        return Err(in_use());
     }
     kit_db::sqlx::query("DELETE FROM auth.roles WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await
-        .map_err(db_err)?;
+        .map_err(|e| {
+            // A grant of the role committed after the members were counted.
+            if is_foreign_key_violation(&e) {
+                in_use()
+            } else {
+                db_err(e)
+            }
+        })?;
     audit(
         &mut tx,
         caller.user,

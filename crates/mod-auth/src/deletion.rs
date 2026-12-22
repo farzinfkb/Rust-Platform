@@ -1,4 +1,4 @@
-//! Account deletion request and data export (decisions §79, AUTH-31).
+//! Account deletion request and data export.
 //!
 //! * The customer files a request with a fresh one-time code (purpose `account_deletion`, sent to
 //!   one of their own verified contacts; a login or contact-change code cannot complete it). The
@@ -8,7 +8,7 @@
 //! * Staff with `users.delete.manage` approve or reject (`admin::deletion`). Approval runs every
 //!   module's [`AccountDataPort::anonymise`] and this module's own erasure in **one transaction**,
 //!   then marks the user `deleted`. The user row stays as a tombstone: orders, invoices and ledger
-//!   rows keep the same id (decisions §7).
+//!   rows keep the same id.
 //! * `GET /me/export` hands the customer a JSON copy of their own data, assembled from this module
 //!   and every port, at most once an hour.
 //!
@@ -30,7 +30,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{Auth, Identifier, OtpRequested, SessionInfo, otp, ratelimit, session};
+use crate::{Auth, Identifier, OtpRequested, otp, ratelimit, session};
 
 /// Wrong-or-right attempts at confirming a deletion, per customer and hour.
 const CONFIRM_PER_HOUR: i64 = 10;
@@ -42,7 +42,7 @@ pub const EXPORT_VERSION: u32 = 1;
 // ---- bodies ---------------------------------------------------------------------------------
 
 /// `POST /me/deletion-request`.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DeletionRequestCreate {
     /// The one-time code sent by `POST /me/deletion-request/otp`.
@@ -56,10 +56,13 @@ pub struct DeletionRequestStatus {
     /// `rejected` (staff said no; `reason` says why). An approved request ends the account, so
     /// nobody can read that state.
     pub status: String,
+    /// Id of the request; `null` when `status` is `none`.
     #[serde(default)]
     pub id: Option<Uuid>,
+    /// When the request was filed; `null` when `status` is `none`.
     #[serde(default)]
     pub requested_at: Option<DateTime<Utc>>,
+    /// When staff decided; `null` while pending and when `status` is `none`.
     #[serde(default)]
     pub decided_at: Option<DateTime<Utc>>,
     /// The staff member's reason, only for `rejected`.
@@ -78,30 +81,48 @@ pub(crate) fn status_example() -> Value {
 pub struct AccountExport {
     /// Layout version of this document.
     pub version: u32,
+    /// When this copy was assembled.
     pub generated_at: DateTime<Utc>,
+    /// Id of the account the data belongs to.
     pub user_id: Uuid,
+    /// Account data and sign-in identities.
     pub profile: ExportProfile,
     /// Module sections by key.
     #[serde(flatten)]
     pub sections: BTreeMap<String, Value>,
 }
 
+/// The account part of an export.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ExportProfile {
+    /// Name shown for the account; `null` when none is set.
     pub display_name: Option<String>,
+    /// Preferred language; `null` when none is chosen.
     pub locale: Option<String>,
+    /// State of the account, `active` for a user who can download an export.
     pub status: String,
+    /// When the account was created.
     pub created_at: DateTime<Utc>,
+    /// Every way the account can be identified at sign-in, oldest first.
     pub identities: Vec<ExportIdentity>,
 }
 
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+/// One sign-in identity of the account.
+#[derive(Clone, Serialize, JsonSchema)]
 pub struct ExportIdentity {
     /// `phone`, `email`, `google` or `telegram`.
     pub kind: String,
+    /// The phone number (`+98...`), the e-mail address, or the account id at Google or Telegram.
     pub value: String,
+    /// When ownership was proven; `null` if it never was.
     pub verified_at: Option<DateTime<Utc>>,
+    /// When the identity was added to the account.
     pub created_at: DateTime<Utc>,
+}
+
+crate::model::redacted_debug! {
+    DeletionRequestCreate {}
+    ExportIdentity { kind, verified_at, created_at }
 }
 
 pub(crate) fn export_example() -> Value {
@@ -154,29 +175,6 @@ fn already_requested() -> ApiError {
     )
 }
 
-/// The caller's customer session (a staff session or an API token is refused).
-fn customer_session(req: &Request) -> Result<SessionInfo, ApiError> {
-    let s = req
-        .extensions()
-        .get::<SessionInfo>()
-        .cloned()
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "not_authenticated",
-                "Sign in required",
-            )
-        })?;
-    if s.kind != "customer" {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "customer_session_required",
-            "customer_session_required",
-        ));
-    }
-    Ok(s)
-}
-
 // ---- shared core ------------------------------------------------------------------------------
 
 /// The first blocker any module reports. A failing port refuses (503): a deletion is never
@@ -201,15 +199,9 @@ pub(crate) async fn first_blocker(
 
 /// Whether the account has staff credentials or holds a staff role. Staff are never deleted here.
 pub(crate) async fn is_staff(conn: &mut PgConnection, user: Uuid) -> Result<bool, ApiError> {
-    kit_db::sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM auth.user_roles ur JOIN auth.roles r ON r.id = ur.role_id
-                         WHERE ur.user_id = $1 AND r.staff)
-             OR EXISTS (SELECT 1 FROM auth.staff_credentials sc WHERE sc.user_id = $1)",
-    )
-    .bind(user)
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(session::db_err)
+    crate::account::is_staff(conn, user)
+        .await
+        .map_err(session::db_err)
 }
 
 /// The verified contact a deletion code goes to: the first of the configured OTP channels the
@@ -248,7 +240,7 @@ async fn otp_target(
 }
 
 /// Locks the user row and returns its status.
-async fn lock_user(conn: &mut PgConnection, user: Uuid) -> Result<String, ApiError> {
+pub(crate) async fn lock_user(conn: &mut PgConnection, user: Uuid) -> Result<String, ApiError> {
     kit_db::sqlx::query_scalar("SELECT status FROM auth.users WHERE id = $1 FOR UPDATE")
         .bind(user)
         .fetch_optional(&mut *conn)
@@ -258,19 +250,10 @@ async fn lock_user(conn: &mut PgConnection, user: Uuid) -> Result<String, ApiErr
 }
 
 /// Erases this module's personal data of `user` and turns the row into a tombstone: identities
-/// (phone, e-mail, Telegram, Google), sessions, tokens, pending sign-in state, roles, the
-/// display name and the locale. The user row stays (status `deleted`).
+/// (phone, e-mail, Telegram, Google), sessions, tokens, one-time codes and pending sign-in state,
+/// roles, the display name and the locale. The user row stays (status `deleted`).
 pub(crate) async fn erase_user(conn: &mut PgConnection, user: Uuid) -> Result<(), ApiError> {
-    // One-time codes addressed to the identities that are about to go.
-    kit_db::sqlx::query(
-        "DELETE FROM auth.otp_challenges
-          WHERE (kind, value) IN (SELECT kind, value FROM auth.identities WHERE user_id = $1)",
-    )
-    .bind(user)
-    .execute(&mut *conn)
-    .await
-    .map_err(session::db_err)?;
-    // Outbox (decisions §112): tell the social channel the Telegram link is gone. Only when there
+    // Outbox: tell the social channel the Telegram link is gone. Only when there
     // was one; the event holds the user id and nothing else.
     let had_telegram: Option<(i32,)> = kit_db::sqlx::query_as(
         "SELECT 1 FROM auth.identities WHERE user_id = $1 AND kind = 'telegram' LIMIT 1",
@@ -292,13 +275,22 @@ pub(crate) async fn erase_user(conn: &mut PgConnection, user: Uuid) -> Result<()
         .map_err(session::db_err)?;
     }
     for sql in [
+        // One-time codes this user asked for, some sent to another contact, then those sent to the
+        // identities that are about to go. Two statements: with OR neither index would serve.
+        "DELETE FROM auth.otp_challenges WHERE user_id = $1",
+        "DELETE FROM auth.otp_challenges
+          WHERE (kind, value) IN (SELECT kind, value FROM auth.identities WHERE user_id = $1)",
+        // These rows hold the Telegram id and name. `value` is text, so only a number is cast.
+        "DELETE FROM auth.telegram_logins WHERE telegram_id IN (
+            SELECT CASE WHEN value ~ '^[0-9]{1,18}$' THEN value::bigint END
+              FROM auth.identities WHERE user_id = $1 AND kind = 'telegram')",
         "DELETE FROM auth.sessions WHERE user_id = $1",
         "DELETE FROM auth.api_tokens WHERE user_id = $1",
         "DELETE FROM auth.staff_challenges WHERE user_id = $1",
         "DELETE FROM auth.google_logins WHERE user_id = $1",
         "DELETE FROM auth.identities WHERE user_id = $1",
         "DELETE FROM auth.user_roles WHERE user_id = $1",
-        // A staff-made contact change may still hold the old e-mail until its mail is handled.
+        // A contact change may still hold the old e-mail until its mail is handled.
         "UPDATE auth.contact_notices SET email = NULL, done_at = COALESCE(done_at, now())
           WHERE user_id = $1 AND done_at IS NULL",
     ] {
@@ -393,7 +385,7 @@ where
     S: Clone + Send + Sync + 'static,
 {
     let auth = Auth::from_ref(&state);
-    let me = customer_session(&req)?;
+    let me = session::customer(&req)?;
     let id = {
         let mut conn = auth.db().pool().acquire().await.map_err(session::db_err)?;
         if is_staff(&mut conn, me.user_id).await? {
@@ -407,9 +399,15 @@ where
         }
         otp_target(&auth, &mut conn, me.user_id).await?
     };
-    otp::issue(&auth, &headers, &id, otp::ACCOUNT_DELETION)
-        .await
-        .map(Json)
+    otp::issue(
+        &auth,
+        &headers,
+        &id,
+        otp::ACCOUNT_DELETION,
+        Some(me.user_id),
+    )
+    .await
+    .map(Json)
 }
 
 /// `POST /me/deletion-request`: checks the code and records the request.
@@ -424,10 +422,10 @@ where
 {
     use axum::extract::FromRequest;
     let auth = Auth::from_ref(&state);
-    let me = customer_session(&req)?;
+    let me = session::customer(&req)?;
     let JsonBody(body) = JsonBody::<DeletionRequestCreate>::from_request(req, &()).await?;
     let p = auth.config().otp.clone();
-    let ip = session::client_ip(&auth, &headers);
+    let ip = ratelimit::client_tag(&auth, &headers);
     ratelimit::hit(
         auth.db(),
         &format!("otp-verify-ip:{ip}"),
@@ -443,16 +441,24 @@ where
     )
     .await?;
 
-    let target = {
-        let mut conn = auth.db().pool().acquire().await.map_err(session::db_err)?;
-        otp_target(&auth, &mut conn, me.user_id).await?
-    };
-    let tx = auth.db().pool().begin().await.map_err(session::db_err)?;
-    // The code first: nothing about the account's state is revealed to a caller without it. A
-    // refusal below drops the transaction, so the code is not used up.
-    let mut tx = otp::consume(&auth, tx, &target, &body.code, otp::ACCOUNT_DELETION).await?;
+    let mut tx = auth.db().pool().begin().await.map_err(session::db_err)?;
+    // The user row is locked before the code, as an erasure does; the other order can deadlock.
+    let status = lock_user(&mut tx, me.user_id).await?;
+    let target = otp_target(&auth, &mut tx, me.user_id).await?;
+    // The code is checked first: nothing about the account's state is revealed to a caller without
+    // it. A refusal below drops the transaction, so the code is not used up.
+    let mut tx = otp::consume(
+        &auth,
+        &headers,
+        tx,
+        &target,
+        &body.code,
+        otp::ACCOUNT_DELETION,
+        Some(me.user_id),
+    )
+    .await?;
 
-    if lock_user(&mut tx, me.user_id).await? != "active" {
+    if status != "active" {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "account_blocked",
@@ -498,7 +504,7 @@ where
     S: Clone + Send + Sync + 'static,
 {
     let auth = Auth::from_ref(&state);
-    let me = customer_session(&req)?;
+    let me = session::customer(&req)?;
     let mut conn = auth.db().pool().acquire().await.map_err(session::db_err)?;
     Ok(Json(latest(&mut conn, me.user_id).await?))
 }
@@ -511,7 +517,7 @@ where
     S: Clone + Send + Sync + 'static,
 {
     let auth = Auth::from_ref(&state);
-    let me = customer_session(&req)?;
+    let me = session::customer(&req)?;
     let done: Option<Uuid> = kit_db::sqlx::query_scalar(
         "UPDATE auth.deletion_requests SET status = 'cancelled', cancelled_at = now()
           WHERE user_id = $1 AND status = 'pending' RETURNING id",
@@ -539,7 +545,7 @@ where
     S: Clone + Send + Sync + 'static,
 {
     let auth = Auth::from_ref(&state);
-    let me = customer_session(&req)?;
+    let me = session::customer(&req)?;
     // Counted before the work, so a failing export cannot be retried in a loop either.
     ratelimit::hit(
         auth.db(),
@@ -646,10 +652,16 @@ impl Auth {
     /// Ports run in the order they were added; the first blocker wins. Without any port nothing
     /// blocks a deletion and the export holds the profile only (tests, development). Call while
     /// building the state, before cloning.
+    ///
+    /// # Panics
+    /// When the state was already cloned.
+    #[allow(clippy::expect_used, reason = "a wiring mistake must stop the start")]
     pub fn with_account_data(mut self, port: std::sync::Arc<dyn AccountDataPort>) -> Self {
-        if let Some(inner) = std::sync::Arc::get_mut(&mut self.0) {
-            inner.account_data.push(port);
-        }
+        // Ignoring a late call would let deletions run without this module's blockers.
+        std::sync::Arc::get_mut(&mut self.0)
+            .expect("Auth::with_account_data must be called before the state is cloned")
+            .account_data
+            .push(port);
         self
     }
 }

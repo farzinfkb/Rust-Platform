@@ -1,4 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! Settings groups through the API: validation, versions, history and migrations.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a failed test should panic"
+)]
 
 use std::collections::BTreeSet;
 
@@ -351,5 +357,337 @@ async fn staff_names_use_the_request_connection_and_never_break_the_save() {
         assert_eq!(r.json["general_by"], name);
         let r = call(&a, "GET", "/api/v1/admin/settings", &[], None).await;
         assert_eq!(r.json["general"], json!({"title": title}));
+    }
+}
+
+#[tokio::test]
+async fn the_change_history_cannot_be_rewritten() {
+    let t = TestDb::new(&[&mod_settings::MIGRATIONS]).await;
+    kit_db::sqlx::query(
+        "INSERT INTO settings.audit (id, group_key, actor_id, before, after)
+         VALUES ($1, 'g', $1, '{}', '{}')",
+    )
+    .bind(Uuid::from_u128(1))
+    .execute(t.db().pool())
+    .await
+    .unwrap();
+    for sql in [
+        "UPDATE settings.audit SET group_key = 'x'",
+        "DELETE FROM settings.audit",
+        "TRUNCATE settings.audit",
+    ] {
+        let e = kit_db::sqlx::query(sql)
+            .execute(t.db().pool())
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("append-only"), "{sql}: {e}");
+    }
+}
+
+const ADMIN: &str = "/api/v1/admin/settings";
+
+#[tokio::test]
+async fn staff_routes_need_their_permission() {
+    let t = TestDb::new(&[&mod_settings::MIGRATIONS]).await;
+    let s = Settings::new(t.db().clone(), Toy, support::lists());
+    let audit = format!("{ADMIN}/audit");
+    let flags = format!("{ADMIN}/flags");
+    let put = async |perms: &[&str]| {
+        call(
+            &app(&s, perms),
+            "PUT",
+            &flags,
+            &[("if-match", "\"1\"")],
+            Some(json!({"maintenance": true})),
+        )
+        .await
+        .status
+    };
+    // Each permission opens its own routes only.
+    for perms in [&[][..], &["admin.access"], &["settings.manage"]] {
+        for uri in [ADMIN, audit.as_str()] {
+            let r = call(&app(&s, perms), "GET", uri, &[], None).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{uri} {perms:?}");
+        }
+    }
+    for perms in [&[][..], &["admin.access"], &["settings.view"]] {
+        assert_eq!(put(perms).await, StatusCode::FORBIDDEN, "{perms:?}");
+    }
+    let rows: i64 = kit_db::sqlx::query_scalar("SELECT count(*) FROM settings.audit")
+        .fetch_one(t.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[tokio::test]
+async fn of_two_concurrent_saves_of_one_version_only_one_wins() {
+    let t = TestDb::new(&[&mod_settings::MIGRATIONS]).await;
+    kit_jobs::migrate(t.db().pool()).await.unwrap();
+    let s = Settings::new(t.db().clone(), Toy, support::lists());
+    let a = app(&s, ALL);
+    let uri = format!("{ADMIN}/general");
+    let save = async |title: &str| {
+        call(
+            &a,
+            "PUT",
+            &uri,
+            &[("if-match", "\"1\"")],
+            Some(json!({"title": title})),
+        )
+        .await
+    };
+    let (x, y) = tokio::join!(save("x"), save("y"));
+    let mut statuses = [x.status, y.status];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::PRECONDITION_FAILED]);
+    let winner = if x.status == StatusCode::OK { "x" } else { "y" };
+    let r = call(&a, "GET", ADMIN, &[], None).await;
+    assert_eq!(r.json["general"]["title"], winner);
+    assert_eq!(r.json["general_version"], 2);
+    let r = call(&a, "GET", &format!("{ADMIN}/audit"), &[], None).await;
+    assert_eq!(r.json["count"], 1);
+}
+
+/// Records every event's fields as text.
+struct Log(std::sync::Arc<std::sync::Mutex<String>>);
+
+impl tracing::Subscriber for Log {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Text<'a>(&'a mut String);
+        impl tracing::field::Visit for Text<'_> {
+            fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                use std::fmt::Write;
+                let _ = writeln!(self.0, "{f}={v:?}");
+            }
+        }
+        event.record(&mut Text(&mut self.0.lock().unwrap()));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn an_unreadable_stored_document_can_be_replaced() {
+    let t = TestDb::new(&[&mod_settings::MIGRATIONS]).await;
+    kit_jobs::migrate(t.db().pool()).await.unwrap();
+    let broken = json!({"maintenance": "stored-value"});
+    kit_db::sqlx::query(
+        "INSERT INTO settings.groups (key, value, version) VALUES ('flags', $1, 3)",
+    )
+    .bind(&broken)
+    .execute(t.db().pool())
+    .await
+    .unwrap();
+    let s = Settings::new(t.db().clone(), Toy, support::lists());
+    let a = app(&s, ALL);
+    let log = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let guard = tracing::subscriber::set_default(Log(log.clone()));
+
+    // Only staff see defaults in its place, and are told so.
+    let r = call(&a, "GET", "/api/v1/settings/public", &[], None).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR);
+    let r = call(&a, "GET", ADMIN, &[], None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json["broken_groups"], json!(["flags"]));
+    let mut conn = t.db().pool().acquire().await.unwrap();
+    let e = mod_settings::read_group::<Flags>(&mut conn, "flags")
+        .await
+        .unwrap_err();
+    assert!(!e.to_string().contains("stored-value"), "{e}");
+    drop(conn);
+
+    let uri = format!("{ADMIN}/flags");
+    let fixed = json!({"maintenance": true});
+    for (version, status) in [
+        ("\"2\"", StatusCode::PRECONDITION_FAILED),
+        ("\"3\"", StatusCode::OK),
+    ] {
+        let hdr = [("if-match", version)];
+        let r = call(&a, "PUT", &uri, &hdr, Some(fixed.clone())).await;
+        assert_eq!(r.status, status, "{}", r.json);
+    }
+    drop(guard);
+
+    let r = call(&a, "GET", ADMIN, &[], None).await;
+    assert_eq!(r.json["flags"], fixed);
+    assert_eq!(r.json["flags_version"], 4);
+    let r = call(&a, "GET", &format!("{ADMIN}/audit"), &[], None).await;
+    assert_eq!(r.json["results"][0]["before"], broken);
+    assert_eq!(r.json["results"][0]["after"], fixed);
+    let log = log.lock().unwrap();
+    assert!(log.contains("does not fit its type"), "{log}");
+    assert!(!log.contains("stored-value"), "{log}");
+}
+
+#[tokio::test]
+async fn a_document_with_a_nul_character_is_a_field_error() {
+    let t = TestDb::new(&[&mod_settings::MIGRATIONS]).await;
+    let s = Settings::new(t.db().clone(), Toy, support::lists());
+    let r = call(
+        &app(&s, ALL),
+        "PUT",
+        &format!("{ADMIN}/general"),
+        &[("if-match", "\"1\"")],
+        Some(json!({"title": "a\u{0}b"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.json);
+    // The kit has texts for this code and answers in Persian unless asked otherwise.
+    let text = kit_http::i18n::KIT_FIELD_MESSAGES
+        .iter()
+        .find(|m| m.code == "field_invalid")
+        .unwrap()
+        .fa;
+    assert_eq!(r.json["error"]["fields"]["title"][0], text);
+}
+
+/// A maintenance switch must reach visitors within the promised minute.
+#[tokio::test]
+async fn no_cache_may_serve_public_settings_for_more_than_a_minute() {
+    let t = TestDb::new(&[&mod_settings::MIGRATIONS]).await;
+    let s = Settings::new(t.db().clone(), Toy, support::lists());
+    for tag in ["\"other\"", "\"t1.1\""] {
+        let req = axum::http::Request::builder()
+            .uri("/api/v1/settings/public")
+            .header(header::IF_NONE_MATCH, tag)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app(&s, &[]).oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=60"
+        );
+    }
+}
+
+#[tokio::test]
+async fn two_broken_groups_are_repaired_one_after_the_other() {
+    let t = TestDb::new(&[&mod_settings::MIGRATIONS]).await;
+    kit_jobs::migrate(t.db().pool()).await.unwrap();
+    kit_db::sqlx::query(
+        r#"INSERT INTO settings.groups (key, value, version)
+           VALUES ('general', '{"title": 7}', 5), ('flags', '{"maintenance": "x"}', 3)"#,
+    )
+    .execute(t.db().pool())
+    .await
+    .unwrap();
+    let s = Settings::new(t.db().clone(), Toy, support::lists());
+    let a = app(&s, ALL);
+
+    let r = call(&a, "GET", ADMIN, &[], None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["broken_groups"], json!(["general", "flags"]));
+    assert_eq!(r.json["general"], json!({"title": ""}));
+    assert_eq!(r.json["general_version"], 5);
+    assert_eq!(r.json["flags_version"], 3);
+
+    let r = call(
+        &a,
+        "PUT",
+        &format!("{ADMIN}/flags"),
+        &[("if-match", "\"3\"")],
+        Some(json!({"maintenance": true})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.etag.as_deref(), Some("\"4\""));
+    assert_eq!(r.json["broken_groups"], json!(["general"]));
+    let r = call(&a, "GET", ADMIN, &[], None).await;
+    assert_eq!(r.json["flags"], json!({"maintenance": true}), "stored");
+
+    let r = call(
+        &a,
+        "PUT",
+        &format!("{ADMIN}/general"),
+        &[("if-match", "\"5\"")],
+        Some(json!({"title": "b"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert!(r.json.get("broken_groups").is_none(), "{}", r.json);
+    let r = call(&a, "GET", "/api/v1/settings/public", &[], None).await;
+    assert_eq!(r.json, json!({"title": "b", "maintenance": true}));
+}
+
+#[test]
+fn the_repair_marker_is_an_optional_documented_field() {
+    let info = ApiInfo {
+        title: "t",
+        version: "1",
+        description: "",
+    };
+    let doc = api().openapi(&info);
+    let view = &doc["components"]["schemas"]["ToyAdmin"];
+    assert_eq!(
+        view["properties"]["broken_groups"]["items"]["$ref"],
+        "#/components/schemas/ToyGroup"
+    );
+    assert!(view["properties"]["general_version"].is_object());
+    let required = view["required"].as_array().unwrap();
+    assert!(!required.contains(&json!("broken_groups")), "{required:?}");
+}
+
+#[tokio::test]
+async fn the_change_history_filters_orders_and_ends() {
+    let t = TestDb::new(&[&mod_settings::MIGRATIONS]).await;
+    // `gone` is a group the app no longer has.
+    for (id, group, actor) in [
+        (1, "flags", 7),
+        (2, "general", 8),
+        (3, "flags", 8),
+        (4, "gone", 8),
+    ] {
+        kit_db::sqlx::query(
+            "INSERT INTO settings.audit (id, group_key, actor_id, before, after, at)
+             VALUES ($1, $2, $3, '{}', '{}', '2026-01-01T00:00:00Z'::timestamptz + $4 * interval '1 s')",
+        )
+        .bind(Uuid::from_u128(id))
+        .bind(group)
+        .bind(Uuid::from_u128(actor))
+        .bind(i32::try_from(id).unwrap())
+        .execute(t.db().pool())
+        .await
+        .unwrap();
+    }
+    let s = Settings::new(t.db().clone(), Toy, support::lists());
+    let a = app(&s, ALL);
+    let eight = Uuid::from_u128(8);
+    for (query, count, want) in [
+        (String::new(), 3, vec![3, 2, 1]),
+        ("ordering=-at".into(), 3, vec![3, 2, 1]),
+        ("ordering=at".into(), 3, vec![1, 2, 3]),
+        (format!("actor_id={eight}"), 2, vec![3, 2]),
+        (format!("actor_id={eight}&group=flags"), 1, vec![3]),
+        ("group=flags&ordering=at".into(), 2, vec![1, 3]),
+        ("page=2&page_size=2".into(), 3, vec![1]),
+        (format!("actor_id={}", Uuid::from_u128(9)), 0, vec![]),
+    ] {
+        let r = call(&a, "GET", &format!("{ADMIN}/audit?{query}"), &[], None).await;
+        assert_eq!(r.status, StatusCode::OK, "{query}: {}", r.json);
+        let ids: Vec<u128> = r.json["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap().parse::<Uuid>().unwrap().as_u128())
+            .collect();
+        assert_eq!(ids, want, "{query}");
+        assert_eq!(r.json["count"], count, "{query}");
+    }
+    for (query, status) in [
+        ("page=3&page_size=2", StatusCode::NOT_FOUND),
+        ("ordering=actor", StatusCode::UNPROCESSABLE_ENTITY),
+        ("actor_id=me", StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let r = call(&a, "GET", &format!("{ADMIN}/audit?{query}"), &[], None).await;
+        assert_eq!(r.status, status, "{query}: {}", r.json);
     }
 }

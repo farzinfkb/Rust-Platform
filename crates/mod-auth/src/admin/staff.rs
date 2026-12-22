@@ -3,28 +3,30 @@
 //! Creating an account shares `crate::staff::insert_staff` with the `staff-create` CLI, so the
 //! password rule exists once. The creator supplies the initial password (it is hashed at once,
 //! never returned and never logged); the answer carries the authenticator enrolment URI exactly
-//! once, with `Cache-Control: no-store`. There is no e-mail invitation yet (decisions §37).
+//! once, with `Cache-Control: no-store`. There is no e-mail invitation yet.
 
 use std::collections::BTreeSet;
 
 use axum::{
     Json,
-    extract::{FromRef, Path, State},
+    extract::{FromRef, State},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
 use kit_api::PageQuery;
 use kit_db::Uuid;
-use kit_http::{ApiError, JsonBody};
+use kit_http::{ApiError, JsonBody, Path, Query};
 use serde_json::json;
 
 use super::users::{Change, change_status, guard_staff, lock_target};
 use super::{
-    AdminStaff, AdminStaffPage, Caller, Qs, StaffCreate, StaffEnrolment, StaffListQuery, audit,
+    AdminStaff, AdminStaffPage, Caller, StaffCreate, StaffEnrolment, StaffListQuery, audit,
     conflict, end_sessions, parse_id, roles, self_denied,
 };
-use crate::staff::{CreateError, insert_staff, new_totp, password_acceptable};
+use crate::staff::{
+    CreateError, clear_factor_failures, insert_staff, new_totp, password_acceptable,
+};
 use crate::{Auth, normalize_email, session::db_err};
 
 type Row = (
@@ -40,7 +42,7 @@ type Row = (
 
 pub(crate) async fn list<S>(
     State(s): State<S>,
-    Qs(q): Qs<StaffListQuery>,
+    Query(q): Query<StaffListQuery>,
 ) -> Result<Json<AdminStaffPage>, ApiError>
 where
     Auth: FromRef<S>,
@@ -230,7 +232,10 @@ where
             .fetch_one(&mut *tx)
             .await
             .map_err(db_err)?;
-    let (sealed, otpauth_uri) = new_totp(&auth, &email);
+    let (sealed, otpauth_uri) = new_totp(&auth, id, &email).map_err(|e| {
+        tracing::error!(error = %e, "cannot seal a TOTP secret");
+        ApiError::internal()
+    })?;
     kit_db::sqlx::query(
         "UPDATE auth.staff_credentials SET totp_sealed = $2, totp_last_step = 0,
                 failed_count = 0, locked_until = NULL, updated_at = now() WHERE user_id = $1",
@@ -242,6 +247,7 @@ where
     .map_err(db_err)?;
     let revoked = end_sessions(&mut tx, id).await?;
     let passkeys = crate::webauthn::remove_all(&mut tx, id).await?;
+    clear_factor_failures(&mut tx, id).await?;
     audit(
         &mut tx,
         caller.user,

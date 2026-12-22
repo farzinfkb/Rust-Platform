@@ -1,4 +1,4 @@
-//! Staff messages to chosen users (decisions §90, NOT-04): in-app only, an explicit id list.
+//! Staff messages to chosen users: in-app only, an explicit id list.
 //!
 //! One transaction does everything: the idempotency/audit row, the directory check and one
 //! `notifications` row per delivered user. A retry with the same `Idempotency-Key` finds the
@@ -21,6 +21,7 @@ use crate::Inbox;
 use crate::admin::Problems;
 use crate::api::{Caller, db_err};
 use crate::catalog::InboxCatalog;
+use crate::erased::erased_among;
 use crate::model::{
     MAX_BODY, MAX_REASON, MAX_RECIPIENTS, MAX_TITLE, MIN_REASON, SendNotification, SendResult,
 };
@@ -172,20 +173,19 @@ where
 
     // Who exists and who is erased, by the directory (unknown ids are simply absent).
     let id_list: Vec<Uuid> = ids.iter().copied().collect();
+    // Before the directory is asked: from here on nobody in the list can be erased.
+    let erased = erased_among(&mut tx, &id_list).await.map_err(db_err)?;
     let found = w.users().summaries(&mut tx, &id_list).await.map_err(|e| {
         tracing::error!(error = %e, "inbox user directory error");
         ApiError::internal()
     })?;
-    let live: BTreeSet<Uuid> = found
+    let (deleted, live): (Vec<_>, Vec<_>) = found
         .iter()
-        .filter(|u| u.status != "deleted")
-        .map(|u| u.id)
-        .collect();
-    let skipped_deleted = found.iter().filter(|u| u.status == "deleted").count();
-    let skipped_unknown = ids
-        .iter()
-        .filter(|id| !found.iter().any(|u| u.id == **id))
-        .count();
+        .partition(|u| u.status == "deleted" || erased.contains(&u.id));
+    let live: BTreeSet<Uuid> = live.iter().map(|u| u.id).collect();
+    let skipped_deleted = deleted.len();
+    let known: BTreeSet<Uuid> = found.iter().map(|u| u.id).collect();
+    let skipped_unknown = ids.difference(&known).count();
     let targets: Vec<Uuid> = ids.iter().copied().filter(|id| live.contains(id)).collect();
 
     if !targets.is_empty() {
@@ -205,10 +205,7 @@ where
         .await
         .map_err(db_err)?;
         // One signal per recipient, delivered on commit, so open bells update.
-        sqlx::query("SELECT pg_notify($1, 'u:' || u::text) FROM unnest($2::uuid[]) AS u")
-            .bind(crate::stream::CHANNEL)
-            .bind(&targets)
-            .execute(&mut *tx)
+        crate::stream::notify_users(&mut tx, &targets)
             .await
             .map_err(db_err)?;
     }

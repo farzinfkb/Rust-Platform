@@ -17,14 +17,18 @@ pub const MAX_TELEGRAM_BODY_CHARS: usize = 4000;
 /// The module's own event: the login-code message. Every other event key belongs to the app.
 pub const AUTH_OTP: &str = "auth.otp";
 
+/// The channel a customisable message is written for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Channel {
+    /// E-mail, with a subject and a body.
     Email,
+    /// Telegram message, body only.
     Telegram,
 }
 
 impl Channel {
+    /// Stable name, as serialized and stored.
     pub fn key(self) -> &'static str {
         match self {
             Channel::Email => "email",
@@ -32,6 +36,7 @@ impl Channel {
         }
     }
 
+    /// Inverse of [`Channel::key`]; `None` for any other string.
     pub fn parse(s: &str) -> Option<Channel> {
         match s {
             "email" => Some(Channel::Email),
@@ -48,6 +53,7 @@ impl Channel {
         }
     }
 
+    /// Whether messages of this channel have a subject (only e-mail does).
     pub fn has_subject(self) -> bool {
         self == Channel::Email
     }
@@ -56,12 +62,16 @@ impl Channel {
 /// A static text in the three panel languages (Persian is the fallback of the API).
 #[derive(Debug, Clone, Copy)]
 pub struct Text {
+    /// Persian text.
     pub fa: &'static str,
+    /// English text.
     pub en: &'static str,
+    /// Arabic text.
     pub ar: &'static str,
 }
 
 impl Text {
+    /// The text in locale `l`.
     pub fn get(&self, l: kit_http::i18n::Locale) -> &'static str {
         use kit_http::i18n::Locale;
         match l {
@@ -72,6 +82,7 @@ impl Text {
     }
 }
 
+/// Builds a [`Text`] from its three languages, in the order Persian, English, Arabic.
 pub const fn text(fa: &'static str, en: &'static str, ar: &'static str) -> Text {
     Text { fa, en, ar }
 }
@@ -79,10 +90,14 @@ pub const fn text(fa: &'static str, en: &'static str, ar: &'static str) -> Text 
 /// One variable a template may use.
 #[derive(Debug, Clone, Copy)]
 pub struct Var {
+    /// Placeholder name, written `{{name}}`: a lowercase ASCII letter, then lowercase letters,
+    /// digits or `_`, at most 32 characters.
     pub name: &'static str,
+    /// What the value is, shown to staff who edit templates.
     pub description: Text,
     /// Example value for the preview (Persian digits where the real text uses them).
     pub sample: &'static str,
+    /// Example value for the preview of `fa` entries.
     pub sample_fa: &'static str,
     /// The body must contain it (saving without it is refused).
     pub required: bool,
@@ -90,6 +105,8 @@ pub struct Var {
     pub secret: bool,
 }
 
+/// An optional, non-secret variable with the same preview sample in every language. Set the other
+/// fields with struct syntax when that is not enough.
 pub const fn var(name: &'static str, description: Text, sample: &'static str) -> Var {
     Var {
         name,
@@ -104,17 +121,24 @@ pub const fn var(name: &'static str, description: Text, sample: &'static str) ->
 /// One customisable message: event × channel × locale with its default text.
 #[derive(Debug)]
 pub struct Entry {
+    /// Event key, at most 64 characters (checked by [`check_catalog`]).
     pub event: &'static str,
+    /// Channel the text is for.
     pub channel: Channel,
+    /// Language of the text: `fa`, `en` or `ar`.
     pub locale: &'static str,
+    /// What the message is, shown to staff.
     pub description: Text,
     /// E-mail only.
     pub subject: Option<&'static str>,
+    /// Default body, with `{{name}}` placeholders.
     pub body: &'static str,
+    /// The only placeholders the subject and body may use.
     pub vars: &'static [Var],
 }
 
 impl Entry {
+    /// The allowed variable called `name`; `None` when the entry does not have it.
     pub fn var(&self, name: &str) -> Option<&'static Var> {
         self.vars.iter().find(|v| v.name == name)
     }
@@ -222,11 +246,13 @@ impl NotifyCatalog {
         OWN_ENTRIES.iter().chain(self.entries.iter())
     }
 
+    /// The entry of one event, channel and locale; `None` when there is none (no locale fallback).
     pub fn find(&self, event: &str, channel: Channel, locale: &str) -> Option<&'static Entry> {
         self.all()
             .find(|e| e.event == event && e.channel == channel && e.locale == locale)
     }
 
+    /// The preference category with this key; `None` when the catalog has none.
     pub fn category(&self, key: &str) -> Option<&'static CategoryDef> {
         self.categories.iter().find(|c| c.key == key)
     }
@@ -252,6 +278,10 @@ pub(crate) fn find_own(event: &str, channel: Channel, locale: &str) -> Option<&'
 /// within its channel's limits, no app entry for [`AUTH_OTP`], unique category keys, the two
 /// module categories with their flags, and every entry's event in a known category or none.
 /// Apps call it in a test.
+///
+/// # Errors
+///
+/// A sentence for the developer about the first problem found.
 pub fn check_catalog(c: &NotifyCatalog) -> Result<(), String> {
     let all: Vec<&Entry> = c.all().collect();
     for (i, a) in all.iter().enumerate() {
@@ -319,7 +349,7 @@ pub fn check_catalog(c: &NotifyCatalog) -> Result<(), String> {
 
 /// Why a template is not acceptable.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TemplateError {
+pub(crate) enum TemplateError {
     /// `{{` without `}}`, or a lone `}}`.
     Syntax,
     /// A placeholder that is not on the allow-list (or is not even a name).
@@ -377,7 +407,7 @@ fn parse(t: &str) -> Result<Vec<Piece<'_>>, TemplateError> {
 }
 
 /// Names a template uses (in order, repeated names once), or the first syntax/name problem.
-pub fn variables_used(t: &str) -> Result<Vec<String>, TemplateError> {
+pub(crate) fn variables_used(t: &str) -> Result<Vec<String>, TemplateError> {
     let mut seen: Vec<String> = Vec::new();
     for p in parse(t)? {
         if let Piece::Var(n) = p
@@ -391,7 +421,7 @@ pub fn variables_used(t: &str) -> Result<Vec<String>, TemplateError> {
 
 /// Fills the placeholders. A placeholder without a value is an error; values are inserted as
 /// they are (one pass: a value containing `{{x}}` is not expanded again).
-pub fn render(t: &str, values: &[(&str, &str)]) -> Result<String, TemplateError> {
+pub(crate) fn render(t: &str, values: &[(&str, &str)]) -> Result<String, TemplateError> {
     let mut out = String::with_capacity(t.len() + 32);
     for p in parse(t)? {
         match p {
@@ -407,16 +437,16 @@ pub fn render(t: &str, values: &[(&str, &str)]) -> Result<String, TemplateError>
 
 /// A checked template field, ready to be stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Checked {
+pub(crate) struct Checked {
     pub subject: Option<String>,
     pub body: String,
 }
 
 /// One validation problem: `(field, code, variable)`.
-pub type Issue = (&'static str, &'static str, Option<String>);
+pub(crate) type Issue = (&'static str, &'static str, Option<String>);
 
 /// CRLF to LF, outer whitespace trimmed.
-pub fn normalize(s: &str) -> String {
+pub(crate) fn normalize(s: &str) -> String {
     s.replace("\r\n", "\n")
         .replace('\r', "\n")
         .trim()
@@ -429,7 +459,11 @@ fn has_bad_control(s: &str, allow_newline: bool) -> bool {
 }
 
 /// Full validation of a subject and body for an entry. Returns every problem found.
-pub fn validate(entry: &Entry, subject: Option<&str>, body: &str) -> Result<Checked, Vec<Issue>> {
+pub(crate) fn validate(
+    entry: &Entry,
+    subject: Option<&str>,
+    body: &str,
+) -> Result<Checked, Vec<Issue>> {
     let mut issues: Vec<Issue> = Vec::new();
     let body = normalize(body);
     let subject = subject.map(normalize).filter(|s| !s.is_empty());
@@ -496,7 +530,11 @@ fn check_vars(entry: &Entry, field: &'static str, text: &str, subject: bool, out
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        reason = "a failed test should panic"
+    )]
 
     use super::*;
 

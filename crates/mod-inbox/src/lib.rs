@@ -8,17 +8,24 @@
 //! * Every endpoint is scoped to the caller; another user's id answers 404.
 //! * `link` is always an app-relative path under the catalog's [`InboxCatalog::LINK_PREFIX`],
 //!   checked by one rule ([`valid_link`]) on every write path.
+//! * The app registers [`AccountDataService`] with its account deletion; without it a deleted
+//!   user's notifications stay and new ones are still stored.
 
+mod account;
 mod audit_source;
+pub use account::AccountDataService;
 pub use audit_source::AuditService;
 mod admin;
 mod api;
 mod catalog;
+mod erased;
 mod messages;
 mod model;
 mod plans;
 mod send;
 mod stream;
+#[cfg(test)]
+mod toy;
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -37,6 +44,7 @@ pub use model::{
 };
 pub use plans::{NewNotification, insert_plans};
 
+/// Forward-only migrations of the `inbox` Postgres schema, for the app to run through `kit_db`.
 pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
     schema: "inbox",
     baseline: None,
@@ -61,14 +69,45 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             name: "audience_free",
             sql: include_str!("../migrations/0004_audience_free.sql"),
         },
+        Migration {
+            version: 5,
+            name: "audit_indexes",
+            sql: include_str!("../migrations/0005_audit_indexes.sql"),
+        },
     ],
 };
 
 /// `notifications.manage` writes staff broadcasts; `notifications.send` sends a message to chosen
-/// users (decisions §90, seeded into no role); the customer endpoints are the caller's own data.
+/// users (seeded into no role); the customer endpoints are the caller's own data.
 pub const PERMISSIONS: &[&str] = &["notifications.manage", "notifications.send"];
 
 /// Module state: the database, for the app's catalog `C`.
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::sync::Arc;
+///
+/// use kit_db::Db;
+/// use mod_inbox::{Inbox, InboxCatalog};
+/// use ports::users::UserDirectoryPort;
+///
+/// /// `C` is the app's catalog; `shutdown` resolves when the process is asked to stop.
+/// async fn inbox<C: InboxCatalog>(
+///     db: Db,
+///     users: Arc<dyn UserDirectoryPort>,
+///     shutdown: tokio::sync::oneshot::Receiver<()>,
+/// ) -> Inbox<C> {
+///     let inbox = Inbox::<C>::new(db, users);
+///     // Feeds the live notification stream; once per process.
+///     let _listener = inbox
+///         .start_listener(async move {
+///             let _ = shutdown.await;
+///         })
+///         .await;
+///     inbox
+/// }
+/// ```
 pub struct Inbox<C> {
     db: Db,
     /// Account creation times: a user does not see broadcasts from before they joined.
@@ -90,6 +129,9 @@ impl<C> Clone for Inbox<C> {
 }
 
 impl<C: InboxCatalog> Inbox<C> {
+    /// Module state over `db`, with `users` answering who exists and when they joined.
+    ///
+    /// Streams receive live updates only after [`Inbox::start_listener`].
     pub fn new(db: Db, users: Arc<dyn UserDirectoryPort>) -> Self {
         Inbox {
             db,
@@ -105,6 +147,7 @@ impl<C> Inbox<C> {
         &*self.users
     }
 
+    /// The database that holds the `inbox` schema.
     pub fn db(&self) -> &Db {
         &self.db
     }
@@ -223,7 +266,7 @@ where
         )
         .doc(
             "admin-notifications",
-            "Create a broadcast for all users, customers or resellers (plain text, optional /panel/ link and time window)",
+            "Create a broadcast for one of the audiences the application defines (plain text, optional panel link and time window)",
         )
         .body::<CreateBroadcast<C::Audience>>()
         .returns::<Broadcast<C::Audience>>(201, model::broadcast_example)

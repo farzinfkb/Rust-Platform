@@ -1,28 +1,38 @@
-//! Media library (decisions §7, §33): files live in S3-compatible storage (Garage), the API only
-//! hands out presigned URLs and never carries file bytes.
+//! Media library: files live in S3-compatible storage (Garage), and browsers send and fetch them
+//! there with presigned URLs. The server itself moves whole files only for renditions and
+//! [`Media::import_image`].
 //!
 //! * Upload: `POST /api/v1/media/uploads` validates the purpose's rules (MIME types, size,
 //!   permission), records a `pending` row and returns a presigned `PUT` (10 minutes, content type
 //!   and length signed). The browser sends the file straight to storage, then
-//!   `POST /api/v1/media/{id}/complete` checks the object (HEAD: size, content type) and marks it
-//!   `ready`. A mismatching object is removed.
+//!   `POST /api/v1/media/{id}/complete` checks the object and marks it `ready`: size and content
+//!   type (HEAD), then the first bytes, which must be of an image or a PDF when that was
+//!   announced (skipped when the store has no [`ObjectStore::first_bytes`]). A mismatching object
+//!   is removed. What an upload URL can do after that: [`MediaConfig::conditional_put`].
 //! * Read: `GET /api/v1/media/{id}`: public objects have a permanent URL, private ones a 5-minute
 //!   presigned GET for the uploader, staff with the purpose's view permission, and whoever a
 //!   registered [`ports::media::MediaAccessPort`] allows.
 //! * Staff library `media.manage`: list with filters, soft delete. A job removes the object
 //!   ([`PURGE_JOB`]); another ([`CLEANUP_JOB`], scheduled hourly) retires uploads still pending
-//!   after 24 hours.
+//!   after 24 hours and removes files the first one could not.
 //! * Object keys are `<purpose>/<yyyy>/<mm>/<uuidv7>.<ext>` (extension from the checked MIME
 //!   type); the user's file name is display metadata only. Logs carry ids and error text only.
 //! * Without storage configuration the module is disabled: uploads and reads answer 503
 //!   `media_unavailable` and `features.media` of the public config is `false`.
 //!
-//! * Image variants (SEO-14, decisions §83): a job makes AVIF and WebP renditions of public site
+//! * Image variants: a job makes AVIF and WebP renditions of public site
 //!   images; see `variants`.
 //!
 //! TODO: owner-initiated delete, moving files to cold storage after 30 days.
 
-#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        reason = "a failed test should panic"
+    )
+)]
 
 mod account;
 mod admin;
@@ -51,7 +61,7 @@ use ports::media::MediaAccessPort;
 
 pub use account::AccountDataService;
 pub use config::MediaConfig;
-pub use core::{CLEANUP_JOB, PURGE_JOB};
+pub use core::{CLEANUP_JOB, MediaJobError, PURGE_JOB};
 pub use import::{ImportedImage, check_image_file, sniff_png_or_webp};
 pub use lookup::MediaLookup;
 pub use messages::MESSAGES;
@@ -65,11 +75,12 @@ pub use purpose::{
 };
 pub use store::{ObjectHead, ObjectStore, S3Store, StoreError};
 pub use transcode::{
-    EncodedVariant, ImageCrateTranscoder, ImageTranscoder, MAX_SOURCE_PIXELS, MAX_SOURCE_SIDE,
-    TranscodeError, Transcoded, VariantFormat,
+    EncodedVariant, ImageCrateTranscoder, ImageTranscoder, MAX_RENDITION_WIDTH, MAX_SOURCE_PIXELS,
+    MAX_SOURCE_SIDE, TranscodeError, Transcoded, VariantFormat,
 };
 pub use variants::{RENDITION_POLICY, VARIANTS_JOB, VARIANTS_SWEEP_JOB, VariantsOutcome};
 
+/// Forward-only migrations of the `media` Postgres schema, for the app to run through `kit_db`.
 pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
     schema: "media",
     baseline: None,
@@ -119,6 +130,11 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             name: "rendition_policy_v2",
             sql: include_str!("../migrations/0009_rendition_policy_v2.sql"),
         },
+        Migration {
+            version: 10,
+            name: "live_index",
+            sql: include_str!("../migrations/0010_live_index.sql"),
+        },
     ],
 };
 
@@ -142,6 +158,29 @@ struct Inner<P> {
 
 /// Module state over the app's purposes `P`: the database, the storage (when configured) and the
 /// extra read-access rules.
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::sync::Arc;
+///
+/// use kit_db::Db;
+/// use kit_egress::Egress;
+/// use mod_media::{ImageCrateTranscoder, Media, MediaConfig, MediaPurpose, S3Store};
+///
+/// /// `P` is the app's purpose enum.
+/// fn media<P: MediaPurpose>(db: Db, egress: Arc<Egress>) -> Result<Media<P>, String> {
+///     let media = Media::new(db);
+///     let var = |name: &str| std::env::var(name).ok();
+///     let Some(config) = MediaConfig::from_lookup(&var, true)? else {
+///         return Ok(media); // no storage configured: the module stays disabled
+///     };
+///     let store = Arc::new(S3Store::new(config.clone(), egress));
+///     Ok(media
+///         .with_storage(config, store)
+///         .with_transcoder(Arc::new(ImageCrateTranscoder)))
+/// }
+/// ```
 #[derive(Clone)]
 pub struct Media<P: MediaPurpose>(Arc<Inner<P>>);
 
@@ -156,8 +195,8 @@ impl<P: MediaPurpose> Media<P> {
         }))
     }
 
-    /// Turns the module on: presigned URLs come from `config`, the server's own HEAD and DELETE
-    /// calls go through `store` ([`S3Store`] in production, a fake in tests).
+    /// Turns the module on: presigned URLs come from `config`, the server's own calls
+    /// go through `store` ([`S3Store`] in production, a fake in tests).
     #[must_use]
     pub fn with_storage(mut self, config: MediaConfig, store: Arc<dyn ObjectStore>) -> Self {
         Arc::make_mut(&mut self.0).storage = Some(Storage { config, store });
@@ -177,6 +216,7 @@ impl<P: MediaPurpose> Media<P> {
         self.0.storage.is_some()
     }
 
+    /// The database that holds the `media` schema.
     pub fn db(&self) -> &Db {
         &self.0.db
     }

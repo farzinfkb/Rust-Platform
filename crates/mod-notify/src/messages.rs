@@ -3,6 +3,8 @@
 
 use kit_http::i18n::Message;
 
+/// Persian, Arabic and English texts of the error and field codes this module returns, for the
+/// app's error translation.
 pub static MESSAGES: &[Message] = &[
     Message {
         code: "notification_locked",
@@ -58,7 +60,7 @@ pub static MESSAGES: &[Message] = &[
         ar: "هذه القناة ليس لها موضوع.",
         en: "This channel has no subject.",
     },
-    // Marketing campaigns (decisions §100).
+    // Marketing campaigns.
     Message {
         code: "campaign_not_draft",
         fa: "این کمپین دیگر پیش‌نویس نیست و ویرایش یا ارسال دوباره ندارد.",

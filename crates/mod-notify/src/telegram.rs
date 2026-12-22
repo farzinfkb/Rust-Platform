@@ -1,26 +1,32 @@
-//! Telegram Bot API `sendMessage` (staff alerts, NOT-08/09). Plain text only (no parse mode), so
+//! Telegram Bot API `sendMessage` (staff alerts). Plain text only (no parse mode), so
 //! nothing in a message can be read as markup.
 
 use std::{sync::Arc, time::Duration};
 
-use kit_egress::{Egress, Secret};
+use kit_egress::{Egress, ResponseExt as _, Secret};
 use serde_json::{Value, json};
 
 use crate::NotifyError;
 
+/// Production origin of the Telegram Bot API.
 pub const DEFAULT_TELEGRAM_BASE_URL: &str = "https://api.telegram.org";
 /// Used when Telegram answers 429 without a usable `retry_after`.
 const DEFAULT_RETRY_AFTER_SECS: u64 = 30;
 /// Telegram refuses longer texts; messages are cut here instead.
 const MAX_TEXT_CHARS: usize = 4000;
+/// Largest answer read from the API.
+const MAX_ANSWER: usize = 64 * 1024;
 
+/// Settings of the Telegram adapter.
 #[derive(Clone)]
 pub struct TelegramConfig {
+    /// Bot token. It is part of the request path, so request URLs are secret too.
     pub bot_token: Secret,
     /// Overridable for tests.
     pub base_url: String,
 }
 
+/// Sends messages as a Telegram bot.
 #[derive(Clone)]
 pub struct Telegram {
     cfg: TelegramConfig,
@@ -28,11 +34,20 @@ pub struct Telegram {
 }
 
 impl Telegram {
+    /// An adapter that sends its requests through `egress`.
     pub fn new(cfg: TelegramConfig, egress: Arc<Egress>) -> Self {
         Telegram { cfg, egress }
     }
 
     /// Sends `text` to `chat_id` (a numeric id or `@channel`). Link previews are off.
+    ///
+    /// # Errors
+    ///
+    /// * [`NotifyError::BadRecipient`]: an empty chat id or text.
+    /// * [`NotifyError::RateLimited`]: with the wait Telegram asked for.
+    /// * [`NotifyError::Unreachable`]: no answer, a 5xx, or an answer over 64 KB.
+    /// * [`NotifyError::Provider`]: any other HTTP status, for example 403 when the bot is blocked.
+    /// * [`NotifyError::BadResponse`]: a 2xx that does not say `ok`.
     pub async fn send_message(&self, chat_id: &str, text: &str) -> Result<(), NotifyError> {
         if chat_id.trim().is_empty() || text.trim().is_empty() {
             return Err(NotifyError::BadRecipient);
@@ -64,7 +79,10 @@ impl Telegram {
             .await
             .map_err(|_| NotifyError::Unreachable)?;
         let status = resp.status().as_u16();
-        let bytes = resp.bytes().await.map_err(|_| NotifyError::Unreachable)?;
+        let bytes = resp
+            .bytes_capped(MAX_ANSWER)
+            .await
+            .map_err(|_| NotifyError::Unreachable)?;
         let v: Option<Value> = serde_json::from_slice(&bytes).ok();
         match status {
             429 => Err(NotifyError::RateLimited {

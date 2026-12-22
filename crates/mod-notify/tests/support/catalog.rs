@@ -1,7 +1,10 @@
 //! A shop's messages as a test app catalog: event keys, their variables and default texts, the
 //! preference categories and which category an event belongs to.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared by several test binaries, not all use everything"
+)]
 
 use mod_notify::{
     CAT_MARKETING, CAT_SECURITY, CategoryDef, Channel, Entry, NotifyCatalog, Text, Var, text, var,
@@ -17,14 +20,14 @@ pub const FX_DONE: &str = "fx.request.done";
 pub const FX_FAILED: &str = "fx.request.failed";
 pub const ORDER_EXPIRY_REMINDER: &str = "orders.expiry_reminder";
 pub const REFERRAL_REWARDED: &str = "referral.rewarded";
-/// Ordinary order mails (decisions §77). `ORDER_PAID` and `ORDER_REFUNDED` are outbox kinds;
+/// Ordinary order mails. `ORDER_PAID` and `ORDER_REFUNDED` are outbox kinds;
 /// `orders.in_progress` and `orders.completed` are the two targets of `orders.order_status_changed`
 /// that are mailed.
 pub const ORDER_PAID: &str = "orders.invoice_paid";
 pub const ORDER_IN_PROGRESS: &str = "orders.in_progress";
 pub const ORDER_COMPLETED: &str = "orders.completed";
 pub const ORDER_REFUNDED: &str = "orders.order_refunded";
-/// Support replaced a customer's phone or e-mail (decisions §64).
+/// Support replaced a customer's phone or e-mail.
 pub const CONTACT_CHANGED_BY_STAFF: &str = "auth.contact_changed_by_staff";
 
 const LOW_STOCK_VARS: &[Var] = &[
@@ -175,7 +178,7 @@ const FX_FAILED_VARS: &[Var] = &[
     ),
 ];
 
-/// Order expiry reminder (decisions §58). `product` is the product name in the template's
+/// Order expiry reminder. `product` is the product name in the template's
 /// language; `days` is a phrase ("3 days"), `date` the Tehran-local expiry date (Jalali for
 /// Persian, ISO for the others).
 const ORDER_EXPIRY_VARS: &[Var] = &[

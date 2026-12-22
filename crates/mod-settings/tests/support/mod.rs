@@ -1,5 +1,8 @@
 //! A small catalog for the module's own tests: two groups with typed documents.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared by several test binaries, not all use everything"
+)]
 
 use async_trait::async_trait;
 use kit_http::ApiError;

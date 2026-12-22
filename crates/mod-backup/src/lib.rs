@@ -1,4 +1,4 @@
-//! Daily encrypted database backup to Telegram (decisions §70). Off unless configured.
+//! Daily encrypted database backup to Telegram. Off unless configured.
 //!
 //! * **Job** `backup.run`, scheduled once a day at `BACKUP_HOUR_UTC`. Runs `pg_dump
 //!   --format=custom` as a child process (timeout, connection from `PG*` variables built from
@@ -6,14 +6,31 @@
 //!   [age](https://age-encryption.org) into a 0600 temp file (deleted afterwards), splits the
 //!   encrypted file into parts (default 20 MB, never above 45 MB) and sends each with `sendDocument` through
 //!   kit-egress, with retries.
+//! * **Missed days**: a run is not made up for. If no server is up at the backup hour, that day has no
+//!   backup; pick an hour without planned downtime.
+//! * **One at a time**: two servers never dump at once. A job that starts while another run is going
+//!   fails with `backup_running` and is retried by kit-jobs; if the other run outlasts the retries, the
+//!   job ends `dead`, where the dead-job alert shows it. A server that died gives the lock back after
+//!   about 35 seconds, before the retries end. For a "run now" button call [`Backup::run_now`], which
+//!   says [`BackupError::Running`] at once.
 //! * **Key**: the server only knows the age *public* key (`BACKUP_AGE_RECIPIENT`); the private
 //!   key stays with the owner, offline.
 //! * **Records**: `backup.runs` (when, size, parts, sha256, status, error code) and the staff
 //!   read endpoint `GET /api/v1/admin/backups` (`settings.manage`, not an MCP tool).
+//! * **Interrupted runs**: when the job is stopped, `pg_dump` is killed. After a crash the next run
+//!   marks the unfinished record `failed` (`interrupted`) and deletes the temp file it left.
+//! * **Restore**: see the crate's `README.md`.
 //! * Captions carry the date, the part number and the sha256 of the whole encrypted file; logs
 //!   carry sizes and codes. No token, chat id, dump content or tool output is ever logged.
 
-#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        reason = "a failed test should panic"
+    )
+)]
 
 mod admin;
 mod config;
@@ -21,6 +38,7 @@ mod core;
 mod dump;
 mod model;
 mod pipeline;
+mod target;
 mod telegram;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -29,15 +47,17 @@ use axum::extract::FromRef;
 use kit_api::{Access, ErrorSpec, Method, Route};
 use kit_db::{Db, Migration, ModuleMigrations};
 
-pub use config::{
-    BackupSettings, DEFAULT_HOUR_UTC, DEFAULT_PART_MB, DEFAULT_TIMEOUT_SECS, DbTarget,
-};
+pub use config::{BackupSettings, DEFAULT_HOUR_UTC, DEFAULT_PART_MB, DEFAULT_TIMEOUT_SECS};
 pub use core::{BackupError, RunReport};
 pub use dump::{DumpError, Dumper, PgDump};
+/// Stops a [`Dumper`]; re-exported because it is part of that trait.
+pub use kit_jobs::CancellationToken;
 pub use model::{BackupList, BackupRun};
 pub use pipeline::MAX_PART_BYTES;
+pub use target::DbTarget;
 pub use telegram::{Document, DocumentSink, SendError, TELEGRAM_BASE_URL, TelegramBackup};
 
+/// Forward-only migrations of the `backup` schema, which holds the run records.
 pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
     schema: "backup",
     items: &[Migration {
@@ -85,6 +105,11 @@ impl Backup {
 
     /// Production wiring. `settings = None` is the off state. `database_url` is the app's
     /// `DATABASE_URL`; calls to Telegram go through `egress`.
+    ///
+    /// # Errors
+    ///
+    /// If `database_url` is not a postgres URL [`DbTarget::from_url`] can follow (only checked when
+    /// `settings` is `Some`).
     pub fn from_settings(
         db: Db,
         settings: Option<BackupSettings>,
@@ -95,6 +120,7 @@ impl Backup {
             return Ok(Backup::new(db));
         };
         let target = DbTarget::from_url(database_url)?;
+        target::check_pem_variables(|name| std::env::var(name).ok())?;
         let timeout = Duration::from_secs(s.timeout_secs);
         let dumper = Arc::new(PgDump::new(s.pg_dump, target, timeout));
         let sink = Arc::new(TelegramBackup::new(
@@ -157,10 +183,12 @@ impl Backup {
         }))
     }
 
+    /// Whether backups are configured; when `false`, [`Backup::run_job`] does nothing.
     pub fn enabled(&self) -> bool {
         self.0.active.is_some()
     }
 
+    /// UTC hour of the daily run; `None` when the backup is off.
     pub fn hour_utc(&self) -> Option<u8> {
         self.0.active.as_ref().map(|a| a.hour_utc)
     }
@@ -171,6 +199,7 @@ impl Backup {
         self.hour_utc().map(|h| format!("0 {h} * * *"))
     }
 
+    /// The database holding the run records.
     pub fn db(&self) -> &Db {
         &self.0.db
     }

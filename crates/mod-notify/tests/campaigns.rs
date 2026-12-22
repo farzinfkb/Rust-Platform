@@ -1,390 +1,26 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a failed test should panic"
+)]
 
-//! Managed marketing e-mail campaigns (NOT-13, decisions §100): consent filtering, the count
+//! Managed marketing e-mail campaigns: consent filtering, the count
 //! preview, the test mail, send and cancel, the one-click unsubscribe and permissions.
 
-#[path = "support/catalog.rs"]
-mod shop;
+#[path = "support/campaigns.rs"]
+mod support;
 
 use std::collections::{BTreeSet, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use axum::{
-    Router,
-    body::Body,
-    extract::Request,
-    http::{HeaderMap, StatusCode},
-    middleware::{self, Next},
-    response::Response,
-};
-use chrono::{DateTime, Utc};
-use http_body_util::BodyExt;
-use kit_api::{Api, Principal};
-use kit_db::{Uuid, testing::TestDb};
-use mod_notify::{
-    CampaignDeps, CustomerMail, MailSink, Notify, NotifyError, Providers, RunConfig, SignerLabels,
-    UnsubscribeSigner,
-};
-use ports::{
-    PgConnection, PortError,
-    orders::PaidCustomersPort,
-    users::{StaffMember, UserDirectoryPort, UserSummary},
-};
+use axum::http::StatusCode;
+use chrono::Utc;
+use kit_db::Uuid;
+use mod_notify::{CampaignDeps, Notify, NotifyError, UnsubscribeSigner};
 use serde_json::{Value, json};
-use tower::ServiceExt;
-
-const LABELS: SignerLabels = SignerLabels {
-    key: b"test.notify.unsubscribe.key.v1",
-    mac: b"test.notify.unsubscribe.mac.v1",
+use support::{
+    BASE, BrokenDir, Dir, Env, LABELS, STAFF, call, call_form, create, draft, get, send, uid,
 };
-
-const STAFF: u128 = 100;
-const BASE: &str = "https://app.test";
-
-fn uid(n: u128) -> Uuid {
-    Uuid::from_u128(n)
-}
-
-/// Users 1..=8 are active with an address (odd = English, even = Persian); 9 has no address and
-/// 10 is blocked; the staff member 100 has an address.
-struct Dir;
-
-#[async_trait::async_trait]
-impl UserDirectoryPort for Dir {
-    async fn summaries(
-        &self,
-        _c: &mut PgConnection,
-        ids: &[Uuid],
-    ) -> Result<Vec<UserSummary>, PortError> {
-        Ok(ids
-            .iter()
-            .map(|id| {
-                let n = id.as_u128();
-                UserSummary {
-                    id: *id,
-                    created_at: Utc::now(),
-                    status: if n == 10 { "blocked" } else { "active" }.into(),
-                    verified_phone: None,
-                    display_name: None,
-                    verified_email: (n != 9).then(|| format!("u{n}@example.test")),
-                }
-            })
-            .collect())
-    }
-
-    async fn locale(&self, _c: &mut PgConnection, u: Uuid) -> Result<Option<String>, PortError> {
-        Ok(Some(if u.as_u128() % 2 == 1 { "en" } else { "fa" }.into()))
-    }
-
-    async fn staff_with_permission(
-        &self,
-        _c: &mut PgConnection,
-        _p: &str,
-    ) -> Result<Vec<StaffMember>, PortError> {
-        Ok(vec![])
-    }
-}
-
-/// Users 1, 2 and 8 paid recently.
-#[derive(Default)]
-struct Paid {
-    since: Mutex<Option<DateTime<Utc>>>,
-}
-
-#[async_trait::async_trait]
-impl PaidCustomersPort for Paid {
-    async fn with_paid_invoice_since(
-        &self,
-        _c: &mut PgConnection,
-        users: &[Uuid],
-        since: DateTime<Utc>,
-    ) -> Result<Vec<Uuid>, PortError> {
-        *self.since.lock().unwrap() = Some(since);
-        Ok(users
-            .iter()
-            .copied()
-            .filter(|u| [1, 2, 8].contains(&u.as_u128()))
-            .collect())
-    }
-}
-
-/// Records every marketing mail; can cancel a campaign after the n-th one (to test cancel in the
-/// middle of a batch).
-struct Sink {
-    pool: sqlx::PgPool,
-    sent: Mutex<Vec<(String, CustomerMail, String)>>,
-    cancel_after: Mutex<Option<usize>>,
-    /// Every send fails as if the provider were unreachable.
-    down: std::sync::atomic::AtomicBool,
-}
-
-#[async_trait::async_trait]
-impl MailSink for Sink {
-    async fn send_mail(&self, _to: &str, _mail: &CustomerMail) -> Result<(), NotifyError> {
-        panic!("a campaign must go through send_marketing");
-    }
-
-    async fn send_marketing(
-        &self,
-        to: &str,
-        mail: &CustomerMail,
-        url: &str,
-    ) -> Result<(), NotifyError> {
-        if self.down.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(NotifyError::Unreachable);
-        }
-        let n = {
-            let mut sent = self.sent.lock().unwrap();
-            sent.push((to.into(), mail.clone(), url.into()));
-            sent.len()
-        };
-        let cancel = *self.cancel_after.lock().unwrap();
-        if cancel == Some(n) {
-            sqlx::query("UPDATE notify.campaigns SET status = 'canceled', canceled_at = now()")
-                .execute(&self.pool)
-                .await
-                .unwrap();
-        }
-        Ok(())
-    }
-}
-
-struct Env {
-    t: TestDb,
-    sink: Arc<Sink>,
-    paid: Arc<Paid>,
-}
-
-impl Env {
-    async fn new() -> Env {
-        kit_http::i18n::register(mod_notify::MESSAGES);
-        let t = TestDb::new(&[&mod_notify::MIGRATIONS]).await;
-        kit_jobs::migrate(t.db().pool()).await.expect("kit_jobs");
-        let sink = Arc::new(Sink {
-            pool: t.db().pool().clone(),
-            sent: Mutex::default(),
-            cancel_after: Mutex::default(),
-            down: Default::default(),
-        });
-        Env {
-            t,
-            sink,
-            paid: Arc::new(Paid::default()),
-        }
-    }
-
-    fn notify(&self) -> Notify {
-        self.notify_on(self.t.db().clone())
-    }
-
-    fn notify_on(&self, db: kit_db::Db) -> Notify {
-        Notify::new(db, &shop::CATALOG)
-            .with_user_directory(Arc::new(Dir))
-            .with_providers(Providers {
-                email: true,
-                sms: false,
-                telegram: false,
-            })
-            .with_campaigns(
-                CampaignDeps::new(
-                    UnsubscribeSigner::derive(b"test key 0123456789abcdef", LABELS),
-                    BASE,
-                )
-                .with_sink(self.sink.clone())
-                .with_paid_customers(self.paid.clone())
-                .with_run_config(RunConfig {
-                    batch_size: 2,
-                    per_second: 0,
-                    ..RunConfig::default()
-                }),
-            )
-    }
-
-    fn app(&self, perms: &[&str]) -> Router {
-        let principal = Principal {
-            user_id: Some(uid(STAFF).to_string()),
-            permissions: perms
-                .iter()
-                .map(|p| (*p).to_owned())
-                .collect::<BTreeSet<_>>(),
-            ..Default::default()
-        };
-        Api::<Notify>::new()
-            .module(mod_notify::routes())
-            .router()
-            .layer(middleware::from_fn(move |mut req: Request, next: Next| {
-                let p = principal.clone();
-                async move {
-                    req.extensions_mut().insert(p);
-                    Ok::<Response, std::convert::Infallible>(next.run(req).await)
-                }
-            }))
-            .layer(middleware::from_fn(kit_http::i18n::localize))
-            .with_state(self.notify())
-    }
-
-    /// Staff with both permissions.
-    fn full(&self) -> Router {
-        self.app(&["campaigns.manage", "campaigns.send"])
-    }
-
-    /// Opted in: 1..=6, 9 and 10; opted out explicitly: 7; no row: 8.
-    async fn seed_consent(&self) {
-        for (u, on) in [
-            (1, true),
-            (2, true),
-            (3, true),
-            (4, true),
-            (5, true),
-            (6, true),
-            (7, false),
-            (9, true),
-            (10, true),
-        ] {
-            self.set_consent(u, on).await;
-        }
-    }
-
-    async fn set_consent(&self, user: u128, on: bool) {
-        sqlx::query(
-            "INSERT INTO notify.notification_preferences (user_id, category, channel, enabled)
-             VALUES ($1, 'marketing', 'email', $2)
-             ON CONFLICT (user_id, category, channel) DO UPDATE SET enabled = $2",
-        )
-        .bind(uid(user))
-        .bind(on)
-        .execute(self.t.db().pool())
-        .await
-        .unwrap();
-    }
-
-    async fn consent(&self, user: u128) -> Option<bool> {
-        sqlx::query_scalar(
-            "SELECT enabled FROM notify.notification_preferences
-              WHERE user_id = $1 AND category = 'marketing' AND channel = 'email'",
-        )
-        .bind(uid(user))
-        .fetch_optional(self.t.db().pool())
-        .await
-        .unwrap()
-    }
-
-    fn sent_to(&self) -> BTreeSet<String> {
-        self.sink
-            .sent
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(to, _, _)| to.clone())
-            .collect()
-    }
-
-    fn sent_count(&self) -> usize {
-        self.sink.sent.lock().unwrap().len()
-    }
-
-    async fn run(&self) -> mod_notify::TickReport {
-        self.notify().run_campaigns().await.expect("run")
-    }
-}
-
-struct Resp {
-    status: StatusCode,
-    headers: HeaderMap,
-    text: String,
-}
-
-impl Resp {
-    fn json(&self) -> Value {
-        serde_json::from_str(&self.text).unwrap_or(Value::Null)
-    }
-
-    fn etag(&self) -> String {
-        self.headers
-            .get("etag")
-            .map(|v| v.to_str().unwrap().to_owned())
-            .unwrap_or_default()
-    }
-}
-
-async fn call(
-    app: &Router,
-    method: &str,
-    uri: &str,
-    headers: &[(&str, &str)],
-    body: Option<Value>,
-) -> Resp {
-    let mut b = axum::http::Request::builder()
-        .method(method)
-        .uri(uri)
-        .header("accept-language", "en");
-    for (k, v) in headers {
-        b = b.header(*k, *v);
-    }
-    let req = match body {
-        Some(v) => b
-            .header("content-type", "application/json")
-            .body(Body::from(v.to_string())),
-        None => b.body(Body::empty()),
-    }
-    .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    let status = resp.status();
-    let headers = resp.headers().clone();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    Resp {
-        status,
-        headers,
-        text: String::from_utf8_lossy(&bytes).into_owned(),
-    }
-}
-
-fn draft(audience: Value) -> Value {
-    json!({
-        "subject": "Winter offers",
-        "body": "# Offers\n\nUp to **20%** off. [See](https://example.com/offers)",
-        "format": "markdown",
-        "locale": "en",
-        "audience": audience,
-    })
-}
-
-async fn create(app: &Router, audience: Value) -> (Uuid, String) {
-    let r = call(
-        app,
-        "POST",
-        "/api/v1/admin/campaigns",
-        &[],
-        Some(draft(audience)),
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
-    (r.json()["id"].as_str().unwrap().parse().unwrap(), r.etag())
-}
-
-async fn send(app: &Router, id: Uuid, etag: &str, key: &str, body: Option<Value>) -> Resp {
-    call(
-        app,
-        "POST",
-        &format!("/api/v1/admin/campaigns/{id}/send"),
-        &[("if-match", etag), ("idempotency-key", key)],
-        body,
-    )
-    .await
-}
-
-async fn get(app: &Router, id: Uuid) -> Value {
-    let r = call(
-        app,
-        "GET",
-        &format!("/api/v1/admin/campaigns/{id}"),
-        &[],
-        None,
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    r.json()
-}
 
 #[tokio::test]
 async fn audience_count_uses_consent_and_filters() {
@@ -476,7 +112,7 @@ async fn marketing_consent_is_off_by_default_and_opt_in() {
     assert!(
         !mod_notify::is_enabled(
             env.t.db().pool(),
-            &shop::CATALOG,
+            &support::shop::CATALOG,
             uid(1),
             mod_notify::CAT_MARKETING,
             mod_notify::DeliveryChannel::Email
@@ -799,9 +435,23 @@ async fn unsubscribe_is_signed_idempotent_and_flips_consent() {
     let c = get(&app, id).await;
     assert_eq!(c["stats"]["unsubscribed"], 1);
 
-    // The page's own button works too and answers a page.
-    let r = call(&public, "POST", &path, &[], Some(json!({}))).await;
-    assert_eq!(r.status, StatusCode::OK);
+    // The page's own button works too and answers a page, for a bad link as well.
+    env.set_consent(2, true).await;
+    let page = call(&public, "GET", &path, &[], None).await;
+    assert!(
+        page.text.contains(r#"name="confirm" value="1""#),
+        "{}",
+        page.text
+    );
+    let r = call_form(&public, &path, "confirm=1").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.headers["content-type"], "text/html; charset=utf-8");
+    assert!(r.text.contains("<h1") && r.text.contains("Unsubscribed"));
+    assert!(!r.text.contains("<form"), "{}", r.text);
+    assert_eq!(env.consent(2).await, Some(false));
+    let r = call_form(&public, "/api/v1/public/unsubscribe/nope", "confirm=1").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.text.contains("Link not valid"), "{}", r.text);
 
     // The count no longer includes the customer.
     let r = call(
@@ -1069,6 +719,202 @@ async fn an_unreachable_provider_uses_up_the_attempts_and_the_campaign_ends() {
     .unwrap();
     assert!(failed > 0);
     assert_eq!(env.sent_count(), 0);
+}
+
+#[tokio::test]
+async fn a_refused_login_stops_the_batch_and_a_refused_address_does_not() {
+    let failed = "SELECT count(*) FROM notify.campaign_recipients WHERE status = 'failed'";
+    for (error, expected) in [
+        (NotifyError::Provider(535), 0),
+        (NotifyError::BadResponse, 0),
+        // Only so many in a row: it may be the sender the provider refuses.
+        // They wait like after any other trouble.
+        (NotifyError::Provider(550), 0),
+        (NotifyError::BadRecipient, 0),
+        (NotifyError::Uncertain, 1),
+    ] {
+        let env = Env::new().await;
+        env.seed_consent().await;
+        let app = env.full();
+        let (id, etag) = create(&app, json!({})).await;
+        send(&app, id, &etag, "k", None).await;
+        *env.sink.error.lock().unwrap() = Some(error.clone());
+        env.run().await;
+        let n: i64 = sqlx::query_scalar(failed)
+            .fetch_one(env.t.db().pool())
+            .await
+            .unwrap();
+        assert_eq!(n, expected, "{error:?}");
+        // Once the setting is fixed, everyone still waiting gets the mail.
+        *env.sink.error.lock().unwrap() = None;
+        for _ in 0..5 {
+            env.run().await;
+        }
+        assert_eq!(env.sent_count() as i64, 6 - expected, "{error:?}");
+    }
+}
+
+#[tokio::test]
+async fn one_greylisted_address_does_not_hold_up_the_others() {
+    let env = Env::new().await;
+    let (app, id) = env.sending().await;
+    env.run().await;
+    let first = env.sink.sent.lock().unwrap()[0].0.clone();
+    env.sink.sent.lock().unwrap().clear();
+    sqlx::query("UPDATE notify.campaign_recipients SET status = 'pending', handed_at = NULL")
+        .execute(env.t.db().pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE notify.campaigns SET status = 'sending', total_count = NULL")
+        .execute(env.t.db().pool())
+        .await
+        .unwrap();
+    *env.sink.errors.lock().unwrap() = vec![(first, NotifyError::Unreachable)];
+    let report = env.run().await;
+    assert_eq!((report.sent, report.failed), (5, 1), "{report:?}");
+    assert_eq!(get(&app, id).await["status"], "sent");
+}
+
+#[tokio::test]
+async fn a_failed_lookup_after_the_claim_loses_nobody() {
+    let env = Env::new().await;
+    let _ = env.sending().await;
+    env.notify()
+        .run_campaigns()
+        .await
+        .expect("starts and sends");
+    sqlx::query(
+        "UPDATE notify.campaign_recipients SET status = 'pending', handed_at = NULL, attempts = 0",
+    )
+    .execute(env.t.db().pool())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE notify.campaigns SET status = 'sending', total_count = NULL")
+        .execute(env.t.db().pool())
+        .await
+        .unwrap();
+    let broken = env.notify().with_user_directory(Arc::new(BrokenDir));
+    broken.run_campaigns().await.expect_err("lookup fails");
+    assert_eq!(env.statuses().await, [("pending".to_owned(), 6)]);
+    let tried: i16 = sqlx::query_scalar("SELECT max(attempts) FROM notify.campaign_recipients")
+        .fetch_one(env.t.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(tried, 0, "no attempt was made");
+}
+
+#[tokio::test]
+async fn after_a_crash_only_the_message_under_way_is_given_up() {
+    let env = Env::new().await;
+    let _ = env.sending().await;
+    env.sink
+        .down
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    env.run().await;
+    // A run that died two hours ago with everyone claimed and one message handed over. User 2 was
+    // claimed by the version before `claim_run`, which never recorded the handing over.
+    sqlx::query(
+        "UPDATE notify.campaign_recipients
+            SET status = 'claimed', attempts = 0, claimed_at = now() - interval '2 hours',
+                handed_at = CASE WHEN user_id = $1 THEN now() - interval '2 hours' END,
+                claim_run = CASE WHEN user_id <> $2 THEN gen_random_uuid() END",
+    )
+    .bind(uid(1))
+    .bind(uid(2))
+    .execute(env.t.db().pool())
+    .await
+    .unwrap();
+    env.sink
+        .down
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    env.run().await;
+    assert_eq!(
+        env.statuses().await,
+        [("failed".to_owned(), 2), ("sent".to_owned(), 4)]
+    );
+}
+
+#[tokio::test]
+async fn a_closed_campaign_keeps_its_counts_and_later_unsubscribes_show() {
+    let env = Env::new().await;
+    let (app, id) = env.sending().await;
+    env.run().await;
+    let before = get(&app, id).await["stats"].clone();
+    assert_eq!((&before["total"], &before["sent"]), (&json!(6), &json!(6)));
+    let stored: Option<i64> = sqlx::query_scalar("SELECT total_count FROM notify.campaigns")
+        .fetch_one(env.t.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(stored, Some(6));
+    let url = env.sink.sent.lock().unwrap()[0].2.clone();
+    let path = url.strip_prefix(BASE).expect("own link").to_owned();
+    assert_eq!(
+        call(&app, "POST", &path, &[], None).await.status,
+        StatusCode::OK
+    );
+    let list = call(&app, "GET", "/api/v1/admin/campaigns", &[], None).await;
+    let list: Value = serde_json::from_str(&list.text).unwrap();
+    let mut expected = before;
+    expected["unsubscribed"] = json!(1);
+    assert_eq!(list["results"][0]["stats"], expected);
+}
+
+#[tokio::test]
+async fn an_unavailable_audience_does_not_hold_back_later_campaigns() {
+    let env = Env::new().await;
+    env.seed_consent().await;
+    let app = env.full();
+    let (first, etag) = create(&app, json!({"paid_within_days": 30})).await;
+    send(&app, first, &etag, "a", None).await;
+    let (second, etag) = create(&app, json!({})).await;
+    send(&app, second, &etag, "b", None).await;
+    // The same database, but nothing that answers "paid an invoice".
+    let n = Notify::new(env.t.db().clone(), &support::shop::CATALOG)
+        .with_user_directory(Arc::new(Dir))
+        .with_campaigns(
+            CampaignDeps::new(
+                UnsubscribeSigner::derive(b"test key 0123456789abcdef", LABELS),
+                BASE,
+            )
+            .with_sink(env.sink.clone()),
+        );
+    n.run_campaigns().await.expect_err("the first is reported");
+    assert_eq!(get(&app, first).await["status"], "scheduled");
+    assert_ne!(get(&app, second).await["status"], "scheduled");
+}
+
+#[tokio::test]
+async fn old_delivery_claims_are_pruned() {
+    let env = Env::new().await;
+    sqlx::query(
+        "INSERT INTO notify.deliveries (dedupe_key, channel, created_at)
+         VALUES ('old', 'email', now() - interval '181 days'), ('new', 'email', now())",
+    )
+    .execute(env.t.db().pool())
+    .await
+    .unwrap();
+    env.run().await;
+    let left: Vec<String> = sqlx::query_scalar("SELECT dedupe_key FROM notify.deliveries")
+        .fetch_all(env.t.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(left, ["new"]);
+}
+
+#[tokio::test]
+async fn failed_and_parallel_test_mails_count_towards_the_limit() {
+    let env = Env::new().await;
+    let app = env.full();
+    let (id, _) = create(&app, json!({})).await;
+    let path = format!("/api/v1/admin/campaigns/{id}/test");
+    env.sink
+        .down
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let all =
+        futures_util::future::join_all((0..14).map(|_| call(&app, "POST", &path, &[], None))).await;
+    let count = |s: StatusCode| all.iter().filter(|r| r.status == s).count();
+    assert_eq!(count(StatusCode::SERVICE_UNAVAILABLE), 10);
+    assert_eq!(count(StatusCode::TOO_MANY_REQUESTS), 4);
 }
 
 #[tokio::test]

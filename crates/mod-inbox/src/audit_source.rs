@@ -1,4 +1,4 @@
-//! Read-only audit source over this module's own audit tables (decisions §80). Summaries are
+//! Read-only audit source over this module's own audit tables. Summaries are
 //! masked: only allow-listed keys and identifier-shaped values, never reasons, notes or contact data.
 
 use async_trait::async_trait;
@@ -10,8 +10,9 @@ use serde_json::Value;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AuditService;
 
+/// `audience` of a new broadcast, `fields` a change touched (names only), `recipients` of a send.
 fn summarize_0(_a: &str, m: &Value) -> String {
-    summary::facts(m, &["from", "to", "status", "count", "recipients"])
+    summary::facts(m, &["audience", "fields", "recipients"])
 }
 static SOURCES: &[SqlSource] = &[
     SqlSource {
@@ -20,7 +21,7 @@ static SOURCES: &[SqlSource] = &[
         kinds: &["broadcast"],
         summarize: summarize_0,
     },
-    // A staff message to chosen users (decisions §90): the count only, never the reason, the
+    // A staff message to chosen users: the count only, never the reason, the
     // text or an id of a recipient.
     SqlSource {
         source: "inbox",

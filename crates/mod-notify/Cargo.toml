@@ -5,6 +5,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license-file.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [features]
 testing = ["kit-db/testing"]
@@ -34,6 +37,8 @@ lettre = { version = "0.11.26", default-features = false, features = ["tokio1", 
 kit-db = { path = "../kit-db", features = ["testing"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
 tower = { version = "0.5", features = ["util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http-body-util = "0.1"
 
 [lints]

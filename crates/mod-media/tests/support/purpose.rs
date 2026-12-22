@@ -1,7 +1,10 @@
 //! The test app's purposes: the nine of the app this module came from, with the same rules, so
 //! the tests cover a real catalog.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared by several test binaries, not all use everything"
+)]
 
 use mod_media::{
     ATTACHMENTS, AVATARS, BRAND_IMAGES, DOCUMENTS, IMAGES, MIB, MediaPurpose, Rules, VIDEOS,
@@ -22,8 +25,7 @@ pub enum Purpose {
     CatalogVideo,
     /// File attached to a support ticket (private).
     TicketAttachment,
-    /// File attached to a staff chat message (private; only the channel's members read it,
-    /// decisions §106.4).
+    /// File attached to a staff chat message (private; only the channel's members read it).
     ChatAttachment,
     /// Training lesson video (private).
     TrainingVideo,
@@ -32,7 +34,7 @@ pub enum Purpose {
     /// Profile picture (public).
     Avatar,
     /// Identity document a customer attaches to a KYC submission (private; only the uploader and
-    /// staff with `kyc.review` read it, decisions §64).
+    /// staff with `kyc.review` read it).
     KycDocument,
 }
 

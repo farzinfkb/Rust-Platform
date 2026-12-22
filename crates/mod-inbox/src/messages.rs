@@ -3,6 +3,8 @@
 
 use kit_http::i18n::Message;
 
+/// Persian, Arabic and English texts of the module's field codes, for the app to register with
+/// `kit_http::i18n`.
 pub static MESSAGES: &[Message] = &[
     // Field-level codes of the staff broadcast endpoints.
     Message {
@@ -23,7 +25,13 @@ pub static MESSAGES: &[Message] = &[
         ar: "النص المدخل أطول من الحد المسموح.",
         en: "The text is longer than allowed.",
     },
-    // Field codes of POST /admin/notifications/send (decisions §90).
+    // Field codes of POST /admin/notifications/send.
+    Message {
+        code: "reason_required",
+        fa: "دلیل را بنویسید (حداقل ۳ نویسه).",
+        ar: "اكتب السبب (3 أحرف على الأقل).",
+        en: "Give a reason (at least 3 characters).",
+    },
     Message {
         code: "too_many_recipients",
         fa: "حداکثر ۵۰۰ کاربر در هر ارسال مجاز است.",

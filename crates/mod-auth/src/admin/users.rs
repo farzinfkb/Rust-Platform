@@ -4,24 +4,24 @@
 use axum::{
     Json,
     body::Bytes,
-    extract::{FromRef, Path, State},
+    extract::{FromRef, State},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
 use kit_api::PageQuery;
 use kit_db::Uuid;
-use kit_http::ApiError;
+use kit_http::{ApiError, Path, Query};
 use serde_json::json;
 
 use super::{
     AdminSession, AdminSessionList, AdminUser, AdminUserPage, AdminUserSummary, BlockBody, Caller,
-    Conn, IdentityView, Qs, STAFF_MANAGE, UserListQuery, audit, conflict, denied, end_sessions,
-    is_owner, last_owner, lock_owner_roles, other_active_owners, parse_id, permissions_of,
+    Conn, IdentityView, STAFF_MANAGE, UserListQuery, audit, conflict, denied, end_sessions,
+    is_owner, last_owner, lock_owner_roles, no_nul, other_active_owners, parse_id, permissions_of,
     self_denied,
 };
 use crate::devices::Revoked;
-use crate::ident::ascii_digits;
+use crate::search::{MATCHES, PhoneNeedle};
 use crate::{Auth, session::db_err};
 
 /// kind, value, verified at, created at.
@@ -81,22 +81,9 @@ fn summary(r: Row) -> AdminUserSummary {
     }
 }
 
-/// `%text%` for ILIKE with `\`, `%` and `_` taken literally.
-fn like(s: &str) -> String {
-    let mut out = String::from("%");
-    for c in s.chars() {
-        if matches!(c, '\\' | '%' | '_') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out.push('%');
-    out
-}
-
 pub(crate) async fn list<S>(
     State(s): State<S>,
-    Qs(q): Qs<UserListQuery>,
+    Query(q): Query<UserListQuery>,
 ) -> Result<Json<AdminUserPage>, ApiError>
 where
     Auth: FromRef<S>,
@@ -114,26 +101,33 @@ where
     if term.is_some_and(|t| t.chars().count() > 100) {
         return Err(ApiError::validation().field("search", "field_too_long"));
     }
-    let text = term.map(like);
+    no_nul("search", term.unwrap_or_default())?;
     let id: Option<Uuid> = term.and_then(|t| t.parse().ok());
-    // A local number typed with its leading zero (0912...) is stored as +98912...
-    let phone = term
-        .map(ascii_digits)
-        .filter(|d| d.starts_with('0') && d.chars().all(|c| c.is_ascii_digit()))
-        .map(|d| like(&d[1..]));
-    let filter = "($1::text IS NULL OR u.status = $1)
-        AND ($2::bool IS NULL OR EXISTS (SELECT 1 FROM auth.staff_credentials c WHERE c.user_id = u.id) = $2)
-        AND ($3::text IS NULL OR u.id = $4 OR u.display_name ILIKE $3
-             OR EXISTS (SELECT 1 FROM auth.identities i WHERE i.user_id = u.id
-                          AND i.kind IN ('email', 'phone') AND (i.value ILIKE $3 OR i.value ILIKE $5)))";
+    let phone = term.and_then(PhoneNeedle::parse);
+    let international = phone.as_ref().and_then(|p| p.international.as_ref());
+    let national = phone.as_ref().and_then(|p| p.national.as_ref());
+    let ending = phone.as_ref().and_then(|p| p.ending.as_ref());
+    // Two texts instead of `$1 IS NULL OR ...`: that form would read every account.
+    let matches = if term.is_some() {
+        format!("u.id IN ({MATCHES} UNION SELECT $5::uuid)")
+    } else {
+        // Always true here; it gives the unused parameters their types.
+        "num_nonnulls($1::text, $2::text, $3::text, $4::text, $5::uuid) = 0".to_owned()
+    };
+    let filter = format!(
+        "{matches} AND ($6::text IS NULL OR u.status = $6)
+         AND ($7::bool IS NULL OR EXISTS (SELECT 1 FROM auth.staff_credentials c WHERE c.user_id = u.id) = $7)"
+    );
     let count: i64 = kit_db::sqlx::query_scalar(kit_db::sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM auth.users u WHERE {filter}"
     )))
+    .bind(term)
+    .bind(international)
+    .bind(national)
+    .bind(ending)
+    .bind(id)
     .bind(&q.status)
     .bind(q.staff)
-    .bind(&text)
-    .bind(id)
-    .bind(&phone)
     .fetch_one(auth.db().pool())
     .await
     .map_err(db_err)?;
@@ -142,13 +136,15 @@ where
     }
     let rows: Vec<Row> = kit_db::sqlx::query_as(kit_db::sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM auth.users u WHERE {filter}
-         ORDER BY u.created_at DESC, u.id DESC LIMIT $6 OFFSET $7"
+         ORDER BY u.created_at DESC, u.id DESC LIMIT $8 OFFSET $9"
     )))
+    .bind(term)
+    .bind(international)
+    .bind(national)
+    .bind(ending)
+    .bind(id)
     .bind(&q.status)
     .bind(q.staff)
-    .bind(&text)
-    .bind(id)
-    .bind(&phone)
     .bind(page.limit())
     .bind(page.offset())
     .fetch_all(auth.db().pool())
@@ -187,7 +183,9 @@ where
     .fetch_optional(auth.db().pool())
     .await
     .map_err(db_err)?;
-    let u = summary(row.ok_or_else(ApiError::not_found)?);
+    let row = row.ok_or_else(ApiError::not_found)?;
+    let avatar_id = row.9;
+    let u = summary(row);
     let ids: Vec<IdentityRow> = kit_db::sqlx::query_as(
         "SELECT kind, value, verified_at, created_at FROM auth.identities
           WHERE user_id = $1 ORDER BY created_at, id",
@@ -211,13 +209,7 @@ where
     } else {
         None
     };
-    // Public URL of the profile picture, when there is one and storage is on (decisions §87).
-    let avatar_id: Option<Uuid> =
-        kit_db::sqlx::query_scalar("SELECT avatar_media_id FROM auth.users WHERE id = $1")
-            .bind(id)
-            .fetch_one(auth.db().pool())
-            .await
-            .map_err(db_err)?;
+    // Public URL of the profile picture, when there is one and storage is on.
     let avatar = match avatar_id {
         Some(a) => crate::me::avatar_urls(&auth, &[a]).await.remove(&a),
         None => None,
@@ -307,7 +299,7 @@ pub(super) enum Outcome {
 }
 
 /// Block / unblock (customers) and disable / enable (staff): one code path, used by the single
-/// routes and by the bulk route (decisions §114). Idempotent. Runs in the caller's transaction,
+/// routes and by the bulk route. Idempotent. Runs in the caller's transaction,
 /// which the caller commits.
 pub(super) async fn change_status_in_tx(
     auth: &Auth,
@@ -421,6 +413,7 @@ pub(super) fn clean_reason(reason: Option<String>) -> Result<Option<String>, Api
     if reason.as_ref().is_some_and(|r| r.chars().count() > 500) {
         return Err(ApiError::validation().field("reason", "field_too_long"));
     }
+    no_nul("reason", reason.as_deref().unwrap_or_default())?;
     Ok(reason)
 }
 

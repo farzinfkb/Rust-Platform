@@ -1,6 +1,10 @@
-//! The Telegram webhook with the support channel on (decisions §115): routing of private text to
+//! The Telegram webhook with the support channel on: routing of private text to
 //! the support port, the sign-in payload untouched, groups and non-text ignored, answers by outcome.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a failed test should panic"
+)]
 
 #[path = "support/source_roles.rs"]
 mod source_roles;
@@ -256,6 +260,8 @@ async fn without_support_the_bot_only_signs_in() {
     let (_, v) = e
         .post("hook-secret", private(1, Some("I need help"), "en"))
         .await;
+    assert!(text_of(&v).contains("Sign in with Telegram"));
+    let (_, v) = e.post("hook-secret", private(3, Some("سلام"), "fa")).await;
     assert!(text_of(&v).contains("ورود"));
     // A file is ignored as before.
     let (st, v) = e.post("hook-secret", private(2, None, "en")).await;

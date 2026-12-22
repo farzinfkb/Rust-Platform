@@ -1,108 +1,39 @@
-//! Environment settings (names in docs/rebuild/env.md). The token is a `Secret`, never printed.
+//! Environment settings; each field of [`BackupSettings`] names its variable. The token is a `Secret`,
+//! never printed.
 
 use std::str::FromStr;
 
 use kit_egress::Secret;
 
+/// Hour of day (UTC, 0 to 23) of the daily run when `BACKUP_HOUR_UTC` is unset.
 pub const DEFAULT_HOUR_UTC: u8 = 1;
+/// Limit on one `pg_dump` run, in seconds, when `BACKUP_TIMEOUT_SECS` is unset.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 1800;
 /// Default part size in megabytes: small enough to keep the service well inside its memory limit
-/// (a part is held in memory while it is sent), far below Telegram's 50 MB.
+/// (a part is in memory twice while it is sent), far below Telegram's 50 MB.
 pub const DEFAULT_PART_MB: u64 = 20;
-
-/// Where the dump comes from: the pieces of `DATABASE_URL` that libpq reads from `PG*` variables.
-/// The password never travels on a command line.
-#[derive(Clone)]
-pub struct DbTarget {
-    pub host: Option<String>,
-    pub port: Option<u16>,
-    pub user: Option<String>,
-    pub password: Option<Secret>,
-    pub database: String,
-    pub sslmode: Option<String>,
-}
-
-impl DbTarget {
-    /// Parses a `postgres://user:pass@host:port/db?sslmode=...` URL (also `?host=/socket/dir`).
-    /// The error text never contains the URL.
-    pub fn from_url(raw: &str) -> Result<Self, String> {
-        let bad = || "DATABASE_URL is not a valid postgres URL".to_owned();
-        let url = url::Url::parse(raw).map_err(|_| bad())?;
-        if !matches!(url.scheme(), "postgres" | "postgresql") {
-            return Err(bad());
-        }
-        let decode = |s: &str| {
-            percent_encoding::percent_decode_str(s)
-                .decode_utf8()
-                .map(std::borrow::Cow::into_owned)
-        };
-        let mut host = url.host_str().filter(|h| !h.is_empty()).map(str::to_owned);
-        let mut sslmode = None;
-        for (k, v) in url.query_pairs() {
-            match k.as_ref() {
-                "host" => host = Some(v.into_owned()),
-                "sslmode" => sslmode = Some(v.into_owned()),
-                _ => {}
-            }
-        }
-        let user = match url.username() {
-            "" => None,
-            u => Some(decode(u).map_err(|_| bad())?),
-        };
-        let password = match url.password() {
-            None => None,
-            Some(p) => Some(Secret::new(decode(p).map_err(|_| bad())?)),
-        };
-        let database = decode(url.path().trim_start_matches('/')).map_err(|_| bad())?;
-        if database.is_empty() {
-            return Err(bad());
-        }
-        Ok(DbTarget {
-            host,
-            port: url.port(),
-            user,
-            password,
-            database,
-            sslmode,
-        })
-    }
-
-    /// The `PG*` variables of the child process (`PGPASSWORD` only when the URL has one).
-    pub fn env(&self) -> Vec<(&'static str, String)> {
-        let mut out = Vec::new();
-        if let Some(h) = &self.host {
-            out.push(("PGHOST", h.clone()));
-        }
-        if let Some(p) = self.port {
-            out.push(("PGPORT", p.to_string()));
-        }
-        if let Some(u) = &self.user {
-            out.push(("PGUSER", u.clone()));
-        }
-        if let Some(p) = &self.password {
-            out.push(("PGPASSWORD", p.expose().to_owned()));
-        }
-        if let Some(s) = &self.sslmode {
-            out.push(("PGSSLMODE", s.clone()));
-        }
-        out.push(("PGDATABASE", self.database.clone()));
-        out
-    }
-}
 
 /// The backup is on when the bot token, the chat and the recipient key are all set.
 pub struct BackupSettings {
+    /// Telegram bot token, `<number>:<key>` (`BACKUP_TELEGRAM_BOT_TOKEN`).
     pub bot_token: Secret,
-    /// Number (negative for groups) or `@channel`.
+    /// Number (negative for groups) or `@channel` (`BACKUP_TELEGRAM_CHAT_ID`).
     pub chat_id: String,
+    /// age public key the dump is encrypted to (`BACKUP_AGE_RECIPIENT`).
     pub recipient: age::x25519::Recipient,
+    /// UTC hour of the daily run, 0 to 23 (`BACKUP_HOUR_UTC`). A day on which no server is up at that
+    /// hour has no backup.
     pub hour_utc: u8,
+    /// Limit on one `pg_dump` run in seconds, 60 to 14400 (`BACKUP_TIMEOUT_SECS`).
     pub timeout_secs: u64,
     /// Bytes per part (`BACKUP_PART_MB`, 1-45 decimal megabytes).
     pub part_bytes: u64,
+    /// Program to run (`BACKUP_PG_DUMP`, default `pg_dump` found on `PATH`); see
+    /// [`PgDump`](crate::PgDump) on wrappers.
     pub pg_dump: String,
+    /// Directory for the encrypted temp file (`BACKUP_TMP_DIR`); `None` uses the system one.
     pub tmp_dir: Option<String>,
-    /// Short label in captions and file names (`production`, `staging`, ...).
+    /// Short label in captions and file names (`production`, `staging`, ...), from `APP_ENV`.
     pub instance: String,
 }
 
@@ -308,25 +239,5 @@ mod tests {
             .unwrap();
             assert!(e.contains("BOT_TOKEN"), "{token}: {e}");
         }
-    }
-
-    #[test]
-    fn database_url_becomes_libpq_variables() {
-        let t =
-            DbTarget::from_url("postgres://u%40x:p%2Fw%3Aord@127.0.0.1:25432/app_staging").unwrap();
-        let env: HashMap<_, _> = t.env().into_iter().collect();
-        assert_eq!(env["PGHOST"], "127.0.0.1");
-        assert_eq!(env["PGPORT"], "25432");
-        assert_eq!(env["PGUSER"], "u@x");
-        assert_eq!(env["PGPASSWORD"], "p/w:ord");
-        assert_eq!(env["PGDATABASE"], "app_staging");
-        let s =
-            DbTarget::from_url("postgres:///db?host=/var/run/postgresql&sslmode=disable").unwrap();
-        let env: HashMap<_, _> = s.env().into_iter().collect();
-        assert_eq!(env["PGHOST"], "/var/run/postgresql");
-        assert_eq!(env["PGSSLMODE"], "disable");
-        assert!(!env.contains_key("PGPASSWORD"));
-        assert!(DbTarget::from_url("mysql://x/y").is_err());
-        assert!(DbTarget::from_url("postgres://u:p@h:1/").is_err());
     }
 }

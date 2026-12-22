@@ -1,16 +1,16 @@
-//! The caller's own sessions (AUTH-29): list them, end one, or end all the others.
+//! The caller's own sessions: list them, end one, or end all the others.
 //!
 //! Every query is scoped to the caller's user id; another user's session id answers 404.
 
 use axum::{
     Json,
-    extract::{FromRef, Path, Request, State},
+    extract::{FromRef, Request, State},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
 use kit_db::Uuid;
-use kit_http::ApiError;
+use kit_http::{ApiError, Path};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -23,13 +23,17 @@ use crate::{
 /// One signed-in device.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct SessionView {
+    /// Id of the session, used to sign that device out.
     pub id: Uuid,
     /// `customer` or `staff`.
     pub kind: String,
     /// A short label from the browser's user agent, e.g. `Chrome · Android`.
     pub device: String,
+    /// The `User-Agent` sent at sign-in, cut to 300 characters; `null` when none was sent.
     pub user_agent: Option<String>,
+    /// When the device signed in.
     pub created_at: DateTime<Utc>,
+    /// Last activity, updated at most every 5 minutes.
     pub last_seen_at: DateTime<Utc>,
     /// The session this request came from.
     pub current: bool,
@@ -42,6 +46,7 @@ pub struct SessionView {
 /// How many sessions were ended.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct Revoked {
+    /// Number of sessions that were signed out. API tokens are not counted and stay valid.
     pub revoked: u64,
 }
 

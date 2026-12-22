@@ -1,4 +1,4 @@
-//! Emergency operations for the `app-server` CLI (AUTH-28, decisions §74).
+//! Emergency operations for the `app-server` CLI.
 //!
 //! The recovery path when the panel cannot be used (the only owner lost the authenticator, is
 //! locked out or forgot the password). Every function identifies the staff account by e-mail,
@@ -17,7 +17,7 @@ use crate::{
     Auth,
     admin::{audit, end_sessions, lock_owner_roles},
     normalize_email,
-    staff::{email_throttle_key, hash_password, new_totp, password_acceptable},
+    staff::{clear_factor_failures, clear_throttle, hash_password, new_totp, password_acceptable},
 };
 
 type Conn = kit_db::sqlx::PgConnection;
@@ -30,7 +30,8 @@ pub const CLI_ACTOR: Uuid = Uuid::from_u128(0xc11c_11c1_1c11_7c11_8c11_c11c_11c1
 pub struct StaffUnlocked {
     /// The failed-attempt counter or the timed lock was set and is now cleared.
     pub lock_cleared: bool,
-    /// The per-address sign-in rate-limit bucket existed and is now gone.
+    /// A sign-in limit of the account (password tries by e-mail, failed second factors) was
+    /// counting and is now cleared.
     pub throttle_cleared: bool,
     /// A disabled account was set back to active (only with `reactivate`).
     pub reactivated: bool,
@@ -42,6 +43,8 @@ pub struct StaffUnlocked {
 pub struct TotpReset {
     /// The new authenticator enrolment URI: show once (QR code), never log or store.
     pub otpauth_uri: String,
+    /// Number of the account's sessions that were revoked. Its API tokens are revoked too but are
+    /// not counted here.
     pub sessions_revoked: u64,
 }
 
@@ -85,12 +88,13 @@ struct Staff {
     locked: bool,
 }
 
+/// The user row is locked before the credentials, in the order of the sign-in and the panel.
 async fn lock_staff(conn: &mut Conn, email: &str) -> Result<(String, Staff), String> {
     let email = normalize_email(email).ok_or("invalid e-mail")?;
     let row: Option<(Uuid, String, i32, bool)> = kit_db::sqlx::query_as(
         "SELECT c.user_id, u.status, c.failed_count, COALESCE(c.locked_until > now(), false)
            FROM auth.staff_credentials c JOIN auth.users u ON u.id = c.user_id
-          WHERE c.email = $1 FOR UPDATE OF c, u",
+          WHERE c.email = $1 FOR UPDATE OF u, c",
     )
     .bind(&email)
     .fetch_optional(&mut *conn)
@@ -108,9 +112,13 @@ async fn lock_staff(conn: &mut Conn, email: &str) -> Result<(String, Staff), Str
     ))
 }
 
-/// Clears the sign-in lock (failed counter and timed lock) and the per-address rate-limit bucket
-/// of a staff account. With `reactivate` a disabled (`blocked`) account becomes active again.
+/// Clears the sign-in lock (failed counter and timed lock), the per-address rate-limit buckets and
+/// the count of failed second factors of a staff account. With `reactivate` a disabled (`blocked`)
+/// account becomes active again.
 /// Per-IP buckets cannot be cleared by e-mail; they expire within the hour.
+///
+/// # Errors
+/// An unknown or invalid e-mail, a deleted account, or a database error; nothing is changed then.
 pub async fn unlock_staff(
     auth: &Auth,
     email: &str,
@@ -133,13 +141,9 @@ pub async fn unlock_staff(
         .await
         .map_err(db)?;
     }
-    let throttle_cleared = kit_db::sqlx::query("DELETE FROM auth.rate_limits WHERE key = $1")
-        .bind(email_throttle_key(&email))
-        .execute(&mut *tx)
+    let throttle_cleared = clear_throttle(auth, &mut tx, t.id, &email)
         .await
-        .map_err(db)?
-        .rows_affected()
-        > 0;
+        .map_err(db)?;
     let reactivated = reactivate && t.status == "blocked";
     if reactivated {
         kit_db::sqlx::query(
@@ -178,10 +182,13 @@ pub async fn unlock_staff(
 /// Replaces the authenticator secret (the old one stops working at once), zeroes the replay
 /// step, clears the lock and ends every session, API token and pending sign-in: the same change
 /// as the panel's TOTP reset. The new enrolment URI is returned once.
+///
+/// # Errors
+/// An unknown or invalid e-mail, or a database error; nothing is changed then.
 pub async fn reset_staff_totp(auth: &Auth, email: &str) -> Result<TotpReset, String> {
     let mut tx = auth.db().pool().begin().await.map_err(db)?;
     let (email, t) = lock_staff(&mut tx, email).await?;
-    let (sealed, otpauth_uri) = new_totp(auth, &email);
+    let (sealed, otpauth_uri) = new_totp(auth, t.id, &email).map_err(|e| e.to_string())?;
     kit_db::sqlx::query(
         "UPDATE auth.staff_credentials SET totp_sealed = $2, totp_last_step = 0,
                 failed_count = 0, locked_until = NULL, updated_at = now() WHERE user_id = $1",
@@ -195,6 +202,7 @@ pub async fn reset_staff_totp(auth: &Auth, email: &str) -> Result<TotpReset, Str
     let passkeys = crate::webauthn::remove_all(&mut tx, t.id)
         .await
         .map_err(api)?;
+    clear_factor_failures(&mut tx, t.id).await.map_err(api)?;
     audit_cli(
         &mut tx,
         "staff.totp_reset",
@@ -211,6 +219,9 @@ pub async fn reset_staff_totp(auth: &Auth, email: &str) -> Result<TotpReset, Str
 
 /// Gives a staff account an existing staff role. Returns whether anything changed (the account
 /// already held the role: nothing is written, as in the panel).
+///
+/// # Errors
+/// An unknown or invalid e-mail, an unknown or non-staff role, or a database error; nothing is changed then.
 pub async fn grant_staff_role(auth: &Auth, email: &str, role: &str) -> Result<bool, String> {
     let mut tx = auth.db().pool().begin().await.map_err(db)?;
     lock_owner_roles(&mut tx).await.map_err(api)?;
@@ -243,6 +254,9 @@ pub async fn grant_staff_role(auth: &Auth, email: &str, role: &str) -> Result<bo
 
 /// Ends every live session, API token and pending sign-in of a staff account; returns how many
 /// sessions were live.
+///
+/// # Errors
+/// An unknown or invalid e-mail, or a database error; nothing is changed then.
 pub async fn revoke_staff_sessions(auth: &Auth, email: &str) -> Result<u64, String> {
     let mut tx = auth.db().pool().begin().await.map_err(db)?;
     let (_, t) = lock_staff(&mut tx, email).await?;
@@ -260,12 +274,12 @@ pub async fn revoke_staff_sessions(auth: &Auth, email: &str) -> Result<u64, Stri
 
 /// Sets a new password (the one staff rule: 12+ characters), clears the sign-in lock and ends
 /// every session of the account. The authenticator is untouched. Returns how many sessions ended.
+///
+/// # Errors
+/// An unknown or invalid e-mail, a password that is too short or too long, or a database error; nothing is changed then.
 pub async fn set_staff_password(auth: &Auth, email: &str, password: &str) -> Result<u64, String> {
     if !password_acceptable(password) {
-        return Err(format!(
-            "password must have at least {} characters",
-            crate::staff::MIN_PASSWORD_CHARS
-        ));
+        return Err(crate::staff::CreateError::Password.text());
     }
     let hash = {
         let p = password.to_owned();
@@ -285,6 +299,8 @@ pub async fn set_staff_password(auth: &Auth, email: &str, password: &str) -> Res
     .await
     .map_err(db)?;
     let sessions_revoked = end_sessions(&mut tx, t.id).await.map_err(api)?;
+    // Whoever filled that count knew the old password.
+    clear_factor_failures(&mut tx, t.id).await.map_err(api)?;
     audit_cli(
         &mut tx,
         "staff.password_set",

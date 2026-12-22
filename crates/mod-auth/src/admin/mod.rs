@@ -1,4 +1,4 @@
-//! Admin API: customers, staff accounts and roles (decisions §37).
+//! Admin API: customers, staff accounts and roles.
 //!
 //! Security rules, enforced here and nowhere else (tests in `tests/admin.rs`):
 //! - Permissions are the caller's own, read per request (`Principal`); a role change applies to
@@ -11,7 +11,8 @@
 //! - The last active holder of an all-permissions role cannot be demoted, blocked or disabled.
 //! - Staff accounts whose permissions the caller lacks cannot be disabled, re-enrolled or have
 //!   their sessions ended or roles given or taken by that caller.
-//! - Every change writes `auth.admin_audit` (ids and names only) in the same transaction.
+//! - Every change writes `auth.admin_audit` in the same transaction: ids, names, counts, masked
+//!   contact values and the reason a staff member typed. The table is append-only (a trigger).
 
 mod audit;
 mod bulk;
@@ -26,27 +27,30 @@ mod users;
 use std::collections::BTreeSet;
 
 use axum::{
-    extract::{FromRef, FromRequestParts, Query},
+    extract::{FromRef, FromRequestParts},
     http::{StatusCode, request::Parts},
     routing::{delete, get, patch, post},
 };
 use kit_api::{Access, ErrorSpec, Method, Principal, Route};
 use kit_db::Uuid;
 use kit_http::ApiError;
-use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::Auth;
 use crate::devices::Revoked;
 use crate::session::db_err;
 pub use contact::{CONTACT_CHANGED_BY_STAFF, ContactNotices};
-pub use deletion::{AdminDeletionPage, AdminDeletionRequest, DeletionDecision, DeletionQuery};
-pub use model::*;
+pub(crate) use deletion::{
+    AdminDeletionPage, AdminDeletionRequest, DeletionDecision, DeletionQuery,
+};
+pub(crate) use model::*;
 
 pub(crate) const USERS_VIEW: &str = "users.view";
 pub(crate) const USERS_MANAGE: &str = "users.manage";
 pub(crate) const STAFF_MANAGE: &str = "staff.manage";
 pub(crate) const ROLES_MANAGE: &str = "roles.manage";
+/// Either lets its holder read roles, permissions and the audit log of this module.
+const ROLES_OR_STAFF: &[&str] = &[ROLES_MANAGE, STAFF_MANAGE];
 
 /// What the panel's catalogue shows for this module's permissions.
 pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
@@ -105,9 +109,27 @@ pub(crate) fn last_owner() -> ApiError {
 }
 
 pub(crate) fn is_unique_violation(e: &kit_db::sqlx::Error) -> bool {
+    has_code(e, "23505")
+}
+
+/// A row that others still refer to, or that refers to one that is gone.
+pub(crate) fn is_foreign_key_violation(e: &kit_db::sqlx::Error) -> bool {
+    has_code(e, "23503")
+}
+
+fn has_code(e: &kit_db::sqlx::Error, code: &str) -> bool {
     e.as_database_error()
         .and_then(|d| d.code())
-        .is_some_and(|c| c == "23505")
+        .is_some_and(|c| c == code)
+}
+
+/// 422 for a text with a NUL character: valid JSON, but Postgres cannot store or compare it.
+pub(crate) fn no_nul(field: &'static str, text: &str) -> Result<(), ApiError> {
+    if text.contains('\0') {
+        Err(ApiError::validation().field(field, "field_invalid"))
+    } else {
+        Ok(())
+    }
 }
 
 /// A path id; anything that is not a UUID is a plain 404.
@@ -175,25 +197,12 @@ impl<S: Send + Sync> FromRequestParts<S> for Caller {
     }
 }
 
-/// `axum::extract::Query` with rejections in the error envelope.
-pub(crate) struct Qs<T>(pub T);
-
-impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for Qs<T> {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        match Query::<T>::from_request_parts(parts, state).await {
-            Ok(Query(v)) => Ok(Qs(v)),
-            Err(_) => Err(ApiError::validation().field("query", "field_invalid")),
-        }
-    }
-}
-
 // ---- shared database helpers --------------------------------------------------------------
 
 type Conn = kit_db::sqlx::PgConnection;
 
-/// One audit row, written in the caller's transaction. `detail` holds names only.
+/// One audit row, written in the caller's transaction. `detail` holds names, counts, masked values
+/// and the reason of the change: never a contact value or a secret. It cannot be erased later.
 pub(crate) async fn audit(
     conn: &mut Conn,
     actor: Uuid,
@@ -277,6 +286,18 @@ pub(crate) async fn end_sessions(conn: &mut Conn, user: Uuid) -> Result<u64, Api
     Ok(n)
 }
 
+/// The declared permissions among `perms`; every one of them for an all-permissions role.
+///
+/// A role can still hold a permission that the app declared once and no longer does. It opens
+/// nothing and nobody can hold it, so it must not make its role or its members untouchable.
+pub(crate) fn declared(auth: &Auth, all: bool, perms: &[String]) -> BTreeSet<String> {
+    let known = auth.config().known_permissions.iter();
+    known
+        .filter(|k| all || perms.contains(k))
+        .cloned()
+        .collect()
+}
+
 /// Permissions a user's roles give (an all-permissions role expands to every declared one).
 pub(crate) async fn permissions_of(
     auth: &Auth,
@@ -293,10 +314,7 @@ pub(crate) async fn permissions_of(
     .map_err(db_err)?;
     let mut out = BTreeSet::new();
     for (all, perms) in rows {
-        if all {
-            out.extend(auth.config().known_permissions.iter().cloned());
-        }
-        out.extend(perms);
+        out.extend(declared(auth, all, &perms));
     }
     Ok(out)
 }
@@ -620,7 +638,7 @@ where
             .errors(ACTION_ERRORS),
         Route::new(Method::Post, "/api/v1/admin/users/{id}/sessions/revoke", "adminRevokeUserSessions", Access::Perm(USERS_MANAGE), post(users::revoke_sessions::<S>))
             .doc("admin-users", "Sign the account out everywhere")
-            .describe("Needs users.manage; a staff account also needs staff.manage and every permission it holds (403 escalation_denied). Your own account is 403 self_action_denied (use revokeMyOtherSessions). Ends every session of the account and answers how many; API tokens are not touched. Audited as user.sessions_revoke.")
+            .describe("Needs users.manage; a staff account also needs staff.manage and every permission it holds (403 escalation_denied). Your own account is 403 self_action_denied (use revokeMyOtherSessions). Ends every session, API token and pending sign-in of the account and answers how many sessions there were. Audited as user.sessions_revoke.")
             .returns::<Revoked>(200, model::revoked_example)
             .errors(ACTION_ERRORS)
             .no_mcp(),
@@ -690,17 +708,17 @@ where
             .no_content()
             .errors(ACTION_ERRORS)
             .no_mcp(),
-        Route::new(Method::Get, "/api/v1/admin/roles", "adminListRoles", Access::Authenticated, get(roles::list::<S>))
+        Route::new(Method::Get, "/api/v1/admin/roles", "adminListRoles", Access::AnyOf(ROLES_OR_STAFF), get(roles::list::<S>))
             .doc("admin-roles", "Roles with permissions and member counts (roles.manage or staff.manage)")
             .describe("Needs roles.manage or staff.manage (403 permission_denied otherwise). Built-in roles come first, then the rest by name. Read-only.")
             .returns::<RolePage>(200, model::role_page_example)
             .errors(ANY_OF_ERRORS),
-        Route::new(Method::Get, "/api/v1/admin/roles/{id}", "adminGetRole", Access::Authenticated, get(roles::detail::<S>))
+        Route::new(Method::Get, "/api/v1/admin/roles/{id}", "adminGetRole", Access::AnyOf(ROLES_OR_STAFF), get(roles::detail::<S>))
             .doc("admin-roles", "One role (roles.manage or staff.manage)")
             .describe("Needs roles.manage or staff.manage (403 permission_denied otherwise); an unknown id is 404 not_found. Read-only.")
             .returns::<RoleView>(200, model::role_example)
             .errors(ANY_OF_NOT_FOUND),
-        Route::new(Method::Get, "/api/v1/admin/permissions", "adminListPermissions", Access::Authenticated, get(roles::permissions::<S>))
+        Route::new(Method::Get, "/api/v1/admin/permissions", "adminListPermissions", Access::AnyOf(ROLES_OR_STAFF), get(roles::permissions::<S>))
             .doc("admin-roles", "Every declared permission with its module (roles.manage or staff.manage)")
             .describe("Needs roles.manage or staff.manage (403 permission_denied otherwise). Read-only: the permissions the installed modules declare, for building role editors.")
             .returns::<PermissionPage>(200, model::permission_page_example)
@@ -736,7 +754,7 @@ where
             .no_content()
             .errors(GRANT_ERRORS)
             .no_mcp(),
-        Route::new(Method::Get, "/api/v1/admin/audit/auth", "adminListAuthAudit", Access::Authenticated, get(audit::list::<S>))
+        Route::new(Method::Get, "/api/v1/admin/audit/auth", "adminListAuthAudit", Access::AnyOf(ROLES_OR_STAFF), get(audit::list::<S>))
             .doc("admin-audit", "Changes made through the admin API, newest first (roles.manage or staff.manage)")
             .query::<AdminAuditQuery>()
             .describe("Needs roles.manage or staff.manage (403 permission_denied otherwise). Filters by `action`, `actor_id` and `target_id`; paged, and a page past the end is 404 not_found. Rows come from role, staff and account actions such as role.delete, user.block, staff.disable and user.sessions_revoke.")

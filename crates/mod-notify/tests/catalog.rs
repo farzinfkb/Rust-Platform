@@ -1,4 +1,8 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a failed test should panic"
+)]
 
 //! The app catalog contract: what [`check_catalog`] accepts and refuses, and how the module's
 //! own login-code entries and categories combine with the app's.

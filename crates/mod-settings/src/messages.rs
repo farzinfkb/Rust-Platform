@@ -3,6 +3,8 @@
 
 use kit_http::i18n::Message;
 
+/// Translations of this module's field error codes; the app registers them at startup with
+/// `kit_http::i18n::register`.
 pub static MESSAGES: &[Message] = &[
     Message {
         code: "setting_invalid",

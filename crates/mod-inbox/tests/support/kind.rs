@@ -18,7 +18,7 @@ pub enum NotificationKind {
     FxPaid,
     FxDone,
     FxFailed,
-    /// A completed order is about to expire (decisions §58).
+    /// A completed order is about to expire.
     OrderExpiryReminder,
     /// You invited someone and their first purchase earned you a reward.
     ReferralInviterRewarded,
@@ -26,22 +26,22 @@ pub enum NotificationKind {
     ReferralRefereeRewarded,
     /// The welcome voucher was granted to you.
     WelcomeVoucher,
-    /// Support replaced your phone number or e-mail (decisions §64).
+    /// Support replaced your phone number or e-mail.
     ContactChangedByStaff,
     /// A staff broadcast (title and body are the author's text, not localized).
     Broadcast,
-    /// A staff message to chosen users (decisions §90). `params` holds the author's plain-text
+    /// A staff message to chosen users. `params` holds the author's plain-text
     /// `title` and `body`; they are shown as written, not localized, and are never HTML.
     StaffMessage,
-    /// A staff member asked for leave; told to the approvers (decisions §101).
+    /// A staff member asked for leave; told to the approvers.
     HrLeaveRequested,
-    /// A pending leave request was withdrawn by its owner; told to the approvers (decisions §101).
+    /// A pending leave request was withdrawn by its owner; told to the approvers.
     HrLeaveCancelled,
-    /// A manager approved or rejected your leave request (decisions §101).
+    /// A manager approved or rejected your leave request.
     HrLeaveDecided,
-    /// An HR announcement was posted; `params` holds the author's `title` (decisions §101).
+    /// An HR announcement was posted; `params` holds the author's `title`.
     HrAnnouncement,
-    /// A proposal you made was decided or expired (decisions §107). `params` holds the
+    /// A proposal you made was decided or expired. `params` holds the
     /// `proposal_id`, the final `status` and the `proposal_kind` token.
     ProposalDecided,
 }

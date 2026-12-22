@@ -1,7 +1,7 @@
-//! `POST /admin/users/{id}/contact`: staff replace a customer's phone or e-mail (decisions §64).
+//! `POST /admin/users/{id}/contact`: staff replace a customer's phone or e-mail.
 //!
 //! The customer's own change needs a code sent to the new contact and is refused at KYC level 2
-//! (`kyc_locked`, §44.1); this is the way support does it for them. It can hand an account to
+//! (`kyc_locked`); this is the way support does it for them. It can hand an account to
 //! whoever holds the new contact (sign-in is by code to the contact), so it is its own
 //! permission, never part of `users.manage`:
 //! - `users.contact.manage`, a mandatory reason, at most [`PER_HOUR`] changes per staff member
@@ -22,11 +22,11 @@
 
 use axum::{
     Json,
-    extract::{FromRef, Path, State},
+    extract::{FromRef, State},
 };
 use kit_db::Uuid;
 use kit_db::sqlx::Connection as _;
-use kit_http::{ApiError, JsonBody};
+use kit_http::{ApiError, JsonBody, Path};
 use serde_json::json;
 
 use super::{
@@ -66,6 +66,9 @@ fn validate(body: ContactChangeBody) -> Result<Valid, ApiError> {
         bad = true;
     } else if reason.chars().count() > MAX_REASON {
         e = e.field("reason", "field_too_long");
+        bad = true;
+    } else if reason.contains('\0') {
+        e = e.field("reason", "field_invalid");
         bad = true;
     }
     let new = match (body.phone.as_deref(), body.email.as_deref()) {
@@ -201,32 +204,8 @@ where
     // tokens and pending staff sign-ins, as for a block).
     let revoked = super::end_sessions(&mut tx, target).await?;
 
-    // Who is told. After an e-mail change: the old e-mail. After a phone change the old phone
-    // cannot be reached yet (SMS comes later), so the e-mail on file is told, if there is one.
-    let notify_email: Option<String> = if kind == "email" {
-        old.clone()
-    } else {
-        kit_db::sqlx::query_scalar(
-            "SELECT value FROM auth.identities
-              WHERE user_id = $1 AND kind = 'email' AND verified_at IS NOT NULL
-              ORDER BY created_at LIMIT 1",
-        )
-        .bind(target)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db_err)?
-    };
-    let notice = kit_db::new_id();
-    kit_db::sqlx::query(
-        "INSERT INTO auth.contact_notices (id, user_id, kind, email) VALUES ($1, $2, $3, $4)",
-    )
-    .bind(notice)
-    .bind(target)
-    .bind(kind)
-    .bind(&notify_email)
-    .execute(&mut *tx)
-    .await
-    .map_err(db_err)?;
+    let (notice, has_address) =
+        crate::contact::store_notice(&mut tx, target, kind, old.clone()).await?;
     kit_jobs::enqueue(
         &mut *tx,
         kit_jobs::Job::new(
@@ -261,7 +240,7 @@ where
         "to": masked_new,
         "reason": reason,
         "sessions_revoked": revoked,
-        "notice_email": notify_email.is_some(),
+        "notice_email": has_address,
     });
     if let Some(l) = level {
         detail["kyc_level"] = json!(l);

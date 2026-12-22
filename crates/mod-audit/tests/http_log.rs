@@ -1,6 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a failed test should panic"
+)]
 //! The HTTP-level log of mutating calls through the audit API: the permission gate, fields,
-//! filters, keyset paging over ties, append-only storage (decisions §102).
+//! filters, keyset paging over ties, append-only storage.
 
 use std::time::Duration;
 
@@ -261,6 +265,8 @@ async fn rows_filters_and_paging() {
         "route=/a%20b",
         "principal=nope",
         "from=2026-12-19T10:00:00Z&to=2026-12-19T09:00:00Z",
+        "from=%2B12345-01-01T00:00:00Z",
+        "to=%2B12345-01-01T00:00:00Z",
     ] {
         let (s, _) = get(
             &app,
@@ -371,4 +377,84 @@ async fn the_log_cannot_be_changed_deleted_or_truncated() {
         let e = sqlx::query(sql).execute(db.db().pool()).await.unwrap_err();
         assert!(e.to_string().contains("append-only"), "{sql}: {e}");
     }
+}
+
+/// Makes inserts fail with SQLSTATE `code` until the returned statement is run.
+async fn break_inserts(db: &TestDb, code: &str) -> &'static str {
+    for sql in [
+        format!(
+            "CREATE FUNCTION audit.broken() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN RAISE EXCEPTION 'broken' USING ERRCODE = '{code}'; END $$"
+        ),
+        "CREATE TRIGGER broken BEFORE INSERT ON audit.http_log
+             FOR EACH STATEMENT EXECUTE FUNCTION audit.broken()"
+            .to_owned(),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(db.db().pool())
+            .await
+            .unwrap();
+    }
+    "DROP TRIGGER broken ON audit.http_log"
+}
+
+fn plain() -> HttpRecord {
+    let at = "2026-01-01T00:00:00Z";
+    rec(new_id(), "staff", "POST", "/ok", 200, at)
+}
+
+#[tokio::test]
+async fn a_short_outage_loses_nothing() {
+    let (db, _app, log) = env().await;
+    // 57P03: the server is starting up or shutting down.
+    let repair = break_inserts(&db, "57P03").await;
+    for _ in 0..300 {
+        log.record(plain());
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    sqlx::query(repair).execute(db.db().pool()).await.unwrap();
+    log.shutdown(Duration::from_secs(20)).await;
+    wait_rows(&db, 300).await;
+    assert_eq!((log.failed(), log.dropped()), (0, 0));
+}
+
+#[tokio::test]
+async fn an_outage_does_not_hold_up_the_shutdown() {
+    let (db, _app, log) = env().await;
+    break_inserts(&db, "57P03").await;
+    for _ in 0..300 {
+        log.record(plain());
+    }
+    // Long enough for the writer to be waiting between two tries.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let started = std::time::Instant::now();
+    log.shutdown(Duration::from_secs(60)).await;
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(log.failed(), 300);
+}
+
+#[tokio::test]
+async fn a_failure_that_will_not_pass_is_not_retried() {
+    let (db, _app, log) = env().await;
+    // 42501: insufficient privilege.
+    break_inserts(&db, "42501").await;
+    log.record(plain());
+    for _ in 0..100 {
+        if log.failed() == 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("still trying");
+}
+
+#[tokio::test]
+async fn a_record_stored_before_its_answer_was_lost_is_not_counted_as_lost() {
+    let (db, _app, log) = env().await;
+    let twice = plain();
+    log.record(twice.clone());
+    log.record(twice);
+    log.shutdown(Duration::from_secs(10)).await;
+    wait_rows(&db, 1).await;
+    assert_eq!(log.failed(), 0);
 }

@@ -1,7 +1,8 @@
 //! Identifier normalization (pure, no I/O).
 
 /// A sign-in identifier after normalization.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `Debug` shows it masked.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Identifier {
     /// Iranian mobile in E.164 form, e.g. `+989121234567`.
     Phone(String),
@@ -9,7 +10,14 @@ pub enum Identifier {
     Email(String),
 }
 
+impl std::fmt::Debug for Identifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}({})", self.kind(), self.masked())
+    }
+}
+
 impl Identifier {
+    /// The identity kind as stored: `phone` or `email`.
     pub fn kind(&self) -> &'static str {
         match self {
             Identifier::Phone(_) => "phone",
@@ -17,12 +25,15 @@ impl Identifier {
         }
     }
 
+    /// The normalized number or address, in clear: keep it out of logs.
     pub fn value(&self) -> &str {
         match self {
             Identifier::Phone(v) | Identifier::Email(v) => v,
         }
     }
 
+    /// The OTP channel that reaches this identifier: `sms` or `email`, matched against
+    /// [`AuthConfig::otp_channels`](crate::AuthConfig::otp_channels).
     pub fn channel(&self) -> &'static str {
         match self {
             Identifier::Phone(_) => "sms",
@@ -104,7 +115,10 @@ pub fn normalize_email(raw: &str) -> Option<String> {
         && !domain.starts_with('.')
         && !domain.ends_with('.')
         && !domain.contains('@')
-        && !s.chars().any(|c| c.is_whitespace() || c.is_control());
+        // `name<a@b.c>` and lists are for mail headers, not addresses.
+        && !s
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || "<>\"(),;:\\[]".contains(c));
     ok.then_some(s)
 }
 
@@ -143,7 +157,16 @@ mod tests {
             normalize_email("  Ali@Example.COM ").as_deref(),
             Some("ali@example.com")
         );
-        for raw in ["no-at", "a@b", "a@@b.com", "@b.com", "a b@c.com"] {
+        for raw in [
+            "no-at",
+            "a@b",
+            "a@@b.com",
+            "@b.com",
+            "a b@c.com",
+            "x<a@b.com>",
+            "a,b@c.com",
+            "\"a\"@b.com",
+        ] {
             assert_eq!(normalize_email(raw), None, "{raw}");
         }
     }

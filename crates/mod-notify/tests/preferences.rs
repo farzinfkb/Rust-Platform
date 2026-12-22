@@ -1,6 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a failed test should panic"
+)]
 
-//! Notification preferences (NOT-10, decisions §77), over a test shop catalog.
+//! Notification preferences, over a test shop catalog.
 
 #[path = "support/catalog.rs"]
 mod shop;
@@ -198,7 +202,7 @@ async fn default_matrix() {
         json!({"channel": "in_app", "enabled": true, "locked": false, "available": true})
     );
     assert_eq!(cell(&m, "orders", "email")["enabled"], true);
-    // Marketing is opt-in: off on every channel until the customer switches it on (§100).
+    // Marketing is opt-in: off on every channel until the customer switches it on.
     for ch in ["in_app", "email", "sms"] {
         assert_eq!(cell(&m, "marketing", ch)["enabled"], false, "{ch}");
     }
@@ -408,4 +412,46 @@ async fn dispatcher_skips_disabled_channels_and_channels_without_provider() {
     );
     assert_eq!(CATALOG.category_of_event("kyc.rejected"), Some("kyc"));
     assert_eq!(CATALOG.category_of_event("inventory.low_stock"), None);
+}
+
+#[tokio::test]
+async fn a_category_outside_the_catalog_is_an_error_not_a_send() {
+    let env = Env::new().await;
+    let pool = env.t.db().pool();
+    let asked = mod_notify::decide(
+        pool,
+        &CATALOG,
+        uid(ALICE),
+        "marketting",
+        DeliveryChannel::Email,
+        true,
+    )
+    .await;
+    assert!(
+        matches!(&asked, Err(kit_db::sqlx::Error::InvalidArgument(m)) if m.contains("marketting")),
+        "{asked:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_delivery_is_claimed_once_until_it_is_released() {
+    use DeliveryChannel::{Email, InApp};
+    let env = Env::new().await;
+    let pool = env.t.db().pool();
+    let claim = |channel| mod_notify::claim_delivery(pool, "job-1", channel);
+    assert!(claim(Email).await.unwrap());
+    // A replay, also after a crash between the claim and the send.
+    assert!(!claim(Email).await.unwrap());
+    // Each channel has its own claim.
+    assert!(claim(InApp).await.unwrap());
+    mod_notify::release_delivery(pool, "job-1", Email)
+        .await
+        .unwrap();
+    assert!(!claim(InApp).await.unwrap());
+    assert!(claim(Email).await.unwrap());
+    assert!(!claim(Email).await.unwrap());
+    // Releasing what nobody claimed is fine.
+    mod_notify::release_delivery(pool, "job-2", Email)
+        .await
+        .unwrap();
 }

@@ -4,19 +4,19 @@
 
 use axum::{
     Json,
-    extract::{FromRef, Path, State},
+    extract::{FromRef, State},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
 use kit_api::PageQuery;
 use kit_db::Uuid;
-use kit_http::{ApiError, JsonBody};
+use kit_http::{ApiError, JsonBody, Path, Query};
 use serde_json::{Value, json};
 use sqlx::{FromRow, PgConnection};
 
 use crate::Inbox;
-use crate::api::{Caller, Qs, db_err};
+use crate::api::{Caller, db_err};
 use crate::catalog::{InboxCatalog, valid_link};
 use crate::model::{
     Broadcast, BroadcastListQuery, BroadcastPage, CreateBroadcast, MAX_BODY, MAX_LINK, MAX_TITLE,
@@ -25,8 +25,7 @@ use crate::model::{
 use crate::stream::{self, Signal};
 
 const COLS: &str = "b.id, b.audience, b.title, b.body, b.link, b.active, b.starts_at, b.ends_at,
-    b.created_by, b.created_at, b.updated_at,
-    (SELECT count(*) FROM inbox.broadcast_reads r WHERE r.broadcast_id = b.id) AS read_count";
+    b.created_by, b.created_at, b.updated_at, b.read_count";
 
 #[derive(FromRow)]
 struct Row {
@@ -137,7 +136,7 @@ async fn audit(
 
 pub(crate) async fn list<S, C: InboxCatalog>(
     State(s): State<S>,
-    Qs(q): Qs<BroadcastListQuery>,
+    Query(q): Query<BroadcastListQuery>,
 ) -> Result<Json<BroadcastPage<C::Audience>>, ApiError>
 where
     Inbox<C>: FromRef<S>,
@@ -242,7 +241,7 @@ where
 pub(crate) async fn update<S, C: InboxCatalog>(
     State(s): State<S>,
     caller: Caller,
-    Path(id): Path<String>,
+    Path(id): Path<Uuid>,
     JsonBody(body): JsonBody<UpdateBroadcast<C::Audience>>,
 ) -> Result<Json<Broadcast<C::Audience>>, ApiError>
 where
@@ -251,7 +250,6 @@ where
 {
     let w = Inbox::<C>::from_ref(&s);
     let actor = caller.user()?;
-    let id = Uuid::parse_str(&id).map_err(|_| ApiError::not_found())?;
     let mut tx = w.db().pool().begin().await.map_err(db_err)?;
     let cur: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLS} FROM inbox.broadcasts b WHERE b.id = $1 FOR UPDATE OF b"
@@ -263,53 +261,43 @@ where
     .ok_or_else(ApiError::not_found)?;
 
     let mut p = Problems::default();
-    let mut changed: Vec<&'static str> = Vec::new();
     let title = match &body.title {
-        Some(t) => {
-            changed.push("title");
-            p.text("title", t, MAX_TITLE)
-        }
+        Some(t) => p.text("title", t, MAX_TITLE),
         None => cur.title.clone(),
     };
     let text = match &body.body {
-        Some(t) => {
-            changed.push("body");
-            p.text("body", t, MAX_BODY)
-        }
+        Some(t) => p.text("body", t, MAX_BODY),
         None => cur.body.clone(),
     };
     let link = match &body.link {
-        Some(l) => {
-            changed.push("link");
-            p.link(C::LINK_PREFIX, l.as_deref())
-        }
+        Some(l) => p.link(C::LINK_PREFIX, l.as_deref()),
         None => cur.link.clone(),
     };
     let audience = match body.audience {
-        Some(a) => {
-            changed.push("audience");
-            C::audience_key(a).to_owned()
-        }
+        Some(a) => C::audience_key(a).to_owned(),
         None => cur.audience.clone(),
     };
-    let active = match body.active {
-        Some(a) => {
-            changed.push("active");
-            a
-        }
-        None => cur.active,
-    };
-    let ends_at = match body.ends_at {
-        Some(e) => {
-            changed.push("ends_at");
-            e
-        }
-        None => cur.ends_at,
-    };
+    let active = body.active.unwrap_or(cur.active);
+    let ends_at = body.ends_at.unwrap_or(cur.ends_at);
     if ends_at.is_some_and(|e| e <= cur.starts_at) {
         p.0.push(("ends_at", "field_invalid"));
     }
     p.done()?;
+    let changed: Vec<&str> = [
+        ("title", title != cur.title),
+        ("body", text != cur.body),
+        ("link", link != cur.link),
+        ("audience", audience != cur.audience),
+        ("active", active != cur.active),
+        ("ends_at", ends_at != cur.ends_at),
+    ]
+    .into_iter()
+    .filter_map(|(field, differs)| differs.then_some(field))
+    .collect();
+    if changed.is_empty() {
+        // Nothing to record, and no reason to make every open stream count again.
+        return Ok(Json(cur.into_view::<C>()?));
+    }
 
     sqlx::query(
         "UPDATE inbox.broadcasts SET audience = $2, title = $3, body = $4, link = $5,
@@ -330,7 +318,7 @@ where
         &mut tx,
         id,
         actor,
-        if body.active == Some(false) {
+        if cur.active && !active {
             "deactivate"
         } else {
             "update"

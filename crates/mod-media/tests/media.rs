@@ -1,4 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! Uploads, access rules, the library and clean-up with a fake object store.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a failed test should panic"
+)]
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -40,22 +46,59 @@ fn uid(n: u128) -> Uuid {
     Uuid::from_u128(n)
 }
 
+/// What storage reports about an object, and its first bytes.
+type Object = (ObjectHead, Vec<u8>);
+
 /// In-memory storage: what was "uploaded" and what was deleted. No network.
 #[derive(Default)]
 struct FakeStore {
-    objects: Mutex<HashMap<(String, String), ObjectHead>>,
+    objects: Mutex<HashMap<(String, String), Object>>,
     deleted: Mutex<Vec<String>>,
+    /// Every call fails.
     fail: Mutex<bool>,
+    /// Keys that cannot be deleted.
+    stuck: Mutex<BTreeSet<String>>,
+    /// The status of the row of an object when the server wrote it.
+    status_at_put: Mutex<Option<String>>,
+    /// Where to look it up, and an SQL statement to run then.
+    on_put: Mutex<Option<(kit_db::sqlx::PgPool, &'static str)>>,
+}
+
+/// How a real file of the type begins.
+fn magic(content_type: &str) -> &'static [u8] {
+    match content_type {
+        "image/png" => b"\x89PNG\r\n\x1a\n",
+        "image/jpeg" => b"\xff\xd8\xff\xe0",
+        "image/webp" => b"RIFF\x04\0\0\0WEBPVP8 ",
+        "image/x-icon" | "image/vnd.microsoft.icon" => b"\0\0\x01\0\x01\0",
+        "application/pdf" => b"%PDF-1.7",
+        _ => b"anything",
+    }
 }
 
 impl FakeStore {
     fn put(&self, visibility: Visibility, key: &str, size: u64, content_type: &str) {
+        self.put_bytes(visibility, key, size, content_type, magic(content_type));
+    }
+
+    /// `first` is what the object begins with; `size` is what storage reports.
+    fn put_bytes(
+        &self,
+        visibility: Visibility,
+        key: &str,
+        size: u64,
+        content_type: &str,
+        first: &[u8],
+    ) {
         self.objects.lock().unwrap().insert(
             (visibility.as_str().to_owned(), key.to_owned()),
-            ObjectHead {
-                size,
-                content_type: Some(content_type.to_owned()),
-            },
+            (
+                ObjectHead {
+                    size,
+                    content_type: Some(content_type.to_owned()),
+                },
+                first.to_vec(),
+            ),
         );
     }
 }
@@ -75,10 +118,53 @@ impl ObjectStore for FakeStore {
             .lock()
             .unwrap()
             .get(&(visibility.as_str().to_owned(), key.to_owned()))
-            .cloned())
+            .map(|o| o.0.clone()))
+    }
+
+    async fn first_bytes(
+        &self,
+        visibility: Visibility,
+        key: &str,
+        max: usize,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        self.objects
+            .lock()
+            .unwrap()
+            .get(&(visibility.as_str().to_owned(), key.to_owned()))
+            .map(|o| Some(o.1.iter().copied().take(max).collect()))
+            .ok_or_else(|| StoreError("no such object".into()))
+    }
+
+    async fn put(
+        &self,
+        visibility: Visibility,
+        key: &str,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> Result<(), StoreError> {
+        // The bytes may arrive although the answer is an error.
+        self.put_bytes(visibility, key, body.len() as u64, content_type, &body);
+        let hook = self.on_put.lock().unwrap().take();
+        if let Some((pool, sql)) = hook {
+            let status =
+                kit_db::sqlx::query_scalar("SELECT status FROM media.media WHERE object_key = $1")
+                    .bind(key)
+                    .fetch_optional(&pool)
+                    .await
+                    .unwrap();
+            *self.status_at_put.lock().unwrap() = status;
+            kit_db::sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+        }
+        if *self.fail.lock().unwrap() {
+            return Err(StoreError("storage down".into()));
+        }
+        Ok(())
     }
 
     async fn delete(&self, visibility: Visibility, key: &str) -> Result<(), StoreError> {
+        if *self.fail.lock().unwrap() || self.stuck.lock().unwrap().contains(key) {
+            return Err(StoreError("storage down".into()));
+        }
         self.objects
             .lock()
             .unwrap()
@@ -105,7 +191,11 @@ impl MediaAccessPort for Participants {
 }
 
 fn config() -> MediaConfig {
-    let vars: HashMap<&str, &str> = HashMap::from([
+    config_with(&[])
+}
+
+fn config_with(extra: &[(&'static str, &'static str)]) -> MediaConfig {
+    let mut vars: HashMap<&str, &str> = HashMap::from([
         ("MEDIA_S3_ENDPOINT", "https://s3.example.test"),
         ("MEDIA_S3_BUCKET_PUBLIC", "media-public"),
         ("MEDIA_S3_BUCKET_PRIVATE", "media-private"),
@@ -113,6 +203,7 @@ fn config() -> MediaConfig {
         ("MEDIA_S3_SECRET_KEY", "test-secret"),
         ("MEDIA_PUBLIC_BASE_URL", "https://cdn.example.test"),
     ]);
+    vars.extend(extra.iter().copied());
     MediaConfig::from_lookup(&|k| vars.get(k).map(|v| (*v).to_owned()), true)
         .unwrap()
         .unwrap()
@@ -413,6 +504,34 @@ async fn upload_returns_a_presigned_put_with_a_generated_key() {
     let expires: chrono::DateTime<chrono::Utc> = v["expires_at"].as_str().unwrap().parse().unwrap();
     let left = (expires - chrono::Utc::now()).num_seconds();
     assert!((590..=600).contains(&left), "{left}");
+}
+
+#[tokio::test]
+async fn upload_urls_can_be_made_to_work_once() {
+    let mut e = Env::new().await;
+    e.state = Media::new(e.t.db().clone()).with_storage(
+        config_with(&[("MEDIA_S3_CONDITIONAL_PUT", "1")]),
+        e.store.clone(),
+    );
+    let (st, v) = post(
+        &e.editor(),
+        "/api/v1/media/uploads",
+        req("cms_image", "a.png", "image/png", 1234),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    assert_eq!(
+        v["headers"],
+        json!({"Content-Type": "image/png", "If-None-Match": "*"})
+    );
+    // Signed, so a client cannot leave it out.
+    assert!(
+        v["url"]
+            .as_str()
+            .unwrap()
+            .contains("X-Amz-SignedHeaders=content-length%3Bcontent-type%3Bhost%3Bif-none-match"),
+        "{v}"
+    );
 }
 
 #[tokio::test]
@@ -1016,6 +1135,26 @@ async fn private_files_are_presigned_for_permitted_people_only() {
     );
 }
 
+/// A document opened on the storage origin could run there; images are shown.
+#[tokio::test]
+async fn private_documents_are_downloads_and_images_show_inline() {
+    let e = Env::new().await;
+    for (content_type, attachment) in [
+        ("application/pdf", true),
+        ("text/plain", true),
+        ("image/png", false),
+    ] {
+        let id = upload_ready(&e, &e.alice(), "ticket_attachment", content_type, 900).await;
+        let (_, v) = get(&e.alice(), &format!("/api/v1/media/{id}")).await;
+        let url = v["url"].as_str().unwrap();
+        assert_eq!(
+            url.contains("&response-content-disposition=attachment"),
+            attachment,
+            "{url}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn training_videos_follow_training_view() {
     let e = Env::new().await;
@@ -1219,8 +1358,8 @@ async fn stale_pending_uploads_are_retired_by_the_cleanup_job() {
         "pending"
     );
     assert_eq!(status(Uuid::parse_str(&ready).unwrap()).await, "ready");
-    // The queued purge removes the object that had been uploaded.
-    assert!(e.state.purge(old).await.unwrap());
+    // The same run removed the object that had been uploaded.
+    assert!(!e.state.purge(old).await.unwrap());
     assert!(e.store.deleted.lock().unwrap().contains(&key));
     let deleted_by: Option<Uuid> =
         kit_db::sqlx::query_scalar("SELECT deleted_by FROM media.media WHERE id = $1")
@@ -1434,6 +1573,66 @@ async fn account_erasure_retires_only_the_users_personal_files() {
     assert_eq!(purges, 2);
 }
 
+#[tokio::test]
+async fn account_erasure_blanks_the_names_of_deleted_files() {
+    use mod_media::AccountDataService;
+    use ports::account::AccountDataPort;
+
+    let e = Env::new().await;
+    let pool = e.t.db().pool();
+    let kyc = upload_ready(&e, &e.alice(), "kyc_document", "application/pdf", 10).await;
+    let ticket = upload_ready(&e, &e.alice(), "ticket_attachment", "text/plain", 10).await;
+    let gone = upload_ready(&e, &e.alice(), "ticket_attachment", "text/plain", 10).await;
+    let bobs = upload_ready(&e, &e.bob(), "ticket_attachment", "text/plain", 10).await;
+    for id in [&gone, &bobs] {
+        let uri = format!("/api/v1/admin/media/{id}");
+        let (st, _, _) = call(&e.librarian(), "DELETE", &uri, None).await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+    }
+    kit_db::sqlx::raw_sql(
+        "DELETE FROM kit_jobs.jobs;
+         UPDATE media.media SET deleted_at = '2026-01-01Z', purge_due_at = '2026-01-01Z'
+          WHERE status = 'deleted'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    for _ in 0..2 {
+        AccountDataService::<Purpose>::new()
+            .anonymise(&mut conn, uid(ALICE))
+            .await
+            .unwrap();
+    }
+    drop(conn);
+    let name = async |id: &str| -> String {
+        kit_db::sqlx::query_scalar("SELECT filename FROM media.media WHERE id = $1")
+            .bind(Uuid::parse_str(id).unwrap())
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(name(&kyc).await, "");
+    assert_eq!(name(&gone).await, "");
+    assert_eq!(name(&ticket).await, "f.bin", "others still use this file");
+    assert_eq!(name(&bobs).await, "f.bin");
+    // The file deleted before keeps its times and gets no second purge job.
+    let jobs: Vec<String> =
+        kit_db::sqlx::query_scalar("SELECT payload->>'media_id' FROM kit_jobs.jobs")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(jobs, [kyc]);
+    assert_eq!(
+        e.count(
+            "SELECT count(*) FROM media.media
+              WHERE deleted_at = '2026-01-01Z' AND purge_due_at = '2026-01-01Z'"
+        )
+        .await,
+        2
+    );
+}
+
 /// Without the CHECK constraint the database accepts any text; the app's enum is the gate.
 #[tokio::test]
 async fn purposes_outside_the_apps_catalog_are_refused() {
@@ -1452,4 +1651,464 @@ async fn purposes_outside_the_apps_catalog_are_refused() {
     .await
     .unwrap();
     assert_eq!(constraint, None);
+}
+
+// ------------------------------------------------------------------ content check, connections
+
+#[tokio::test]
+async fn complete_checks_the_content_and_accepts_a_real_favicon() {
+    let e = Env::new().await;
+    let staff = e.as_user(16, &["settings.manage"]);
+    for content_type in ["image/x-icon", "image/vnd.microsoft.icon"] {
+        upload_ready(&e, &staff, "brand_image", content_type, 300).await;
+    }
+    // Size and declared type agree, the content is a page.
+    let a = e.alice();
+    let (_, v) = post(&a, "/api/v1/media/uploads", png(500)).await;
+    let id = v["id"].as_str().unwrap().to_owned();
+    let (vis, key) = key_of(&e, &id).await;
+    e.store
+        .put_bytes(vis, &key, 500, "image/png", b"<html><script>");
+    let (st, v) = post(&a, &format!("/api/v1/media/{id}/complete"), json!({})).await;
+    assert_eq!(
+        (st, code(&v)),
+        (StatusCode::UNPROCESSABLE_ENTITY, "media_type_mismatch")
+    );
+    assert!(e.state.purge(id.parse().unwrap()).await.unwrap());
+    assert!(!e.store.objects.lock().unwrap().keys().any(|k| k.1 == key));
+}
+
+/// Notes whether a pool connection was in use while storage was called.
+struct PoolWatch {
+    inner: Arc<FakeStore>,
+    pool: kit_db::sqlx::PgPool,
+    held: Mutex<bool>,
+}
+
+impl PoolWatch {
+    async fn note(&self) {
+        // A released connection takes a moment to be back.
+        let wait = std::time::Duration::from_secs(5);
+        if tokio::time::timeout(wait, self.pool.acquire())
+            .await
+            .is_err()
+        {
+            *self.held.lock().unwrap() = true;
+        }
+    }
+}
+
+#[async_trait]
+impl ObjectStore for PoolWatch {
+    async fn head(&self, v: Visibility, key: &str) -> Result<Option<ObjectHead>, StoreError> {
+        self.note().await;
+        self.inner.head(v, key).await
+    }
+
+    async fn first_bytes(
+        &self,
+        v: Visibility,
+        key: &str,
+        max: usize,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        self.note().await;
+        self.inner.first_bytes(v, key, max).await
+    }
+
+    async fn delete(&self, v: Visibility, key: &str) -> Result<(), StoreError> {
+        self.note().await;
+        self.inner.delete(v, key).await
+    }
+}
+
+#[tokio::test]
+async fn complete_and_purge_work_on_a_pool_of_one_connection() {
+    let mut e = Env::new().await;
+    let pool = kit_db::sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(20))
+        .connect_with(e.t.connect_options())
+        .await
+        .unwrap();
+    let watch = Arc::new(PoolWatch {
+        inner: e.store.clone(),
+        pool: pool.clone(),
+        held: Mutex::new(false),
+    });
+    e.state = Media::new(kit_db::Db::from_pool(pool.clone())).with_storage(config(), watch.clone());
+    let good = upload_ready(&e, &e.alice(), "avatar", "image/png", 10).await;
+    let (st, _) = get(&e.alice(), &format!("/api/v1/media/{good}")).await;
+    assert_eq!(st, StatusCode::OK);
+    // The refusal path opens a transaction of its own.
+    let (_, v) = post(&e.alice(), "/api/v1/media/uploads", png(500)).await;
+    let bad = v["id"].as_str().unwrap().to_owned();
+    let (vis, key) = key_of(&e, &bad).await;
+    e.store.put(vis, &key, 501, "image/png");
+    let (st, _) = post(
+        &e.alice(),
+        &format!("/api/v1/media/{bad}/complete"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(e.state.purge(bad.parse().unwrap()).await.unwrap());
+    assert!(!*watch.held.lock().unwrap(), "held during storage I/O");
+    pool.close().await;
+}
+
+// ------------------------------------------------------------------ purge sweep
+
+/// `n` deleted private files with their objects, the first one deleted first, all long ago.
+async fn deleted_files(e: &Env, n: i32) -> Vec<(Uuid, String)> {
+    let mut rows: Vec<(Uuid, String)> = kit_db::sqlx::query_as(
+        "INSERT INTO media.media (id, owner_id, purpose, visibility, object_key, content_type,
+                                  filename, size, status, upload_expires_at, created_at, deleted_at)
+         SELECT gen_random_uuid(), $1, 'kyc_document', 'private', 'kyc/' || lpad(g::text, 4, '0'),
+                'image/png', 'a', 1, 'deleted', now() - interval '3 days',
+                now() - interval '3 days', now() - interval '2 days' + g * interval '1 second'
+           FROM generate_series(1, $2) g
+         RETURNING id, object_key",
+    )
+    .bind(uid(ALICE))
+    .bind(n)
+    .fetch_all(e.t.db().pool())
+    .await
+    .unwrap();
+    rows.sort_by(|a, b| a.1.cmp(&b.1));
+    for (_, key) in &rows {
+        e.store.put(Visibility::Private, key, 1, "image/png");
+    }
+    rows
+}
+
+async fn make_due(e: &Env) {
+    kit_db::sqlx::query(
+        "UPDATE media.media SET purge_due_at = purge_due_at - interval '2 hours'
+          WHERE status = 'deleted'",
+    )
+    .execute(e.t.db().pool())
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_file_whose_purge_job_died_is_removed_by_the_cleanup_job() {
+    let e = Env::new().await;
+    let id = upload_ready(&e, &e.alice(), "kyc_document", "image/png", 10).await;
+    let uuid: Uuid = id.parse().unwrap();
+    let (st, _, _) = call(
+        &e.librarian(),
+        "DELETE",
+        &format!("/api/v1/admin/media/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    // The fresh job has the row to itself.
+    e.state.cleanup_pending().await.unwrap();
+    assert_eq!(e.store.objects.lock().unwrap().len(), 1);
+    // Storage is down for all of the job's attempts.
+    *e.store.fail.lock().unwrap() = true;
+    for _ in 0..5 {
+        assert!(e.state.purge(uuid).await.is_err());
+    }
+    kit_db::sqlx::query("UPDATE kit_jobs.jobs SET status = 'dead', attempts = 5")
+        .execute(e.t.db().pool())
+        .await
+        .unwrap();
+    *e.store.fail.lock().unwrap() = false;
+    make_due(&e).await;
+    e.state.cleanup_pending().await.unwrap();
+    assert!(e.store.objects.lock().unwrap().is_empty());
+    assert_eq!(
+        e.count("SELECT count(*) FROM media.media WHERE purged_at IS NOT NULL")
+            .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn files_that_cannot_be_removed_do_not_keep_the_others_waiting() {
+    let e = Env::new().await;
+    let files = deleted_files(&e, 12).await;
+    // The seven oldest always fail: more than the failures that end a run.
+    let stuck: BTreeSet<String> = files[..7].iter().map(|f| f.1.clone()).collect();
+    *e.store.stuck.lock().unwrap() = stuck.clone();
+    let left = || -> BTreeSet<String> {
+        let objects = e.store.objects.lock().unwrap();
+        objects.keys().map(|k| k.1.clone()).collect()
+    };
+    e.state.cleanup_pending().await.unwrap();
+    assert_eq!(left().len(), 12, "five failures in a row end the run");
+    e.state.cleanup_pending().await.unwrap();
+    assert_eq!(left(), stuck);
+    // Tried again only when due, and removed once storage lets go.
+    e.store.stuck.lock().unwrap().clear();
+    e.state.cleanup_pending().await.unwrap();
+    assert_eq!(left(), stuck);
+    make_due(&e).await;
+    e.state.cleanup_pending().await.unwrap();
+    assert!(left().is_empty());
+}
+
+#[tokio::test]
+async fn an_object_written_again_after_an_early_purge_is_removed() {
+    let e = Env::new().await;
+    let id = upload_ready(&e, &e.alice(), "avatar", "image/png", 10).await;
+    let uuid: Uuid = id.parse().unwrap();
+    let (vis, key) = key_of(&e, &id).await;
+    let (st, _, _) = call(
+        &e.librarian(),
+        "DELETE",
+        &format!("/api/v1/admin/media/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert!(e.state.purge(uuid).await.unwrap());
+    // The upload URL still works.
+    e.store.put(vis, &key, 10, "image/png");
+    make_due(&e).await;
+    e.state.cleanup_pending().await.unwrap();
+    assert_eq!(e.store.objects.lock().unwrap().len(), 1, "too early");
+    // Half an hour later it has expired, but an upload that began before may still be running.
+    let later = async |sql: &'static str| {
+        kit_db::sqlx::query(sql)
+            .execute(e.t.db().pool())
+            .await
+            .unwrap();
+    };
+    later(
+        "UPDATE media.media SET upload_expires_at = upload_expires_at - interval '30 minutes',
+                purged_at = purged_at - interval '30 minutes'",
+    )
+    .await;
+    assert!(!e.state.purge(uuid).await.unwrap());
+    e.state.cleanup_pending().await.unwrap();
+    assert_eq!(e.store.objects.lock().unwrap().len(), 1, "still too early");
+    later(
+        "UPDATE media.media SET upload_expires_at = upload_expires_at - interval '1 hour',
+                purged_at = purged_at - interval '1 hour'",
+    )
+    .await;
+    e.state.cleanup_pending().await.unwrap();
+    assert!(e.store.objects.lock().unwrap().is_empty());
+    // Once is enough.
+    let deletes = e.store.deleted.lock().unwrap().len();
+    make_due(&e).await;
+    e.state.cleanup_pending().await.unwrap();
+    assert_eq!(e.store.deleted.lock().unwrap().len(), deletes);
+}
+
+/// Counted by a trigger that fires once per statement.
+#[tokio::test]
+async fn retiring_many_files_takes_one_statement() {
+    use mod_media::AccountDataService;
+    use ports::account::AccountDataPort;
+
+    let e = Env::new().await;
+    let pool = e.t.db().pool();
+    kit_db::sqlx::raw_sql(
+        "CREATE TABLE public.writes (n int);
+         CREATE FUNCTION public.note_write() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN INSERT INTO public.writes VALUES (1); RETURN NULL; END $$;
+         INSERT INTO media.media (id, owner_id, purpose, visibility, object_key, content_type,
+                                  filename, size, upload_expires_at, created_at)
+         SELECT gen_random_uuid(), '00000000-0000-0000-0000-000000000001', 'kyc_document',
+                'private', 'k/' || g, 'image/png', 'a', 1, now(), now()
+           FROM generate_series(1, 20) g;
+         CREATE TRIGGER note AFTER UPDATE ON media.media
+             FOR EACH STATEMENT EXECUTE FUNCTION public.note_write();
+         CREATE TRIGGER note AFTER INSERT ON kit_jobs.jobs
+             FOR EACH STATEMENT EXECUTE FUNCTION public.note_write();",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    AccountDataService::<Purpose>::new()
+        .anonymise(&mut conn, uid(ALICE))
+        .await
+        .unwrap();
+    drop(conn);
+    // One for the files, one for their jobs.
+    assert_eq!(e.count("SELECT count(*) FROM public.writes").await, 2);
+    assert_eq!(
+        e.count("SELECT count(*) FROM kit_jobs.jobs WHERE kind = 'media.purge'")
+            .await,
+        20
+    );
+
+    // Abandoned uploads: no job each, the same run removes their files.
+    kit_db::sqlx::raw_sql(
+        "DELETE FROM kit_jobs.jobs;
+         UPDATE media.media SET status = 'pending', deleted_at = NULL,
+                created_at = now() - interval '2 days'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(e.state.cleanup_pending().await.unwrap(), 20);
+    assert_eq!(e.count("SELECT count(*) FROM kit_jobs.jobs").await, 0);
+    assert_eq!(
+        e.count("SELECT count(*) FROM media.media WHERE purged_at IS NOT NULL")
+            .await,
+        20
+    );
+}
+
+// ------------------------------------------------------------------ import
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n the rest";
+
+async fn import(e: &Env, name: &str) -> Result<mod_media::ImportedImage, String> {
+    e.state
+        .import_image(Purpose::CatalogImage, uid(EDITOR), name, PNG.to_vec())
+        .await
+}
+
+/// The clean-up a day and a half later.
+async fn clean_up_later(e: &Env) {
+    kit_db::sqlx::query(
+        "UPDATE media.media SET created_at = created_at - interval '36 hours',
+                upload_expires_at = upload_expires_at - interval '36 hours',
+                purge_due_at = purge_due_at - interval '36 hours',
+                purged_at = purged_at - interval '36 hours'",
+    )
+    .execute(e.t.db().pool())
+    .await
+    .unwrap();
+    e.state.cleanup_pending().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_imported_image_is_a_ready_file_like_an_upload() {
+    let e = Env::new().await;
+    let long = format!("a/b\\c\n{}.png", "x".repeat(300));
+    *e.store.on_put.lock().unwrap() = Some((e.t.db().pool().clone(), "SELECT 1"));
+    let made = import(&e, &long).await.unwrap();
+    assert_eq!(
+        e.store.status_at_put.lock().unwrap().as_deref(),
+        Some("pending"),
+        "the row must be there before the object"
+    );
+    assert_eq!(
+        (made.content_type.as_str(), made.size),
+        ("image/png", i64::try_from(PNG.len()).unwrap())
+    );
+    let (vis, key) = key_of(&e, &made.id.to_string()).await;
+    assert_eq!(
+        (vis, key.as_str()),
+        (Visibility::Public, made.object_key.as_str())
+    );
+    assert!(key.starts_with("catalog_image/") && key.ends_with(&format!("/{}.png", made.id)));
+    let (st, v) = get(&e.bob(), &format!("/api/v1/media/{}", made.id)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["status"], "ready");
+    assert_eq!(v["url"], format!("https://cdn.example.test/{key}"));
+    assert_eq!(v["owner_id"], uid(EDITOR).to_string());
+    assert!(v["ready_at"].is_string());
+    let name = v["filename"].as_str().unwrap();
+    assert!(name.starts_with("a_b_c_xxx"), "{name}");
+    assert_eq!(name.chars().count(), 255);
+    // The clean-up leaves it alone.
+    clean_up_later(&e).await;
+    assert_eq!(e.store.objects.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_refused_import_leaves_nothing() {
+    let e = Env::new().await;
+    assert!(import(&e, "a.webp").await.is_err());
+    assert!(import(&Env::disabled().await, "a.png").await.is_err());
+    // The database refuses the row: the object is never written.
+    kit_db::sqlx::raw_sql("ALTER TABLE media.media ADD CHECK (filename <> 'no.png')")
+        .execute(e.t.db().pool())
+        .await
+        .unwrap();
+    assert!(
+        import(&e, "no.png")
+            .await
+            .unwrap_err()
+            .starts_with("database")
+    );
+    assert_eq!(e.count("SELECT count(*) FROM media.media").await, 0);
+    assert!(e.store.objects.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_object_of_a_failed_import_is_removed() {
+    // Storage took the bytes but answered with an error; the row cannot be made ready; the row is
+    // deleted meanwhile; the process dies after the write (nothing but the clean-up runs then).
+    let refuse = "CREATE FUNCTION public.refuse() RETURNS trigger LANGUAGE plpgsql AS
+                      $$ BEGIN RAISE EXCEPTION 'no'; END $$;
+                  CREATE TRIGGER refuse BEFORE UPDATE ON media.media FOR EACH ROW
+                      WHEN (NEW.status = 'ready') EXECUTE FUNCTION public.refuse()";
+    let dead = "CREATE FUNCTION public.refuse() RETURNS trigger LANGUAGE plpgsql AS
+                    $$ BEGIN RAISE EXCEPTION 'no'; END $$;
+                CREATE TRIGGER refuse BEFORE UPDATE ON media.media FOR EACH ROW
+                    EXECUTE FUNCTION public.refuse()";
+    let deleted = "UPDATE media.media SET status = 'deleted', deleted_at = now(),
+                          purge_due_at = now(), purged_at = now()";
+    for (fail, sql) in [
+        (true, "SELECT 1"),
+        (false, refuse),
+        (false, deleted),
+        (false, dead),
+    ] {
+        let e = Env::new().await;
+        *e.store.on_put.lock().unwrap() = Some((e.t.db().pool().clone(), sql));
+        *e.store.fail.lock().unwrap() = fail;
+        import(&e, "a.png").await.unwrap_err();
+        *e.store.fail.lock().unwrap() = false;
+        assert_eq!(e.store.objects.lock().unwrap().len(), 1, "{sql}");
+        assert_eq!(
+            e.count("SELECT count(*) FROM media.media WHERE status = 'ready'")
+                .await,
+            0
+        );
+        kit_db::sqlx::raw_sql("DROP TRIGGER IF EXISTS refuse ON media.media")
+            .execute(e.t.db().pool())
+            .await
+            .unwrap();
+        clean_up_later(&e).await;
+        assert!(e.store.objects.lock().unwrap().is_empty(), "{sql}");
+    }
+}
+
+// ------------------------------------------------------------------ migrations
+
+/// Images that were waiting for renditions may have a dead job that holds the usual dedupe key.
+#[tokio::test]
+async fn migration_10_lets_the_sweep_requeue_waiting_images() {
+    let before = kit_db::ModuleMigrations::new("media", mod_media::MIGRATIONS.items.split_at(9).0);
+    let t = TestDb::new(&[&before]).await;
+    kit_db::sqlx::raw_sql(
+        "INSERT INTO media.media (id, owner_id, purpose, visibility, object_key, content_type,
+                                  filename, size, status, upload_expires_at, variants_state)
+         SELECT gen_random_uuid(), gen_random_uuid(), 'cms_image', v, k, 'image/png', 'a', 1, s,
+                now(), st
+           FROM (VALUES ('waiting', 'public', 'ready', NULL), ('done', 'public', 'ready', 'done'),
+                        ('private', 'private', 'ready', NULL),
+                        ('pending', 'public', 'pending', NULL),
+                        ('deleted', 'public', 'deleted', NULL)) AS r (k, v, s, st)",
+    )
+    .execute(t.db().pool())
+    .await
+    .unwrap();
+    kit_db::migrate(t.db(), &[&mod_media::MIGRATIONS])
+        .await
+        .unwrap();
+    let tried: Vec<String> =
+        kit_db::sqlx::query_scalar("SELECT object_key FROM media.media WHERE variants_tries = 1")
+            .fetch_all(t.db().pool())
+            .await
+            .unwrap();
+    assert_eq!(tried, ["waiting"]);
+    let others: i64 =
+        kit_db::sqlx::query_scalar("SELECT count(*) FROM media.media WHERE variants_tries = 0")
+            .fetch_one(t.db().pool())
+            .await
+            .unwrap();
+    assert_eq!(others, 4);
 }

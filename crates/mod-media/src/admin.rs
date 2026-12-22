@@ -2,21 +2,22 @@
 
 use axum::{
     Json,
-    extract::{FromRef, Path, State},
+    extract::{FromRef, State},
     http::StatusCode,
 };
 use kit_api::{Page, PageQuery};
-use kit_http::ApiError;
+use kit_db::Uuid;
+use kit_http::{ApiError, Path, Query};
 
 use crate::Media;
 use crate::core::{COLS, Row, retire};
 use crate::model::{MediaQuery, MediaStatus, MediaView};
 use crate::purpose::{MediaPurpose, Visibility};
-use crate::util::{Caller, Qs, db_err, parse_id};
+use crate::util::{Caller, db_err};
 
 pub(crate) async fn list<S, P>(
     State(state): State<S>,
-    Qs(q): Qs<MediaQuery<P>>,
+    Query(q): Query<MediaQuery<P>>,
 ) -> Result<Json<Page<MediaView<P>>>, ApiError>
 where
     P: MediaPurpose,
@@ -95,7 +96,7 @@ where
 pub(crate) async fn delete_one<S, P>(
     State(state): State<S>,
     caller: Caller,
-    Path(id): Path<String>,
+    Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError>
 where
     P: MediaPurpose,
@@ -104,7 +105,6 @@ where
 {
     let media = Media::<P>::from_ref(&state);
     let actor = caller.user()?;
-    let id = parse_id(&id)?;
     // Without storage the object could not be removed; refuse instead of orphaning it.
     media.storage()?;
     let mut tx = media.db().pool().begin().await.map_err(db_err)?;

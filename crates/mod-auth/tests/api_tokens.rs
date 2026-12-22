@@ -1,4 +1,4 @@
-//! Staff API tokens (decisions §41, AUTH-27). Fixtures are inserted with SQL; the token endpoints
+//! Staff API tokens. Fixtures are inserted with SQL; the token endpoints
 //! themselves are exercised through the real router, layers included.
 
 #[path = "support/source_roles.rs"]
@@ -28,6 +28,7 @@ const KNOWN: &[&str] = &[
     "reseller.access",
     "users.view",
     "users.manage",
+    "users.contact.manage",
     "staff.manage",
     "roles.manage",
     "orders.view",
@@ -414,7 +415,7 @@ async fn scopes_must_be_a_known_subset_of_the_callers_permissions() {
     let (st, _, _) = create(json!({"name": "a", "scopes": ["orders.view"]})).await;
     assert_eq!(st, StatusCode::CREATED);
     // Not held (a real permission): escalation.
-    let (st, v, _) = create(json!({"name": "a", "scopes": ["orders.view", "staff.manage"]})).await;
+    let (st, v, _) = create(json!({"name": "a", "scopes": ["orders.view", "users.manage"]})).await;
     assert_eq!((st, code(&v)), (StatusCode::FORBIDDEN, "escalation_denied"));
     // Unknown names are a validation error, not a permission question.
     let (st, v, _) = create(json!({"name": "a", "scopes": ["made.up"]})).await;
@@ -732,7 +733,7 @@ async fn a_token_cannot_create_list_or_revoke_tokens() {
     let e = env().await;
     let (_, s) = e.staff_session("o@example.com", &["owner"]).await;
     let (id, t) = e
-        .mint(&s, &["users.view", "staff.manage", "roles.manage"])
+        .mint(&s, &["users.view", "users.manage", "orders.view"])
         .await;
     let own = e
         .bearer(
@@ -1124,7 +1125,14 @@ async fn a_token_is_refused_on_signed_in_user_routes() {
 async fn identity_bound_scopes_are_not_delegable_and_dropped_if_stored() {
     let e = env().await;
     let (_, s) = e.staff_session("o@example.com", &["owner"]).await;
-    for p in ["admin.access", "reseller.access", "training.view"] {
+    for p in [
+        "admin.access",
+        "staff.manage",
+        "roles.manage",
+        "users.contact.manage",
+        "reseller.access",
+        "training.view",
+    ] {
         let (st, v, _) = e
             .call(
                 "POST",
@@ -1168,6 +1176,49 @@ async fn identity_bound_scopes_are_not_delegable_and_dropped_if_stored() {
 }
 
 #[tokio::test]
+async fn a_stored_token_no_longer_manages_staff_or_roles() {
+    let e = env().await;
+    let (_, s) = e.staff_session("o@example.com", &["owner"]).await;
+    let (id, t) = e.mint(&s, &["users.view"]).await;
+    // A token made before these scopes were refused.
+    kit_db::sqlx::query(
+        "UPDATE auth.api_tokens
+            SET scopes = '{users.view,staff.manage,roles.manage,users.contact.manage}' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(e.pool())
+    .await
+    .expect("old token");
+    // A role the token may grant: only the missing permission stands in the way.
+    e.role("viewer", &["users.view"]).await;
+    let customer = e.customer("+989121112222", None).await;
+    let contact = format!("/api/v1/admin/users/{customer}/contact");
+    for (path, body) in [
+        (
+            "/api/v1/admin/staff",
+            json!({"email": "evil@example.com", "password": "correct horse battery", "roles": ["viewer"]}),
+        ),
+        (
+            "/api/v1/admin/roles",
+            json!({"name": "evil", "permissions": ["users.view"]}),
+        ),
+        (
+            contact.as_str(),
+            json!({"email": "evil2@example.com", "reason": "x"}),
+        ),
+    ] {
+        let (st, v, _) = e.bearer("POST", path, Some(body), &t).await;
+        assert_eq!(
+            (st, code(&v)),
+            (StatusCode::FORBIDDEN, "permission_denied"),
+            "{path}: {v}"
+        );
+    }
+    let (st, _, _) = e.bearer("GET", "/api/v1/admin/users", None, &t).await;
+    assert_eq!(st, StatusCode::OK, "the rest of the token still works");
+}
+
+#[tokio::test]
 async fn the_apps_non_delegable_scopes_are_visible_and_late_builders_panic() {
     let e = env().await;
     assert!(e.auth.not_delegable("admin.access"));
@@ -1181,4 +1232,41 @@ async fn the_apps_non_delegable_scopes_are_visible_and_late_builders_panic() {
     }));
     assert!(late.is_err(), "a builder after clone must panic");
     assert!(!shared.not_delegable("users.view"));
+}
+
+#[tokio::test]
+async fn a_session_that_ends_while_its_token_is_made_gets_no_token() {
+    let e = &env().await;
+    e.role("orders", &["orders.view"]).await;
+    let (user, session) = e.staff_session("a@example.com", &["orders"]).await;
+    // "Sign out everywhere" holds the user row; the request waits for it with its session still
+    // open in its own view.
+    let mut hold = e.pool().begin().await.expect("tx");
+    kit_db::sqlx::query("SELECT 1 FROM auth.users WHERE id = $1 FOR UPDATE")
+        .bind(user)
+        .execute(&mut *hold)
+        .await
+        .expect("hold");
+    kit_db::sqlx::query("UPDATE auth.sessions SET revoked_at = now() WHERE user_id = $1")
+        .bind(user)
+        .execute(&mut *hold)
+        .await
+        .expect("end");
+    let ((st, v, _), ()) = tokio::join!(
+        e.call(
+            "POST",
+            TOKENS,
+            Some(json!({"name": "bot", "scopes": ["orders.view"]})),
+            Some(&session),
+        ),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            hold.commit().await.expect("release");
+        }
+    );
+    assert_eq!(
+        (st, code(&v)),
+        (StatusCode::UNAUTHORIZED, "not_authenticated")
+    );
+    assert_eq!(e.total("SELECT count(*) FROM auth.api_tokens").await, 0);
 }

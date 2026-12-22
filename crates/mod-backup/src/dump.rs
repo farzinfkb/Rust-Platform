@@ -1,6 +1,8 @@
 //! The dump step behind a trait (tests need no `pg_dump` binary) and the process runner.
 
 use std::{
+    collections::BTreeMap,
+    ffi::{OsStr, OsString},
     io::{Read, Write},
     process::{Command, Stdio},
     sync::{
@@ -8,17 +10,28 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use crate::config::DbTarget;
+use kit_jobs::CancellationToken;
+use sqlx::postgres::PgConnectOptions;
 
+use crate::target::DbTarget;
+
+/// How soon a cancelled dump is noticed.
+const CANCEL_POLL: Duration = Duration::from_millis(100);
+/// How every custom-format dump begins.
+const MAGIC: &[u8] = b"PGDMP";
+
+/// Why a dump could not be produced.
 #[derive(Debug, PartialEq, Eq)]
 pub enum DumpError {
     /// The binary could not be started (missing, not executable).
     Spawn,
-    /// Non-zero exit (`None` when killed by a signal).
+    /// Non-zero exit (`None` when killed by a signal, or when its output could not be read), or exit
+    /// 0 with an output that is no dump.
     Failed(Option<i32>),
+    /// The dump ran past its time limit and was killed.
     Timeout,
     /// Writing the output failed (disk full, ...).
     Write,
@@ -27,13 +40,41 @@ pub enum DumpError {
 /// Produces the plain dump bytes into `sink`. Blocking: the pipeline runs it on a blocking
 /// thread. `pg_dump` is the production implementation.
 pub trait Dumper: Send + Sync + 'static {
+    /// Writes the complete dump to `sink`; on `Err` whatever was written must be discarded.
+    ///
+    /// # Errors
+    ///
+    /// See [`DumpError`].
     fn dump(&self, sink: &mut dyn Write) -> Result<(), DumpError>;
+
+    /// [`Dumper::dump`] that also stops soon after `cancel`, with any error. The default only
+    /// notices at its next write, which then fails; a dumper that can be silent for long, or that
+    /// owns a process, implements this one.
+    ///
+    /// # Errors
+    ///
+    /// See [`DumpError`].
+    fn dump_until(
+        &self,
+        sink: &mut dyn Write,
+        cancel: &CancellationToken,
+    ) -> Result<(), DumpError> {
+        let _ = cancel;
+        self.dump(sink)
+    }
 }
 
 /// `pg_dump --format=custom --compress=0` as a child process. The connection comes from the
-/// `PG*` environment (password in `PGPASSWORD`, never an argument), a hard timeout kills the
-/// child, and its stderr is discarded (only the exit code is reported). `BACKUP_PG_DUMP` must
-/// name `pg_dump` itself or a wrapper that `exec`s it: the kill reaches the direct child only.
+/// `PG*` environment (password in `PGPASSWORD`, never an argument), a hard timeout or a
+/// cancellation kills the child, and its stderr is discarded (only the exit code is reported).
+/// `BACKUP_PG_DUMP` must name `pg_dump` itself or a wrapper that `exec`s it: the kill reaches the
+/// direct child only. Its output must be a custom-format dump from the first byte on; anything else,
+/// also nothing at all, is a failed dump even if the exit code is 0.
+///
+/// What `DATABASE_URL` leaves open comes from the same `PG*` variables the app's own connection
+/// reads, `PGPASSFILE` and `~/.pgpass` included. Every other `PG*` variable (`PGSERVICE`,
+/// `PGTARGETSESSIONATTRS`, `PGCONNECT_TIMEOUT`, ...) is withheld from `pg_dump`: the app does not
+/// follow it, and some would lead the dump to another server.
 pub struct PgDump {
     binary: String,
     target: DbTarget,
@@ -41,6 +82,7 @@ pub struct PgDump {
 }
 
 impl PgDump {
+    /// `binary` is a path or a name looked up on `PATH`; `timeout` bounds the dump as a whole.
     pub fn new(binary: impl Into<String>, target: DbTarget, timeout: Duration) -> Self {
         PgDump {
             binary: binary.into(),
@@ -50,18 +92,82 @@ impl PgDump {
     }
 }
 
-/// Variables the child inherits: finding and running the binary, locale, and libpq's own settings
-/// (`PGPASSFILE`, `PGSSLROOTCERT`, ...).
+/// Variables the child inherits: finding and running the binary, locale, and the `PG*` variables
+/// that sqlx reads as well.
 fn inherited(name: &str) -> bool {
     matches!(
         name,
-        "PATH" | "HOME" | "USER" | "TZ" | "TMPDIR" | "LANG" | "LD_LIBRARY_PATH"
+        "PATH"
+            | "HOME"
+            | "USER"
+            | "TZ"
+            | "TMPDIR"
+            | "LANG"
+            | "LD_LIBRARY_PATH"
+            | "PGHOST"
+            | "PGHOSTADDR"
+            | "PGPORT"
+            | "PGUSER"
+            | "PGPASSWORD"
+            | "PGPASSFILE"
+            | "PGDATABASE"
+            | "PGSSLMODE"
+            | "PGSSLROOTCERT"
+            | "PGSSLCERT"
+            | "PGSSLKEY"
+            | "PGAPPNAME"
+            | "PGOPTIONS"
     ) || name.starts_with("LC_")
-        || name.starts_with("PG")
+}
+
+/// The child's whole environment: the inherited part of `vars`, then what `target` sets.
+/// `default_host` is where sqlx connects when the URL names no host.
+fn child_env(
+    vars: impl Iterator<Item = (OsString, OsString)>,
+    target: &DbTarget,
+    default_host: &str,
+) -> BTreeMap<OsString, OsString> {
+    let mut env: BTreeMap<OsString, OsString> = vars
+        .filter(|(k, _)| k.to_str().is_some_and(inherited))
+        .collect();
+    let options = env.remove(OsStr::new("PGOPTIONS"));
+    // libpq has a default of its own, which can be another server on the same machine.
+    env.insert("PGHOST".into(), default_host.into());
+    for (k, v) in target.env() {
+        env.insert(k.into(), v.into());
+    }
+    // libpq would prefer the address; sqlx prefers the socket.
+    if env
+        .get(OsStr::new("PGHOST"))
+        .is_some_and(|h| h.as_encoded_bytes().starts_with(b"/"))
+    {
+        env.remove(OsStr::new("PGHOSTADDR"));
+    }
+    // sqlx adds the URL's options to the inherited ones.
+    if let Some(mut all) = options {
+        if let Some(own) = env.get(OsStr::new("PGOPTIONS")) {
+            all.push(" ");
+            all.push(own);
+        }
+        env.insert("PGOPTIONS".into(), all);
+    }
+    env
 }
 
 impl Dumper for PgDump {
     fn dump(&self, sink: &mut dyn Write) -> Result<(), DumpError> {
+        self.dump_until(sink, &CancellationToken::new())
+    }
+
+    fn dump_until(
+        &self,
+        sink: &mut dyn Write,
+        cancel: &CancellationToken,
+    ) -> Result<(), DumpError> {
+        // The blocking thread may start after the job is gone.
+        if cancel.is_cancelled() {
+            return Err(DumpError::Failed(None));
+        }
         let mut cmd = Command::new(&self.binary);
         // Compression happens once, in the pipeline (gzip), not twice.
         cmd.args(["--format=custom", "--compress=0", "--no-password"])
@@ -71,10 +177,11 @@ impl Dumper for PgDump {
             // The server's environment holds every other secret of the app: the child gets only
             // what `pg_dump` needs.
             .env_clear()
-            .envs(std::env::vars_os().filter(|(k, _)| k.to_str().is_some_and(inherited)));
-        for (k, v) in self.target.env() {
-            cmd.env(k, v);
-        }
+            .envs(child_env(
+                std::env::vars_os(),
+                &self.target,
+                PgConnectOptions::new_without_pgpass().get_host(),
+            ));
         let mut child = cmd.spawn().map_err(|_| DumpError::Spawn)?;
         let Some(mut stdout) = child.stdout.take() else {
             let _ = child.kill();
@@ -86,12 +193,24 @@ impl Dumper for PgDump {
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let watchdog = {
             let (child, timed_out, timeout) = (child.clone(), timed_out.clone(), self.timeout);
+            let cancel = cancel.clone();
+            let started = Instant::now();
             std::thread::spawn(move || {
-                // `Err(Timeout)` = nobody said done in time; a sender dropped or a message = done.
-                if done_rx.recv_timeout(timeout) == Err(mpsc::RecvTimeoutError::Timeout) {
-                    timed_out.store(true, Ordering::SeqCst);
-                    if let Ok(mut c) = child.lock() {
-                        let _ = c.kill();
+                loop {
+                    let left = timeout.saturating_sub(started.elapsed());
+                    // `Err(Timeout)` = not done yet; a sender dropped or a message = done.
+                    if done_rx.recv_timeout(left.min(CANCEL_POLL))
+                        != Err(mpsc::RecvTimeoutError::Timeout)
+                    {
+                        return;
+                    }
+                    let late = started.elapsed() >= timeout;
+                    if late || cancel.is_cancelled() {
+                        timed_out.store(late, Ordering::SeqCst);
+                        if let Ok(mut c) = child.lock() {
+                            let _ = c.kill();
+                        }
+                        return;
                     }
                 }
             })
@@ -99,6 +218,7 @@ impl Dumper for PgDump {
         let mut buf = vec![0u8; 64 * 1024];
         let mut write_failed = false;
         let mut read_failed = false;
+        let mut head = Vec::with_capacity(MAGIC.len());
         loop {
             match stdout.read(&mut buf) {
                 Ok(0) => break,
@@ -112,6 +232,8 @@ impl Dumper for PgDump {
                     break;
                 }
                 Ok(n) => {
+                    let missing = MAGIC.len() - head.len();
+                    head.extend_from_slice(&buf[..n.min(missing)]);
                     if sink.write_all(&buf[..n]).is_err() {
                         write_failed = true;
                         if let Ok(mut c) = child.lock() {
@@ -135,7 +257,7 @@ impl Dumper for PgDump {
         if write_failed {
             return Err(DumpError::Write);
         }
-        if status.success() && !read_failed {
+        if status.success() && !read_failed && head == MAGIC {
             Ok(())
         } else {
             Err(DumpError::Failed(status.code()))
@@ -145,7 +267,11 @@ impl Dumper for PgDump {
 
 #[cfg(all(test, unix))]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        reason = "a failed test should panic"
+    )]
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -172,7 +298,7 @@ mod tests {
     fn password_goes_by_environment_never_by_argument() {
         // Prints its arguments, then the password it received from the environment.
         let (dir, bin) =
-            script("echo \"ARGS:$*\"; echo \"PW:$PGPASSWORD DB:$PGDATABASE PORT:$PGPORT\"");
+            script("echo \"PGDMP ARGS:$*\"; echo \"PW:$PGPASSWORD DB:$PGDATABASE PORT:$PGPORT\"");
         let mut out = Vec::new();
         PgDump::new(bin, target(), Duration::from_secs(10))
             .dump(&mut out)
@@ -189,7 +315,7 @@ mod tests {
     fn the_child_does_not_inherit_the_servers_environment() {
         // cargo sets CARGO_* for every test process: a stand-in for the app's own secrets.
         assert!(std::env::vars().any(|(k, _)| k.starts_with("CARGO")));
-        let (dir, bin) = script("env");
+        let (dir, bin) = script("echo PGDMP; env");
         let mut out = Vec::new();
         PgDump::new(bin, target(), Duration::from_secs(10))
             .dump(&mut out)
@@ -198,6 +324,130 @@ mod tests {
         assert!(text.contains("PGPASSWORD=s3cret") && text.contains("PATH="));
         assert!(!text.contains("CARGO"), "{text}");
         cleanup(&dir);
+    }
+
+    #[test]
+    fn a_cancelled_dump_kills_the_child_at_once() {
+        // Silent, so no write can notice the cancellation.
+        let (dir, bin) = script("exec sleep 30");
+        let dump = PgDump::new(bin, target(), Duration::from_secs(60));
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            stop.cancel();
+        });
+        let started = Instant::now();
+        let r = dump.dump_until(&mut Vec::new(), &cancel);
+        assert_eq!(r, Err(DumpError::Failed(None)));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        stopper.join().unwrap();
+        // Cancelled before it began: nothing is started.
+        let missing = PgDump::new("/nonexistent/pg_dump", target(), Duration::from_secs(1));
+        assert_eq!(
+            missing.dump_until(&mut Vec::new(), &cancel),
+            Err(DumpError::Failed(None))
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn only_a_custom_format_dump_counts() {
+        for (body, want) in [
+            ("exit 0", Err(DumpError::Failed(Some(0)))),
+            ("printf PGDM", Err(DumpError::Failed(Some(0)))),
+            ("echo 'usage: PGDMP'", Err(DumpError::Failed(Some(0)))),
+            ("printf PGDMP; exit 2", Err(DumpError::Failed(Some(2)))),
+            // In two pieces, as a pipe may deliver it.
+            ("printf PG; sleep 0.2; printf 'DMP and the rest'", Ok(())),
+        ] {
+            let (dir, bin) = script(body);
+            let r = PgDump::new(bin, target(), Duration::from_secs(10)).dump(&mut Vec::new());
+            assert_eq!(r, want, "{body}");
+            cleanup(&dir);
+        }
+    }
+
+    /// The `PG*` part of the child's environment as `NAME=value`, sorted.
+    fn pg_env(url: &str, inherited: &[(&str, &str)], default_host: &str) -> Vec<String> {
+        let vars = inherited.iter().map(|(k, v)| (k.into(), v.into()));
+        child_env(vars, &DbTarget::from_url(url).unwrap(), default_host)
+            .into_iter()
+            .map(|(k, v)| format!("{}={}", k.to_str().unwrap(), v.to_str().unwrap()))
+            .filter(|v| v.starts_with("PG"))
+            .collect()
+    }
+
+    #[test]
+    fn variables_the_app_does_not_follow_are_withheld() {
+        let foreign = [
+            "PGSERVICE",
+            "PGSERVICEFILE",
+            "PGSYSCONFDIR",
+            "PGCLUSTER",
+            "PGTARGETSESSIONATTRS",
+            "PGLOADBALANCEHOSTS",
+            "PGCONNECT_TIMEOUT",
+            "PGREQUIREAUTH",
+            "PGCHANNELBINDING",
+            "PGGSSENCMODE",
+            "PGCLIENTENCODING",
+            "PGTZ",
+        ]
+        .map(|k| (k, "x"));
+        assert_eq!(
+            pg_env("postgres://h/db", &foreign, "h"),
+            ["PGDATABASE=db", "PGHOST=h"]
+        );
+        // What the URL leaves open is read by both; what it says wins.
+        let shared = [
+            ("PGPORT", "1"),
+            ("PGUSER", "u"),
+            ("PGPASSFILE", "/p"),
+            ("PGHOST", "elsewhere"),
+            ("PGHOSTADDR", "10.0.0.1"),
+            ("PGDATABASE", "other"),
+        ];
+        assert_eq!(
+            pg_env("postgres://h:5433/db", &shared, "elsewhere"),
+            [
+                "PGDATABASE=db",
+                "PGHOST=h",
+                "PGHOSTADDR=10.0.0.1",
+                "PGPASSFILE=/p",
+                "PGPORT=5433",
+                "PGUSER=u"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_inherited_address_does_not_replace_a_socket() {
+        let addr = [("PGHOSTADDR", "10.0.0.1")];
+        let socket = ["PGDATABASE=db", "PGHOST=/run/pg"];
+        assert_eq!(
+            pg_env("postgres://%2Frun%2Fpg/db", &addr, "localhost"),
+            socket
+        );
+        // The socket sqlx finds by itself when the URL has no host.
+        assert_eq!(pg_env("postgres:///db", &addr, "/run/pg"), socket);
+    }
+
+    #[test]
+    fn inherited_server_options_are_kept_beside_those_of_the_url() {
+        let own = [("PGOPTIONS", "-c geqo=off")];
+        assert_eq!(
+            pg_env("postgres://h/db?options[search_path]=a", &own, "h"),
+            [
+                "PGDATABASE=db",
+                "PGHOST=h",
+                "PGOPTIONS=-c geqo=off -c search_path=a"
+            ]
+        );
+        assert_eq!(
+            pg_env("postgres://h/db", &own, "h"),
+            ["PGDATABASE=db", "PGHOST=h", "PGOPTIONS=-c geqo=off"]
+        );
     }
 
     #[test]

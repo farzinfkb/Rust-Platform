@@ -10,9 +10,10 @@ use ports::{PgConnection, PortError, Uuid};
 use crate::MediaPurpose;
 use crate::config::MediaConfig;
 
-/// Reads `media.media` only; works whether or not storage is configured (without storage no
-/// upload ever becomes `ready`, so nothing is attachable). [`MediaLookup::with_config`] adds the
-/// public base URL that `public_urls` needs; without it that method answers an empty map.
+/// Reads `media.media` and, for the renditions, `media.variants`; only `retire_owned` writes (it
+/// deletes the row and queues the purge). Works whether or not storage is configured (without storage
+/// no upload ever becomes `ready`, so nothing is attachable). [`MediaLookup::with_config`] adds the
+/// public base URL; without it the methods that answer public URLs return empty maps.
 pub struct MediaLookup<P> {
     config: Option<MediaConfig>,
     purposes: PhantomData<fn() -> P>,
@@ -45,11 +46,13 @@ impl<P> Default for MediaLookup<P> {
 }
 
 impl<P> MediaLookup<P> {
+    /// A lookup without storage configuration: the methods that answer public URLs return empty
+    /// maps.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Lets `public_urls` build permanent URLs from the storage configuration.
+    /// Lets the methods that answer public URLs build them from the storage configuration.
     #[must_use]
     pub fn with_config(mut self, config: MediaConfig) -> Self {
         self.config = Some(config);
@@ -168,7 +171,7 @@ impl<P: MediaPurpose> MediaLookupPort for MediaLookup<P> {
         .fetch_all(&mut *conn)
         .await
         .map_err(|e| PortError(e.to_string()))?;
-        // The pixel size is known once the variant job decoded the image (SEO-14).
+        // The pixel size is known once the variant job decoded the image.
         Ok(rows
             .into_iter()
             .map(|(id, key, ct, w, h)| {
