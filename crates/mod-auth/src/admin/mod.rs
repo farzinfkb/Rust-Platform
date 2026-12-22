@@ -683,7 +683,9 @@ where
             .doc("admin-users", "Block an account and end all its sessions; optional JSON body with a reason (staff accounts also need staff.manage)")
             .optional_body::<BlockBody>()
             .no_content()
-            .errors(BLOCK_ERRORS),
+            .errors(BLOCK_ERRORS)
+            // Its sessions and API tokens do not come back with an unblock.
+            .dangerous(true),
         Route::new(Method::Post, "/api/v1/admin/customers/bulk", "adminBulkCustomers", Access::Perm(USERS_MANAGE), post(bulk::bulk::<S>))
             .doc("admin-users", "Block or unblock 1 to 100 customers (distinct ids; a repeat is 422); `reason` only with block. Each account runs in its own transaction through the single routes' code (same checks, sessions ended on block, audit rows); the answer lists every id as ok, unchanged, not_found or invalid with a `code`. Staff accounts and the caller's own account are never changed")
             .body::<CustomerBulkRequest>()
@@ -751,7 +753,8 @@ where
             .doc("admin-staff", "Disable a staff account and end its sessions")
             .describe("Needs staff.manage, and the caller must hold every permission of the target (403 escalation_denied); yourself is 403 self_action_denied and a non-staff id is 404 not_found. Blocks the account and ends all its sessions; the last active holder of the all-permissions role is 409 last_all_permissions_holder and a deleted account 409 invalid_state. An account already disabled answers 204 unchanged; a change is audited as staff.disable.")
             .no_content()
-            .errors(ACTION_ERRORS),
+            .errors(ACTION_ERRORS)
+            .dangerous(true),
         Route::new(Method::Post, "/api/v1/admin/staff/{id}/enable", "adminEnableStaff", Access::Perm(STAFF_MANAGE), post(staff::enable::<S>))
             .doc("admin-staff", "Enable a staff account again and clear its sign-in lock")
             .describe("Needs staff.manage, and the caller must hold every permission of the target (403 escalation_denied); yourself is 403 self_action_denied and a non-staff id is 404 not_found. Sets the account active and lifts its sign-in limits (`locked`), also for an account that is active already; a deleted account is 409 invalid_state. Enabling is audited as staff.enable, lifting the limits of an active account as staff.unlock.")

@@ -3617,6 +3617,15 @@ async fn a_block_body_that_is_too_large_answers_413() {
     );
 }
 
+#[test]
+fn agents_must_confirm_shutting_somebody_out() {
+    let tools = Api::<Auth>::new().module(mod_auth::routes()).mcp_tools();
+    for name in ["adminBlockUser", "adminDisableStaff"] {
+        let tool = tools.iter().find(|t| t.name == name).expect(name);
+        assert!(tool.dangerous, "{name}");
+    }
+}
+
 #[tokio::test]
 async fn taking_permissions_out_of_a_role_needs_those_of_its_members() {
     let e = &env().await;

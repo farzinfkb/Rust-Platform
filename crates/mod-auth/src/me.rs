@@ -323,7 +323,7 @@ where
         locales: cfg.locales.clone(),
         auth: AuthPublic {
             otp_channels: cfg.otp_channels.clone(),
-            telegram: cfg.telegram.is_some(),
+            telegram: auth.sign_in_bot().is_some(),
             google: auth.0.google.is_some(),
         },
     });

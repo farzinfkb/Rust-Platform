@@ -386,6 +386,8 @@ pub(crate) struct Inner {
     pub media: Option<Arc<dyn ports::media::MediaLookupPort>>,
     /// Staff passkeys; off when `None`.
     pub webauthn: Option<webauthn_rs::Webauthn>,
+    /// The bot is there for support only.
+    pub telegram_sign_in_off: bool,
     /// Telegram support channel; off when `None`.
     pub support: Option<telegram::SupportHook>,
     /// Catalogue descriptions of the app's permissions (auth's own are built in).
@@ -433,6 +435,7 @@ impl Auth {
             cfg,
             sender,
             session_limits: SessionLimits::default(),
+            telegram_sign_in_off: false,
             kyc: None,
             google: None,
             account_data: Vec::new(),
@@ -569,6 +572,24 @@ impl Auth {
     ) -> Self {
         self.building("with_support").support = Some(telegram::SupportHook { port, login_url });
         self
+    }
+
+    /// Keeps the bot of `AuthConfig.telegram` for the support channel ([`Auth::with_support`]) and turns
+    /// signing in with it off: its two routes answer 503 `telegram_unavailable` and the public
+    /// configuration does not offer it. Call while building the state, before cloning.
+    ///
+    /// # Panics
+    /// When the state was already cloned (the setting would not reach the clones).
+    pub fn without_telegram_sign_in(mut self) -> Self {
+        self.building("without_telegram_sign_in")
+            .telegram_sign_in_off = true;
+        self
+    }
+
+    /// The bot, when people may sign in with it.
+    pub(crate) fn sign_in_bot(&self) -> Option<&TelegramConfig> {
+        let bot = self.0.cfg.telegram.as_ref();
+        bot.filter(|_| !self.0.telegram_sign_in_off)
     }
 
     /// Turns on staff passkeys. Without this call every passkey route answers 503

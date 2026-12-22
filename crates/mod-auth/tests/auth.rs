@@ -3504,3 +3504,34 @@ async fn parallel_requests_of_one_session_write_its_last_use_once() {
         .expect("writes");
     assert_eq!(writes, 1);
 }
+
+#[tokio::test]
+async fn a_support_bot_does_not_sign_anybody_in() {
+    let e = env().await;
+    let auth = Auth::new(
+        e._db.db().clone(),
+        e.auth.config().clone(),
+        e.sender.clone(),
+    )
+    .expect("auth")
+    .without_telegram_sign_in();
+    let app = Api::<Auth>::new()
+        .module(mod_auth::routes())
+        .router()
+        .with_state(auth);
+    let mut c = Client::default();
+    for (method, path) in [
+        ("POST", "/api/v1/auth/telegram/start"),
+        ("GET", "/api/v1/auth/telegram/status?token=x"),
+    ] {
+        let (st, v, _) = c.call(&app, method, path, None).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{path}: {v}");
+        assert_eq!(v["error"]["code"], "telegram_unavailable");
+    }
+    let (_, v, _) = c.call(&app, "GET", "/api/v1/public/config", None).await;
+    assert_eq!(v["auth"]["telegram"], json!(false));
+    // The webhook is still there for the support channel.
+    let hook = "/api/v1/webhooks/telegram";
+    let (st, _, _) = c.call(&app, "POST", hook, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}

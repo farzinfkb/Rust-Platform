@@ -123,7 +123,7 @@ where
     S: Clone + Send + Sync + 'static,
 {
     let auth = Auth::from_ref(&state);
-    let Some(tg) = auth.config().telegram.clone() else {
+    let Some(tg) = auth.sign_in_bot().cloned() else {
         return Err(unavailable());
     };
     let ip = ratelimit::client_tag(&auth, &headers);
@@ -163,7 +163,7 @@ where
     S: Clone + Send + Sync + 'static,
 {
     let auth = Auth::from_ref(&state);
-    if auth.config().telegram.is_none() {
+    if auth.sign_in_bot().is_none() {
         return Err(unavailable());
     }
     let browser = session::cookie(&headers, BROWSER_COOKIE).ok_or_else(ApiError::not_found)?;
