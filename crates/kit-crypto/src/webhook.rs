@@ -5,6 +5,9 @@
 //! accepts only the canonical timestamp spelling, refuses one more than [`MAX_SKEW_SECS`] from its
 //! own clock, and compares the signature in constant time. Pure functions, no I/O or clock: the
 //! caller passes `now`.
+//!
+//! [`standard`] is the Standard Webhooks format (standardwebhooks.com) for apps whose receivers
+//! already expect it.
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -41,6 +44,13 @@ impl core::fmt::Display for VerifyError {
 }
 
 impl std::error::Error for VerifyError {}
+
+fn within_window(timestamp: i64, now: i64) -> Result<(), VerifyError> {
+    if timestamp.abs_diff(now) > MAX_SKEW_SECS.unsigned_abs() {
+        return Err(VerifyError::Stale);
+    }
+    Ok(())
+}
 
 fn mac(secret: &[u8], timestamp: i64, body: &[u8]) -> Hmac<Sha256> {
     // HMAC (RFC 2104) takes a key of any length; `new_from_slice` cannot fail for it.
@@ -112,9 +122,7 @@ pub fn verify(
     let timestamp = timestamp_header
         .and_then(parse_timestamp)
         .ok_or(VerifyError::BadTimestamp)?;
-    if timestamp.abs_diff(now) > MAX_SKEW_SECS.unsigned_abs() {
-        return Err(VerifyError::Stale);
-    }
+    within_window(timestamp, now)?;
     let given = signature_header
         .map(str::trim)
         .and_then(|s| s.strip_prefix(SIGNATURE_PREFIX))
@@ -124,6 +132,270 @@ pub fn verify(
     mac(secret, timestamp, body)
         .verify_slice(&given)
         .map_err(|_| VerifyError::BadSignature)
+}
+
+/// Standard Webhooks (standardwebhooks.com): `webhook-id`, `webhook-timestamp` and
+/// `webhook-signature: v1,<base64 HMAC-SHA256(key, "<id>.<timestamp>.<body>")>`, several
+/// space-separated signatures while secrets rotate. Same window and constant-time compare as
+/// the `v1=hex` scheme; the timestamp must be in the same canonical spelling.
+pub mod standard {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as B64;
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    use zeroize::Zeroizing;
+
+    use super::{VerifyError, parse_timestamp, within_window};
+
+    /// Header carrying the message id.
+    pub const ID_HEADER: &str = "webhook-id";
+    /// Header carrying the timestamp (decimal Unix seconds).
+    pub const TIMESTAMP_HEADER: &str = "webhook-timestamp";
+    /// Header carrying the signatures.
+    pub const SIGNATURE_HEADER: &str = "webhook-signature";
+    /// Prefix of a secret's text form.
+    pub const SECRET_PREFIX: &str = "whsec_";
+    /// At most this many entries of a signature header are looked at.
+    pub const MAX_SIGNATURES: usize = 8;
+
+    /// A signing key, wiped on drop and never printed.
+    #[derive(Clone)]
+    pub struct Secret(Zeroizing<Vec<u8>>);
+
+    /// The secret's text is not `whsec_<base64>` (or bare base64) of at least one byte.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct InvalidSecret;
+
+    impl core::fmt::Display for InvalidSecret {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("invalid webhook secret")
+        }
+    }
+
+    impl std::error::Error for InvalidSecret {}
+
+    impl core::fmt::Debug for Secret {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("Secret(..)")
+        }
+    }
+
+    impl Secret {
+        /// Parses `whsec_<base64>`; the prefix is optional, as in the reference libraries.
+        pub fn parse(text: &str) -> Result<Self, InvalidSecret> {
+            let b64 = text.strip_prefix(SECRET_PREFIX).unwrap_or(text);
+            let key = Zeroizing::new(B64.decode(b64).map_err(|_| InvalidSecret)?);
+            if key.is_empty() {
+                return Err(InvalidSecret);
+            }
+            Ok(Self(key))
+        }
+
+        /// A secret from raw key bytes.
+        #[must_use]
+        pub fn from_bytes(key: &[u8]) -> Self {
+            Self(Zeroizing::new(key.to_vec()))
+        }
+
+        /// The text form, `whsec_<base64>`, to hand to a receiver once.
+        #[must_use]
+        pub fn to_text(&self) -> Zeroizing<String> {
+            Zeroizing::new(format!("{SECRET_PREFIX}{}", B64.encode(&*self.0)))
+        }
+
+        fn mac(&self, id: &str, timestamp: i64, body: &[u8]) -> Hmac<Sha256> {
+            // HMAC (RFC 2104) takes a key of any length; `new_from_slice` cannot fail for it.
+            #[allow(clippy::expect_used)]
+            let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&self.0).expect("any key length");
+            m.update(id.as_bytes());
+            m.update(b".");
+            m.update(timestamp.to_string().as_bytes());
+            m.update(b".");
+            m.update(body);
+            m
+        }
+    }
+
+    /// The `webhook-signature` value: one `v1,<base64>` per secret, space-separated, in order.
+    #[must_use]
+    pub fn sign(secrets: &[&Secret], id: &str, timestamp: i64, body: &[u8]) -> String {
+        secrets
+            .iter()
+            .map(|s| {
+                format!(
+                    "v1,{}",
+                    B64.encode(s.mac(id, timestamp, body).finalize().into_bytes())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Checks a request received at `now`: the timestamp and its window first, then accepts it
+    /// when any `v1` signature (among the first [`MAX_SIGNATURES`]) matches any of `secrets`,
+    /// compared in constant time. Other versions (such as `v1a`) are skipped. A missing or empty
+    /// id is `BadSignature`.
+    pub fn verify(
+        secrets: &[&Secret],
+        id_header: Option<&str>,
+        timestamp_header: Option<&str>,
+        signature_header: Option<&str>,
+        body: &[u8],
+        now: i64,
+    ) -> Result<(), VerifyError> {
+        let timestamp = timestamp_header
+            .and_then(parse_timestamp)
+            .ok_or(VerifyError::BadTimestamp)?;
+        within_window(timestamp, now)?;
+        let id = id_header
+            .filter(|i| !i.is_empty())
+            .ok_or(VerifyError::BadSignature)?;
+        let given: Vec<Vec<u8>> = signature_header
+            .unwrap_or_default()
+            .split_ascii_whitespace()
+            .take(MAX_SIGNATURES)
+            .filter_map(|e| e.strip_prefix("v1,"))
+            .filter_map(|b| B64.decode(b).ok())
+            .collect();
+        let mut ok = false;
+        for secret in secrets {
+            for sig in &given {
+                // Every pair is checked, so timing does not tell which one matched.
+                ok |= secret.mac(id, timestamp, body).verify_slice(sig).is_ok();
+            }
+        }
+        if ok {
+            Ok(())
+        } else {
+            Err(VerifyError::BadSignature)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const NOW: i64 = 1_800_000_000;
+
+        fn spec_secret() -> Secret {
+            Secret::parse("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw").expect("valid")
+        }
+
+        #[test]
+        fn matches_the_reference_vector() {
+            // The Standard Webhooks reference vector, also recomputed with Python's `hmac`.
+            let s = spec_secret();
+            let body = br#"{"test": 2432232314}"#;
+            let sig = sign(&[&s], "msg_p5jXN8AQM9LWM0D4loKWxJek", 1_614_265_330, body);
+            assert_eq!(sig, "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=");
+            assert_eq!(
+                verify(
+                    &[&s],
+                    Some("msg_p5jXN8AQM9LWM0D4loKWxJek"),
+                    Some("1614265330"),
+                    Some(&sig),
+                    body,
+                    1_614_265_330 + 299
+                ),
+                Ok(())
+            );
+        }
+
+        #[test]
+        fn rotation_signs_with_every_secret_and_accepts_any() {
+            let old = spec_secret();
+            let new = Secret::parse("c2Vjb25kLWtleS0wMTIzNDU2Nzg5").expect("bare base64");
+            let both = sign(&[&old, &new], "msg_1", NOW, b"{}");
+            // Python's `hmac` for each key.
+            assert_eq!(
+                both,
+                "v1,0I45uTTHPN6CNk2+t5OQj8lp5e/6GGLRKHA62O+djPE= \
+                 v1,oS0NoockXKfSibxOY7152IHrIk5azd7YD8FfoCF2Q9s="
+            );
+            let ts = NOW.to_string();
+            for secrets in [&[&old][..], &[&new][..], &[&new, &old][..]] {
+                assert_eq!(
+                    verify(secrets, Some("msg_1"), Some(&ts), Some(&both), b"{}", NOW),
+                    Ok(())
+                );
+            }
+            let other = Secret::from_bytes(b"not-a-signing-key");
+            assert_eq!(
+                verify(&[&other], Some("msg_1"), Some(&ts), Some(&both), b"{}", NOW),
+                Err(VerifyError::BadSignature)
+            );
+            assert_eq!(new.to_text().as_str(), "whsec_c2Vjb25kLWtleS0wMTIzNDU2Nzg5");
+        }
+
+        #[test]
+        fn tampering_window_and_junk_are_refused() {
+            let s = spec_secret();
+            let ts = NOW.to_string();
+            let sig = sign(&[&s], "msg_1", NOW, b"body");
+            let check = |id: Option<&str>, ts: Option<&str>, sig: Option<&str>, body: &[u8]| {
+                verify(&[&s], id, ts, sig, body, NOW)
+            };
+            assert_eq!(
+                check(Some("msg_1"), Some(&ts), Some(&sig), b"body2"),
+                Err(VerifyError::BadSignature)
+            );
+            assert_eq!(
+                check(Some("msg_2"), Some(&ts), Some(&sig), b"body"),
+                Err(VerifyError::BadSignature)
+            );
+            assert_eq!(
+                check(None, Some(&ts), Some(&sig), b"body"),
+                Err(VerifyError::BadSignature)
+            );
+            assert_eq!(
+                check(Some(""), Some(&ts), Some(&sig), b"body"),
+                Err(VerifyError::BadSignature)
+            );
+            assert_eq!(
+                check(Some("msg_1"), Some(&format!("0{ts}")), Some(&sig), b"body"),
+                Err(VerifyError::BadTimestamp)
+            );
+            let late = (NOW - 301).to_string();
+            let late_sig = sign(&[&s], "msg_1", NOW - 301, b"body");
+            assert_eq!(
+                check(Some("msg_1"), Some(&late), Some(&late_sig), b"body"),
+                Err(VerifyError::Stale)
+            );
+            let v1a = sig.replacen("v1,", "v1a,", 1);
+            for junk in ["", "v1,", "v1,!!", "v2,abcd", &sig[3..], v1a.as_str()] {
+                assert_eq!(
+                    check(Some("msg_1"), Some(&ts), Some(junk), b"body"),
+                    Err(VerifyError::BadSignature),
+                    "{junk:?}"
+                );
+            }
+            // A good signature after the first MAX_SIGNATURES entries is not looked at.
+            let padded = format!("{} {sig}", ["v1,AAAA"; MAX_SIGNATURES].join(" "));
+            assert_eq!(
+                check(Some("msg_1"), Some(&ts), Some(&padded), b"body"),
+                Err(VerifyError::BadSignature)
+            );
+            assert_eq!(
+                check(
+                    Some("msg_1"),
+                    Some(&ts),
+                    Some(&format!("v1,AAAA {sig}")),
+                    b"body"
+                ),
+                Ok(())
+            );
+        }
+
+        #[test]
+        fn secrets_parse_strictly_and_never_print() {
+            assert_eq!(Secret::parse("whsec_").map(|_| ()), Err(InvalidSecret));
+            assert_eq!(
+                Secret::parse("whsec_not base64!").map(|_| ()),
+                Err(InvalidSecret)
+            );
+            assert_eq!(format!("{:?}", spec_secret()), "Secret(..)");
+        }
+    }
 }
 
 #[cfg(test)]

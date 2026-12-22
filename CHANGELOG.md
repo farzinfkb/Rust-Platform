@@ -3,6 +3,20 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
+## v0.2.15 — 2026-12-22
+
+`kit-crypto`, additive (no OpenAPI output change):
+
+- `kit_crypto::webhook::standard`: the Standard Webhooks format (standardwebhooks.com) beside the
+  `v1=hex` scheme. `Secret::parse("whsec_<base64>")` (prefix optional; wiped on drop, `Debug`
+  prints `Secret(..)`), `Secret::from_bytes`, `Secret::to_text`.
+  `sign(&[&Secret], id, timestamp, body)` gives the `webhook-signature` value: one
+  `v1,<base64 HMAC-SHA256(key, "<id>.<timestamp>.<body>")>` per secret, space-separated, for
+  rotation. `verify(&[&Secret], id, timestamp, signature, body, now)` accepts any `v1` signature
+  (first `MAX_SIGNATURES` = 8 entries) under any secret, constant-time, same canonical timestamp
+  and ±300 s window as `webhook::verify`, same `VerifyError`. Header constants `ID_HEADER`,
+  `TIMESTAMP_HEADER`, `SIGNATURE_HEADER`. Checked against the specification's reference vector.
+
 ## v0.2.14 — 2026-12-22
 
 `kit-crypto`, additive (no OpenAPI output change):
