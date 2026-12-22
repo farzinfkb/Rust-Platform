@@ -20,7 +20,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "net", "time", "macros", "rt-multi-thread", "sync"] }
-toml = "0.8"
+toml = "1.2"
 tracing-subscriber.workspace = true
 
 [lints]
