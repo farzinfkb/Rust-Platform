@@ -41,3 +41,9 @@ too_many_lines = "warn"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# Password hashes are slow on purpose; without optimization the sign-in tests take minutes.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

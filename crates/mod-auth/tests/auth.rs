@@ -2989,6 +2989,11 @@ async fn wrong_passwords_from_one_network_do_not_lock_the_owner_out() {
     assert_eq!(st, StatusCode::OK, "{v}");
 
     // Over many networks the ceiling of the e-mail still holds.
+    // The window must not end on a machine that slept or was busy for that long.
+    kit_db::sqlx::query("UPDATE auth.rate_limits SET window_start = now() + interval '1 day'")
+        .execute(e.auth.db().pool())
+        .await
+        .expect("hold the windows open");
     let mut last = StatusCode::OK;
     for net in 0..100 {
         attacker.ip = Some(format!("192.0.{net}.1"));
