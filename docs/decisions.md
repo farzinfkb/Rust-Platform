@@ -215,3 +215,12 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   (`scripts/consumer-sources`).
 - §15 is superseded where it says that the migration connection gets its limits back: the runner works on
   a connection of its own, which it closes at the end.
+
+## 19. Open source under the AGPL (owner decision 2026-12-23)
+
+- The repository is public. The license is `AGPL-3.0-only` with an attribution term under its section 7(b)
+  (`LICENSE`, `NOTICE`); this supersedes the license in §17. It is the strictest widely used open-source
+  license: copies name their source, and an app built on the crates opens its own source to its users, also when
+  it only runs as a service.
+- The copyright holder's own products are not bound by it. For that to stay so, contributions come with the
+  right to license them under other terms (`CONTRIBUTING.md`).

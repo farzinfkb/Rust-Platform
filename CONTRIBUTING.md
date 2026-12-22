@@ -40,8 +40,9 @@ The bar for every change is [`docs/quality.md`](docs/quality.md). In short:
 
 ## License of contributions
 
-The code is proprietary (see [`LICENSE`](LICENSE)). Contributions are accepted only under a written
-agreement with the copyright holder; open an issue before you start.
+The code is under [`AGPL-3.0-only`](LICENSE) with the attribution term in [`NOTICE`](NOTICE). By opening
+a pull request you confirm that the contribution is yours to give, you license it under the same terms, and
+you allow the copyright holder to license it under other terms too. Open an issue before larger work.
 
 ## Releases
 

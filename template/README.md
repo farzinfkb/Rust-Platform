@@ -5,7 +5,8 @@ route table (health, readiness, OpenAPI at `/api/v1/openapi.json`, Prometheus me
 `/metrics`), with error messages in the caller's language and database time limits, and an
 `app-cli` (`migrate`, `gen` for `openapi.json` + `schema.ts`).
 
-Start a project (this needs the copyright holder's written permission, see [`LICENSE`](../LICENSE)):
+Start a project. It is a work based on this one: it keeps the attribution of [`NOTICE`](../NOTICE), and its
+source is open under the same [`LICENSE`](../LICENSE) once others use it.
 
 1. Copy this folder to the new repo root.
 2. In `Cargo.toml`, replace each `path = "../crates/…"` platform dependency with

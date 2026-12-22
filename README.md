@@ -84,10 +84,7 @@ This one declaration mounts the handler, enforces its access rule, documents it 
 | [`mod-notify`](crates/mod-notify) | E-mail, SMS and Telegram: templates, preferences, campaigns with one-click unsubscribe |
 | [`mod-settings`](crates/mod-settings) | Versioned settings over an app-supplied catalog, saved filters |
 
-## Quick start (for the owner and licensees)
-
-Running or copying this code needs written permission from the copyright holder; everyone else may
-only read it ([`LICENSE`](LICENSE)).
+## Quick start
 
 The [`template`](template) is a small app on the kits: health checks, OpenAPI, metrics, migrations.
 
@@ -98,7 +95,7 @@ cd template
 APP_DEV=1 cargo run -p app-server    # http://127.0.0.1:8080/api/v1/openapi.json
 ```
 
-A project that has permission to use the crates pins all of them to the same tag:
+A project pins all crates to the same tag, and publishes its own source ([License](#license)):
 
 ```toml
 [dependencies]
@@ -121,5 +118,14 @@ cargo deny check                  # advisories, licenses, sources (the gate also
 
 ## License
 
-Copyright © 2026 Farzin Kashani. All rights reserved. The source is available for viewing only; any
-use, copying or modification needs written permission. See [`LICENSE`](LICENSE).
+Copyright © 2026 Farzin Kashani. Licensed under the [GNU Affero General Public License v3.0](LICENSE)
+(`AGPL-3.0-only`) with an attribution term ([`NOTICE`](NOTICE)). In short; the license text decides:
+
+- **Name the source.** Every copy, and everything built on it, keeps the copyright notice and the
+  attribution to this project.
+- **No closed products.** Whoever distributes a work based on this code, or runs a modified version as a
+  service for others over a network, must offer those users its complete source under the same license.
+  An app that builds on these crates is such a work.
+- Reading, learning, running it privately and commercial use under these terms are free.
+
+For use in a closed-source product, ask the copyright holder for a separate license.

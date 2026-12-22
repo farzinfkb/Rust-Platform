@@ -1,0 +1,22 @@
+Rust-Platform
+Copyright (C) 2026 Farzin Kashani
+https://github.com/farzinfkb/Rust-Platform
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU Affero General Public License, version 3 only, as published
+by the Free Software Foundation. It comes WITHOUT ANY WARRANTY; without even the
+implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. The full
+text is in the file LICENSE.
+
+ADDITIONAL TERM UNDER SECTION 7(b) OF THE LICENSE
+
+Every copy of this program or of a part of it, and every work based on it, must
+keep the following attribution, both in its source code (this file, or an
+equivalent one) and in the Appropriate Legal Notices that the work displays, if
+it has an interactive user interface:
+
+    Based on Rust-Platform by Farzin Kashani
+    https://github.com/farzinfkb/Rust-Platform
+
+Third-party dependencies are not part of this program and remain under their own
+licenses.
