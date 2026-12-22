@@ -1,0 +1,249 @@
+//! Signed webhooks: one scheme for every module that sends or receives them.
+//!
+//! The sender puts the decimal Unix seconds in [`TIMESTAMP_HEADER`] and
+//! `v1=<hex HMAC-SHA256(secret, "<timestamp>.<body>")>` in [`SIGNATURE_HEADER`]. The receiver
+//! accepts only the canonical timestamp spelling, refuses one more than [`MAX_SKEW_SECS`] from its
+//! own clock, and compares the signature in constant time. Pure functions, no I/O or clock: the
+//! caller passes `now`.
+
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+
+/// Header carrying the timestamp (decimal Unix seconds).
+pub const TIMESTAMP_HEADER: &str = "X-Timestamp";
+/// Header carrying the signature.
+pub const SIGNATURE_HEADER: &str = "X-Signature";
+/// Prefix of the signature value: a version tag, so the scheme can change later.
+pub const SIGNATURE_PREFIX: &str = "v1=";
+/// How far a timestamp may be from the receiver's clock, either way.
+pub const MAX_SKEW_SECS: i64 = 300;
+
+/// Why a signed request is refused. Receivers should answer all three the same way (401) and
+/// keep the reason for their own logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyError {
+    /// The timestamp is missing or not in the canonical spelling.
+    BadTimestamp,
+    /// The timestamp is outside the window.
+    Stale,
+    /// The signature is missing, malformed or does not match.
+    BadSignature,
+}
+
+impl core::fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::BadTimestamp => "bad webhook timestamp",
+            Self::Stale => "stale webhook timestamp",
+            Self::BadSignature => "bad webhook signature",
+        })
+    }
+}
+
+impl std::error::Error for VerifyError {}
+
+fn mac(secret: &[u8], timestamp: i64, body: &[u8]) -> Hmac<Sha256> {
+    // HMAC (RFC 2104) takes a key of any length; `new_from_slice` cannot fail for it.
+    #[allow(clippy::expect_used)]
+    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(secret).expect("any key length");
+    m.update(timestamp.to_string().as_bytes());
+    m.update(b".");
+    m.update(body);
+    m
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push(char::from(DIGITS[usize::from(b >> 4)]));
+        s.push(char::from(DIGITS[usize::from(b & 15)]));
+    }
+    s
+}
+
+fn from_hex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || !s.is_ascii() {
+        return None;
+    }
+    s.as_bytes()
+        .chunks(2)
+        .map(|p| {
+            let hi = char::from(p[0]).to_digit(16)?;
+            let lo = char::from(p[1]).to_digit(16)?;
+            u8::try_from(hi * 16 + lo).ok()
+        })
+        .collect()
+}
+
+/// The [`SIGNATURE_HEADER`] value for `body` sent at `timestamp` (Unix seconds).
+#[must_use]
+pub fn sign(secret: &[u8], timestamp: i64, body: &[u8]) -> String {
+    format!(
+        "{SIGNATURE_PREFIX}{}",
+        to_hex(&mac(secret, timestamp, body).finalize().into_bytes())
+    )
+}
+
+/// The one accepted spelling of a timestamp: plain decimal Unix seconds, ASCII digits only, no
+/// sign, padding, whitespace or leading zeros, at most 11 digits. `str::parse` alone would also
+/// take `+123` and `00123`: spellings of one instant that sign the same (the MAC covers the parsed
+/// number) but differ as replay keys.
+#[must_use]
+pub fn parse_timestamp(t: &str) -> Option<i64> {
+    let digits_only = !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    // 11 digits reach year 5138; anything longer is not a plausible clock.
+    if !digits_only || t.len() > 11 || (t.len() > 1 && t.starts_with('0')) {
+        return None;
+    }
+    t.parse().ok()
+}
+
+/// Checks a request received at `now` (Unix seconds), given its [`TIMESTAMP_HEADER`] and
+/// [`SIGNATURE_HEADER`] values: the timestamp and its window first, then the signature in
+/// constant time.
+pub fn verify(
+    secret: &[u8],
+    timestamp_header: Option<&str>,
+    signature_header: Option<&str>,
+    body: &[u8],
+    now: i64,
+) -> Result<(), VerifyError> {
+    let timestamp = timestamp_header
+        .and_then(parse_timestamp)
+        .ok_or(VerifyError::BadTimestamp)?;
+    if timestamp.abs_diff(now) > MAX_SKEW_SECS.unsigned_abs() {
+        return Err(VerifyError::Stale);
+    }
+    let given = signature_header
+        .map(str::trim)
+        .and_then(|s| s.strip_prefix(SIGNATURE_PREFIX))
+        .and_then(from_hex)
+        .ok_or(VerifyError::BadSignature)?;
+    // `verify_slice` compares in constant time and refuses a wrong length.
+    mac(secret, timestamp, body)
+        .verify_slice(&given)
+        .map_err(|_| VerifyError::BadSignature)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECRET: &[u8] = b"0123456789abcdef-secret";
+    const NOW: i64 = 1_800_000_000;
+
+    #[test]
+    fn known_answers_from_an_independent_hmac() {
+        // Computed with Python's `hmac` module, not with this crate.
+        assert_eq!(
+            sign(SECRET, NOW, b"{\"a\":1}"),
+            "v1=a95fb1cc54a8da42527df108b59e48635de2e4b67017c98aa3ced6c359aba57a"
+        );
+        assert_eq!(
+            sign(b"k", 0, b""),
+            "v1=6b4a4b8b3c40f1e8f53a3d36682e5f99f7ad2ac1df1c93dfe336f329167641e7"
+        );
+    }
+
+    #[test]
+    fn a_signature_verifies_and_upper_case_hex_is_accepted() {
+        let sig = sign(SECRET, NOW, b"{\"a\":1}");
+        let ts = NOW.to_string();
+        assert_eq!(
+            verify(SECRET, Some(&ts), Some(&sig), b"{\"a\":1}", NOW),
+            Ok(())
+        );
+        let upper = format!("v1={}", sig[3..].to_ascii_uppercase());
+        assert_eq!(
+            verify(SECRET, Some(&ts), Some(&upper), b"{\"a\":1}", NOW),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn only_the_canonical_timestamp_spelling_is_accepted() {
+        let sig = sign(SECRET, NOW, b"body");
+        let check = |ts: &str| verify(SECRET, Some(ts), Some(&sig), b"body", NOW);
+        assert_eq!(check(&NOW.to_string()), Ok(()));
+        for alt in [
+            format!("+{NOW}"),
+            format!("0{NOW}"),
+            format!(" {NOW}"),
+            format!("{NOW} "),
+            format!("{NOW}.0"),
+            format!("{NOW}e0"),
+            "１８００００００００".to_owned(),
+            "-1".to_owned(),
+            String::new(),
+            "123456789012".to_owned(),
+        ] {
+            assert_eq!(check(&alt), Err(VerifyError::BadTimestamp), "{alt:?}");
+        }
+        assert_eq!(parse_timestamp("0"), Some(0));
+    }
+
+    #[test]
+    fn tampering_is_refused() {
+        let sig = sign(SECRET, NOW, b"body");
+        let ts = NOW.to_string();
+        let check = |secret: &[u8], ts: &str, sig: &str, body: &[u8]| {
+            verify(secret, Some(ts), Some(sig), body, NOW)
+        };
+        assert_eq!(
+            check(SECRET, &ts, &sig, b"body2"),
+            Err(VerifyError::BadSignature)
+        );
+        assert_eq!(
+            check(b"another-secret-value", &ts, &sig, b"body"),
+            Err(VerifyError::BadSignature)
+        );
+        assert_eq!(
+            check(SECRET, &(NOW + 1).to_string(), &sig, b"body"),
+            Err(VerifyError::BadSignature)
+        );
+        let short = &sig[..sig.len() - 2];
+        for junk in ["", "v1=", "v1=zz", "v2=abcd", &sig[3..], "v1=abc", short] {
+            assert_eq!(
+                check(SECRET, &ts, junk, b"body"),
+                Err(VerifyError::BadSignature),
+                "{junk:?}"
+            );
+        }
+        assert_eq!(
+            verify(SECRET, Some(&ts), None, b"body", NOW),
+            Err(VerifyError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn the_window_is_five_minutes_either_way() {
+        let check = |ts: i64| {
+            let sig = sign(SECRET, ts, b"x");
+            verify(SECRET, Some(&ts.to_string()), Some(&sig), b"x", NOW)
+        };
+        assert_eq!(check(NOW - 300), Ok(()));
+        assert_eq!(check(NOW + 300), Ok(()));
+        assert_eq!(check(NOW - 301), Err(VerifyError::Stale));
+        assert_eq!(check(NOW + 301), Err(VerifyError::Stale));
+        assert_eq!(
+            verify(SECRET, None, Some("v1=00"), b"x", NOW),
+            Err(VerifyError::BadTimestamp)
+        );
+        assert_eq!(
+            verify(
+                SECRET,
+                Some(&i64::MIN.to_string()),
+                Some("v1=00"),
+                b"x",
+                NOW
+            ),
+            Err(VerifyError::BadTimestamp)
+        );
+        // Well-formed but far off: stale, checked before the signature.
+        assert_eq!(
+            verify(SECRET, Some("1"), Some("v1=00"), b"x", NOW),
+            Err(VerifyError::Stale)
+        );
+    }
+}

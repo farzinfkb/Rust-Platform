@@ -3,6 +3,21 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
+## v0.2.14 — 2026-12-22
+
+`kit-crypto`, additive (no OpenAPI output change):
+
+- `kit_crypto::webhook`: one scheme for signed webhooks, lifted from the web shop's two identical
+  copies. `sign(secret, timestamp, body) -> "v1=<hex>"` with
+  `HMAC-SHA256(secret, "<timestamp>.<body>")`; `verify(secret, timestamp_header,
+  signature_header, body, now) -> Result<(), VerifyError>` with `BadTimestamp`, `Stale` and
+  `BadSignature`. Only the canonical timestamp spelling is accepted (digits only, no sign,
+  padding or leading zero, at most 11 digits; `parse_timestamp`), the window is
+  `MAX_SKEW_SECS` = 300 either way, and the signature is compared in constant time. Constants
+  `TIMESTAMP_HEADER` (`X-Timestamp`), `SIGNATURE_HEADER` (`X-Signature`) and `SIGNATURE_PREFIX`.
+  Signatures are byte-identical to the copies they replace (known-answer tests from an
+  independent HMAC).
+
 ## v0.2.13 — 2026-12-22
 
 `kit-db`, additive (no OpenAPI output change):

@@ -9,6 +9,7 @@
 //!   blobs open unchanged. `aad` binds a blob to its row (a copy elsewhere does not open).
 //!   Random nonces are safe up to about 2^32 seals per key: derive one key per purpose.
 //! * [`mac`]: HMAC-SHA256; [`ct_eq`]: constant-time equality for MACs and tokens.
+//! * [`webhook`]: signing and verifying webhooks (`X-Timestamp`, `X-Signature: v1=<hex>`).
 //!
 //! Builds for wasm32 with `--no-default-features` (no OS randomness, so no [`seal`]).
 
@@ -21,6 +22,7 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+pub mod webhook;
 /// Bytes of a key.
 pub const KEY_LEN: usize = 32;
 /// Bytes of the nonce at the start of a sealed blob.
