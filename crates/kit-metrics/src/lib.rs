@@ -18,7 +18,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicI64, Ordering},
     },
     time::Instant,
@@ -96,6 +96,23 @@ fn esc(v: &str) -> String {
         .replace('\n', "\\n")
 }
 
+/// Counts one running request; the drop also covers a client that disconnects mid-request and a
+/// handler that panics, so the gauge never drifts.
+struct InFlight(Metrics);
+
+impl InFlight {
+    fn enter(m: &Metrics) -> Self {
+        m.inner.in_flight.fetch_add(1, Ordering::Relaxed);
+        Self(m.clone())
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.inner.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl Metrics {
     #[must_use]
     pub fn new() -> Self {
@@ -105,9 +122,17 @@ impl Metrics {
     /// Records one finished request. `route` must be a template, never a raw path.
     pub fn record(&self, route: &str, method: &'static str, status: u16, seconds: f64) {
         let class = class_label(status);
-        let Ok(mut map) = self.inner.series.lock() else {
-            return;
+        // One NaN or negative sample would spoil the sum for the life of the process.
+        let seconds = if seconds.is_finite() {
+            seconds.max(0.0)
+        } else {
+            0.0
         };
+        let mut map = self
+            .inner
+            .series
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut key: Key = (route.to_owned(), method, class);
         if !map.contains_key(&key) && map.len() >= MAX_SERIES {
             key = ("other".to_owned(), method, class);
@@ -130,10 +155,10 @@ impl Metrics {
             .get::<MatchedPath>()
             .map_or_else(|| "unmatched".to_owned(), |p| p.as_str().to_owned());
         let method = method_label(req.method());
-        m.inner.in_flight.fetch_add(1, Ordering::Relaxed);
+        let in_flight = InFlight::enter(&m);
         let started = Instant::now();
         let resp = next.run(req).await;
-        m.inner.in_flight.fetch_sub(1, Ordering::Relaxed);
+        drop(in_flight);
         m.record(
             &route,
             method,
@@ -211,12 +236,13 @@ impl Metrics {
 #[derive(Clone)]
 pub struct Endpoint {
     pub metrics: Metrics,
-    /// Bearer token; `None` makes the endpoint answer 503.
+    /// Bearer token; `None` or an empty one makes the endpoint answer 503.
     pub token: Option<Arc<str>>,
     pub collector: Option<Collector>,
 }
 
-/// Constant-time token check of an `Authorization` header.
+/// Constant-time token check of an `Authorization` header. An empty configured `token` matches
+/// nothing. Only the length of the token can be learned from timing, never its content.
 #[must_use]
 pub fn bearer_matches(headers: &HeaderMap, token: &str) -> bool {
     let given = headers
@@ -227,15 +253,7 @@ pub fn bearer_matches(headers: &HeaderMap, token: &str) -> bool {
             scheme.eq_ignore_ascii_case("bearer").then_some(rest.trim())
         })
         .unwrap_or("");
-    // Compare fixed-length digests' worth of bytes: pad both to the same length so only the
-    // length of the configured token, never the guess's, decides how long the comparison takes.
-    let want = token.as_bytes();
-    let mut padded = vec![0u8; want.len().max(given.len())];
-    padded[..given.len()].copy_from_slice(given.as_bytes());
-    let mut want_padded = vec![0u8; padded.len()];
-    want_padded[..want.len()].copy_from_slice(want);
-    let same = padded.ct_eq(&want_padded).unwrap_u8() == 1;
-    same & (given.len() == want.len())
+    !token.is_empty() && bool::from(given.as_bytes().ct_eq(token.as_bytes()))
 }
 
 fn plain(status: StatusCode, body: &'static str) -> Response {
@@ -254,7 +272,7 @@ fn plain(status: StatusCode, body: &'static str) -> Response {
 
 /// `GET /metrics` handler.
 pub async fn endpoint(State(e): State<Endpoint>, headers: HeaderMap) -> Response {
-    let Some(token) = e.token.as_deref() else {
+    let Some(token) = e.token.as_deref().filter(|t| !t.is_empty()) else {
         return plain(StatusCode::SERVICE_UNAVAILABLE, "metrics unavailable\n");
     };
     if !bearer_matches(&headers, token) {

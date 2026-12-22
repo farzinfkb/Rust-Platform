@@ -29,6 +29,29 @@ pub trait MailSink: Send + Sync {
     ) -> Result<(), NotifyError> {
         Err(NotifyError::BadResponse)
     }
+
+    /// [`MailSink::send_mail`] with the sender name of `locale` (`fa`, `en`, `ar`). The default
+    /// ignores the locale.
+    async fn send_mail_in(
+        &self,
+        to_email: &str,
+        mail: &CustomerMail,
+        _locale: &str,
+    ) -> Result<(), NotifyError> {
+        self.send_mail(to_email, mail).await
+    }
+
+    /// [`MailSink::send_marketing`] with the sender name of `locale`. The default ignores the
+    /// locale.
+    async fn send_marketing_in(
+        &self,
+        to_email: &str,
+        mail: &CustomerMail,
+        unsubscribe_url: &str,
+        _locale: &str,
+    ) -> Result<(), NotifyError> {
+        self.send_marketing(to_email, mail, unsubscribe_url).await
+    }
 }
 
 /// The shared mail page around ready-made (already escaped) HTML: font, padding and direction.

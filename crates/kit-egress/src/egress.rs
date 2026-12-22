@@ -346,8 +346,8 @@ fn classify(e: &reqwest::Error) -> ErrorKind {
     }
 }
 
-/// A buffered, replayable request. Created by [`Egress::request`].
-#[derive(Debug)]
+/// A buffered, replayable request. Created by [`Egress::request`]. Its `Debug` shows the host
+/// and sizes only: a path, a query, a header or a body may carry a credential.
 pub struct EgressRequest {
     egress: Egress,
     method: Method,
@@ -356,6 +356,19 @@ pub struct EgressRequest {
     body: Option<Vec<u8>>,
     timeout: Option<Duration>,
     retryable: bool,
+}
+
+impl fmt::Debug for EgressRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EgressRequest")
+            .field("method", &self.method)
+            .field("host", &self.url.host_str())
+            .field("headers", &self.headers.len())
+            .field("body_bytes", &self.body.as_ref().map(Vec::len))
+            .field("timeout", &self.timeout)
+            .field("retryable", &self.retryable)
+            .finish_non_exhaustive()
+    }
 }
 
 impl EgressRequest {

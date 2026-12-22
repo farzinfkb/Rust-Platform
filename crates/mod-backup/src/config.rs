@@ -106,7 +106,8 @@ pub struct BackupSettings {
     pub instance: String,
 }
 
-fn instance_label(raw: Option<String>) -> String {
+/// A label safe in a file name and a `Content-Disposition` header.
+pub(crate) fn instance_label(raw: Option<String>) -> String {
     let s: String = raw
         .unwrap_or_default()
         .trim()
@@ -145,6 +146,18 @@ impl BackupSettings {
                 ));
             }
         };
+        // It becomes a path segment of the request URL: `/`, `?` or `#` would change the target.
+        let valid_token = token.trim().split_once(':').is_some_and(|(id, key)| {
+            !id.is_empty()
+                && id.chars().all(|c| c.is_ascii_digit())
+                && !key.is_empty()
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        });
+        if !valid_token {
+            return Err("BACKUP_TELEGRAM_BOT_TOKEN is not a bot token (<number>:<key>)".into());
+        }
         let chat = chat.trim().to_owned();
         let numeric = chat
             .strip_prefix('-')
@@ -264,7 +277,7 @@ mod tests {
         let r = key();
         let base = |extra: (&str, &str), key_value: &str| {
             BackupSettings::from_vars(&vars(&[
-                ("BACKUP_TELEGRAM_BOT_TOKEN", "t"),
+                ("BACKUP_TELEGRAM_BOT_TOKEN", "1:t"),
                 ("BACKUP_TELEGRAM_CHAT_ID", "-100"),
                 ("BACKUP_AGE_RECIPIENT", key_value),
                 extra,
@@ -280,11 +293,21 @@ mod tests {
         assert!(base(("X", "1"), "AGE-SECRET-KEY-1ABC"));
         assert!(base(("X", "1"), "not-a-key"));
         let chat = BackupSettings::from_vars(&vars(&[
-            ("BACKUP_TELEGRAM_BOT_TOKEN", "t"),
+            ("BACKUP_TELEGRAM_BOT_TOKEN", "1:t"),
             ("BACKUP_TELEGRAM_CHAT_ID", "my chat"),
             ("BACKUP_AGE_RECIPIENT", &r),
         ]));
         assert!(chat.is_err());
+        for token in ["t", "1:", ":x", "1:a/../b", "1:a?b", "1:a#b", "x:abc"] {
+            let e = BackupSettings::from_vars(&vars(&[
+                ("BACKUP_TELEGRAM_BOT_TOKEN", token),
+                ("BACKUP_TELEGRAM_CHAT_ID", "-100"),
+                ("BACKUP_AGE_RECIPIENT", &r),
+            ]))
+            .err()
+            .unwrap();
+            assert!(e.contains("BOT_TOKEN"), "{token}: {e}");
+        }
     }
 
     #[test]

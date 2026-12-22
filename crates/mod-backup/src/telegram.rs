@@ -88,7 +88,17 @@ pub(crate) fn multipart(
 /// any other non-2xx is final.
 pub(crate) fn classify(status: u16, body: &[u8]) -> Result<(), SendError> {
     match status {
-        200..=299 => Ok(()),
+        // A relay may answer 200 with Telegram's refusal in the body.
+        200..=299 => match serde_json::from_slice::<serde_json::Value>(body) {
+            Ok(v) if v["ok"] == false => {
+                let code = v["error_code"].as_u64().and_then(|c| u16::try_from(c).ok());
+                match code {
+                    Some(c) if !(200..300).contains(&c) => classify(c, body),
+                    _ => Err(SendError::Rejected(status)),
+                }
+            }
+            _ => Ok(()),
+        },
         429 => {
             let after = serde_json::from_slice::<serde_json::Value>(body)
                 .ok()
@@ -162,6 +172,19 @@ mod tests {
     #[test]
     fn classification() {
         assert_eq!(classify(200, b"{}"), Ok(()));
+        assert_eq!(classify(200, br#"{"ok":true}"#), Ok(()));
+        assert_eq!(
+            classify(200, br#"{"ok":false}"#),
+            Err(SendError::Rejected(200))
+        );
+        assert_eq!(
+            classify(200, br#"{"ok":false,"error_code":403}"#),
+            Err(SendError::Rejected(403))
+        );
+        assert_eq!(
+            classify(200, br#"{"ok":false,"error_code":500}"#),
+            Err(SendError::Retryable { after: None })
+        );
         assert_eq!(
             classify(429, br#"{"parameters":{"retry_after":7}}"#),
             Err(SendError::Retryable {

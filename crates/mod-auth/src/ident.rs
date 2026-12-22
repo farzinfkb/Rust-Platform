@@ -35,8 +35,14 @@ impl Identifier {
         match self {
             Identifier::Phone(v) => {
                 let local = format!("0{}", v.trim_start_matches("+98"));
-                let (head, tail) = (&local[..4], &local[local.len() - 4..]);
-                format!("{head}***{tail}")
+                // `Phone` can be built from any text; one too short to mask is hidden whole.
+                match (
+                    local.get(..4),
+                    local.len().checked_sub(4).and_then(|i| local.get(i..)),
+                ) {
+                    (Some(head), Some(tail)) if local.len() > 8 => format!("{head}***{tail}"),
+                    _ => "***".into(),
+                }
             }
             Identifier::Email(v) => match v.split_once('@') {
                 Some((user, domain)) => {
@@ -139,6 +145,25 @@ mod tests {
         );
         for raw in ["no-at", "a@b", "a@@b.com", "@b.com", "a b@c.com"] {
             assert_eq!(normalize_email(raw), None, "{raw}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod masked_tests {
+    use super::Identifier;
+
+    #[test]
+    fn masking_never_panics() {
+        let m = |v: &str| Identifier::Phone(v.into()).masked();
+        assert_eq!(m("+989121234567"), "0912***4567");
+        for odd in [
+            "",
+            "1",
+            "1234567",
+            "\u{06F1}\u{06F2}\u{06F3}\u{06F4}\u{06F5}",
+        ] {
+            assert_eq!(m(odd), "***", "{odd:?}");
         }
     }
 }

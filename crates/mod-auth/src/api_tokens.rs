@@ -45,7 +45,7 @@ const MAX_SCOPES: usize = 200;
 /// §41.1 of the source app): `admin.access` (staff self-service). The app adds its own with
 /// [`crate::Auth::with_not_delegable`] (for example a customer-facing area or personal
 /// progress). A token never carries them: creation answers 422 `scope_not_delegable`, and
-/// [`authenticate`] drops them from any stored row.
+/// `authenticate` drops them from any stored row.
 pub const AUTH_NOT_DELEGABLE: &[&str] = &["admin.access"];
 /// `last_used_at` is written at most this often per token.
 const TOUCH_EVERY: Duration = Duration::minutes(1);

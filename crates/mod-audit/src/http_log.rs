@@ -110,9 +110,23 @@ impl HttpLog {
             let mut batch = Vec::with_capacity(BATCH_SIZE);
             let write = async |batch: &mut Vec<HttpRecord>| {
                 if let Err(e) = insert(&db, batch).await {
-                    let n = batch.len() as u64;
+                    // One record the table refuses must not take the other 199 with it.
+                    let refused = e
+                        .as_database_error()
+                        .is_some_and(|d| d.kind() != sqlx::error::ErrorKind::Other);
+                    let n = if refused && batch.len() > 1 {
+                        let mut lost = 0;
+                        for r in batch.iter() {
+                            if insert(&db, std::slice::from_ref(r)).await.is_err() {
+                                lost += 1;
+                            }
+                        }
+                        lost
+                    } else {
+                        batch.len() as u64
+                    };
                     failed.fetch_add(n, Ordering::Relaxed);
-                    tracing::error!(error = %e, rows = n, "http log batch not written");
+                    tracing::error!(error = %e, rows = n, "http log records not written");
                 }
                 batch.clear();
             };

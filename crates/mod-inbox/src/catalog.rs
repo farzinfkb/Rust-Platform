@@ -164,7 +164,7 @@ fn valid_path(s: &str) -> bool {
 }
 
 /// The one link rule (decisions §22): a path under `prefix` (and longer than it) with the safe
-/// shape of [`valid_path`], at most [`crate::MAX_LINK`] characters. Every write path uses it:
+/// shape of `valid_path`, at most [`crate::MAX_LINK`] characters. Every write path uses it:
 /// broadcasts (create and update) and notifications inserted from the app's plans.
 pub fn valid_link(prefix: &str, s: &str) -> bool {
     s.starts_with(prefix)

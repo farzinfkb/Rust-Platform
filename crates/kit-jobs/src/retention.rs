@@ -2,14 +2,33 @@ use std::time::Duration;
 
 use sqlx::PgPool;
 
+/// Rows moved per statement: short locks and a bounded amount of WAL each.
+const BATCH: i64 = 1_000;
+
 /// Retention hook: moves `done` jobs not updated for `older_than` into `kit_jobs.jobs_archive`
 /// (nothing is deleted; data is kept forever). Returns the number of moved rows. Call it from a
-/// scheduled job. Moving a job releases its `dedupe_key`.
+/// scheduled job. Moving a job releases its `dedupe_key`. Works in batches of 1,000, each its own
+/// transaction: after an error the batches already moved stay moved and the next run continues.
 pub async fn archive_done(pool: &PgPool, older_than: Duration) -> Result<u64, sqlx::Error> {
+    let mut total = 0;
+    loop {
+        let moved = archive_batch(pool, older_than).await?;
+        total += moved;
+        if moved < BATCH.unsigned_abs() {
+            return Ok(total);
+        }
+    }
+}
+
+async fn archive_batch(pool: &PgPool, older_than: Duration) -> Result<u64, sqlx::Error> {
     let res = sqlx::query(
         "WITH moved AS (
              DELETE FROM kit_jobs.jobs
-             WHERE status = 'done' AND updated_at < now() - $1::float8 * interval '1 second'
+             WHERE id IN (
+                 SELECT id FROM kit_jobs.jobs
+                 WHERE status = 'done' AND updated_at < now() - $1::float8 * interval '1 second'
+                 ORDER BY updated_at LIMIT $2 FOR UPDATE SKIP LOCKED
+             )
              RETURNING id, queue, kind, payload, run_at, attempts, max_attempts, last_error,
                        status, locked_until, dedupe_key, created_at, updated_at
          )
@@ -21,6 +40,7 @@ pub async fn archive_done(pool: &PgPool, older_than: Duration) -> Result<u64, sq
          FROM moved",
     )
     .bind(older_than.as_secs_f64())
+    .bind(BATCH)
     .execute(pool)
     .await?;
     Ok(res.rows_affected())

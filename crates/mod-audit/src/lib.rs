@@ -1,7 +1,7 @@
 //! Unified, read-only audit viewer (decisions §80, CRM-05).
 //!
 //! Every module that keeps an audit table implements `ports::audit::AuditSource` over its own
-//! schema; this crate holds no tables and no migrations. It asks the chosen sources for the same
+//! schema. This crate's only table is the HTTP log (`audit.http_log`, see [`HttpLog`]). It asks the chosen sources for the same
 //! filter, merges the answers newest first (time, then row id, both descending) and pages with an
 //! opaque keyset cursor, so a page boundary inside a run of equal timestamps never repeats or
 //! skips a row.
@@ -40,11 +40,18 @@ pub const PERMISSIONS: &[&str] = &["audit.view"];
 /// The merged viewer above still has no tables of its own.
 pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
     schema: "audit",
-    items: &[Migration {
-        version: 1,
-        name: "http_log",
-        sql: include_str!("../migrations/0001_http_log.sql"),
-    }],
+    items: &[
+        Migration {
+            version: 1,
+            name: "http_log",
+            sql: include_str!("../migrations/0001_http_log.sql"),
+        },
+        Migration {
+            version: 2,
+            name: "http_log_no_truncate",
+            sql: include_str!("../migrations/0002_http_log_no_truncate.sql"),
+        },
+    ],
     baseline: None,
 };
 

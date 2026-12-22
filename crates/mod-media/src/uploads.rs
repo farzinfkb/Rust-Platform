@@ -207,7 +207,18 @@ where
                 "media_not_uploaded",
             )
         })?;
-    if let Some(code) = mismatch(&row, &head) {
+    let wrong = match mismatch(&row, &head) {
+        Some(code) => Some(code),
+        // The type above is only what the uploader claimed: look at the content too.
+        None => storage
+            .store
+            .first_bytes(visibility, &row.object_key, SNIFF_BYTES)
+            .await
+            .map_err(storage_err)?
+            .filter(|b| !content_fits(&row.content_type, b))
+            .map(|_| "media_type_mismatch"),
+    };
+    if let Some(code) = wrong {
         // Whatever is in storage is not what was announced: remove it, free the slot.
         let mut tx = media.db().pool().begin().await.map_err(db_err)?;
         retire(&mut tx, id, Some(user)).await.map_err(db_err)?;
@@ -256,6 +267,30 @@ fn mismatch(row: &Row, head: &ObjectHead) -> Option<&'static str> {
         return Some("media_type_mismatch");
     }
     None
+}
+
+/// How much of an upload [`content_fits`] looks at (a PDF header may follow some leading bytes).
+const SNIFF_BYTES: usize = 1024;
+
+/// Whether an object's first bytes can be of the announced type. An image may be any raster format
+/// (browsers name the type after the file extension, and a renamed JPEG is harmless), a PDF must
+/// be a PDF; other types have no signature to check.
+fn content_fits(content_type: &str, bytes: &[u8]) -> bool {
+    if content_type.starts_with("image/") {
+        return bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+            || bytes.starts_with(b"\xff\xd8\xff")
+            || bytes.starts_with(b"GIF8")
+            || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"))
+            // AVIF, HEIC and the rest of the ISO media family.
+            || bytes.get(4..8) == Some(b"ftyp")
+            || bytes.starts_with(b"BM")
+            || bytes.starts_with(b"II*\0")
+            || bytes.starts_with(b"MM\0*");
+    }
+    if content_type == "application/pdf" {
+        return bytes.windows(5).any(|w| w == b"%PDF-");
+    }
+    true
 }
 
 /// The view of the uploader's own row right after upload: the permanent URL of a ready public
@@ -338,16 +373,41 @@ where
             if !ready {
                 return Ok(Json(row.view(None, None)?));
             }
-            let url = storage.config.presign(
+            // Documents are saved, not opened on the storage origin; images show inline.
+            let query: &[(&str, &str)] = if row.content_type.starts_with("image/") {
+                &[]
+            } else {
+                &[("response-content-disposition", "attachment")]
+            };
+            let url = storage.config.presign_with(
                 false,
                 "GET",
                 Visibility::Private,
                 &row.object_key,
+                query,
                 &[],
                 DOWNLOAD_TTL_SECS,
             );
             let expires = Utc::now() + Duration::seconds(i64::from(DOWNLOAD_TTL_SECS));
             Ok(Json(row.view(Some(url), Some(expires))?))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::content_fits;
+
+    #[test]
+    fn content_is_checked_against_the_announced_type() {
+        assert!(content_fits("image/png", b"\x89PNG\r\n\x1a\n...."));
+        assert!(content_fits("image/png", b"\xff\xd8\xff\xe0"));
+        assert!(content_fits("image/webp", b"RIFF\0\0\0\0WEBPVP8 "));
+        assert!(content_fits("application/pdf", b"\n%PDF-1.7"));
+        assert!(content_fits("text/plain", b"anything"));
+        for evil in [&b"<html><script>"[..], b"<svg onload=x>", b"", b"RIFF"] {
+            assert!(!content_fits("image/png", evil));
+            assert!(!content_fits("application/pdf", evil));
         }
     }
 }

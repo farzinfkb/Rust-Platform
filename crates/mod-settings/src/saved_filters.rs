@@ -249,8 +249,13 @@ impl Row {
     }
 }
 
+/// Filters one answer lists at most (the caller's own come first).
+const MAX_LISTED: i64 = 1_000;
+
 async fn one_view<C>(s: &Settings<C>, row: Row, me: Uuid) -> Result<SavedFilter, ApiError> {
-    let names = staff_names(s, vec![row.owner_id]).await;
+    let mut conn = s.db().pool().acquire().await.map_err(db_err)?;
+    let names = staff_names(s, &mut conn, vec![row.owner_id]).await;
+    drop(conn);
     row.view(s.lists(), me, &names)
         .ok_or_else(ApiError::internal)
 }
@@ -278,14 +283,16 @@ where
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLS} FROM settings.saved_filters
           WHERE list = $1 AND (owner_id = $2 OR shared)
-          ORDER BY (owner_id = $2) DESC, lower(name), id"
+          ORDER BY (owner_id = $2) DESC, lower(name), id LIMIT {MAX_LISTED}"
     )))
     .bind(list.0)
     .bind(me)
     .fetch_all(s.db().pool())
     .await
     .map_err(db_err)?;
-    let names = staff_names(&s, rows.iter().map(|r| r.owner_id).collect()).await;
+    let mut conn = s.db().pool().acquire().await.map_err(db_err)?;
+    let names = staff_names(&s, &mut conn, rows.iter().map(|r| r.owner_id).collect()).await;
+    drop(conn);
     Ok(Json(
         rows.into_iter()
             .filter_map(|r| r.view(s.lists(), me, &names))
@@ -360,13 +367,15 @@ where
     let s = Settings::<C>::from_ref(&state);
     let me = caller.user()?;
     let id = parse_id(&id)?;
-    // Someone else's filter (shared or not) is a 404: only the owner edits.
+    // Someone else's filter (shared or not) is a 404: only the owner edits. Locked until the
+    // commit: two partial edits at once must not undo each other.
+    let mut tx = s.db().pool().begin().await.map_err(db_err)?;
     let current: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLS} FROM settings.saved_filters WHERE id = $1 AND owner_id = $2"
+        "SELECT {COLS} FROM settings.saved_filters WHERE id = $1 AND owner_id = $2 FOR UPDATE"
     )))
     .bind(id)
     .bind(me)
-    .fetch_optional(s.db().pool())
+    .fetch_optional(&mut *tx)
     .await
     .map_err(db_err)?
     .ok_or_else(ApiError::not_found)?;
@@ -394,10 +403,11 @@ where
     .bind(&name)
     .bind(&stored)
     .bind(shared)
-    .fetch_optional(s.db().pool())
+    .fetch_optional(&mut *tx)
     .await
     .map_err(name_taken)?
     .ok_or_else(ApiError::not_found)?;
+    tx.commit().await.map_err(db_err)?;
     Ok(Json(one_view(&s, row, me).await?))
 }
 

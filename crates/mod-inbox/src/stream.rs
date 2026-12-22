@@ -5,9 +5,11 @@
 //!   ([`notify`]): `u:<user uuid>` for one user's personal notifications, `b` for a broadcast
 //!   change (it may touch everyone's count). Postgres delivers it only after the commit.
 //! * One listener task per process ([`Inbox::start_listener`]) turns notifications into
-//!   [`Signal`]s on a `tokio::sync::broadcast` channel; each SSE connection filters for its
-//!   user, debounces, recomputes its count with the same query as `unread-count` and sends an
-//!   event only when `(count, latest_at)` changed.
+//!   [`Signal`]s and wakes the streams they concern: one user's, or all. Each SSE connection
+//!   debounces, recomputes its count with the same query as `unread-count` and sends an event
+//!   only when `(count, latest_at)` changed.
+//! * What a caller may see is fixed when the stream opens, so a stream ends after
+//!   [`MAX_STREAM_AGE`]; the browser reconnects and is authorised again.
 //! * The stream never carries message bodies: the client refetches the list.
 
 use std::collections::HashMap;
@@ -29,7 +31,7 @@ use futures_util::stream::{self, Stream};
 use kit_db::Uuid;
 use kit_http::ApiError;
 use sqlx::{PgConnection, postgres::PgListener};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 
 use crate::Inbox;
 use crate::api::{Caller, Viewer};
@@ -48,7 +50,10 @@ const DEBOUNCE: Duration = Duration::from_millis(500);
 const KEEP_ALIVE: Duration = Duration::from_secs(25);
 /// Reconnect delay the browser's `EventSource` uses (sent as `retry:`).
 const CLIENT_RETRY: Duration = Duration::from_secs(5);
-const CHANNEL_CAPACITY: usize = 256;
+/// A stream ends after this long (plus up to [`SPREAD`]).
+const MAX_STREAM_AGE: Duration = Duration::from_secs(20 * 60);
+/// A signal for everyone spreads the recomputes of all streams over this long.
+const SPREAD: Duration = Duration::from_secs(2);
 
 /// What changed, as announced by a writer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,13 +79,6 @@ impl Signal {
             .and_then(|u| Uuid::parse_str(u).ok())
             .map_or(Signal::All, Signal::User)
     }
-
-    fn concerns(self, user: Uuid) -> bool {
-        match self {
-            Signal::All => true,
-            Signal::User(u) => u == user,
-        }
-    }
 }
 
 /// Announces a change inside the writer's transaction (delivered on commit).
@@ -93,10 +91,18 @@ pub(crate) async fn notify(conn: &mut PgConnection, signal: Signal) -> Result<()
     Ok(())
 }
 
-/// Per-process state of the stream: the signal channel and the open-stream counts.
+/// The open streams of one user and what wakes them. A `watch` never overflows: signals that come
+/// faster than a stream reads them merge into one.
+struct UserStreams {
+    open: usize,
+    wake: watch::Sender<()>,
+}
+
+/// Per-process state of the stream: who is connected and how to wake them.
 pub(crate) struct Hub {
-    tx: broadcast::Sender<Signal>,
-    open: Mutex<HashMap<Uuid, usize>>,
+    users: Mutex<HashMap<Uuid, UserStreams>>,
+    /// Wakes every stream.
+    all: watch::Sender<()>,
     /// `true` once the process is shutting down: every stream ends so graceful shutdown completes.
     closed: watch::Sender<bool>,
 }
@@ -104,26 +110,39 @@ pub(crate) struct Hub {
 impl Hub {
     pub(crate) fn new() -> Hub {
         Hub {
-            tx: broadcast::channel(CHANNEL_CAPACITY).0,
-            open: Mutex::new(HashMap::new()),
+            users: Mutex::new(HashMap::new()),
+            all: watch::channel(()).0,
             closed: watch::channel(false).0,
         }
     }
 
     fn send(&self, signal: Signal) {
-        // No receivers (nobody streaming) is not an error.
-        let _ = self.tx.send(signal);
+        match signal {
+            Signal::All => {
+                self.all.send_replace(());
+            }
+            Signal::User(u) => {
+                let users = self.users.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(s) = users.get(&u) {
+                    s.wake.send_replace(());
+                }
+            }
+        }
     }
 
     /// Reserves a stream slot for `user`; `None` when they already hold the maximum.
     fn acquire(self: &Arc<Self>, user: Uuid) -> Option<Slot> {
-        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        let n = open.entry(user).or_insert(0);
-        if *n >= MAX_STREAMS_PER_USER {
+        let mut users = self.users.lock().unwrap_or_else(PoisonError::into_inner);
+        let s = users.entry(user).or_insert_with(|| UserStreams {
+            open: 0,
+            wake: watch::channel(()).0,
+        });
+        if s.open >= MAX_STREAMS_PER_USER {
             return None;
         }
-        *n += 1;
+        s.open += 1;
         Some(Slot {
+            wake: s.wake.subscribe(),
             hub: Arc::clone(self),
             user,
         })
@@ -131,24 +150,30 @@ impl Hub {
 
     #[cfg(test)]
     fn open_for(&self, user: Uuid) -> usize {
-        let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        open.get(&user).copied().unwrap_or(0)
+        let users = self.users.lock().unwrap_or_else(PoisonError::into_inner);
+        users.get(&user).map_or(0, |s| s.open)
     }
 }
 
 /// A reserved stream slot, released when the connection (the response body) is dropped.
 struct Slot {
+    /// Wakes on this user's own signals.
+    wake: watch::Receiver<()>,
     hub: Arc<Hub>,
     user: Uuid,
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut open = self.hub.open.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(n) = open.get_mut(&self.user) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                open.remove(&self.user);
+        let mut users = self
+            .hub
+            .users
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(s) = users.get_mut(&self.user) {
+            s.open = s.open.saturating_sub(1);
+            if s.open == 0 {
+                users.remove(&self.user);
             }
         }
     }
@@ -229,10 +254,23 @@ async fn listen_loop(pool: &sqlx::PgPool, hub: &Hub, mut current: Option<PgListe
 struct Conn {
     pool: sqlx::PgPool,
     viewer: Viewer,
-    rx: broadcast::Receiver<Signal>,
+    all: watch::Receiver<()>,
     closed: watch::Receiver<bool>,
     last: Option<(i64, Option<DateTime<Utc>>)>,
-    _slot: Slot,
+    slot: Slot,
+    /// When the stream ends, so the client reconnects and is authorised again.
+    ends: tokio::time::Instant,
+}
+
+/// A fixed point within [`SPREAD`] for `user`. Ids end in random bits, so users spread evenly.
+fn spread(user: Uuid) -> Duration {
+    let n = u64::from(u32::from_be_bytes(
+        user.as_u128().to_be_bytes()[12..]
+            .try_into()
+            .unwrap_or_default(),
+    ));
+    let span = u64::try_from(SPREAD.as_millis()).unwrap_or(1);
+    Duration::from_millis(n % span)
 }
 
 impl Conn {
@@ -263,22 +301,25 @@ impl Conn {
 
     /// Waits for a signal that concerns this user, then debounces. `None` on shutdown.
     async fn wait_for_change(&mut self) -> Option<()> {
-        loop {
-            let got = tokio::select! {
-                r = self.rx.recv() => r,
-                _ = self.closed.wait_for(|c| *c) => return None,
-            };
-            match got {
-                Ok(s) if !s.concerns(self.viewer.user) => {}
-                // Relevant, or we fell behind and may have missed one: recompute.
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => break,
-                Err(broadcast::error::RecvError::Closed) => return None,
-            }
+        let everyone = tokio::select! {
+            r = self.slot.wake.changed() => { r.ok()?; false }
+            r = self.all.changed() => { r.ok()?; true }
+            _ = self.closed.wait_for(|c| *c) => return None,
+            () = tokio::time::sleep_until(self.ends) => return None,
+        };
+        let pause = if everyone {
+            DEBOUNCE + spread(self.viewer.user)
+        } else {
+            DEBOUNCE
+        };
+        tokio::select! {
+            () = tokio::time::sleep(pause) => {}
+            _ = self.closed.wait_for(|c| *c) => return None,
         }
-        tokio::time::sleep(DEBOUNCE).await;
         // Everything announced so far is covered by the recompute that follows; anything
-        // announced after this point stays queued and triggers the next round.
-        while self.rx.try_recv().is_ok() {}
+        // announced after this point triggers the next round.
+        self.slot.wake.mark_unchanged();
+        self.all.mark_unchanged();
         Some(())
     }
 }
@@ -322,12 +363,13 @@ where
     })?;
     // Subscribe before the first count is read, so a change in between is not lost.
     let conn = Conn {
-        rx: inbox.hub.tx.subscribe(),
+        all: inbox.hub.all.subscribe(),
         closed: inbox.hub.closed.subscribe(),
         pool: inbox.db().pool().clone(),
+        ends: tokio::time::Instant::now() + MAX_STREAM_AGE + spread(viewer.user),
         viewer,
         last: None,
-        _slot: slot,
+        slot,
     };
     let sse = Sse::new(events(conn)).keep_alive(KeepAlive::new().interval(KEEP_ALIVE).text("ping"));
     let mut resp = sse.into_response();
@@ -353,11 +395,28 @@ mod tests {
     }
 
     #[test]
-    fn signals_filter_by_user() {
+    fn a_burst_for_other_users_wakes_nobody_else() {
+        let hub = Arc::new(Hub::new());
         let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        assert!(Signal::User(a).concerns(a));
-        assert!(!Signal::User(a).concerns(b));
-        assert!(Signal::All.concerns(b));
+        let slot = hub.acquire(a).expect("slot");
+        let all = hub.all.subscribe();
+        for n in 0..1_000 {
+            hub.send(Signal::User(Uuid::from_u128(100 + n)));
+        }
+        hub.send(Signal::User(b));
+        assert!(!slot.wake.has_changed().expect("open"));
+        assert!(!all.has_changed().expect("open"));
+        hub.send(Signal::User(a));
+        assert!(slot.wake.has_changed().expect("open"));
+        hub.send(Signal::All);
+        assert!(all.has_changed().expect("open"));
+    }
+
+    #[test]
+    fn users_spread_within_the_window() {
+        let at: std::collections::BTreeSet<_> =
+            (0..100).map(|_| spread(kit_db::Uuid::new_v4())).collect();
+        assert!(at.len() > 50 && at.iter().all(|d| *d < SPREAD));
     }
 
     #[test]

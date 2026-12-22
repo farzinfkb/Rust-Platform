@@ -147,6 +147,11 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             name: "webauthn",
             sql: include_str!("../migrations/0014_webauthn.sql"),
         },
+        kit_db::Migration {
+            version: 15,
+            name: "sessions_last_seen",
+            sql: include_str!("../migrations/0015_sessions_last_seen.sql"),
+        },
     ],
     // New databases get today's schema with only the module's own roles (owner, customer).
     baseline: Some(kit_db::Baseline {
@@ -182,8 +187,8 @@ impl Default for OtpPolicy {
     }
 }
 
-/// Module configuration (brand values come from config only).
-#[derive(Debug, Clone)]
+/// Module configuration (brand values come from config only). `Debug` hides the server key.
+#[derive(Clone)]
 pub struct AuthConfig {
     /// 32-byte server key: OTP HMAC and TOTP sealing. From a secret file/env in production.
     pub server_key: [u8; 32],
@@ -205,6 +210,22 @@ pub struct AuthConfig {
     pub client_ip_header: String,
     /// Telegram bot sign-in; off when `None`.
     pub telegram: Option<TelegramConfig>,
+}
+
+impl std::fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthConfig")
+            .field("production", &self.production)
+            .field("secure_cookies", &self.secure_cookies)
+            .field("session_days", &self.session_days)
+            .field("otp_channels", &self.otp_channels)
+            .field("app", &self.app)
+            .field("locales", &self.locales)
+            .field("features", &self.features)
+            .field("client_ip_header", &self.client_ip_header)
+            .field("telegram", &self.telegram)
+            .finish_non_exhaustive()
+    }
 }
 
 pub(crate) struct Inner {
@@ -237,6 +258,13 @@ impl Auth {
     pub fn new(db: Db, cfg: AuthConfig, sender: Arc<dyn OtpSender>) -> Result<Self, String> {
         if cfg.production && cfg.otp.fixed_code.is_some() {
             return Err("fixed OTP code is not allowed in production".into());
+        }
+        if cfg
+            .telegram
+            .as_ref()
+            .is_some_and(|t| t.webhook_secret.is_empty())
+        {
+            return Err("the Telegram webhook secret is empty".into());
         }
         if cfg.production && !cfg.secure_cookies {
             return Err("secure cookies are required in production".into());

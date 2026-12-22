@@ -1,8 +1,5 @@
 //! Dependency-free OpenAPI 3.x to TypeScript generator.
 //!
-//! Ported from an earlier project, with the parts specific to it
-//! (problem+json `ErrorKey`, `x-error-keys`, the panel's file layout) removed.
-//!
 //! The output has the shape openapi-typescript 7 gives (`paths`, `components`, `operations`), followed by named
 //! aliases: a schema by its name, and for each operation (by its operationId in PascalCase) its path parameters,
 //! query, JSON body and success body. A schema named `ErrorCode` that is an `enum` is the list of codes of the
@@ -45,7 +42,58 @@ const TAKEN: &[&str] = &[
     "type",
     "interface",
     "keyof",
+    "$defs",
+    // reserved words: legal in a schema name, never as a type alias
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "enum",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "import",
+    "in",
+    "instanceof",
+    "new",
+    "return",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "var",
+    "while",
+    "with",
+    "implements",
+    "let",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "static",
+    "yield",
+    "await",
 ];
+
+/// text for a `//` comment: the characters that end a line in TypeScript become spaces, so a
+/// document's title or schema name can never continue as code
+fn line_comment(s: &str) -> String {
+    s.replace(['\n', '\r', '\u{2028}', '\u{2029}'], " ")
+}
 
 /// how loosely a type binds: a union member needs no parentheses, an array item or an intersection member may
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -108,7 +156,11 @@ fn pad(n: usize) -> String {
 }
 
 fn lit_str(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_default()
+    // JSON leaves these two raw; older TypeScript parsers read them as line ends in a literal.
+    serde_json::to_string(s)
+        .unwrap_or_default()
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
 }
 
 fn is_ident(name: &str) -> bool {
@@ -157,6 +209,10 @@ fn ref_type(r: &str) -> String {
         .split('/')
         .map(|s| s.replace("~1", "/").replace("~0", "~"));
     let mut out = parts.next().unwrap_or_default();
+    // the first segment is written bare: anything but a plain name would be code
+    if !is_ident(&out) {
+        return "unknown".into();
+    }
     for s in parts {
         out.push('[');
         out.push_str(&lit_str(&s));
@@ -805,7 +861,7 @@ impl<'a> Gen<'a> {
         if !skipped.is_empty() {
             s += &format!(
                 "// no alias (the name is taken or not an identifier): {}\n",
-                skipped.join(", ")
+                line_comment(&skipped.join(", "))
             );
         }
         s
@@ -818,8 +874,8 @@ impl<'a> Gen<'a> {
             "// {} {}: TypeScript types of the OpenAPI document.\n\
              // Made by `kit-tsgen`; do not edit by hand.\n\
              // The shape is openapi-typescript 7's (paths, components, operations); named aliases come last.\n\n",
-            info["title"].as_str().unwrap_or("API"),
-            info["version"].as_str().unwrap_or(""),
+            line_comment(info["title"].as_str().unwrap_or("API")),
+            line_comment(info["version"].as_str().unwrap_or("")),
         );
         s += &self.paths();
         s += "export type webhooks = Record<string, never>;\n";
@@ -1052,6 +1108,27 @@ mod tests {
                 .unwrap_or_default()
                 .contains("ErrorCode")
         );
+    }
+
+    #[test]
+    fn document_text_never_becomes_code() {
+        let evil = "x\nexport const pwned = 1;\u{2028}export const pwned2 = 2;\r//";
+        let out = generate(&json!({
+            "openapi": "3.1.0",
+            "info": {"title": evil, "version": evil},
+            "components": {"schemas": {
+                evil: {"type": "string", "description": "*/ export const pwned3 = 3;"},
+                "class": {"type": "string"},
+                "Ref": {"$ref": "#/x; export const pwned4 = 4; type y = components/schemas/Ref"}
+            }}
+        }))
+        .expect("document");
+        for line in out.split(['\n', '\r', '\u{2028}', '\u{2029}']) {
+            assert!(!line.trim_start().starts_with("export const"), "{line}");
+        }
+        assert!(!out.contains("pwned4"), "{out}");
+        assert!(!out.contains("*/ export"), "{out}");
+        assert!(!out.contains("export type class ="), "{out}");
     }
 
     #[test]

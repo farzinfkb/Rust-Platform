@@ -195,6 +195,9 @@ impl ImageTranscoder for ImageCrateTranscoder {
             .filter(|t| *t > 0 && *t < w)
             .collect();
         targets.push(w);
+        // A width listed twice would store the same rendition twice.
+        targets.sort_unstable();
+        targets.dedup();
         let mut variants = Vec::new();
         for width in targets {
             let height = if width == w {

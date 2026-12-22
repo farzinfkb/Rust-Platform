@@ -121,7 +121,7 @@ fn valid_schema(s: &str) -> bool {
     s.len() <= 63
         && chars.next().is_some_and(|c| c.is_ascii_lowercase())
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-        && s != "kit"
+        && !matches!(s, "kit" | "public" | "information_schema")
         && !s.starts_with("pg_")
 }
 
@@ -224,13 +224,11 @@ pub async fn migrate_with(
 ) -> Result<()> {
     validate(modules)?;
     let mut conn = db.pool().acquire().await?;
-    // A pool may set session limits (`SessionTimeouts`). Waiting for another process's migration
-    // lock and the bookkeeping must not hit them: lift them for this session, restore after.
-    let saved: (String, String) = sqlx::query_as(
-        "SELECT current_setting('lock_timeout'), current_setting('statement_timeout')",
-    )
-    .fetch_one(&mut *conn)
-    .await?;
+    // The lock and the settings below belong to the session. This connection never goes back to
+    // the pool, so they end with it on every path: success, error, panic or a cancelled future.
+    conn.close_on_drop();
+    // A pool may set session limits (`SessionTimeouts`); waiting for another process's migration
+    // lock and the bookkeeping must not hit them.
     sqlx::query("SELECT set_config('lock_timeout', '0', false), set_config('statement_timeout', '0', false)")
         .execute(&mut *conn)
         .await?;
@@ -239,21 +237,13 @@ pub async fn migrate_with(
         .execute(&mut *conn)
         .await?;
     let result = run(&mut conn, modules, opts).await;
-    let restored = sqlx::query(
-        "SELECT set_config('lock_timeout', $1, false), set_config('statement_timeout', $2, false)",
-    )
-    .bind(&saved.0)
-    .bind(&saved.1)
-    .execute(&mut *conn)
-    .await;
-    // The lock is session-scoped. If unlock fails, drop the connection so the lock dies with it.
-    // After a failure the session settings may be those of a no-transaction migration: drop it.
-    let unlock = sqlx::query("SELECT pg_advisory_unlock($1)")
+    // Released here rather than by the disconnect, so a waiting process continues at once.
+    let unlocked = sqlx::query("SELECT pg_advisory_unlock($1)")
         .bind(LOCK_KEY)
         .execute(&mut *conn)
         .await;
-    if unlock.is_err() || restored.is_err() || result.is_err() {
-        conn.close_on_drop();
+    if let Err(e) = unlocked {
+        tracing::warn!(error = %e, "migration lock not released explicitly; closing the connection");
     }
     result
 }

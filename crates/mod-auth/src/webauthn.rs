@@ -769,8 +769,10 @@ where
     let mut tx = auth.db().pool().begin().await.map_err(session::db_err)?;
     // The password-step challenge is locked first: concurrent answers for one sign-in queue here.
     let row: Option<StaffChallengeRow> = kit_db::sqlx::query_as(
-        "SELECT user_id, attempts, expires_at FROM auth.staff_challenges
-          WHERE token_hash = $1 FOR UPDATE",
+        "SELECT ch.user_id, ch.attempts, ch.expires_at
+           FROM auth.staff_challenges ch
+           JOIN auth.users u ON u.id = ch.user_id AND u.status = 'active'
+          WHERE ch.token_hash = $1 FOR UPDATE OF ch",
     )
     .bind(&challenge_hash)
     .fetch_optional(&mut *tx)

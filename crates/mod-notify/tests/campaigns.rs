@@ -114,6 +114,8 @@ struct Sink {
     pool: sqlx::PgPool,
     sent: Mutex<Vec<(String, CustomerMail, String)>>,
     cancel_after: Mutex<Option<usize>>,
+    /// Every send fails as if the provider were unreachable.
+    down: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -128,6 +130,9 @@ impl MailSink for Sink {
         mail: &CustomerMail,
         url: &str,
     ) -> Result<(), NotifyError> {
+        if self.down.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(NotifyError::Unreachable);
+        }
         let n = {
             let mut sent = self.sent.lock().unwrap();
             sent.push((to.into(), mail.clone(), url.into()));
@@ -159,6 +164,7 @@ impl Env {
             pool: t.db().pool().clone(),
             sent: Mutex::default(),
             cancel_after: Mutex::default(),
+            down: Default::default(),
         });
         Env {
             t,
@@ -168,7 +174,11 @@ impl Env {
     }
 
     fn notify(&self) -> Notify {
-        Notify::new(self.t.db().clone(), &shop::CATALOG)
+        self.notify_on(self.t.db().clone())
+    }
+
+    fn notify_on(&self, db: kit_db::Db) -> Notify {
+        Notify::new(db, &shop::CATALOG)
             .with_user_directory(Arc::new(Dir))
             .with_providers(Providers {
                 email: true,
@@ -1029,4 +1039,58 @@ async fn audit_records_actions_without_addresses_or_texts() {
         let text = meta.to_string();
         assert!(!text.contains('@') && !text.contains("Winter"), "{text}");
     }
+}
+
+#[tokio::test]
+async fn an_unreachable_provider_uses_up_the_attempts_and_the_campaign_ends() {
+    let env = Env::new().await;
+    env.seed_consent().await;
+    let app = env.full();
+    let (id, etag) = create(&app, json!({})).await;
+    let r = send(&app, id, &etag, "k", None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    env.sink
+        .down
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    // One attempt per run stalls it: recipients x max_attempts runs are enough, with room.
+    for _ in 0..60 {
+        env.run().await;
+        if get(&app, id).await["status"] == "sent" {
+            break;
+        }
+    }
+    let c = get(&app, id).await;
+    assert_eq!(c["status"], "sent", "{c}");
+    let failed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM notify.campaign_recipients WHERE status = 'failed'",
+    )
+    .fetch_one(env.t.db().pool())
+    .await
+    .unwrap();
+    assert!(failed > 0);
+    assert_eq!(env.sent_count(), 0);
+}
+
+#[tokio::test]
+async fn starting_a_campaign_needs_no_second_connection() {
+    let env = Env::new().await;
+    env.seed_consent().await;
+    let app = env.full();
+    let (id, etag) = create(&app, json!({})).await;
+    assert_eq!(
+        send(&app, id, &etag, "k", None).await.status,
+        StatusCode::OK
+    );
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(3))
+        .connect_with(env.t.connect_options())
+        .await
+        .unwrap();
+    let report = env
+        .notify_on(kit_db::Db::from_pool(pool))
+        .run_campaigns()
+        .await
+        .expect("one connection is enough");
+    assert_eq!(report.started, 1);
 }

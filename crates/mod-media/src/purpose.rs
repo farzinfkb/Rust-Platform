@@ -70,9 +70,14 @@ pub fn check_purposes<P: MediaPurpose>() -> Result<(), String> {
             return Err(format!("{p:?}: a personal file cannot be a site asset"));
         }
         for (mime, ext) in r.types {
-            if mime.contains("svg")
-                || mime.contains("html")
-                || matches!(*ext, "svg" | "html" | "js")
+            if ["svg", "html", "xml", "javascript"]
+                .iter()
+                .any(|s| mime.contains(s))
+                && !mime.contains("openxmlformats")
+                || matches!(
+                    *ext,
+                    "svg" | "html" | "htm" | "xhtml" | "xml" | "js" | "mjs"
+                )
             {
                 return Err(format!("{p:?}: script-capable type {mime}"));
             }

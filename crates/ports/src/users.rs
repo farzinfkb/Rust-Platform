@@ -5,7 +5,8 @@ use chrono::{DateTime, Utc};
 
 use crate::{PgConnection, PortError, Uuid};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What other modules may know about a user. `Debug` leaves out the contact data and the name.
+#[derive(Clone, PartialEq, Eq)]
 pub struct UserSummary {
     pub id: Uuid,
     pub created_at: DateTime<Utc>,
@@ -17,6 +18,15 @@ pub struct UserSummary {
     pub display_name: Option<String>,
     /// The user's verified e-mail (lower case), if any.
     pub verified_email: Option<String>,
+}
+
+impl std::fmt::Debug for UserSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserSummary")
+            .field("id", &self.id)
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Who owns a verified Telegram identity (decisions §112). Ids only.
@@ -178,7 +188,8 @@ pub trait RolePort: Send + Sync {
 }
 
 /// A notice about a staff-made contact change that still has to go out by e-mail (decisions §64).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `Debug` hides the address.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ContactNotice {
     pub user_id: Uuid,
     /// What changed: `phone` or `email`. Never the old or the new value.
@@ -186,6 +197,15 @@ pub struct ContactNotice {
     /// Where the e-mail goes: the customer's OLD e-mail when the e-mail was changed, otherwise
     /// the e-mail on file (an old phone cannot be reached until SMS exists). `None`: no address.
     pub email: Option<String>,
+}
+
+impl std::fmt::Debug for ContactNotice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContactNotice")
+            .field("user_id", &self.user_id)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Hands the mailer the address of a pending contact-change notice and lets it wipe the address

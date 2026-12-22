@@ -403,7 +403,8 @@ async fn count_for(
     locale: Option<&str>,
     paid: Option<i32>,
 ) -> Result<Json<MarketingAudienceCount>, ApiError> {
-    let e = evaluate(n, locale, paid, false)
+    let mut conn = n.db().pool().acquire().await.map_err(db_err)?;
+    let e = evaluate(n, &mut conn, locale, paid, false)
         .await
         .map_err(audience_error)?;
     Ok(Json(MarketingAudienceCount {
@@ -518,7 +519,12 @@ where
         &url,
         true,
     );
-    match sink.send_marketing(&address, &mail, &url).await {
+    // The provider may take many seconds: do not hold a pooled connection meanwhile.
+    drop(conn);
+    match sink
+        .send_marketing_in(&address, &mail, &url, &row.locale)
+        .await
+    {
         Ok(()) => {}
         Err(NotifyError::Unreachable | NotifyError::RateLimited { .. }) => {
             return Err(ApiError::new(
@@ -535,6 +541,7 @@ where
             ));
         }
     }
+    let mut conn = n.db().pool().acquire().await.map_err(db_err)?;
     audit(&mut conn, id, "test_sent", actor, json!({}))
         .await
         .map_err(db_err)?;
@@ -620,6 +627,7 @@ where
     // The audience must be countable and within bounds before the send is accepted.
     let count = evaluate(
         &n,
+        &mut tx,
         row.audience_locale.as_deref(),
         row.audience_paid_days,
         false,

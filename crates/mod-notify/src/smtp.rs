@@ -497,18 +497,13 @@ impl Smtp {
 
 #[async_trait::async_trait]
 impl crate::mail::MailSink for Smtp {
+    /// In the default locale (`fa`); see [`crate::mail::MailSink::send_mail_in`].
     async fn send_mail(
         &self,
         to_email: &str,
         mail: &crate::mail::CustomerMail,
     ) -> Result<(), NotifyError> {
-        let to: Mailbox = to_email.parse().map_err(|_| NotifyError::BadRecipient)?;
-        let mut message =
-            self.build_message(to, &mail.subject, mail.text.clone(), mail.html.clone())?;
-        Self::set_from(&mut message, self.from_mailbox("fa").await);
-        let lane = self.dispatch(message).await?;
-        tracing::debug!(transport = lane.as_str(), "mail sent");
-        Ok(())
+        self.send_mail_in(to_email, mail, DEFAULT_LOCALE).await
     }
 
     async fn send_marketing(
@@ -517,8 +512,41 @@ impl crate::mail::MailSink for Smtp {
         mail: &crate::mail::CustomerMail,
         unsubscribe_url: &str,
     ) -> Result<(), NotifyError> {
-        let mut message = self.build_marketing_message(to_email, mail, unsubscribe_url)?;
-        Self::set_from(&mut message, self.from_mailbox("fa").await);
+        self.send_marketing_in(to_email, mail, unsubscribe_url, DEFAULT_LOCALE)
+            .await
+    }
+
+    async fn send_mail_in(
+        &self,
+        to_email: &str,
+        mail: &crate::mail::CustomerMail,
+        locale: &str,
+    ) -> Result<(), NotifyError> {
+        let to: Mailbox = to_email.parse().map_err(|_| NotifyError::BadRecipient)?;
+        let message =
+            self.build_message(to, &mail.subject, mail.text.clone(), mail.html.clone())?;
+        self.send_from(message, locale).await
+    }
+
+    async fn send_marketing_in(
+        &self,
+        to_email: &str,
+        mail: &crate::mail::CustomerMail,
+        unsubscribe_url: &str,
+        locale: &str,
+    ) -> Result<(), NotifyError> {
+        let message = self.build_marketing_message(to_email, mail, unsubscribe_url)?;
+        self.send_from(message, locale).await
+    }
+}
+
+/// Sender-name locale of mails whose caller names none.
+const DEFAULT_LOCALE: &str = "fa";
+
+impl Smtp {
+    /// Sends `message` under the sender name of `locale`.
+    async fn send_from(&self, mut message: Message, locale: &str) -> Result<(), NotifyError> {
+        Self::set_from(&mut message, self.from_mailbox(locale).await);
         let lane = self.dispatch(message).await?;
         tracing::debug!(transport = lane.as_str(), "mail sent");
         Ok(())

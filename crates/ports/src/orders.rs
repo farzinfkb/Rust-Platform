@@ -225,13 +225,23 @@ pub trait PriceOverridePort: Send + Sync {
     ) -> Result<(), PortError>;
 }
 
-/// One line of a bulk cart import.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One line of a bulk cart import. `Debug` shows the input keys, never their values.
+#[derive(Clone, PartialEq, Eq)]
 pub struct CartImportLine {
     pub variant_id: Uuid,
     pub quantity: i64,
     /// Values of the product's input fields by key (secret ones included, sealed on storage).
     pub inputs: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for CartImportLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CartImportLine")
+            .field("variant_id", &self.variant_id)
+            .field("quantity", &self.quantity)
+            .field("inputs", &self.inputs.keys())
+            .finish()
+    }
 }
 
 /// What became of one imported line.

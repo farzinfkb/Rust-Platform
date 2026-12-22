@@ -21,8 +21,8 @@ use crate::{Auth, crypto, ratelimit, session};
 pub const BROWSER_COOKIE: &str = "tg_login";
 const TTL_SECONDS: i64 = 300;
 
-/// Bot settings; Telegram sign-in is off when absent.
-#[derive(Debug, Clone)]
+/// Bot settings; Telegram sign-in is off when absent. `Debug` hides the webhook secret.
+#[derive(Clone)]
 pub struct TelegramConfig {
     /// Bot username without `@`.
     pub bot_username: String,
@@ -30,7 +30,15 @@ pub struct TelegramConfig {
     pub webhook_secret: String,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+impl std::fmt::Debug for TelegramConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelegramConfig")
+            .field("bot_username", &self.bot_username)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Serialize, JsonSchema)]
 pub struct TelegramStarted {
     /// Open this (new tab or the Telegram app); the user taps «Start» in the bot.
     pub deep_link: String,
@@ -45,7 +53,7 @@ pub struct TelegramStatus {
     pub status: String,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema)]
 pub struct StatusQuery {
     pub token: String,
 }
@@ -205,7 +213,10 @@ where
         .get("x-telegram-bot-api-secret-token")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if !crypto::ct_eq(given.as_bytes(), tg.webhook_secret.as_bytes()) {
+    // An empty secret would accept every request that has no header; `Auth::new` refuses it too.
+    if tg.webhook_secret.is_empty()
+        || !crypto::ct_eq(given.as_bytes(), tg.webhook_secret.as_bytes())
+    {
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "not_authenticated",

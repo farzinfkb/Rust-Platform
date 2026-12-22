@@ -138,10 +138,20 @@ macro_rules! merged {
 impl Viewer {
     /// Unread count and newest time: the one query behind `unread-count` and the stream.
     pub(crate) async fn unread(&self, pool: &sqlx::PgPool) -> Result<UnreadCount, ApiError> {
+        // Four index lookups rather than an aggregate over `merged!()`, which would read the
+        // user's whole history on every signal.
         let (count, latest_at): (i64, Option<DateTime<Utc>>) = sqlx::query_as(concat!(
-            "SELECT count(*) FILTER (WHERE read_at IS NULL), max(created_at) FROM (",
-            merged!(),
-            ") m"
+            "SELECT (SELECT count(*) FROM inbox.notifications
+                      WHERE user_id = $1 AND read_at IS NULL)
+                  + (SELECT count(*) FROM inbox.broadcasts b WHERE ",
+            visible!(),
+            "    AND NOT EXISTS (SELECT 1 FROM inbox.broadcast_reads r
+                                  WHERE r.broadcast_id = b.id AND r.user_id = $1
+                                    AND r.read_at IS NOT NULL)),
+                    GREATEST((SELECT max(created_at) FROM inbox.notifications WHERE user_id = $1),
+                             (SELECT max(b.starts_at) FROM inbox.broadcasts b WHERE ",
+            visible!(),
+            "))"
         ))
         .bind(self.user)
         .bind(self.joined)

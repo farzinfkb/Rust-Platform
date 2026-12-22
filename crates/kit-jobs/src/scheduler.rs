@@ -28,6 +28,8 @@ struct Task {
     payload: Value,
     max_attempts: i32,
     schedule: Schedule,
+    /// Earlier tasks with the same kind.
+    nth: usize,
 }
 
 impl Task {
@@ -38,7 +40,11 @@ impl Task {
             Schedule::Cron(c) => c.find_next_occurrence(&after, false).ok(),
             Schedule::Every(d) => {
                 let step = i64::try_from(d.as_millis()).ok()?.max(1);
-                let next = (after.timestamp_millis().div_euclid(step) + 1) * step;
+                let next = after
+                    .timestamp_millis()
+                    .div_euclid(step)
+                    .checked_add(1)?
+                    .checked_mul(step)?;
                 Utc.timestamp_millis_opt(next).single()
             }
         }
@@ -46,7 +52,9 @@ impl Task {
 }
 
 /// Periodic task runner (replaces cron). Every instance of the server may run one; ticks are
-/// deduplicated in the database via `dedupe_key = "sched:{kind}:{scheduled-unix-millis}"`.
+/// deduplicated in the database via `dedupe_key = "sched:{kind}:{scheduled-unix-millis}"`. A second
+/// task of the same kind adds its position among them (`:1`, `:2`, …), so register the tasks in
+/// the same order everywhere.
 ///
 /// Missed ticks (all instances down) are not back-filled.
 pub struct Scheduler {
@@ -79,8 +87,10 @@ impl Scheduler {
             .build()
             .parse(expr)
             .map_err(|e| ScheduleError::Cron(e.to_string()))?;
+        let kind = kind.into();
         self.tasks.push(Task {
-            kind: kind.into(),
+            nth: self.tasks.iter().filter(|t| t.kind == kind).count(),
+            kind,
             queue: crate::job::DEFAULT_QUEUE.to_owned(),
             payload,
             max_attempts: crate::job::DEFAULT_MAX_ATTEMPTS,
@@ -103,8 +113,10 @@ impl Scheduler {
         if interval.as_millis() == 0 {
             return Err(ScheduleError::Interval);
         }
+        let kind = kind.into();
         self.tasks.push(Task {
-            kind: kind.into(),
+            nth: self.tasks.iter().filter(|t| t.kind == kind).count(),
+            kind,
             queue: crate::job::DEFAULT_QUEUE.to_owned(),
             payload,
             max_attempts: crate::job::DEFAULT_MAX_ATTEMPTS,
@@ -137,11 +149,14 @@ impl Scheduler {
             .queue(task.queue.clone())
             .max_attempts(task.max_attempts)
             .run_at(scheduled_at)
-            .dedupe_key(format!(
-                "sched:{}:{}",
-                task.kind,
-                scheduled_at.timestamp_millis()
-            ));
+            .dedupe_key(match task.nth {
+                0 => format!("sched:{}:{}", task.kind, scheduled_at.timestamp_millis()),
+                n => format!(
+                    "sched:{}:{}:{n}",
+                    task.kind,
+                    scheduled_at.timestamp_millis()
+                ),
+            });
         enqueue(&self.pool, job).await
     }
 
@@ -180,5 +195,31 @@ impl Scheduler {
                 *slot = task.next_after(at.max(Utc::now() - chrono::Duration::milliseconds(1)));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_huge_interval_has_no_next_tick_instead_of_overflowing() {
+        let task = |d| Task {
+            kind: "k".into(),
+            queue: "q".into(),
+            payload: Value::Null,
+            max_attempts: 1,
+            schedule: Schedule::Every(d),
+            nth: 0,
+        };
+        assert_eq!(
+            task(Duration::from_millis(i64::MAX as u64)).next_after(Utc::now()),
+            None
+        );
+        assert!(
+            task(Duration::from_secs(60))
+                .next_after(Utc::now())
+                .is_some()
+        );
     }
 }

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use kit_db::Uuid;
 use kit_jobs::JobError;
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 
 use crate::campaign::{Content, MarketingFormat, render_mail};
 use crate::preferences::{CAT_MARKETING, DeliveryChannel};
@@ -98,6 +98,7 @@ fn norm_locale(l: Option<&str>) -> &'static str {
 /// Counts (and optionally collects) the audience described by the filters, right now.
 pub(crate) async fn evaluate(
     n: &Notify,
+    conn: &mut PgConnection,
     locale: Option<&str>,
     paid_days: Option<i32>,
     collect: bool,
@@ -112,14 +113,13 @@ pub(crate) async fn evaluate(
         None => None,
     };
     let since = paid_days.map(|d| chrono::Utc::now() - chrono::Duration::days(i64::from(d)));
-    let pool = n.db().pool();
     let consented: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM notify.notification_preferences
           WHERE category = $1 AND channel = $2 AND enabled",
     )
     .bind(CAT_MARKETING)
     .bind(DeliveryChannel::Email.key())
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await?;
 
     let mut out = Evaluated {
@@ -138,19 +138,18 @@ pub(crate) async fn evaluate(
         .bind(DeliveryChannel::Email.key())
         .bind(after)
         .bind(CHUNK)
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await?;
         let Some(last) = chunk.last().copied() else {
             break;
         };
         after = last;
-        let mut conn = pool.acquire().await?;
         let port_err = |e: ports::PortError| {
             tracing::error!(error = %e, "campaign audience lookup failed");
             AudienceError::Unavailable
         };
         let mut keep: Vec<Uuid> = users
-            .summaries(&mut conn, &chunk)
+            .summaries(&mut *conn, &chunk)
             .await
             .map_err(port_err)?
             .into_iter()
@@ -164,7 +163,7 @@ pub(crate) async fn evaluate(
             .collect();
         if let Some(want) = locale {
             let locales: HashMap<Uuid, Option<String>> = users
-                .locales(&mut conn, &keep)
+                .locales(&mut *conn, &keep)
                 .await
                 .map_err(port_err)?
                 .into_iter()
@@ -177,14 +176,13 @@ pub(crate) async fn evaluate(
         }
         if let (Some(port), Some(since)) = (&paid, since) {
             let buyers: HashSet<Uuid> = port
-                .with_paid_invoice_since(&mut conn, &keep, since)
+                .with_paid_invoice_since(&mut *conn, &keep, since)
                 .await
                 .map_err(port_err)?
                 .into_iter()
                 .collect();
             keep.retain(|id| buyers.contains(id));
         }
-        drop(conn);
         out.recipients += i64::try_from(keep.len()).unwrap_or(i64::MAX);
         if collect {
             out.ids.extend(keep);
@@ -331,8 +329,10 @@ impl Notify {
             else {
                 return Ok(started);
             };
+            // On the transaction's own connection: a second one from the pool could deadlock it.
             let audience = match evaluate(
                 self,
+                &mut tx,
                 c.audience_locale.as_deref(),
                 c.audience_paid_days,
                 true,
@@ -485,7 +485,10 @@ impl Notify {
         };
 
         let mut stalled = false;
+        // Not attempted: the claim is undone, attempt included.
         let mut pending_release: Vec<Uuid> = Vec::new();
+        // Attempted and failed for now: pending again, the attempt counts towards the maximum.
+        let mut retry: Vec<Uuid> = Vec::new();
         for (user, attempts) in claimed {
             if stalled || !self.campaign_still_sending(id).await? {
                 // Cancelled (or provider trouble): give the rest back, send nothing more.
@@ -518,7 +521,7 @@ impl Notify {
                 &url,
                 false,
             );
-            match sink.send_marketing(&email, &mail, &url).await {
+            match sink.send_marketing_in(&email, &mail, &url, &c.locale).await {
                 Ok(()) => {
                     self.set_recipient(id, user, "sent").await?;
                     report.sent += 1;
@@ -528,7 +531,7 @@ impl Notify {
                         self.set_recipient(id, user, "failed").await?;
                         report.failed += 1;
                     } else {
-                        pending_release.push(user);
+                        retry.push(user);
                     }
                     stalled = true;
                 }
@@ -540,6 +543,17 @@ impl Notify {
             if !pause.is_zero() {
                 tokio::time::sleep(pause).await;
             }
+        }
+        if !retry.is_empty() {
+            sqlx::query(
+                "UPDATE notify.campaign_recipients SET status = 'pending', updated_at = now()
+                  WHERE campaign_id = $1 AND user_id = ANY($2) AND status = 'claimed'",
+            )
+            .bind(id)
+            .bind(&retry)
+            .execute(pool)
+            .await
+            .map_err(job_db)?;
         }
         if !pending_release.is_empty() {
             // Back to pending; the attempt that was not made does not count.

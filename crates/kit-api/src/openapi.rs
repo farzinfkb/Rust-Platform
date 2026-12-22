@@ -63,6 +63,8 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
             "not_found",
             "not_authenticated",
             "permission_denied",
+            "session_required",
+            "payload_too_large",
             "csrf_failed",
             "validation_failed",
             "rate_limited",
@@ -325,6 +327,7 @@ fn operation<S>(r: &Route<S>, g: &mut schemars::SchemaGenerator) -> Value {
         match st {
             401 if r.access != Access::Public => codes.push("not_authenticated"),
             403 if matches!(r.access, Access::Perm(_)) => codes.push("permission_denied"),
+            403 if r.access == Access::Authenticated => codes.push("session_required"),
             _ => {}
         }
         if st == 403 && r.method.changes() {
@@ -359,7 +362,12 @@ fn operation<S>(r: &Route<S>, g: &mut schemars::SchemaGenerator) -> Value {
         "summary": summary,
         "parameters": params,
         "responses": responses,
-        "security": match r.access { Access::Public => json!([]), _ => json!([{"session": []}, {"bearer": []}]) },
+        "security": match r.access {
+            Access::Public => json!([]),
+            // The access layer refuses API tokens here (403 `session_required`).
+            Access::Authenticated => json!([{"session": []}]),
+            Access::Perm(_) => json!([{"session": []}, {"bearer": []}]),
+        },
     });
     if let Some(d) = description {
         op["description"] = json!(d);

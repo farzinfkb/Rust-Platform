@@ -127,19 +127,22 @@ impl Money {
         if frac.len() > exp {
             return Err(MoneyError::TooPrecise);
         }
-        let scale = 10i64.checked_pow(exp as u32).ok_or(MoneyError::Overflow)?;
-        let int: i64 = int.parse().map_err(|_| MoneyError::Overflow)?;
-        let frac_val: i64 = if frac.is_empty() {
+        // In i128, so that `i64::MIN` (whose absolute value is no i64) parses like any amount.
+        let scale = 10i128.checked_pow(exp as u32).ok_or(MoneyError::Overflow)?;
+        let int: i128 = int.parse().map_err(|_| MoneyError::Overflow)?;
+        let frac_val: i128 = if frac.is_empty() {
             0
         } else {
-            let f: i64 = frac.parse().map_err(|_| MoneyError::Overflow)?;
-            f * 10i64.pow((exp - frac.len()) as u32)
+            let f: i128 = frac.parse().map_err(|_| MoneyError::Overflow)?;
+            f * 10i128.pow((exp - frac.len()) as u32)
         };
-        let minor = int
+        let abs = int
             .checked_mul(scale)
             .and_then(|v| v.checked_add(frac_val))
             .ok_or(MoneyError::Overflow)?;
-        Ok(Money::new(if neg { -minor } else { minor }, currency))
+        i64::try_from(if neg { -abs } else { abs })
+            .map(|minor| Money::new(minor, currency))
+            .map_err(|_| MoneyError::Overflow)
     }
 
     /// The decimal string of the amount (no currency), e.g. `"12.50"`.
@@ -179,6 +182,14 @@ impl Money {
             .ok_or(MoneyError::Overflow)
     }
 
+    /// The amount with its sign flipped; `Overflow` for `i64::MIN` minor units.
+    pub fn checked_neg(self) -> Result<Money, MoneyError> {
+        self.minor
+            .checked_neg()
+            .map(|m| Money::new(m, self.currency))
+            .ok_or(MoneyError::Overflow)
+    }
+
     pub fn checked_mul(self, n: i64) -> Result<Money, MoneyError> {
         self.minor
             .checked_mul(n)
@@ -187,11 +198,17 @@ impl Money {
     }
 }
 
+/// # Panics
+/// For `i64::MIN` minor units, in every build profile: a wrapped amount would keep its sign.
+/// Use [`Money::checked_neg`] on untrusted amounts.
 impl std::ops::Neg for Money {
     type Output = Money;
 
     fn neg(self) -> Money {
-        Money::new(-self.minor, self.currency)
+        match self.checked_neg() {
+            Ok(m) => m,
+            Err(_) => panic!("attempt to negate the smallest amount"),
+        }
     }
 }
 
@@ -246,6 +263,25 @@ impl JsonSchema for Money {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_smallest_amount_round_trips_and_does_not_negate() {
+        for c in [Currency::Irr, Currency::Usd] {
+            for minor in [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX] {
+                let m = Money::new(minor, c);
+                assert_eq!(Money::parse(&m.amount_string(), c), Ok(m));
+            }
+            assert_eq!(
+                Money::new(i64::MIN, c).checked_neg(),
+                Err(MoneyError::Overflow)
+            );
+            assert_eq!(Money::new(5, c).checked_neg(), Ok(-Money::new(5, c)));
+        }
+        assert_eq!(
+            Money::parse("9223372036854775808", Currency::Irr),
+            Err(MoneyError::Overflow)
+        );
+    }
 
     #[test]
     fn parse_and_format() {

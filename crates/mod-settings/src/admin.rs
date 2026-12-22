@@ -11,6 +11,7 @@ use kit_api::{Page, PageQuery};
 use kit_db::Uuid;
 use kit_http::{ApiError, JsonBody};
 use serde_json::Value;
+use sqlx::PgConnection;
 
 use crate::catalog::GroupDocs;
 use crate::core::{load_all, replace_group};
@@ -27,14 +28,14 @@ where
     let s = Settings::<C>::from_ref(&state);
     let mut conn = s.db().pool().acquire().await.map_err(db_err)?;
     let docs = load_all(&mut conn, &s.keys()).await.map_err(db_err)?;
-    let docs = named(&s, docs).await;
+    let docs = named(&s, &mut conn, docs).await;
     Ok(Json(s.catalog().admin(&mut conn, docs).await?))
 }
 
 /// Fills `updated_by_name` with one directory lookup for the unique ids.
-async fn named<C>(s: &Settings<C>, mut docs: GroupDocs) -> GroupDocs {
+async fn named<C>(s: &Settings<C>, conn: &mut PgConnection, mut docs: GroupDocs) -> GroupDocs {
     let ids = docs.0.iter().filter_map(|d| d.updated_by).collect();
-    let names = staff_names(s, ids).await;
+    let names = staff_names(s, conn, ids).await;
     for d in &mut docs.0 {
         d.updated_by_name = d.updated_by.and_then(|u| names.get(&u).cloned());
     }
@@ -67,7 +68,7 @@ where
     })
     .await?;
     let docs = load_all(&mut tx, &s.keys()).await.map_err(db_err)?;
-    let docs = named(&s, docs).await;
+    let docs = named(&s, &mut tx, docs).await;
     let view = s.catalog().admin(&mut tx, docs).await?;
     tx.commit().await.map_err(db_err)?;
     if replaced.changed {
@@ -135,7 +136,9 @@ where
     .fetch_all(s.db().pool())
     .await
     .map_err(db_err)?;
-    let names = staff_names(&s, rows.iter().map(|r| r.actor_id).collect()).await;
+    let mut conn = s.db().pool().acquire().await.map_err(db_err)?;
+    let names = staff_names(&s, &mut conn, rows.iter().map(|r| r.actor_id).collect()).await;
+    drop(conn);
     let results = rows
         .into_iter()
         .filter_map(|r| {

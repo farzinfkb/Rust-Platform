@@ -9,6 +9,7 @@ use axum::{
 use kit_api::Principal;
 use kit_db::Uuid;
 use kit_http::ApiError;
+use sqlx::{Connection, PgConnection};
 
 use serde::de::DeserializeOwned;
 
@@ -114,9 +115,12 @@ pub(crate) fn none_match(headers: &HeaderMap, tag: &str) -> bool {
 
 /// `user id -> display name` for the staff shown in a response: one directory call for the
 /// unique ids, display names only (never an e-mail or phone), nothing when the port is not wired
-/// or fails (the field is then absent).
+/// or fails (the field is then absent). Runs on the caller's connection: taking a second one from
+/// the pool while holding the first deadlocks a busy pool. The savepoint keeps a failed lookup
+/// from aborting the caller's transaction.
 pub(crate) async fn staff_names<C>(
     s: &crate::Settings<C>,
+    conn: &mut PgConnection,
     ids: Vec<Uuid>,
 ) -> HashMap<Uuid, String> {
     let Some(port) = s.users() else {
@@ -131,10 +135,13 @@ pub(crate) async fn staff_names<C>(
         return HashMap::new();
     }
     let found = async {
-        let mut conn = s.db().pool().acquire().await.map_err(|e| e.to_string())?;
-        port.summaries(&mut conn, &ids)
+        let mut sp = conn.begin().await.map_err(|e| e.to_string())?;
+        let found = port
+            .summaries(&mut sp, &ids)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        sp.commit().await.map_err(|e| e.to_string())?;
+        Ok::<_, String>(found)
     }
     .await;
     match found {

@@ -23,7 +23,7 @@
 use std::{sync::Arc, time::Duration, time::Instant};
 
 use async_trait::async_trait;
-use kit_egress::{Egress, EgressError, ErrorKind, Secret, header};
+use kit_egress::{BodyError, Egress, EgressError, ErrorKind, ResponseExt, Secret, header};
 use ports::llm::{
     LlmError, LlmPort, LlmRequest, LlmResponse, LlmRole, LlmStopReason, LlmUsage, NotConfigured,
 };
@@ -379,14 +379,27 @@ impl LlmPort for HttpLlm {
             transport(&e)
         })?;
         let status = resp.status().as_u16();
-        let text = read_limited(resp).await;
-        let latency_ms = started.elapsed().as_millis() as u64;
         if !(200..300).contains(&status) {
+            let latency_ms = started.elapsed().as_millis() as u64;
             tracing::warn!(provider, status, latency_ms, "llm provider error");
             return Err(LlmError::Provider(status));
         }
-        let parsed = text
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        let body = match resp.bytes_capped(MAX_ANSWER_BYTES).await {
+            Ok(b) => Some(b),
+            Err(BodyError::TooLarge { .. }) => None,
+            Err(BodyError::Read(e)) => {
+                let timeout = e.is_timeout();
+                tracing::warn!(provider, error = %e.without_url(), "llm answer interrupted");
+                return Err(if timeout {
+                    LlmError::Timeout
+                } else {
+                    LlmError::Transport
+                });
+            }
+        };
+        let latency_ms = started.elapsed().as_millis() as u64;
+        let parsed = body
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .and_then(|v| match self.cfg.provider {
                 Provider::Anthropic => parse_anthropic(&v),
                 Provider::OpenAiCompatible => parse_openai(&v),
@@ -405,21 +418,6 @@ impl LlmPort for HttpLlm {
         );
         Ok(out)
     }
-}
-
-/// The body as text, `None` when it is not valid UTF-8, unreadable or over [`MAX_ANSWER_BYTES`].
-async fn read_limited(resp: kit_egress::Response) -> Option<String> {
-    if resp
-        .content_length()
-        .is_some_and(|n| n > MAX_ANSWER_BYTES as u64)
-    {
-        return None;
-    }
-    let bytes = resp.bytes().await.ok()?;
-    if bytes.len() > MAX_ANSWER_BYTES {
-        return None;
-    }
-    String::from_utf8(bytes.to_vec()).ok()
 }
 
 #[cfg(test)]

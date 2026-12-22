@@ -141,3 +141,53 @@ fn bearer_parsing() {
     h.insert(header::AUTHORIZATION, "Bearer ".parse().expect("hv"));
     assert!(!bearer_matches(&h, "t"));
 }
+
+#[tokio::test]
+async fn an_empty_token_never_opens_the_endpoint() {
+    let a = app(&Metrics::new(), Some(""), None);
+    for auth in [None, Some("Bearer "), Some("Bearer x")] {
+        assert_eq!(
+            call(&a, "/metrics", auth).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    assert!(!bearer_matches(&axum::http::HeaderMap::new(), ""));
+}
+
+#[tokio::test]
+async fn a_cancelled_request_leaves_the_in_flight_gauge() {
+    let m = Metrics::new();
+    let a = Router::new()
+        .route("/slow", get(std::future::pending::<()>))
+        .layer(middleware::from_fn_with_state(m.clone(), Metrics::layer));
+    let mut req = Box::pin(a.oneshot(Request::get("/slow").body(Body::empty()).expect("req")));
+    assert!(futures_poll_once(&mut req).await.is_pending());
+    let gauge = |m: &Metrics| {
+        m.render()
+            .lines()
+            .find(|l| l.contains("in_flight") && !l.starts_with('#'))
+            .map(|l| l.rsplit(' ').next().unwrap_or("").to_owned())
+    };
+    assert_eq!(gauge(&m).as_deref(), Some("1"));
+    drop(req);
+    assert_eq!(gauge(&m).as_deref(), Some("0"));
+}
+
+async fn futures_poll_once<F: Future + Unpin>(f: &mut F) -> std::task::Poll<F::Output> {
+    std::future::poll_fn(|cx| std::task::Poll::Ready(std::pin::Pin::new(&mut *f).poll(cx))).await
+}
+
+#[test]
+fn a_bad_sample_does_not_spoil_the_sum() {
+    let m = Metrics::new();
+    m.record("/x", "GET", 200, 0.5);
+    m.record("/x", "GET", 200, f64::NAN);
+    m.record("/x", "GET", 200, -3.0);
+    let text = m.render();
+    assert!(!text.contains("NaN"), "{text}");
+    assert!(
+        text.lines()
+            .any(|l| l.contains("_sum") && l.ends_with(" 0.5")),
+        "{text}"
+    );
+}

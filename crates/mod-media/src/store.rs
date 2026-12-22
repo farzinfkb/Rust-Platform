@@ -57,6 +57,17 @@ pub trait ObjectStore: Send + Sync {
         Err(StoreError("storage reads are not supported".into()))
     }
 
+    /// The first bytes of the object, at most `max`, to check what an upload really is; `None`
+    /// when the store cannot tell (the default), which skips the check.
+    async fn first_bytes(
+        &self,
+        _visibility: Visibility,
+        _key: &str,
+        _max: usize,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(None)
+    }
+
     /// Stores `body` under `key` with `content_type` (replacing any object there).
     async fn put(
         &self,
@@ -95,6 +106,29 @@ impl MediaConfig {
         headers: &[(&str, &str)],
         expires_secs: u32,
     ) -> String {
+        self.presign_with(
+            internal,
+            method,
+            visibility,
+            key,
+            &[],
+            headers,
+            expires_secs,
+        )
+    }
+
+    /// [`MediaConfig::presign`] with extra signed query parameters.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn presign_with(
+        &self,
+        internal: bool,
+        method: &str,
+        visibility: Visibility,
+        key: &str,
+        query: &[(&str, &str)],
+        headers: &[(&str, &str)],
+        expires_secs: u32,
+    ) -> String {
         let endpoint = if internal {
             &self.internal_endpoint
         } else {
@@ -112,7 +146,7 @@ impl MediaConfig {
                 scheme: endpoint.scheme(),
                 host: &host_of(endpoint),
                 path: &path,
-                query: &[],
+                query,
                 headers,
                 expires_secs,
                 now: Utc::now(),
@@ -229,6 +263,41 @@ impl ObjectStore for S3Store {
         Ok(Some(out))
     }
 
+    async fn first_bytes(
+        &self,
+        visibility: Visibility,
+        key: &str,
+        max: usize,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let url = self.config.presign(true, "GET", visibility, key, &[], 60);
+        let range = header::HeaderValue::from_str(&format!("bytes=0-{}", max.saturating_sub(1)))
+            .map_err(|_| StoreError("invalid range".into()))?;
+        let mut resp = self
+            .egress
+            .request(Method::GET, &url)
+            .map_err(|e| StoreError(e.to_string()))?
+            .header(header::RANGE, range)
+            .timeout(CALL_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| StoreError(e.to_string()))?;
+        match resp.status().as_u16() {
+            // A store that ignores ranges answers 200: read only what is needed.
+            200 | 206 => {}
+            s => return Err(StoreError(format!("storage GET answered {s}"))),
+        }
+        let mut out = Vec::with_capacity(max);
+        while out.len() < max
+            && let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| StoreError(e.without_url().to_string()))?
+        {
+            out.extend_from_slice(&chunk[..chunk.len().min(max - out.len())]);
+        }
+        Ok(Some(out))
+    }
+
     async fn put(
         &self,
         visibility: Visibility,
@@ -260,6 +329,64 @@ impl ObjectStore for S3Store {
         match resp.status().as_u16() {
             200 | 201 | 204 => Ok(()),
             s => Err(StoreError(format!("storage PUT answered {s}"))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    /// The URL of every storage call is a working credential for a minute or two: no error may
+    /// carry it (errors reach logs and `kit_jobs.jobs.last_error`).
+    #[tokio::test]
+    async fn errors_never_carry_the_presigned_url() {
+        // A port nobody listens on.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let base = format!("http://127.0.0.1:{port}");
+        let config = MediaConfig::from_lookup(
+            &|k: &str| {
+                Some(match k {
+                    "MEDIA_S3_ENDPOINT" => base.clone(),
+                    "MEDIA_S3_BUCKET_PUBLIC" => "public".into(),
+                    "MEDIA_S3_BUCKET_PRIVATE" => "private".into(),
+                    "MEDIA_S3_ACCESS_KEY_ID" => "GKexample".into(),
+                    "MEDIA_S3_SECRET_KEY" => "shh".into(),
+                    "MEDIA_PUBLIC_BASE_URL" => "https://cdn.example.test".into(),
+                    _ => return None,
+                })
+            },
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let egress = Egress::new(kit_egress::EgressConfig::default()).unwrap();
+        let store = S3Store::new(config, Arc::new(egress));
+        let v = Visibility::Private;
+        let errors = [
+            store.head(v, "kyc/secret-key").await.unwrap_err(),
+            store.delete(v, "kyc/secret-key").await.unwrap_err(),
+            store.get(v, "kyc/secret-key", 10).await.unwrap_err(),
+            store
+                .first_bytes(v, "kyc/secret-key", 10)
+                .await
+                .unwrap_err(),
+            store
+                .put(v, "kyc/secret-key", "image/png", vec![1])
+                .await
+                .unwrap_err(),
+        ];
+        for e in errors {
+            let text = format!("{e} {e:?}");
+            assert!(
+                !text.contains("X-Amz") && !text.contains("secret-key"),
+                "{text}"
+            );
         }
     }
 }

@@ -38,12 +38,19 @@ pub struct StaffUnlocked {
     pub still_disabled: bool,
 }
 
-/// Result of [`reset_staff_totp`].
-#[derive(Debug)]
+/// Result of [`reset_staff_totp`]. `Debug` hides the URI (it holds the TOTP secret).
 pub struct TotpReset {
     /// The new authenticator enrolment URI: show once (QR code), never log or store.
     pub otpauth_uri: String,
     pub sessions_revoked: u64,
+}
+
+impl std::fmt::Debug for TotpReset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TotpReset")
+            .field("sessions_revoked", &self.sessions_revoked)
+            .finish_non_exhaustive()
+    }
 }
 
 fn api(e: kit_http::ApiError) -> String {

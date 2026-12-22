@@ -132,7 +132,7 @@ impl Backup {
                 dumper,
                 sink,
                 recipient,
-                instance: instance.into(),
+                instance: config::instance_label(Some(instance.into())),
                 tmp_dir,
                 part_bytes: pipeline::DEFAULT_PART_BYTES,
                 attempts: SEND_ATTEMPTS,

@@ -25,6 +25,7 @@ use axum::{
     extract::{FromRef, Path, State},
 };
 use kit_db::Uuid;
+use kit_db::sqlx::Connection as _;
 use kit_http::{ApiError, JsonBody};
 use serde_json::json;
 
@@ -241,7 +242,17 @@ where
     let masked_new = new.masked();
     // The KYC level is only recorded (never gating here); a port failure just leaves it out.
     let level = match auth.0.kyc.as_deref() {
-        Some(k) => k.level(&mut tx, target).await.ok(),
+        Some(k) => {
+            // In a savepoint: a failed statement would otherwise abort this whole transaction.
+            let mut sp = tx.begin().await.map_err(db_err)?;
+            let level = k.level(&mut sp, target).await.ok();
+            if level.is_some() {
+                sp.commit().await.map_err(db_err)?;
+            } else {
+                sp.rollback().await.map_err(db_err)?;
+            }
+            level
+        }
         None => None,
     };
     let mut detail = json!({

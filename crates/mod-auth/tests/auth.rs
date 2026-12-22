@@ -2117,3 +2117,101 @@ async fn the_retire_job_never_touches_foreign_or_other_purpose_uploads() {
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(retire_jobs(&e).await.len(), 1);
 }
+
+async fn staff_client(e: &Env) -> (Client, mod_auth::StaffCreated) {
+    let created = mod_auth::create_staff(
+        &e.auth,
+        "boss@example.com",
+        "correct horse battery",
+        &["owner"],
+    )
+    .await
+    .expect("staff");
+    let mut c = Client::default();
+    c.call(&e.app, "GET", "/api/v1/public/config", None).await;
+    (c, created)
+}
+
+async fn staff_login(e: &Env, c: &mut Client, password: &str) -> (StatusCode, Value) {
+    let (st, v, _) = c
+        .call(
+            &e.app,
+            "POST",
+            "/api/v1/auth/staff/login",
+            Some(json!({"email": "boss@example.com", "password": password})),
+        )
+        .await;
+    (st, v)
+}
+
+#[tokio::test]
+async fn one_wrong_password_after_an_expired_lock_does_not_lock_again() {
+    let e = env().await;
+    let (mut c, _) = staff_client(&e).await;
+    kit_db::sqlx::query(
+        "UPDATE auth.staff_credentials
+            SET failed_count = 10, locked_until = now() - interval '1 second'",
+    )
+    .execute(e.auth.db().pool())
+    .await
+    .expect("expired lock");
+    assert_eq!(
+        staff_login(&e, &mut c, "wrong password!").await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let (count, locked): (i32, bool) = kit_db::sqlx::query_as(
+        "SELECT failed_count, locked_until IS NOT NULL FROM auth.staff_credentials",
+    )
+    .fetch_one(e.auth.db().pool())
+    .await
+    .expect("row");
+    assert_eq!((count, locked), (1, false));
+    let (st, v) = staff_login(&e, &mut c, "correct horse battery").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+}
+
+#[tokio::test]
+async fn an_account_blocked_after_the_password_step_cannot_finish_with_totp() {
+    let e = env().await;
+    let (mut c, created) = staff_client(&e).await;
+    let (_, ch) = staff_login(&e, &mut c, "correct horse battery").await;
+    kit_db::sqlx::query("UPDATE auth.users SET status = 'blocked' WHERE id = $1")
+        .bind(created.user_id)
+        .execute(e.auth.db().pool())
+        .await
+        .expect("block");
+    let (st, v, _) = c
+        .call(
+            &e.app,
+            "POST",
+            "/api/v1/auth/staff/totp",
+            Some(json!({
+                "challenge": ch["challenge"],
+                "code": totp_now(&created.otpauth_uri),
+            })),
+        )
+        .await;
+    assert_eq!(
+        (st, v["error"]["code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("challenge_expired"))
+    );
+}
+
+#[tokio::test]
+async fn secrets_stay_out_of_debug_and_an_empty_webhook_secret_is_refused() {
+    let e = env().await;
+    let mut cfg = e.auth.config().clone();
+    let shown = format!("{cfg:?}");
+    assert!(
+        !shown.contains("hook-secret") && !shown.contains("server_key"),
+        "{shown}"
+    );
+    let login: mod_auth::StaffLogin =
+        serde_json::from_value(json!({"email": "a@b.co", "password": "hunter2hunter2"}))
+            .expect("login");
+    assert!(!format!("{login:?}").contains("hunter2"));
+    if let Some(t) = cfg.telegram.as_mut() {
+        t.webhook_secret.clear();
+    }
+    assert!(Auth::new(e.auth.db().clone(), cfg, e.sender.clone()).is_err());
+}

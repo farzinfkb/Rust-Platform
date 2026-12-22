@@ -604,3 +604,130 @@ async fn archive_moves_old_done_jobs_only() {
     assert_eq!(archived, 1);
     db.drop_db().await;
 }
+
+#[tokio::test]
+async fn a_handler_that_lost_its_lease_is_stopped() {
+    let db = TestDb::new().await;
+    let id = enqueue(&db.pool, Job::new("slow", json!({})))
+        .await
+        .unwrap()
+        .unwrap();
+    let finished = Arc::new(Mutex::new(false));
+    let f2 = Arc::clone(&finished);
+    let cancel = CancellationToken::new();
+    let w = fast_worker(&db.pool)
+        .lease(Duration::from_millis(300))
+        .reap_interval(Duration::from_secs(60))
+        .register("slow", move |_c, _p| {
+            let f = Arc::clone(&f2);
+            async move {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                *f.lock().unwrap() = true;
+                Ok(())
+            }
+        });
+    let h = tokio::spawn(w.run(cancel.clone()));
+    let pool = db.pool.clone();
+    wait_for("running", || async {
+        get_job(&pool, id).await.unwrap().unwrap().status == JobStatus::Running
+    })
+    .await;
+    // Another worker reclaimed it and is on attempt 2.
+    sqlx::query(
+        "UPDATE kit_jobs.jobs SET attempts = 2, locked_until = now() + interval '1 hour'
+          WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    assert!(!*finished.lock().unwrap(), "the stale copy kept running");
+    let job = get_job(&db.pool, id).await.unwrap().unwrap();
+    assert_eq!((job.status, job.attempts), (JobStatus::Running, 2));
+    cancel.cancel();
+    h.await.unwrap();
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_huge_error_is_cut_and_a_zero_lease_does_not_panic() {
+    let db = TestDb::new().await;
+    let id = enqueue(&db.pool, Job::new("k", json!({})).max_attempts(1))
+        .await
+        .unwrap()
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let w = fast_worker(&db.pool)
+        .lease(Duration::ZERO)
+        .register("k", |_c, _p| async {
+            Err(JobError::fatal("\u{e9}".repeat(1_000_000)))
+        });
+    let h = tokio::spawn(w.run(cancel.clone()));
+    let pool = db.pool.clone();
+    wait_for("dead", || async {
+        get_job(&pool, id).await.unwrap().unwrap().status == JobStatus::Dead
+    })
+    .await;
+    cancel.cancel();
+    h.await.unwrap();
+    let len: i32 = sqlx::query_scalar("SELECT char_length(last_error) FROM kit_jobs.jobs")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(len, 4_000);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn two_tasks_of_one_kind_both_get_their_tick() {
+    let db = TestDb::new().await;
+    let make = || {
+        Scheduler::new(db.pool.clone())
+            .cron_with("report", "0 * * * *", json!({"of": "sales"}))
+            .unwrap()
+            .cron_with("report", "0 * * * *", json!({"of": "stock"}))
+            .unwrap()
+    };
+    let at = Utc.with_ymd_and_hms(2030, 1, 1, 12, 0, 0).unwrap();
+    assert_eq!(
+        make()
+            .fire("report", at)
+            .await
+            .unwrap()
+            .iter()
+            .flatten()
+            .count(),
+        2
+    );
+    assert_eq!(
+        make()
+            .fire("report", at)
+            .await
+            .unwrap()
+            .iter()
+            .flatten()
+            .count(),
+        0
+    );
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn archiving_works_through_more_than_one_batch() {
+    let db = TestDb::new().await;
+    sqlx::query(
+        "INSERT INTO kit_jobs.jobs (id, kind, status, updated_at)
+         SELECT gen_random_uuid(), 'k', 'done', now() - interval '40 days'
+           FROM generate_series(1, 2500)",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let moved = archive_done(&db.pool, Duration::from_secs(30 * 86400))
+        .await
+        .unwrap();
+    assert_eq!(moved, 2500);
+    assert_eq!(count(&db.pool, "true").await, 0);
+    db.drop_db().await;
+}

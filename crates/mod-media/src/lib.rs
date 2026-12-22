@@ -18,7 +18,7 @@
 //!   `media_unavailable` and `features.media` of the public config is `false`.
 //!
 //! * Image variants (SEO-14, decisions §83): a job makes AVIF and WebP renditions of public site
-//!   images; see [`variants`].
+//!   images; see `variants`.
 //!
 //! TODO: owner-initiated delete, moving files to cold storage after 30 days.
 

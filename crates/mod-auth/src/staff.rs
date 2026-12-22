@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 
 use crate::{Auth, StaffChallenge, StaffLogin, StaffTotp, crypto, me, ratelimit, session};
 
-/// user_id, attempts, expires_at, sealed TOTP secret, last used step.
-type ChallengeRow = (Uuid, i32, DateTime<Utc>, Vec<u8>, i64);
+/// user_id, attempts, expires_at, sealed TOTP secret, last used step, account is active.
+type ChallengeRow = (Uuid, i32, DateTime<Utc>, Vec<u8>, i64, bool);
 
 const MAX_FAILED: i32 = 10;
 const LOCK_MINUTES: i32 = 15;
@@ -90,9 +90,12 @@ where
     .map_err(session::db_err)?;
 
     let password = body.password;
+    if password.len() > MAX_PASSWORD_BYTES {
+        // No stored password is this long; do not spend a hash on it.
+        return Err(invalid());
+    }
     let Some((user_id, hash, locked_until, status)) = row else {
-        let dummy = dummy_hash().to_string();
-        let _ = tokio::task::spawn_blocking(move || verify_password(&dummy, &password)).await;
+        let _ = tokio::task::spawn_blocking(move || verify_password(dummy_hash(), &password)).await;
         return Err(invalid());
     };
     let ok = tokio::task::spawn_blocking(move || verify_password(&hash, &password))
@@ -102,8 +105,12 @@ where
     if !ok || locked || status != "active" {
         if !ok {
             kit_db::sqlx::query(
-                "UPDATE auth.staff_credentials SET failed_count = failed_count + 1,
-                   locked_until = CASE WHEN failed_count + 1 >= $2 THEN now() + make_interval(mins => $3) ELSE locked_until END,
+                // An expired lock starts a fresh count: one typo must not lock the account again.
+                "UPDATE auth.staff_credentials SET
+                   failed_count = CASE WHEN locked_until <= now() THEN 1 ELSE failed_count + 1 END,
+                   locked_until = CASE WHEN locked_until <= now() THEN NULL
+                                       WHEN failed_count + 1 >= $2 THEN now() + make_interval(mins => $3)
+                                       ELSE locked_until END,
                    updated_at = now()
                  WHERE user_id = $1",
             )
@@ -162,18 +169,21 @@ where
 
     let mut tx = auth.db().pool().begin().await.map_err(session::db_err)?;
     let row: Option<ChallengeRow> = kit_db::sqlx::query_as(
-        "SELECT ch.user_id, ch.attempts, ch.expires_at, c.totp_sealed, c.totp_last_step
+        "SELECT ch.user_id, ch.attempts, ch.expires_at, c.totp_sealed, c.totp_last_step,
+                u.status = 'active'
          FROM auth.staff_challenges ch JOIN auth.staff_credentials c ON c.user_id = ch.user_id
+         JOIN auth.users u ON u.id = ch.user_id
          WHERE ch.token_hash = $1 FOR UPDATE OF ch, c",
     )
     .bind(&challenge_hash)
     .fetch_optional(&mut *tx)
     .await
     .map_err(session::db_err)?;
-    let Some((user_id, attempts, expires_at, sealed, last_step)) = row else {
+    let Some((user_id, attempts, expires_at, sealed, last_step, active)) = row else {
         return Err(expired());
     };
-    if expires_at <= Utc::now() || attempts >= CHALLENGE_ATTEMPTS {
+    // The account may have been blocked since the password step.
+    if !active || expires_at <= Utc::now() || attempts >= CHALLENGE_ATTEMPTS {
         return Err(expired());
     }
     let secret = crypto::unseal(&auth.config().server_key, &sealed).ok_or_else(|| {
@@ -218,18 +228,28 @@ where
     Ok((session::session_cookies(&auth, &token), Json(me)).into_response())
 }
 
-/// Result of [`create_staff`]: show `otpauth_uri` once (QR) to the new staff member.
-#[derive(Debug)]
+/// Result of [`create_staff`]: show `otpauth_uri` once (QR) to the new staff member. `Debug`
+/// hides it (it holds the TOTP secret).
 pub struct StaffCreated {
     pub user_id: Uuid,
     pub otpauth_uri: String,
 }
 
+impl std::fmt::Debug for StaffCreated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaffCreated")
+            .field("user_id", &self.user_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Longest accepted password: bounds the work one sign-in request can cause.
+const MAX_PASSWORD_BYTES: usize = 1024;
 /// The one password rule for staff accounts (CLI and admin API).
 pub(crate) const MIN_PASSWORD_CHARS: usize = 12;
 
 pub(crate) fn password_acceptable(password: &str) -> bool {
-    password.chars().count() >= MIN_PASSWORD_CHARS
+    password.len() <= MAX_PASSWORD_BYTES && password.chars().count() >= MIN_PASSWORD_CHARS
 }
 
 /// Why [`insert_staff`] refused.
@@ -247,7 +267,10 @@ impl CreateError {
         match self {
             CreateError::Email => "invalid e-mail".into(),
             CreateError::Password => {
-                format!("password must have at least {MIN_PASSWORD_CHARS} characters")
+                format!(
+                    "password must have at least {MIN_PASSWORD_CHARS} characters and at most \
+                     {MAX_PASSWORD_BYTES} bytes"
+                )
             }
             CreateError::UnknownRole(r) => format!("unknown role {r}"),
             CreateError::EmailTaken => "e-mail is already in use".into(),
@@ -356,7 +379,7 @@ pub(crate) async fn insert_staff(
 
 /// Creates a staff account with password + TOTP and the given roles (CLI use, audited with actor
 /// `cli`; the admin API
-/// goes through [`insert_staff`] in its own transaction so it can audit and check permissions).
+/// goes through `insert_staff` in its own transaction so it can audit and check permissions).
 pub async fn create_staff(
     auth: &Auth,
     email: &str,

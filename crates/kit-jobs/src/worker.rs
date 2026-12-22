@@ -92,6 +92,11 @@ impl Backoff {
     }
 }
 
+/// Shortest lease: a zero renewal interval would panic.
+const MIN_LEASE: Duration = Duration::from_millis(30);
+/// Longest stored `last_error`, in characters.
+const MAX_ERROR_CHARS: usize = 4_000;
+
 #[derive(FromRow)]
 struct Claimed {
     id: Uuid,
@@ -162,8 +167,9 @@ impl Worker {
 
     /// Lease length; running jobs renew it every `lease / 3`. A job whose lease expires (crashed
     /// worker) is reclaimed.
+    /// Values under 30 ms count as 30 ms.
     pub fn lease(mut self, d: Duration) -> Self {
-        self.lease = d;
+        self.lease = d.max(MIN_LEASE);
         self
     }
 
@@ -234,6 +240,8 @@ impl Worker {
             tokio::select! {
                 () = cancel.cancelled() => break,
                 () = tokio::time::sleep(this.poll_interval), if can_poll => {}
+                // At full capacity too, expired leases of crashed workers are reclaimed on time.
+                () = tokio::time::sleep(this.reap_interval) => {}
                 () = finished => {}
             }
         }
@@ -296,8 +304,17 @@ impl Worker {
             tokio::select! {
                 res = &mut handle.0 => break res,
                 _ = beat.tick() => {
-                    if let Err(e) = self.renew(job.id, job.attempts).await {
-                        tracing::warn!(job = %job.id, error = %e, "kit-jobs lease renewal failed");
+                    match self.renew(job.id, job.attempts).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            // Reclaimed: another worker may already run it. Stop this copy
+                            // (dropping `handle` aborts it) and leave the row alone.
+                            tracing::warn!(job = %job.id, "kit-jobs lease lost; handler stopped");
+                            return;
+                        }
+                        Err(e) => {
+                            tracing::warn!(job = %job.id, error = %e, "kit-jobs lease renewal failed");
+                        }
                     }
                 }
             }
@@ -320,8 +337,9 @@ impl Worker {
         }
     }
 
-    async fn renew(&self, id: Uuid, attempt: i32) -> Result<(), sqlx::Error> {
-        sqlx::query(
+    /// Extends the lease; `false` when this attempt no longer holds it.
+    async fn renew(&self, id: Uuid, attempt: i32) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query(
             "UPDATE kit_jobs.jobs
              SET locked_until = now() + $3::float8 * interval '1 second', updated_at = now()
              WHERE id = $1 AND status = 'running' AND attempts = $2",
@@ -331,7 +349,7 @@ impl Worker {
         .bind(self.lease.as_secs_f64())
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(res.rows_affected() > 0)
     }
 
     async fn complete(&self, id: Uuid, attempt: i32) -> Result<(), sqlx::Error> {
@@ -370,7 +388,12 @@ impl Worker {
         .bind(id)
         .bind(attempt)
         .bind(fatal)
-        .bind(err.to_string())
+        .bind(
+            err.to_string()
+                .chars()
+                .take(MAX_ERROR_CHARS)
+                .collect::<String>(),
+        )
         .bind(delay.as_secs_f64())
         .execute(&self.pool)
         .await?;

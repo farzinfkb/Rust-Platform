@@ -30,11 +30,12 @@ impl Locale {
             .filter_map(|part| {
                 let mut it = part.trim().split(';');
                 let tag = it.next()?.trim();
-                let q = it
-                    .find_map(|p| p.trim().strip_prefix("q="))
-                    .and_then(|q| q.parse().ok())
-                    .unwrap_or(1.0);
-                Some((q, tag))
+                let q: f32 = match it.find_map(|p| p.trim().strip_prefix("q=")) {
+                    Some(q) => q.parse().ok()?,
+                    None => 1.0,
+                };
+                // RFC 9110: `q=0` means "not acceptable"; NaN and values above 1 are malformed.
+                (q > 0.0 && q <= 1.0).then_some((q, tag))
             })
             .collect();
         langs.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -144,6 +145,18 @@ pub const KIT_MESSAGES: &[Message] = &[
         en: "You are not allowed to do this.",
     },
     Message {
+        code: "session_required",
+        fa: "برای این کار باید با حساب خود وارد شوید؛ توکن API پذیرفته نیست.",
+        ar: "يتطلب هذا الإجراء تسجيل الدخول؛ لا يُقبل رمز API.",
+        en: "This needs a signed-in session, not an API token.",
+    },
+    Message {
+        code: "payload_too_large",
+        fa: "حجم درخواست بیش از حد مجاز است.",
+        ar: "حجم الطلب أكبر من المسموح.",
+        en: "The request is too large.",
+    },
+    Message {
         code: "account_deleted",
         fa: "این حساب حذف شده است.",
         ar: "تم حذف هذا الحساب.",
@@ -198,3 +211,19 @@ pub const KIT_MESSAGES: &[Message] = &[
         en: "Internal error; please try again.",
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::Locale;
+
+    #[test]
+    fn negotiation_follows_quality_values() {
+        assert_eq!(Locale::negotiate("en;q=0.5, ar;q=0.9"), Locale::Ar);
+        assert_eq!(Locale::negotiate("fr, en-US;q=0.8"), Locale::En);
+        // "Not acceptable", malformed and out-of-range values are skipped.
+        assert_eq!(Locale::negotiate("ar;q=0, en;q=0.1"), Locale::En);
+        assert_eq!(Locale::negotiate("ar;q=NaN, en;q=0.1"), Locale::En);
+        assert_eq!(Locale::negotiate("ar;q=7, en;q=0.1"), Locale::En);
+        assert_eq!(Locale::negotiate(""), Locale::Fa);
+    }
+}

@@ -104,21 +104,21 @@ pub struct OtpRequested {
 }
 
 /// The first verify of an identifier creates the account.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Clone, Deserialize, JsonSchema)]
 pub struct OtpVerify {
     #[serde(flatten)]
     pub identifier: OtpIdentifier,
     pub code: String,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Clone, Deserialize, JsonSchema)]
 pub struct StaffLogin {
     pub email: String,
     pub password: String,
 }
 
 /// Password accepted; send the TOTP code with this challenge within 5 minutes.
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Clone, Serialize, JsonSchema)]
 pub struct StaffChallenge {
     pub totp_required: bool,
     pub challenge: String,
@@ -128,7 +128,7 @@ pub struct StaffChallenge {
     pub webauthn_available: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Clone, Deserialize, JsonSchema)]
 pub struct StaffTotp {
     pub challenge: String,
     pub code: String,
@@ -161,4 +161,24 @@ where
     T: Deserialize<'de>,
 {
     Option::<T>::deserialize(d).map(Some)
+}
+
+/// `Debug` without the credentials: these types must never reach a log in full.
+macro_rules! redacted_debug {
+    ($($t:ident { $($shown:ident),* })*) => {$(
+        impl std::fmt::Debug for $t {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($t))
+                    $(.field(stringify!($shown), &self.$shown))*
+                    .finish_non_exhaustive()
+            }
+        }
+    )*};
+}
+
+redacted_debug! {
+    OtpVerify {}
+    StaffLogin {}
+    StaffChallenge { totp_required, webauthn_available }
+    StaffTotp {}
 }

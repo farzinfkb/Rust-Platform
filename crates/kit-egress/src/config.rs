@@ -17,7 +17,7 @@ pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// ```toml
 /// [[relays]]
 /// name = "relay-a"
-/// url = "http://49.13.151.189:3128"
+/// url = "http://192.0.2.10:3128"
 /// username = "svc"
 /// password = "..."
 ///

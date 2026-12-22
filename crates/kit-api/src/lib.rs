@@ -1,7 +1,6 @@
 //! The route table: every endpoint is declared once as a [`Route`]. From the table we build
 //! the axum router (with access checks), the OpenAPI 3.1 document, and the action catalog the
-//! MCP server and agents use. Pattern adapted from an earlier project,
-//! with schemas derived from Rust types (schemars) instead of hand-written JSON.
+//! MCP server and agents use. Schemas are derived from Rust types (schemars), never written by hand.
 
 mod access;
 pub mod cursor;

@@ -276,3 +276,80 @@ async fn baseline_matches_history_except_documented_shop_parts() {
     assert_eq!(d.only_history, expected);
     assert_eq!(d.rows, vec![("groups".to_owned(), 3, 0)]);
 }
+
+/// Names one staff member; `fail` makes its statement fail in the database.
+struct Names {
+    fail: bool,
+}
+
+#[async_trait::async_trait]
+impl ports::users::UserDirectoryPort for Names {
+    async fn summaries(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        ids: &[Uuid],
+    ) -> Result<Vec<ports::users::UserSummary>, ports::PortError> {
+        let sql = if self.fail { "SELECT 1/0" } else { "SELECT 1" };
+        sqlx::query(sql).execute(&mut *conn).await?;
+        Ok(ids
+            .iter()
+            .map(|id| ports::users::UserSummary {
+                id: *id,
+                created_at: chrono::Utc::now(),
+                status: "active".into(),
+                verified_phone: None,
+                display_name: Some("Sara".into()),
+                verified_email: None,
+            })
+            .collect())
+    }
+
+    async fn locale(
+        &self,
+        _c: &mut sqlx::PgConnection,
+        _u: Uuid,
+    ) -> Result<Option<String>, ports::PortError> {
+        Ok(None)
+    }
+
+    async fn staff_with_permission(
+        &self,
+        _c: &mut sqlx::PgConnection,
+        _p: &str,
+    ) -> Result<Vec<ports::users::StaffMember>, ports::PortError> {
+        Ok(vec![])
+    }
+}
+
+#[tokio::test]
+async fn staff_names_use_the_request_connection_and_never_break_the_save() {
+    let t = TestDb::new(&[&mod_settings::MIGRATIONS]).await;
+    kit_jobs::migrate(t.db().pool()).await.unwrap();
+    // One connection: taking a second one while the transaction is open would time out.
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(3))
+        .connect_with(t.connect_options())
+        .await
+        .unwrap();
+    for (fail, etag, title, name) in [
+        (false, "\"1\"", "a", json!("Sara")),
+        (true, "\"2\"", "b", Value::Null),
+    ] {
+        let s = Settings::new(kit_db::Db::from_pool(pool.clone()), Toy, support::lists())
+            .with_user_directory(std::sync::Arc::new(Names { fail }));
+        let a = app(&s, ALL);
+        let r = call(
+            &a,
+            "PUT",
+            "/api/v1/admin/settings/general",
+            &[("if-match", etag)],
+            Some(json!({"title": title})),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+        assert_eq!(r.json["general_by"], name);
+        let r = call(&a, "GET", "/api/v1/admin/settings", &[], None).await;
+        assert_eq!(r.json["general"], json!({"title": title}));
+    }
+}

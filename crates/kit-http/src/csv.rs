@@ -17,6 +17,9 @@ use axum::{
     http::{HeaderValue, header},
     response::Response,
 };
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 use tokio::sync::mpsc::Sender;
 
 /// Bytes buffered before a chunk is sent.
@@ -25,7 +28,10 @@ const CHUNK: usize = 16 * 1024;
 /// One text cell: formula-safe and quoted when it holds a comma, quote or line break.
 pub fn text(s: &str) -> String {
     let mut t = s.to_owned();
-    if t.starts_with(['=', '+', '-', '@', '\t', '\r', '\n']) {
+    // Spreadsheets skip leading spaces before deciding that a cell is a formula.
+    if t.trim_start_matches(' ')
+        .starts_with(['=', '+', '-', '@', '\t', '\r', '\n'])
+    {
         t.insert(0, '\'');
     }
     if t.contains([',', '"', '\n', '\r']) {
@@ -35,8 +41,10 @@ pub fn text(s: &str) -> String {
     }
 }
 
-/// The writing side given to a producer.
+/// The writing side given to a producer. Dropping it without [`Sink::finish`] (a panic or an
+/// early return) breaks the transfer, so a short file never looks complete.
 pub struct Sink {
+    ended: Arc<AtomicBool>,
     tx: Sender<Result<Vec<u8>, std::io::Error>>,
     buf: String,
     rows: u64,
@@ -66,12 +74,15 @@ impl Sink {
     /// Flushes the rest and ends the response cleanly.
     pub async fn finish(self) -> u64 {
         let rows = self.rows;
-        let _ = self.tx.send(Ok(self.buf.into_bytes())).await;
+        if self.tx.send(Ok(self.buf.into_bytes())).await.is_ok() {
+            self.ended.store(true, Ordering::Release);
+        }
         rows
     }
 
     /// Aborts the response (a database error): the client sees a broken transfer, not a short file.
     pub async fn abort(self) {
+        self.ended.store(true, Ordering::Release);
         let _ = self
             .tx
             .send(Err(std::io::Error::other("export failed")))
@@ -88,13 +99,23 @@ where
 {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
     // The BOM comes first, then the header, in the first chunk.
+    let ended = Arc::new(AtomicBool::new(false));
     let sink = Sink {
+        ended: ended.clone(),
         tx,
         buf: format!("\u{feff}{header_line}\r\n"),
         rows: 0,
     };
     tokio::spawn(produce(sink));
-    let body = Body::from_stream(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx)));
+    let body = Body::from_stream(futures_util::stream::poll_fn(move |cx| {
+        match rx.poll_recv(cx) {
+            // The producer went away without ending the file: fail the transfer once.
+            Poll::Ready(None) if !ended.swap(true, Ordering::AcqRel) => {
+                Poll::Ready(Some(Err(std::io::Error::other("export interrupted"))))
+            }
+            p => p,
+        }
+    }));
     let mut resp = Response::new(body);
     let h = resp.headers_mut();
     h.insert(
@@ -127,12 +148,27 @@ pub fn table(prefix: &str, header_line: &str, today: &str, rows: Vec<Vec<String>
 
 #[cfg(test)]
 mod tests {
-    use super::text;
+    use super::{stream, text};
+    use http_body_util::BodyExt as _;
+
+    #[tokio::test]
+    async fn a_producer_that_vanishes_breaks_the_transfer() {
+        let ok = stream("x", "a", "20260101", |mut s| async move {
+            s.row(&["1".into()]).await;
+            s.finish().await;
+        });
+        let body = ok.into_body().collect().await.expect("complete").to_bytes();
+        assert_eq!(body, "\u{feff}a\r\n1\r\n".as_bytes());
+        let lost = stream("x", "a", "20260101", |mut s| async move {
+            s.row(&["1".into()]).await;
+        });
+        assert!(lost.into_body().collect().await.is_err());
+    }
 
     #[test]
     fn formula_prefixes_are_neutralised_and_quoting_works() {
         assert_eq!(text("Spotify"), "Spotify");
-        for evil in ["=1+1", "+1", "-1", "@SUM(A1)", "\tx", "\rx", "\nx"] {
+        for evil in ["=1+1", "+1", "-1", "@SUM(A1)", "\tx", "\rx", "\nx", " =1+1"] {
             assert!(
                 text(evil).trim_start_matches('"').starts_with('\''),
                 "{evil:?} -> {:?}",

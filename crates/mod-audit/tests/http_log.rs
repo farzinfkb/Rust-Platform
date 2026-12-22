@@ -335,3 +335,40 @@ async fn shutdown_without_a_writer_returns_at_once() {
     let (log, _rx) = HttpLog::channel(4, "x-real-ip");
     log.shutdown(Duration::from_secs(1)).await;
 }
+
+#[tokio::test]
+async fn one_refused_record_does_not_take_its_batch_along() {
+    let (db, _app, log) = env().await;
+    let who = new_id();
+    let at = "2026-01-01T00:00:00Z";
+    // Longer than the column allows.
+    log.record(rec(who, "staff", "POST", &"/x".repeat(200), 200, at));
+    for _ in 0..5 {
+        log.record(rec(who, "staff", "POST", "/ok", 200, at));
+    }
+    log.shutdown(std::time::Duration::from_secs(10)).await;
+    wait_rows(&db, 5).await;
+    assert_eq!(log.failed(), 1);
+}
+
+#[tokio::test]
+async fn the_log_cannot_be_changed_deleted_or_truncated() {
+    let (db, _app, log) = env().await;
+    log.record(rec(
+        new_id(),
+        "staff",
+        "POST",
+        "/ok",
+        200,
+        "2026-01-01T00:00:00Z",
+    ));
+    wait_rows(&db, 1).await;
+    for sql in [
+        "UPDATE audit.http_log SET status = 500",
+        "DELETE FROM audit.http_log",
+        "TRUNCATE audit.http_log",
+    ] {
+        let e = sqlx::query(sql).execute(db.db().pool()).await.unwrap_err();
+        assert!(e.to_string().contains("append-only"), "{sql}: {e}");
+    }
+}

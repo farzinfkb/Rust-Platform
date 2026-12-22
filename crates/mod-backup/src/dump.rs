@@ -50,6 +50,16 @@ impl PgDump {
     }
 }
 
+/// Variables the child inherits: finding and running the binary, locale, and libpq's own settings
+/// (`PGPASSFILE`, `PGSSLROOTCERT`, ...).
+fn inherited(name: &str) -> bool {
+    matches!(
+        name,
+        "PATH" | "HOME" | "USER" | "TZ" | "TMPDIR" | "LANG" | "LD_LIBRARY_PATH"
+    ) || name.starts_with("LC_")
+        || name.starts_with("PG")
+}
+
 impl Dumper for PgDump {
     fn dump(&self, sink: &mut dyn Write) -> Result<(), DumpError> {
         let mut cmd = Command::new(&self.binary);
@@ -57,7 +67,11 @@ impl Dumper for PgDump {
         cmd.args(["--format=custom", "--compress=0", "--no-password"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::null())
+            // The server's environment holds every other secret of the app: the child gets only
+            // what `pg_dump` needs.
+            .env_clear()
+            .envs(std::env::vars_os().filter(|(k, _)| k.to_str().is_some_and(inherited)));
         for (k, v) in self.target.env() {
             cmd.env(k, v);
         }
@@ -84,9 +98,19 @@ impl Dumper for PgDump {
         };
         let mut buf = vec![0u8; 64 * 1024];
         let mut write_failed = false;
+        let mut read_failed = false;
         loop {
             match stdout.read(&mut buf) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    // Not an end of file: what arrived so far is no complete dump.
+                    read_failed = true;
+                    if let Ok(mut c) = child.lock() {
+                        let _ = c.kill();
+                    }
+                    break;
+                }
                 Ok(n) => {
                     if sink.write_all(&buf[..n]).is_err() {
                         write_failed = true;
@@ -111,7 +135,7 @@ impl Dumper for PgDump {
         if write_failed {
             return Err(DumpError::Write);
         }
-        if status.success() {
+        if status.success() && !read_failed {
             Ok(())
         } else {
             Err(DumpError::Failed(status.code()))
@@ -158,6 +182,21 @@ mod tests {
         assert!(args.contains("--format=custom") && args.contains("--compress=0"));
         assert!(!args.contains("s3cret") && !args.contains("appdb"));
         assert!(text.contains("PW:s3cret DB:appdb PORT:25432"));
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn the_child_does_not_inherit_the_servers_environment() {
+        // cargo sets CARGO_* for every test process: a stand-in for the app's own secrets.
+        assert!(std::env::vars().any(|(k, _)| k.starts_with("CARGO")));
+        let (dir, bin) = script("env");
+        let mut out = Vec::new();
+        PgDump::new(bin, target(), Duration::from_secs(10))
+            .dump(&mut out)
+            .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("PGPASSWORD=s3cret") && text.contains("PATH="));
+        assert!(!text.contains("CARGO"), "{text}");
         cleanup(&dir);
     }
 
