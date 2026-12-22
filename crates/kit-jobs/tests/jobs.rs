@@ -409,13 +409,15 @@ async fn long_job_keeps_lease_via_heartbeat() {
     for _ in 0..2 {
         let runs = Arc::clone(&runs);
         let w = fast_worker(&db.pool)
-            .lease(Duration::from_millis(300))
+            // The job outlives 2.5 leases; renewals come every lease/3, so only a heartbeat more
+            // than a whole lease late (seen with 300 ms under a loaded gate) loses it.
+            .lease(Duration::from_millis(1000))
             .reap_interval(Duration::from_millis(50))
             .register("slow", move |_c, _p| {
                 let runs = Arc::clone(&runs);
                 async move {
                     *runs.lock().unwrap() += 1;
-                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    tokio::time::sleep(Duration::from_millis(2500)).await;
                     Ok(())
                 }
             });

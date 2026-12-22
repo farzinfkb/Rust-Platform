@@ -28,6 +28,8 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
   for the migration lock, and puts them back afterwards; after a failed run that connection is
   dropped instead of returning to the pool.
 
+Tests: `kit-jobs` heartbeat test uses a 1 s lease (was 300 ms, flaky under load).
+
 ## v0.2.12 — 2026-12-22
 
 Documentation only (OpenAPI output changes, so apps regenerate their generated files):
