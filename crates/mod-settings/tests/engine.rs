@@ -696,3 +696,15 @@ async fn the_change_history_filters_orders_and_ends() {
         assert_eq!(r.status, status, "{query}: {}", r.json);
     }
 }
+
+#[test]
+fn every_documented_example_fits_its_schema() {
+    Api::<S>::new()
+        .module(mod_settings::routes::<S, Toy>())
+        .validate_examples(&kit_api::ApiInfo {
+            title: "t",
+            version: "1",
+            description: "",
+        })
+        .expect("examples");
+}

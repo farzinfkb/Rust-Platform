@@ -393,8 +393,9 @@ pub async fn session_layer(State(auth): State<Auth>, mut req: Request, next: Nex
 /// Middleware: unsafe methods from cookie clients must echo the `csrftoken` cookie in
 /// `X-CSRFToken`. Bearer clients are exempt **only when the request has no session cookie**
 /// (nothing ambient for a third site to ride on; cookie + Bearer is refused by the session layer).
-/// Webhooks (`/api/v1/webhooks/...`) and unsubscribe links (`/api/v1/public/unsubscribe/...`) prove
-/// themselves and are exempt too.
+/// Webhooks (`/api/v1/webhooks/...` and exactly `/api/v1/fulfillment/webhook`) and unsubscribe links
+/// (`/api/v1/public/unsubscribe/...`) prove themselves and are exempt too: serve no route there that
+/// trusts the session cookie.
 pub async fn csrf_layer(req: Request, next: Next) -> Result<Response, ApiError> {
     let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     let bearer =

@@ -4,7 +4,15 @@
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 
-use axum::{extract::Request, http::header::ACCEPT_LANGUAGE, middleware::Next, response::Response};
+use axum::{
+    extract::Request,
+    http::{
+        HeaderValue,
+        header::{ACCEPT_LANGUAGE, VARY},
+    },
+    middleware::Next,
+    response::Response,
+};
 
 /// A language error messages are available in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -123,7 +131,8 @@ pub fn current() -> Locale {
     LOCALE.try_with(|l| *l).unwrap_or_default()
 }
 
-/// Middleware: sets the request locale from `Accept-Language`.
+/// Middleware: sets the request locale from `Accept-Language`, and says so in `Vary`: a cache must not
+/// give one visitor's language to the next.
 pub async fn localize(req: Request, next: Next) -> Response {
     let locale = req
         .headers()
@@ -131,7 +140,10 @@ pub async fn localize(req: Request, next: Next) -> Response {
         .and_then(|v| v.to_str().ok())
         .map(Locale::negotiate)
         .unwrap_or_default();
-    LOCALE.scope(locale, next.run(req)).await
+    let mut resp = LOCALE.scope(locale, next.run(req)).await;
+    resp.headers_mut()
+        .append(VARY, HeaderValue::from_static("accept-language"));
+    resp
 }
 
 /// Messages for the error codes the kits themselves emit. Every one of them is in the `ErrorCode` of

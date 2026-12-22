@@ -14,12 +14,20 @@ use sqlx::postgres::{PgConnectOptions, PgConnection};
 use crate::{Db, ModuleMigrations, migrate, new_id};
 
 /// A freshly created, uniquely named database, dropped when this value is.
-#[derive(Debug)]
 pub struct TestDb {
     db: Db,
     name: String,
     admin: PgConnectOptions,
     dropped: bool,
+}
+
+/// The name only: the options hold the password of the server.
+impl std::fmt::Debug for TestDb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TestDb")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TestDb {
@@ -164,7 +172,8 @@ pub async fn schema_snapshot(db: &Db, schema: &str) -> Vec<String> {
         SELECT 'column ' || c.relname || '.' || a.attname || ' ' || format_type(a.atttypid, a.atttypmod)
                || CASE WHEN a.attnotnull THEN ' not null' ELSE '' END
                || coalesce(' default ' || pg_get_expr(d.adbin, d.adrelid), '')
-               || CASE WHEN a.attgenerated <> '' THEN ' generated' ELSE '' END
+               || CASE a.attgenerated WHEN 's' THEN ' generated stored'
+                                      WHEN 'v' THEN ' generated virtual' ELSE '' END
                || CASE a.attidentity WHEN 'a' THEN ' identity always'
                                      WHEN 'd' THEN ' identity by default' ELSE '' END
           FROM pg_attribute a
@@ -185,7 +194,7 @@ pub async fn schema_snapshot(db: &Db, schema: &str) -> Vec<String> {
           FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
           JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1
         UNION ALL
-        SELECT 'view ' || c.relname || ' ' || pg_get_viewdef(c.oid)
+        SELECT CASE c.relkind WHEN 'm' THEN 'materialized view ' ELSE 'view ' END || c.relname || ' ' || pg_get_viewdef(c.oid)
           FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
          WHERE n.nspname = $1 AND c.relkind IN ('v', 'm')
         UNION ALL

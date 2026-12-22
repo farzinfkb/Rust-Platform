@@ -37,11 +37,33 @@ pub(crate) fn network_tag(auth: &Auth, headers: &HeaderMap) -> String {
 }
 
 /// The client's IPv6 `/48` in a rate-limit key; `None` for IPv4, where one address is one client.
-pub(crate) fn ipv6_network_tag(auth: &Auth, headers: &HeaderMap) -> Option<String> {
+fn ipv6_network_tag(auth: &Auth, headers: &HeaderMap) -> Option<String> {
     session::client_ip(auth, headers)
         .parse::<IpAddr>()
         .is_ok_and(|a| matches!(a, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_none()))
         .then(|| network_tag(auth, headers))
+}
+
+/// Requests from one IPv6 `/48`, as a multiple of what one client may send: one holder has 65,536 `/64`
+/// networks, each a client of its own. Wide, because a mobile operator may put many customers behind
+/// one `/48`.
+const NETWORK_FACTOR: i64 = 20;
+
+/// Counts a request that anybody may send, per client and, for IPv6, per `/48`.
+pub(crate) async fn hit_client(
+    auth: &Auth,
+    headers: &HeaderMap,
+    name: &str,
+    window: i64,
+    limit: i64,
+) -> Result<(), ApiError> {
+    let client = client_tag(auth, headers);
+    hit(auth.db(), &format!("{name}-ip:{client}"), window, limit).await?;
+    if let Some(net) = ipv6_network_tag(auth, headers) {
+        let limit = limit.saturating_mul(NETWORK_FACTOR);
+        hit(auth.db(), &format!("{name}-net:{net}"), window, limit).await?;
+    }
+    Ok(())
 }
 
 /// Whether a stored session of the account that owns this identity, open or ended, was last used from

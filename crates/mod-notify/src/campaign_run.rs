@@ -626,6 +626,7 @@ impl Notify {
                     if !streak.accepted || streak.troubled {
                         self.trouble_over(id).await?;
                     }
+                    self.believe(run.id, id, &streak.refused).await?;
                     *streak = Streak {
                         accepted: true,
                         ..Streak::default()
@@ -745,6 +746,25 @@ impl Notify {
         )
         .bind(campaign)
         .bind(user)
+        .bind(run)
+        .execute(self.db().pool())
+        .await
+        .map_err(job_db)?;
+        Ok(())
+    }
+
+    /// Refusals before an accepted message are about the addresses: they stay failed for good, and no
+    /// later run looks at them again.
+    async fn believe(&self, run: Uuid, campaign: Uuid, users: &[Uuid]) -> Result<(), JobError> {
+        if users.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE notify.campaign_recipients SET refused_by = NULL
+              WHERE campaign_id = $1 AND user_id = ANY($2) AND refused_by = $3",
+        )
+        .bind(campaign)
+        .bind(users)
         .bind(run)
         .execute(self.db().pool())
         .await

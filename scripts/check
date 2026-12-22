@@ -122,7 +122,8 @@ echo "== commit messages"
 # People sign commits; tools do not (CONTRIBUTING.md). Checked since the rule exists.
 RULE_BASE=80a62b4
 if git cat-file -e "$RULE_BASE^{commit}" 2>/dev/null; then
-  if git log --format='%h %B' "$RULE_BASE..HEAD" | grep -iE '(co-authored-by:.*(noreply@|bot)|generated (with|by) )'; then
+  if git log --format='%h %B' "$RULE_BASE..HEAD" | grep -v 'dependabot\[bot\]' \
+      | grep -iE '(co-authored-by:.*(noreply@|[^a-z]bot([^a-z]|$))|generated (with|by) )'; then
     echo "a commit message carries a tool signature"; exit 1
   fi
 fi

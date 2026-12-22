@@ -226,6 +226,7 @@ mod tests {
                 .expect("req");
             let resp = app.clone().oneshot(req).await.expect("resp");
             assert_eq!(resp.headers()["retry-after"], "3");
+            assert_eq!(resp.headers()["vary"], "accept-language");
             let b = resp.into_body().collect().await.expect("body").to_bytes();
             let v: serde_json::Value = serde_json::from_slice(&b).expect("json");
             assert_eq!(v["error"]["message"], want, "{lang}");

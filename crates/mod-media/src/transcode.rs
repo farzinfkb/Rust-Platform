@@ -155,10 +155,7 @@ fn detect(src: &[u8]) -> Result<ImageFormat, TranscodeError> {
 }
 
 fn decode(src: &[u8], format: ImageFormat) -> Result<DynamicImage, TranscodeError> {
-    let reader = image::ImageReader::with_format(Cursor::new(src), format);
-    let mut decoder = reader
-        .into_decoder()
-        .map_err(|_| TranscodeError::Undecodable)?;
+    let mut decoder = open(src, format).map_err(|_| TranscodeError::Undecodable)?;
     let (w, h) = decoder.dimensions();
     if w == 0 || h == 0 {
         return Err(TranscodeError::Undecodable);
@@ -229,7 +226,7 @@ fn to_srgb(img: DynamicImage, icc: &[u8]) -> DynamicImage {
     img
 }
 
-/// Memory for what a PNG carries beside its pixels (a colour profile, texts) while [`is_animated`] looks at it.
+/// Memory for what a PNG carries beside its pixels: a colour profile, texts.
 const MAX_METADATA: u64 = 16 * 1024 * 1024;
 
 /// Opens a PNG. Its compressed colour profile is unpacked here already, and one of a few megabytes can hold
@@ -238,6 +235,13 @@ fn open_png(src: &[u8]) -> image::ImageResult<PngDecoder<Cursor<&[u8]>>> {
     let mut limits = Limits::no_limits();
     limits.max_alloc = Some(MAX_METADATA);
     PngDecoder::with_limits(Cursor::new(src), limits)
+}
+
+fn open(src: &[u8], format: ImageFormat) -> image::ImageResult<Box<dyn ImageDecoder + '_>> {
+    Ok(match format {
+        ImageFormat::Png => Box::new(open_png(src)?),
+        f => Box::new(image::ImageReader::with_format(Cursor::new(src), f).into_decoder()?),
+    })
 }
 
 /// Whether the file holds an animation.
@@ -374,12 +378,23 @@ mod tests {
                 .unwrap();
             out
         };
+        let profile = |src: &[u8]| {
+            let mut decoder = open(src, ImageFormat::Png).unwrap();
+            decoder.icc_profile().unwrap()
+        };
         let small = with_profile(1000);
-        assert!(open_png(&small).unwrap().icc_profile().unwrap().is_some());
+        assert!(profile(&small).is_some());
         let bomb = with_profile(MAX_METADATA + 1);
         assert!(bomb.len() < 1024 * 1024, "{}", bomb.len());
-        assert!(open_png(&bomb).unwrap().icc_profile().unwrap().is_none());
+        assert!(profile(&bomb).is_none());
         assert!(!is_animated(&bomb, ImageFormat::Png));
+        assert!(
+            decode(&bomb, ImageFormat::Png).is_ok(),
+            "only the profile is dropped"
+        );
+        // The limit is not one for the pixels: these take more than it.
+        let large = png(MAX_SOURCE_SIDE, 600, true);
+        assert!(decode(&large, ImageFormat::Png).is_ok());
     }
 
     #[test]

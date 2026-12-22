@@ -869,3 +869,33 @@ const INFO: ApiInfo = ApiInfo {
     version: "1",
     description: "",
 };
+
+#[test]
+fn an_example_must_fit_its_schema() {
+    let check = |example: fn() -> serde_json::Value| {
+        Api::<()>::new()
+            .module(vec![
+                Route::new(
+                    Method::Get,
+                    "/a",
+                    "getA",
+                    Access::Public,
+                    get(|| async { StatusCode::OK }),
+                )
+                .doc("t", "T")
+                .returns::<Answer>(200, example),
+            ])
+            .validate_examples(&INFO)
+    };
+    let fine = || {
+        json!({"always": null, "shared": {"note": "n"},
+               "parts": [{"kind": "text", "text": "t", "lang": null}]})
+    };
+    check(fine).expect("fits");
+    let e = check(|| json!({"parts": [], "shared": {}})).expect_err("a field is missing");
+    assert_eq!(e, "getA: example has no always");
+    let e = check(|| json!({"always": null, "parts": [{"kind": "x"}], "shared": {}}));
+    assert!(e.expect_err("no such variant").contains("example.parts[0]"));
+    let e = check(|| json!({"always": 1, "parts": [], "shared": {}}));
+    assert!(e.expect_err("a number").contains("example.always"));
+}

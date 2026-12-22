@@ -2493,3 +2493,15 @@ async fn plans_with_the_same_keys_in_another_order_do_not_deadlock() {
             .unwrap();
     }
 }
+
+#[test]
+fn every_documented_example_fits_its_schema() {
+    Api::<Inbox>::new()
+        .module(support::routes())
+        .validate_examples(&kit_api::ApiInfo {
+            title: "t",
+            version: "1",
+            description: "",
+        })
+        .expect("examples");
+}

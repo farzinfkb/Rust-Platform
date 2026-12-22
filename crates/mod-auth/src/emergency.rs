@@ -17,7 +17,7 @@ use crate::{
     Auth,
     admin::{audit, end_sessions, lock_owner_roles},
     normalize_email,
-    staff::{clear_factor_failures, clear_throttle, hash_in_slot, new_totp, password_acceptable},
+    staff::{clear_throttle, hash_in_slot, new_totp, password_acceptable},
 };
 
 type Conn = kit_db::sqlx::PgConnection;
@@ -180,7 +180,7 @@ pub async fn unlock_staff(
 }
 
 /// Replaces the authenticator secret (the old one stops working at once), zeroes the replay
-/// step, clears the lock and ends every session, API token and pending sign-in: the same change
+/// step, clears every sign-in limit and ends every session, API token and pending sign-in: the same change
 /// as the panel's TOTP reset. The new enrolment URI is returned once.
 ///
 /// # Errors
@@ -202,7 +202,9 @@ pub async fn reset_staff_totp(auth: &Auth, email: &str) -> Result<TotpReset, Str
     let passkeys = crate::webauthn::remove_all(&mut tx, t.id)
         .await
         .map_err(api)?;
-    clear_factor_failures(&mut tx, t.id).await.map_err(api)?;
+    clear_throttle(auth, &mut tx, t.id, &email)
+        .await
+        .map_err(db)?;
     audit_cli(
         &mut tx,
         "staff.totp_reset",

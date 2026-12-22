@@ -29,7 +29,8 @@ the same major version as the `pg_dump` that made the backup, or newer.
 
 1. Download all parts of one run into an empty private directory. If two runs started in the same
    minute their names are equal; tell them apart by the checksum in the caption. Rename files the
-   Telegram client renamed.
+   Telegram client renamed. A part can arrive twice, when the answer to its upload was lost: keep one
+   file per part number, as many as the caption says.
 
    ```sh
    umask 077

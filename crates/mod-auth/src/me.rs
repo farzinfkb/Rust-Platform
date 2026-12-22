@@ -362,7 +362,7 @@ where
 pub(crate) fn me_example() -> Value {
     json!({
         "user": {"id": "01938a6e-7c1d-7b3a-9f10-4c2b8d1e0a11", "name": "0912***4567", "email": null,
-                 "phone": "09121234567", "avatar": null, "locale": "fa"},
+                 "phone": "09121234567", "avatar": null, "avatar_media_id": null, "locale": "fa"},
         "roles": ["customer"],
         "permissions": [],
         "features": {"guest_cart": true, "crypto_topup": false},

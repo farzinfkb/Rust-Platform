@@ -107,6 +107,28 @@ pub(crate) fn check_pem_variables(var: impl Fn(&str) -> Option<String>) -> Resul
     Ok(())
 }
 
+/// `verify-ca` and `verify-full` need a root certificate. sqlx brings a list of public ones, libpq has
+/// none and refuses to connect: the app would run and every dump fail. `default_file` tells whether
+/// libpq's own file exists.
+pub(crate) fn check_root_certificate(
+    target: &DbTarget,
+    var: impl Fn(&str) -> Option<String>,
+    default_file: bool,
+) -> Result<(), String> {
+    let mode = target.sslmode.clone().or_else(|| var("PGSSLMODE"));
+    let verifies = mode.is_some_and(|m| m.to_ascii_lowercase().starts_with("verify-"));
+    let has_root =
+        target.sslrootcert.is_some() || var("PGSSLROOTCERT").is_some_and(|v| !v.is_empty());
+    if verifies && !has_root && !default_file {
+        return Err(
+            "DATABASE_URL: with sslmode verify-ca or verify-full the backup needs sslrootcert, the \
+             path of a file with the root certificates (the app itself has a list of public ones)"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 fn ssl_mode(value: &str) -> Result<String, String> {
     let mode = value.to_ascii_lowercase();
     match mode.as_str() {
@@ -274,6 +296,30 @@ mod tests {
             let e = with(name, " -----BEGIN X-----\nabc").unwrap_err();
             assert!(e.contains(name) && !e.contains("abc"), "{e}");
         }
+    }
+
+    #[test]
+    fn a_checked_certificate_needs_a_root_file() {
+        let check = |query: &str, var: Option<(&'static str, &'static str)>, file: bool| {
+            let t = DbTarget::from_url(&format!("postgres://db.example/db{query}")).unwrap();
+            let var = move |n: &str| var.filter(|(k, _)| *k == n).map(|(_, v)| v.to_owned());
+            check_root_certificate(&t, var, file)
+        };
+        for query in ["?sslmode=verify-ca", "?sslmode=Verify-Full"] {
+            assert!(
+                check(query, None, false)
+                    .unwrap_err()
+                    .contains("sslrootcert")
+            );
+            assert!(check(query, None, true).is_ok());
+            assert!(check(query, Some(("PGSSLROOTCERT", "/c/ca.pem")), false).is_ok());
+            assert!(check(&format!("{query}&sslrootcert=/c/ca.pem"), None, false).is_ok());
+        }
+        assert!(check("", Some(("PGSSLMODE", "verify-full")), false).is_err());
+        // The URL wins over the variable.
+        let var = Some(("PGSSLMODE", "verify-full"));
+        assert!(check("?sslmode=require", var, false).is_ok());
+        assert!(check("", None, false).is_ok());
     }
 
     #[test]

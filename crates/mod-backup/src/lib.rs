@@ -108,8 +108,8 @@ impl Backup {
     ///
     /// # Errors
     ///
-    /// If `database_url` is not a postgres URL [`DbTarget::from_url`] can follow (only checked when
-    /// `settings` is `Some`).
+    /// If `database_url` is not a postgres URL [`DbTarget::from_url`] can follow, or asks for a checked
+    /// server certificate without a root certificate file (only when `settings` is `Some`).
     pub fn from_settings(
         db: Db,
         settings: Option<BackupSettings>,
@@ -120,7 +120,11 @@ impl Backup {
             return Ok(Backup::new(db));
         };
         let target = DbTarget::from_url(database_url)?;
-        target::check_pem_variables(|name| std::env::var(name).ok())?;
+        let var = |name: &str| std::env::var(name).ok();
+        target::check_pem_variables(var)?;
+        let default_root =
+            std::env::home_dir().is_some_and(|home| home.join(".postgresql/root.crt").is_file());
+        target::check_root_certificate(&target, var, default_root)?;
         let timeout = Duration::from_secs(s.timeout_secs);
         let dumper = Arc::new(PgDump::new(s.pg_dump, target, timeout));
         let sink = Arc::new(TelegramBackup::new(

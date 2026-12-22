@@ -3400,6 +3400,31 @@ async fn one_ipv6_network_cannot_ask_for_codes_without_end() {
 }
 
 #[tokio::test]
+async fn one_ipv6_network_cannot_keep_every_core_busy_with_staff_passwords() {
+    let e = env().await;
+    let mut c = Client {
+        ip: Some("2001:db8:1:1::1".into()),
+        ..Client::default()
+    };
+    c.call(&e.app, "GET", "/api/v1/public/config", None).await;
+    let mut attempt = async |ip: &str| {
+        c.ip = Some(ip.into());
+        let body = json!({"email": format!("{}@example.com", kit_db::new_id().simple()), "password": "wrong"});
+        c.call(&e.app, "POST", "/api/v1/auth/staff/login", Some(body))
+            .await
+            .0
+    };
+    let wrong = StatusCode::UNPROCESSABLE_ENTITY;
+    assert_eq!(attempt("2001:db8:1:1::1").await, wrong);
+    fill(&e, "staff-net:", 600).await;
+    assert_eq!(
+        attempt("2001:db8:1:2::1").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(attempt("2001:db8:2:1::1").await, wrong);
+}
+
+#[tokio::test]
 async fn proving_a_contact_that_was_imported_unverified_verifies_it() {
     let (e, mut c, me) = customer(None).await;
     let user = me["user"]["id"].as_str().expect("id").to_owned();
@@ -3591,4 +3616,16 @@ async fn a_support_bot_does_not_sign_anybody_in() {
     let hook = "/api/v1/webhooks/telegram";
     let (st, _, _) = c.call(&app, "POST", hook, Some(json!({}))).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
+}
+
+#[test]
+fn every_documented_example_fits_its_schema() {
+    Api::<Auth>::new()
+        .module(mod_auth::routes())
+        .validate_examples(&kit_api::ApiInfo {
+            title: "t",
+            version: "1",
+            description: "",
+        })
+        .expect("examples");
 }

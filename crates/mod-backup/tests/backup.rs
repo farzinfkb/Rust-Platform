@@ -836,3 +836,15 @@ async fn staff_list_needs_settings_manage_and_shows_the_runs() {
     assert_eq!(off_body["enabled"], false);
     assert!(off_body["hour_utc"].is_null());
 }
+
+#[test]
+fn every_documented_example_fits_its_schema() {
+    Api::<Backup>::new()
+        .module(mod_backup::routes())
+        .validate_examples(&kit_api::ApiInfo {
+            title: "t",
+            version: "1",
+            description: "",
+        })
+        .expect("examples");
+}

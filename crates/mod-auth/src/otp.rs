@@ -89,12 +89,6 @@ const MAX_OPEN: i64 = 20;
 /// [`OtpPolicy::per_identifier_per_hour`](crate::OtpPolicy::per_identifier_per_hour).
 const CEILING_FACTOR: i64 = 3;
 
-/// Code requests from one IPv6 `/48` per hour, as a multiple of
-/// [`OtpPolicy::per_ip_per_hour`](crate::OtpPolicy::per_ip_per_hour): one holder has 65,536
-/// `/64` networks, each with its own per-client limit. Wide, because a mobile operator may put many
-/// customers behind one `/48`.
-const NETWORK_FACTOR: i64 = 20;
-
 /// Window of the limit on wrong codes.
 const GUESS_WINDOW: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 /// Comparisons of a wrong code with an open one, for one identifier in a window over all unknown
@@ -128,14 +122,9 @@ pub(crate) async fn issue(
         return Err(channel_unavailable(id));
     }
     let p = auth.config().otp.clone();
-    let ip = ratelimit::client_tag(auth, headers);
     let network = ratelimit::network_tag(auth, headers);
     let sub = subject(auth, id);
-    ratelimit::hit(auth.db(), &format!("otp-ip:{ip}"), 3600, p.per_ip_per_hour).await?;
-    if let Some(net) = ratelimit::ipv6_network_tag(auth, headers) {
-        let limit = p.per_ip_per_hour.saturating_mul(NETWORK_FACTOR);
-        ratelimit::hit(auth.db(), &format!("otp-net:{net}"), 3600, limit).await?;
-    }
+    ratelimit::hit_client(auth, headers, "otp", 3600, p.per_ip_per_hour).await?;
     // Per network first: what these refuse does not count towards the ceiling, so one stranger who
     // knows a phone number cannot use up its owner's requests.
     let from = format!("{sub}:{network}");

@@ -4,6 +4,7 @@
 
 mod access;
 pub mod cursor;
+mod examples;
 pub mod idempotency;
 mod mcp;
 mod openapi;

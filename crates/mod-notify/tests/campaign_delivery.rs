@@ -217,6 +217,25 @@ async fn a_bad_address_among_good_ones_fails_at_once() {
 }
 
 #[tokio::test]
+async fn a_bad_address_is_not_tried_again_while_the_campaign_goes_on() {
+    let mut env = Env::new().await;
+    env.run.retry_delay = Duration::from_secs(600);
+    let (app, id) = env.sending().await;
+    // User 3 keeps the campaign open.
+    *env.sink.errors.lock().unwrap() = vec![
+        ("u1@example.test".to_owned(), NotifyError::Provider(550)),
+        ("u3@example.test".to_owned(), NotifyError::Unreachable),
+    ];
+    let report = env.run().await;
+    assert_eq!((report.sent, report.failed), (4, 1), "{report:?}");
+    env.sink.errors.lock().unwrap().clear();
+    let report = env.run().await;
+    assert_eq!((report.sent, report.failed), (0, 0), "{report:?}");
+    assert_eq!(get(&app, id).await["status"], "sending");
+    assert_eq!(count(&env, "status = 'failed' AND attempts = 1").await, 1);
+}
+
+#[tokio::test]
 async fn a_deferred_recipient_waits_for_the_retry_delay() {
     let mut env = Env::new().await;
     env.run.retry_delay = Duration::from_secs(600);

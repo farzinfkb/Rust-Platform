@@ -126,8 +126,7 @@ where
     let Some(tg) = auth.sign_in_bot().cloned() else {
         return Err(unavailable());
     };
-    let ip = ratelimit::client_tag(&auth, &headers);
-    ratelimit::hit(auth.db(), &format!("tg-start-ip:{ip}"), 3600, 30).await?;
+    ratelimit::hit_client(&auth, &headers, "tg-start", 3600, 30).await?;
     let token = crypto::new_token();
     let browser = crypto::new_token();
     let match_code = random_match_code();

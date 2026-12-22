@@ -455,3 +455,15 @@ async fn a_delivery_is_claimed_once_until_it_is_released() {
         .await
         .unwrap();
 }
+
+#[test]
+fn every_documented_example_fits_its_schema() {
+    Api::<Notify>::new()
+        .module(mod_notify::routes())
+        .validate_examples(&kit_api::ApiInfo {
+            title: "t",
+            version: "1",
+            description: "",
+        })
+        .expect("examples");
+}

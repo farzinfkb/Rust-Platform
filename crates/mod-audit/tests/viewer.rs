@@ -612,3 +612,15 @@ async fn every_export_leaves_a_trace_of_how_it_ended() {
     assert!(line.contains(" rows=0 "), "{line}");
     assert!(!log.lock().unwrap().contains("Sara"), "no names in the log");
 }
+
+#[test]
+fn every_documented_example_fits_its_schema() {
+    Api::<Audit>::new()
+        .module(mod_audit::routes())
+        .validate_examples(&kit_api::ApiInfo {
+            title: "t",
+            version: "1",
+            description: "",
+        })
+        .expect("examples");
+}

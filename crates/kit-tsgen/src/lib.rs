@@ -504,6 +504,7 @@ impl<'a> Gen<'a> {
         // with properties the rest can only be `unknown`: an index type must take every property's type
         if matches!(extra, Some(Value::Bool(true)))
             || extra.is_some_and(|e| e.as_object().is_some())
+            || patterns.is_some_and(|p| !p.is_empty())
         {
             s += &format!("{}[key: string]: unknown;\n", pad(ind + 1));
         }
@@ -981,6 +982,15 @@ mod tests {
         assert_eq!(
             ty(json!({"type": ["object", "null"], "additionalProperties": {"type": "string"}})),
             "{\n    [key: string]: string;\n} | null"
+        );
+        // A map with integer keys flattened into a struct.
+        assert_eq!(
+            ty(json!({
+                "type": "object", "additionalProperties": false, "required": ["a"],
+                "properties": {"a": {"type": "string"}},
+                "patternProperties": {"^\\d+$": {"type": "string"}}
+            })),
+            "{\n    a: string;\n    [key: string]: unknown;\n}"
         );
         // A map with integer keys, as schemars writes it.
         assert_eq!(

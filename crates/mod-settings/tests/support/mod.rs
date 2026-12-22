@@ -133,7 +133,7 @@ impl SettingsCatalog for Toy {
     }
 
     fn admin_example() -> Value {
-        json!({"general": {"title": ""}, "general_version": 1, "flags": {"maintenance": false}, "flags_version": 1})
+        json!({"general": {"title": ""}, "general_version": 1, "general_by": null, "flags": {"maintenance": false}, "flags_version": 1})
     }
     fn public_example() -> Value {
         json!({"title": "", "maintenance": false})

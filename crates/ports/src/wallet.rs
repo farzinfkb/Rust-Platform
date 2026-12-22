@@ -32,7 +32,7 @@ impl From<kit_db::sqlx::Error> for WalletError {
 }
 
 /// Why money moves; stored on the ledger transaction.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Movement {
     /// e.g. `invoice_payment`, `refund`, `topup`, `adjustment`, `referral_reward`.
     pub kind: &'static str,
@@ -42,8 +42,23 @@ pub struct Movement {
     pub actor: Option<Uuid>,
     /// Required for manual adjustments; shown to operators.
     pub reason: Option<String>,
-    /// Same key → the same movement is applied once (returns the first transaction id).
+    /// The same key moves money once; a repeated call returns the id of the first transaction. The keys
+    /// of all callers and users share one space, and a repeated key is not compared with the first
+    /// movement: start it with its source (`payment:<id>:wallet`) and never use it for anything else.
     pub idempotency_key: String,
+}
+
+/// Without the reason, which staff typed about a customer.
+impl std::fmt::Debug for Movement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Movement")
+            .field("kind", &self.kind)
+            .field("subject", &self.subject)
+            .field("actor", &self.actor)
+            .field("has_reason", &self.reason.is_some())
+            .field("idempotency_key", &self.idempotency_key)
+            .finish()
+    }
 }
 
 /// Balances and movements of user wallets, one balance per currency.
@@ -107,7 +122,8 @@ impl CreditLine {
         (-self.balance).max(0)
     }
 
-    /// What an order payment may still take beyond the balance, 0 when frozen.
+    /// The most an order payment may take now: the balance and the limit together, or only the balance
+    /// when frozen. Never below 0.
     pub fn available(&self) -> i64 {
         if self.frozen {
             self.balance.max(0)
@@ -183,4 +199,47 @@ pub trait CreditLinePort: Send + Sync {
         user: Uuid,
         frozen: bool,
     ) -> Result<(), PortError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_credit_line_still_allows() {
+        for (balance, frozen, used, available) in [
+            (100, false, 0, 150),
+            (100, true, 0, 100),
+            (-20, false, 20, 30),
+            (-20, true, 20, 0),
+            (-80, false, 80, 0),
+        ] {
+            let line = CreditLine {
+                limit: 50,
+                frozen,
+                balance,
+            };
+            assert_eq!(
+                (line.used(), line.available()),
+                (used, available),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn debug_hides_the_reason_of_a_movement() {
+        let m = Movement {
+            kind: "adjustment",
+            subject: Subject::new("user", Uuid::nil()),
+            actor: None,
+            reason: Some("Sara lost her card".into()),
+            idempotency_key: "adjust:1".into(),
+        };
+        let shown = format!("{m:?}");
+        assert!(
+            shown.contains("adjust:1") && !shown.contains("Sara"),
+            "{shown}"
+        );
+    }
 }

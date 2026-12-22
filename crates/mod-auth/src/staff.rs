@@ -384,8 +384,8 @@ where
 {
     let auth = Auth::from_ref(&state);
     let email = crate::normalize_email(&body.email).unwrap_or_default();
-    let ip = ratelimit::client_tag(&auth, &headers);
-    ratelimit::hit(auth.db(), &format!("staff-ip:{ip}"), 3600, 30).await?;
+    // Whatever the e-mail: every try costs a password hash.
+    ratelimit::hit_client(&auth, &headers, "staff", 3600, 30).await?;
     let by_email = email_throttle_key(&auth, &email);
     let network = ratelimit::network_tag(&auth, &headers);
     // The narrow bucket first: what it refuses does not count towards the ceiling.

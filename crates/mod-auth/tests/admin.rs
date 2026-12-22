@@ -2980,6 +2980,12 @@ async fn cli_totp_reset_replaces_the_secret_ends_sessions_and_audits() {
             .is_err()
     );
 
+    // The password limit of this network is used up as well.
+    for _ in 0..10 {
+        let body = json!({"email": "owner@example.com", "password": "wrong password!"});
+        e.call("POST", "/api/v1/auth/staff/login", Some(body), None)
+            .await;
+    }
     let r = mod_auth::reset_staff_totp(&e.auth, " Owner@Example.com ")
         .await
         .expect("reset");

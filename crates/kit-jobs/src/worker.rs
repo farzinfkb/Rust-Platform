@@ -156,6 +156,10 @@ pub struct Worker {
 impl Worker {
     /// A worker on the default queue with no handlers: concurrency 4, polling every 1 s, 60 s
     /// lease, reaping every 10 s, 30 s shutdown grace and [`Backoff::default`].
+    ///
+    /// The worker claims jobs, renews leases and stores outcomes through the same `pool` the handlers
+    /// use. It needs more connections than all running handlers can hold at once: otherwise no lease can
+    /// be renewed, and healthy jobs are stopped and run again.
     pub fn new(pool: PgPool) -> Self {
         Self {
             pool,
@@ -206,7 +210,8 @@ impl Worker {
     }
 
     /// Lease length; running jobs renew it every `lease / 3`. A job whose lease expires (crashed
-    /// worker) is reclaimed. A worker that cannot renew it, because the database does not answer, stops
+    /// worker) is reclaimed. A worker that cannot renew it, because the database does not answer or the pool has no
+    /// free connection, stops
     /// the handler before the lease ends, so that two copies do not run at once.
     /// Values under 30 ms count as 30 ms.
     pub fn lease(mut self, d: Duration) -> Self {

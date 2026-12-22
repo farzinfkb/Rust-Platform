@@ -59,8 +59,8 @@ pub struct McpTool {
 
 impl<S: Clone + Send + Sync + 'static> Api<S> {
     /// The routes agents may call: MCP-enabled, gated by a named permission (a token is refused
-    /// on signed-in-only routes and looks anonymous on public ones), not a stream, a CSV download
-    /// or a redirect, and not named like a secret route. Routes that are `dangerous` are included
+    /// on signed-in-only routes and looks anonymous on public ones), not a stream, a CSV download,
+    /// an HTML page or a redirect, and not named like a secret route. Routes that are `dangerous` are included
     /// and need `confirm: true`.
     pub fn mcp_tools(&self) -> Vec<McpTool> {
         self.routes.iter().filter_map(tool).collect()
@@ -71,7 +71,14 @@ fn tool<S>(r: &Route<S>) -> Option<McpTool> {
     let Access::Perm(permission) = r.access else {
         return None;
     };
-    if !r.mcp || r.stream || r.csv || r.status == 302 || mcp_name_denied(r.operation_id, r.path) {
+    let page = r.html && r.response.is_none();
+    if !r.mcp
+        || r.stream
+        || r.csv
+        || page
+        || r.status == 302
+        || mcp_name_denied(r.operation_id, r.path)
+    {
         return None;
     }
     let mut g = SchemaSettings::draft2020_12().into_generator();

@@ -125,8 +125,7 @@ async fn begin(auth: &Auth, req: Request, link: bool) -> Result<Response, ApiErr
     } else {
         None
     };
-    let ip = ratelimit::client_tag(auth, req.headers());
-    if ratelimit::hit(auth.db(), &format!("google-start-ip:{ip}"), 3600, 30)
+    if ratelimit::hit_client(auth, req.headers(), "google-start", 3600, 30)
         .await
         .is_err()
     {

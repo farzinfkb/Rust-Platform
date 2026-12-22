@@ -77,7 +77,7 @@ pub(crate) fn status_example() -> Value {
 
 /// The export document. Besides these keys it carries one key per module section (`orders`,
 /// `invoices`, `wallet`, `tickets`, `kyc`, `cards`); each module lists only the caller's rows.
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Clone, Serialize, JsonSchema)]
 pub struct AccountExport {
     /// Layout version of this document.
     pub version: u32,
@@ -93,7 +93,7 @@ pub struct AccountExport {
 }
 
 /// The account part of an export.
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Clone, Serialize, JsonSchema)]
 pub struct ExportProfile {
     /// Name shown for the account; `null` when none is set.
     pub display_name: Option<String>,
@@ -121,6 +121,8 @@ pub struct ExportIdentity {
 }
 
 crate::model::redacted_debug! {
+    AccountExport { version, generated_at, user_id }
+    ExportProfile { status, created_at }
     DeletionRequestCreate {}
     ExportIdentity { kind, verified_at, created_at }
 }

@@ -99,7 +99,7 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
                     _ => None,
                 },
                 dangerous: r.dangerous,
-                idempotent: r.idempotent,
+                idempotent: r.idempotent || r.idempotency_required,
                 mcp: r.mcp,
             })
             .collect()
@@ -246,6 +246,9 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
     }
 }
 
+/// What a `$ref` to a component starts with.
+pub(crate) const COMPONENT_PREFIX: &str = "#/components/schemas/";
+
 /// Adds the components `v` refers to, and those they refer to.
 fn collect_refs(v: &Value, schemas: &Map<String, Value>, found: &mut BTreeSet<String>) {
     match v {
@@ -254,7 +257,7 @@ fn collect_refs(v: &Value, schemas: &Map<String, Value>, found: &mut BTreeSet<St
             let name = o
                 .get("$ref")
                 .and_then(Value::as_str)
-                .and_then(|r| r.strip_prefix("#/components/schemas/"));
+                .and_then(|r| r.strip_prefix(COMPONENT_PREFIX));
             if let Some(name) = name
                 && found.insert(name.to_owned())
                 && let Some(schema) = schemas.get(name)

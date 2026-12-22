@@ -178,10 +178,11 @@ pub struct StaffTotp {
 }
 
 /// `PATCH /me`: the only fields a user may edit themselves. Anything else is a 422.
-#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[derive(Clone, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProfilePatch {
-    /// Trimmed, 1 to 64 characters, no control characters. Absent or `null` leaves it unchanged.
+    /// Trimmed, 1 to 64 characters, no control characters and none that change the
+    /// direction of the text. Absent or `null` leaves it unchanged.
     pub display_name: Option<String>,
     /// `fa`, `en` or `ar`. Absent or `null` leaves it unchanged.
     pub locale: Option<String>,
@@ -236,4 +237,5 @@ redacted_debug! {
     StaffLogin {}
     StaffChallenge { totp_required, webauthn_available }
     StaffTotp {}
+    ProfilePatch { locale }
 }

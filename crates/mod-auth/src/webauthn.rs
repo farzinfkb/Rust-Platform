@@ -385,7 +385,7 @@ async fn lock_credentials(conn: &mut Conn, user: Uuid) -> Result<(Vec<u8>, i64),
 }
 
 /// The step-up: a fresh TOTP code, checked against the locked credential row and marked used.
-/// Limited to 10 tries per 15 minutes and account, right or wrong.
+/// Limited by [`step_up_limit`].
 async fn verify_code(
     auth: &Auth,
     conn: &mut Conn,
@@ -401,8 +401,12 @@ async fn verify_code(
     }
 }
 
+/// 10 step-ups per 15 minutes and 30 a day for one account, right or wrong: whoever took over a session
+/// must not get to a passkey by guessing. Apart from the limit of the sign-in, which such a session
+/// could otherwise use up.
 async fn step_up_limit(auth: &Auth, user: Uuid) -> Result<(), ApiError> {
-    ratelimit::hit(auth.db(), &format!("staff-stepup:{user}"), 900, 10).await
+    ratelimit::hit(auth.db(), &format!("staff-stepup:{user}"), 900, 10).await?;
+    ratelimit::hit(auth.db(), &format!("staff-stepup-day:{user}"), 86_400, 30).await
 }
 
 // ---- registration -------------------------------------------------------------------------------

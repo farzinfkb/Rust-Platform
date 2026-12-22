@@ -2151,3 +2151,15 @@ async fn the_export_lists_own_files_without_identity_documents() {
     assert_eq!(text.matches("content_type").count(), 2, "{text}");
     assert!(!text.contains("object_key"), "{text}");
 }
+
+#[test]
+fn every_documented_example_fits_its_schema() {
+    Api::<Media>::new()
+        .module(mod_media::routes::<_, Purpose>())
+        .validate_examples(&kit_api::ApiInfo {
+            title: "t",
+            version: "1",
+            description: "",
+        })
+        .expect("examples");
+}

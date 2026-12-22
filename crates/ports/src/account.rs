@@ -36,13 +36,22 @@ impl DeletionBlocker {
 }
 
 /// One named part of the export. The key becomes a top-level key of the JSON document.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ExportSection {
     /// Top-level key in the export document. Must be unique across modules and must not be
     /// `profile`; a collision fails the export.
     pub key: &'static str,
     /// The section's JSON, usually the shape built by [`rows_section`].
     pub data: serde_json::Value,
+}
+
+/// The key only: the rest is a customer's data.
+impl std::fmt::Debug for ExportSection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExportSection")
+            .field("key", &self.key)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Rows one export section carries at most; a section that hit the cap says `"truncated": true`.

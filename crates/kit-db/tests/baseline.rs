@@ -177,3 +177,33 @@ async fn only_a_duplicate_is_a_unique_violation() {
     ));
     t.cleanup().await;
 }
+
+#[tokio::test]
+async fn the_snapshot_tells_kinds_of_views_and_generated_columns_apart() {
+    let t = TestDb::new(&[]).await;
+    let mut seen = Vec::new();
+    for (kind, view) in [
+        ("STORED", "VIEW"),
+        ("VIRTUAL", "VIEW"),
+        ("STORED", "MATERIALIZED VIEW"),
+    ] {
+        let sql = format!(
+            "DROP SCHEMA IF EXISTS s CASCADE; CREATE SCHEMA s;
+             CREATE TABLE s.t (a int, b int GENERATED ALWAYS AS (a + 1) {kind});
+             CREATE {view} s.v AS SELECT a FROM s.t"
+        );
+        kit_db::sqlx::raw_sql(kit_db::sqlx::AssertSqlSafe(sql))
+            .execute(t.db().pool())
+            .await
+            .unwrap();
+        let shot = schema_snapshot(t.db(), "s").await;
+        assert!(!seen.contains(&shot), "{kind} {view}");
+        seen.push(shot);
+    }
+    let shown = format!("{t:?}");
+    assert!(
+        shown.contains("kit_test_") && !shown.contains("password"),
+        "{shown}"
+    );
+    t.cleanup().await;
+}

@@ -214,7 +214,7 @@ pub trait SlugResolvePort: Send + Sync {
 pub struct ResellerOffer {
     /// The offered variant.
     pub variant_id: Uuid,
-    /// The reseller price in rials before the tier discount; absent when the retail price applies
+    /// The reseller price in rials before the tier discount; `null` when the retail price applies
     /// instead.
     pub reseller_price: Option<Money>,
     /// What a retail customer pays now, in rials.
@@ -231,7 +231,7 @@ pub struct ResellerProductCard {
     pub slug: String,
     /// Product name in the request's language.
     pub name: String,
-    /// Image of the product; absent when it has none.
+    /// Image of the product; `null` when it has none.
     pub image: Option<String>,
     /// Slug of the product's category.
     pub category_slug: String,

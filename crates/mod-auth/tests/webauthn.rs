@@ -1467,13 +1467,20 @@ async fn step_up_codes_are_limited_per_account() {
     let b = e.staff("b@example.com").await;
     let (st, v, _) = e.begin_register(&a, &a.session).await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    let n = kit_db::sqlx::query("UPDATE auth.rate_limits SET count = 10 WHERE key = $1")
-        .bind(format!("staff-stepup:{}", a.id))
-        .execute(e.db.db().pool())
-        .await
-        .expect("fill");
-    assert_eq!(n.rows_affected(), 1);
-    let (st, v, _) = e.begin_register(&a, &a.session).await;
-    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{v}");
+    for (key, full) in [("staff-stepup", 10), ("staff-stepup-day", 30)] {
+        let set = async |count: i32| {
+            let n = kit_db::sqlx::query("UPDATE auth.rate_limits SET count = $2 WHERE key = $1")
+                .bind(format!("{key}:{}", a.id))
+                .bind(count)
+                .execute(e.db.db().pool())
+                .await
+                .expect("fill");
+            assert_eq!(n.rows_affected(), 1);
+        };
+        set(full).await;
+        let (st, v, _) = e.begin_register(&a, &a.session).await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{key}: {v}");
+        set(0).await;
+    }
     assert_eq!(e.begin_register(&b, &b.session).await.0, StatusCode::OK);
 }

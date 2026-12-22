@@ -416,8 +416,8 @@ impl Auth {
     ///
     /// # Errors
     /// When `cfg` is unsafe: a fixed OTP code or non-secure cookies in production, codes of fewer
-    /// than four digits, a code lifetime or attempt limit below one, or a Telegram configuration
-    /// with an empty webhook secret.
+    /// than four digits, a code lifetime, attempt limit or session length below one, or a
+    /// Telegram configuration with an empty webhook secret.
     pub fn new(db: Db, cfg: AuthConfig, sender: Arc<dyn OtpSender>) -> Result<Self, String> {
         if cfg.production && cfg.otp.fixed_code.is_some() {
             return Err("fixed OTP code is not allowed in production".into());
@@ -429,6 +429,9 @@ impl Auth {
         }
         if cfg.otp.ttl_seconds < 1 || cfg.otp.max_attempts < 1 {
             return Err("the OTP lifetime and attempt limit must be at least 1".into());
+        }
+        if cfg.session_days < 1 {
+            return Err("sessions must last at least one day".into());
         }
         if cfg
             .telegram
