@@ -13,7 +13,7 @@ use crate::erased::erased_among;
 use crate::stream;
 
 /// A notification to insert.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct NewNotification<K> {
     /// Recipient.
     pub user_id: Uuid,
@@ -27,6 +27,16 @@ pub struct NewNotification<K> {
     /// Identifies the event for this recipient. Unique across the whole table: a plan whose key
     /// already exists is ignored.
     pub dedupe_key: String,
+}
+
+/// Leaves out the event data: they are personal.
+impl<K: std::fmt::Debug> std::fmt::Debug for NewNotification<K> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewNotification")
+            .field("user_id", &self.user_id)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Inserts the notifications in one transaction; `Ok(true)` when at least one was new. A link

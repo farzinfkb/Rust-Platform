@@ -2505,3 +2505,81 @@ fn every_documented_example_fits_its_schema() {
         })
         .expect("examples");
 }
+
+/// A read stored after the erasure would link the account to the broadcast for good.
+#[tokio::test]
+async fn a_read_during_the_erasure_leaves_nothing_behind() {
+    let t = db().await;
+    let pool = t.db().pool();
+    let first = broadcast(&t, plain("all", "First")).await;
+    let inbox = dir_inbox(&t, vec![(uid(1), "active")]);
+    let app = router_for(&inbox, uid(1), &[]);
+    let mut tx = pool.begin().await.unwrap();
+    erase(&mut tx, uid(1)).await;
+    let one = format!("/api/v1/notifications/{first}/read");
+    let commit = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        tx.commit().await.unwrap();
+    };
+    let ((read, _), (all, v), ()) = tokio::join!(
+        call(&app, "POST", &one, None),
+        call(&app, "POST", "/api/v1/notifications/read-all", None),
+        commit
+    );
+    assert_eq!((read, all), (StatusCode::NOT_FOUND, StatusCode::OK));
+    assert_eq!(v["updated"], 0);
+    let reads: i64 = kit_db::sqlx::query_scalar("SELECT count(*) FROM inbox.broadcast_reads")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(reads, 0);
+}
+
+/// The database keeps microseconds: an end in the same one as the start was a 500.
+#[tokio::test]
+async fn times_are_compared_as_they_are_stored() {
+    let t = db().await;
+    let s = staff(&t);
+    let mut b = plain("all", "Short");
+    b["starts_at"] = json!("2027-01-01T00:00:00.0000001Z");
+    b["ends_at"] = json!("2027-01-01T00:00:00.0000005Z");
+    let (st, v) = send(&s, "POST", BASE, Some(b.clone())).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert!(v["error"]["fields"]["ends_at"].is_array());
+    b["ends_at"] = json!("2027-01-02T00:00:00Z");
+    let uri = format!("{BASE}/{}", broadcast(&t, b).await);
+    let near = json!({"ends_at": "2027-01-01T00:00:00.0000005Z"});
+    let (st, _) = send(&s, "PATCH", &uri, Some(near)).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    let same = json!({"ends_at": "2027-01-02T00:00:00.0000005Z"});
+    let (st, _) = send(&s, "PATCH", &uri, Some(same)).await;
+    assert_eq!(st, StatusCode::OK);
+    let edits: i64 = kit_db::sqlx::query_scalar(
+        "SELECT count(*) FROM inbox.broadcast_audit WHERE action <> 'create'",
+    )
+    .fetch_one(t.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(edits, 0, "nothing changed");
+}
+
+#[test]
+fn debug_shows_no_message() {
+    let secret = "Your card 6037";
+    let plan = mod_inbox::NewNotification {
+        user_id: uid(1),
+        kind: "k",
+        params: json!({"text": secret}),
+        link: None,
+        dedupe_key: secret.into(),
+    };
+    let message: mod_inbox::SendNotification = serde_json::from_value(
+        json!({"user_ids": [uid(1)], "title": secret, "body": secret, "reason": secret}),
+    )
+    .unwrap();
+    let shown = format!("{plan:?} {message:?}");
+    assert!(
+        shown.contains("recipients: 1") && !shown.contains("6037"),
+        "{shown}"
+    );
+}

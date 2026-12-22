@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Auth,
-    session::{SessionInfo, db_err},
+    session::{self, SessionInfo, db_err},
 };
 
 /// One signed-in device.
@@ -228,19 +228,9 @@ where
 {
     let auth = Auth::from_ref(&state);
     let me = current(&req)?;
-    let r = kit_db::sqlx::query(
-        "UPDATE auth.sessions SET revoked_at = now()
-         WHERE user_id = $1 AND id <> $2 AND revoked_at IS NULL AND expires_at > now()",
-    )
-    .bind(me.user_id)
-    .bind(me.id)
-    .execute(auth.db().pool())
-    .await
-    .map_err(db_err)?;
-    Ok(Json(Revoked {
-        revoked: r.rows_affected(),
-    })
-    .into_response())
+    let mut conn = auth.db().pool().acquire().await.map_err(db_err)?;
+    let revoked = session::end(&auth, &mut conn, me.user_id, Some(me.id)).await?;
+    Ok(Json(Revoked { revoked }).into_response())
 }
 
 #[cfg(test)]

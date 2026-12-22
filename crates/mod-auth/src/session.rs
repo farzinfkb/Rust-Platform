@@ -209,6 +209,31 @@ pub(crate) fn live(auth: &Auth) -> String {
     )
 }
 
+/// Ends the sessions of `user`, all but `except`, and returns how many of them were live: the others
+/// signed nobody in any more, so nobody is told about them.
+pub(crate) async fn end(
+    auth: &Auth,
+    conn: &mut kit_db::sqlx::PgConnection,
+    user: Uuid,
+    except: Option<Uuid>,
+) -> Result<u64, ApiError> {
+    let sql = format!(
+        "WITH live AS (SELECT s.id FROM auth.sessions s WHERE s.user_id = $1 AND {}),
+              ended AS (UPDATE auth.sessions SET revoked_at = now()
+                         WHERE user_id = $1 AND id IS DISTINCT FROM $2 AND revoked_at IS NULL
+                        RETURNING id)
+         SELECT count(*) FROM ended JOIN live USING (id)",
+        live(auth)
+    );
+    let ended: i64 = kit_db::sqlx::query_scalar(kit_db::sqlx::AssertSqlSafe(sql))
+        .bind(user)
+        .bind(except)
+        .fetch_one(conn)
+        .await
+        .map_err(db_err)?;
+    Ok(ended.unsigned_abs())
+}
+
 /// Permissions of a user for a session kind. Customer sessions never get staff-role permissions.
 pub(crate) async fn permissions(
     auth: &Auth,

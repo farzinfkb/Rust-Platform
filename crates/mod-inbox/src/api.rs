@@ -290,6 +290,15 @@ where
     Ok(Json(v.unread(w.db().pool()).await?))
 }
 
+/// Whether the account was erased since the request was let in: then nothing may be stored for it.
+/// Comes first in a transaction, before any row is locked: the erasure takes its lock first, too.
+async fn erased(conn: &mut sqlx::PgConnection, user: Uuid) -> Result<bool, ApiError> {
+    let found = crate::erased::erased_among(conn, &[user])
+        .await
+        .map_err(db_err)?;
+    Ok(!found.is_empty())
+}
+
 pub(crate) async fn mark_read<S, C: InboxCatalog>(
     State(s): State<S>,
     caller: Caller,
@@ -303,6 +312,9 @@ where
     let v = Viewer::load(&w, &caller).await?;
     // Another user's id matches no row: 404, same as a missing one. The first read_at is kept.
     let mut tx = w.db().pool().begin().await.map_err(db_err)?;
+    if erased(&mut tx, v.user).await? {
+        return Err(ApiError::not_found());
+    }
     let row: Option<Row> = sqlx::query_as(
         "UPDATE inbox.notifications SET read_at = COALESCE(read_at, now())
          WHERE id = $1 AND user_id = $2 AND kind = ANY($3)
@@ -382,6 +394,9 @@ where
     let w = Inbox::<C>::from_ref(&s);
     let v = Viewer::load(&w, &caller).await?;
     let mut tx = w.db().pool().begin().await.map_err(db_err)?;
+    if erased(&mut tx, v.user).await? {
+        return Ok(Json(ReadAllResult { updated: 0 }));
+    }
     let personal = sqlx::query(
         "UPDATE inbox.notifications SET read_at = now()
           WHERE user_id = $1 AND read_at IS NULL AND kind = ANY($2)",

@@ -14,9 +14,26 @@ use ports::{PgConnection, PortError, Uuid};
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AccountDataService;
 
+/// Key of the advisory lock between an erasure and the freeze of an audience ("noti", "aud").
+const LOCK: i64 = 0x6e6f_7469_0061_7564;
+
+/// Holds erasures up until the caller's transaction ends, after those in progress have ended. A
+/// freeze of an audience needs it: it stores ids that it read a moment before.
+pub(crate) async fn hold_erasures(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+        .bind(LOCK)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
 #[async_trait]
 impl AccountDataPort for AccountDataService {
     async fn anonymise(&self, conn: &mut PgConnection, user: Uuid) -> Result<(), PortError> {
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(LOCK)
+            .execute(&mut *conn)
+            .await?;
         for sql in [
             "DELETE FROM notify.notification_preferences WHERE user_id = $1",
             "UPDATE notify.campaign_recipients

@@ -453,6 +453,16 @@ where
     }
     if !changes.is_empty() {
         let mut tx = n.db().pool().begin().await.map_err(db_err)?;
+        // The account may have been erased since the request was let in; its row stays locked.
+        if let Some(port) = n.users() {
+            let status = port.lock_status(&mut tx, user).await.map_err(|e| {
+                tracing::error!(error = %e, "notify account lookup failed");
+                ApiError::internal()
+            })?;
+            if status.as_deref() == Some("deleted") {
+                return Err(ApiError::account_deleted());
+            }
+        }
         for ((cat, ch), enabled) in changes {
             sqlx::query(
                 "INSERT INTO notify.notification_preferences (user_id, category, channel, enabled)

@@ -172,12 +172,12 @@ async fn fresh_database_reads_defaults_and_saves_create_rows() {
         json!({"maintenance": true})
     );
 
-    let jobs: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM kit_jobs.jobs WHERE kind = 'settings.changed'")
-            .fetch_one(t.db().pool())
+    let events: Vec<Value> =
+        sqlx::query_scalar("SELECT payload FROM kit_jobs.jobs WHERE kind = 'settings.changed'")
+            .fetch_all(t.db().pool())
             .await
-            .unwrap_or(1);
-    assert_eq!(jobs, 1);
+            .unwrap();
+    assert_eq!(events, [json!({"group": "flags"})]);
     t.cleanup().await;
 }
 

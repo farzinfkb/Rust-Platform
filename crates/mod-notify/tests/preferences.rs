@@ -40,7 +40,7 @@ fn uid(n: u128) -> Uuid {
     Uuid::from_u128(n)
 }
 
-/// Alice (7) has an e-mail; Telegram is linked only for Alice.
+/// Alice (7) has an e-mail; Telegram is linked only for Alice. User 9 was erased.
 struct Dir;
 
 #[async_trait::async_trait]
@@ -55,7 +55,7 @@ impl UserDirectoryPort for Dir {
             .map(|id| UserSummary {
                 id: *id,
                 created_at: chrono::Utc::now(),
-                status: "active".into(),
+                status: if *id == uid(9) { "deleted" } else { "active" }.into(),
                 verified_phone: None,
                 display_name: None,
                 verified_email: Some(format!("u{}@example.test", id.as_u128())),
@@ -466,4 +466,21 @@ fn every_documented_example_fits_its_schema() {
             description: "",
         })
         .expect("examples");
+}
+
+#[tokio::test]
+async fn nothing_is_stored_for_an_account_erased_during_the_request() {
+    let e = Env::new().await;
+    let body =
+        json!({"preferences": [{"category": "marketing", "channel": "email", "enabled": true}]});
+    let (st, v) = call(&e.app(9), "PATCH", Some(body)).await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::FORBIDDEN, &json!("account_deleted"))
+    );
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM notify.notification_preferences")
+        .fetch_one(e.t.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
 }

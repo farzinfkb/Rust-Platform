@@ -43,7 +43,7 @@ impl MediaStatus {
 }
 
 /// Ask for an upload slot.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Clone, Deserialize, JsonSchema)]
 #[serde(bound = "P: MediaPurpose")]
 #[schemars(rename = "UploadRequest", bound = "P: MediaPurpose")]
 pub struct UploadRequest<P> {
@@ -58,8 +58,19 @@ pub struct UploadRequest<P> {
     pub size: i64,
 }
 
+/// Leaves out the file name: it can hold the name of a person.
+impl<P: std::fmt::Debug> std::fmt::Debug for UploadRequest<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UploadRequest")
+            .field("purpose", &self.purpose)
+            .field("content_type", &self.content_type)
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A presigned upload: send the file with one HTTP request, then call `complete`.
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Clone, Serialize, JsonSchema)]
 pub struct UploadTicket {
     /// Id of the new file; use it to confirm the upload and to read the file.
     pub id: Uuid,
@@ -76,8 +87,19 @@ pub struct UploadTicket {
     pub expires_at: DateTime<Utc>,
 }
 
+/// Leaves out the URL and the headers: whoever has them can write the file.
+impl std::fmt::Debug for UploadTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UploadTicket")
+            .field("id", &self.id)
+            .field("status", &self.status)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A file of the media library with its current URL.
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Clone, Serialize, JsonSchema)]
 #[serde(bound = "P: MediaPurpose")]
 #[schemars(rename = "MediaView", bound = "P: MediaPurpose")]
 pub struct MediaView<P> {
@@ -118,6 +140,20 @@ pub struct MediaView<P> {
     /// (private files, uploads not processed yet, types that are not converted).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variants: Vec<MediaVariant>,
+}
+
+/// Leaves out the file name and the URLs: a presigned one opens a private file.
+impl<P: std::fmt::Debug> std::fmt::Debug for MediaView<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaView")
+            .field("id", &self.id)
+            .field("purpose", &self.purpose)
+            .field("visibility", &self.visibility)
+            .field("status", &self.status)
+            .field("content_type", &self.content_type)
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One AVIF or WebP rendition of an image. The original stays the fallback.
@@ -226,4 +262,33 @@ pub(crate) fn queued_example() -> Value {
 
 pub(crate) fn media_page_example() -> Value {
     json!({"results": [media_json()], "count": 1})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_shows_no_url_and_no_name() {
+        let now = Utc::now();
+        let ticket = UploadTicket {
+            id: Uuid::nil(),
+            status: MediaStatus::Pending,
+            method: "PUT".to_owned(),
+            url: "https://s3.test/k?X-Amz-Signature=secret".to_owned(),
+            headers: BTreeMap::from([("If-None-Match".to_owned(), "secret".to_owned())]),
+            expires_at: now,
+        };
+        let request = UploadRequest {
+            purpose: "ticket",
+            filename: "secret.pdf".to_owned(),
+            content_type: "application/pdf".to_owned(),
+            size: 1,
+        };
+        let shown = format!("{ticket:?} {request:?}");
+        assert!(
+            shown.contains("Pending") && !shown.contains("secret"),
+            "{shown}"
+        );
+    }
 }

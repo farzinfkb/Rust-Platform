@@ -1678,6 +1678,11 @@ async fn account_erasure_blanks_the_names_of_deleted_files() {
             .await
             .unwrap();
     assert_eq!(jobs, [kyc]);
+    // Once the ticket file is deleted, nobody needs its name any more.
+    let uri = format!("/api/v1/admin/media/{ticket}");
+    let (st, _, _) = call(&e.librarian(), "DELETE", &uri, None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(name(&ticket).await, "");
     assert_eq!(
         e.count(
             "SELECT count(*) FROM media.media
@@ -1957,7 +1962,7 @@ async fn an_object_written_again_after_an_early_purge_is_removed() {
 
 /// Counted by a trigger that fires once per statement.
 #[tokio::test]
-async fn retiring_many_files_takes_one_statement() {
+async fn retiring_many_files_takes_no_statement_per_file() {
     use mod_media::AccountDataService;
     use ports::account::AccountDataPort;
 
@@ -1986,8 +1991,8 @@ async fn retiring_many_files_takes_one_statement() {
         .await
         .unwrap();
     drop(conn);
-    // One for the files, one for their jobs.
-    assert_eq!(e.count("SELECT count(*) FROM public.writes").await, 2);
+    // Two for the files, one for their jobs.
+    assert_eq!(e.count("SELECT count(*) FROM public.writes").await, 3);
     assert_eq!(
         e.count("SELECT count(*) FROM kit_jobs.jobs WHERE kind = 'media.purge'")
             .await,

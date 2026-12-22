@@ -2,8 +2,8 @@
 //! avatar of a deleted account are retired, and the files are removed from storage by the
 //! existing purge job. The names of all the user's deleted files are blanked: they can hold a
 //! person's name, and the rows stay. Uploads that were never completed go too. Other uploads of the customer (ticket attachments, order
-//! files) stay: other people's records point at them, and they keep their names. The export lists
-//! the user's files, without the private personal ones.
+//! files) stay: other people's records point at them, and they keep their names until they are deleted.
+//! The export lists the user's files, without the private personal ones.
 
 use std::marker::PhantomData;
 
@@ -47,6 +47,15 @@ impl<P: MediaPurpose> AccountDataPort for AccountDataService<P> {
             .filter(|p| p.personal())
             .map(|p| p.as_str())
             .collect();
+        // First, so that a deletion at the same moment either waits for this and sees the mark, or is
+        // done and its row is in the next statement.
+        sqlx::query(
+            "UPDATE media.media SET owner_erased = true
+              WHERE owner_id = $1 AND status <> 'deleted' AND NOT owner_erased",
+        )
+        .bind(user)
+        .execute(&mut *conn)
+        .await?;
         // Also the files deleted before: `retired` tells the ones that still need a purge job.
         let rows: Vec<(Uuid, bool)> = sqlx::query_as(
             "UPDATE media.media

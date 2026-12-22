@@ -107,3 +107,20 @@ async fn a_mail_that_waits_is_not_sent_to_an_erased_account() {
     assert!(!sent.contains("u2@example.test") && !sent.contains("u3@example.test"));
     assert_eq!(get(&app, id).await["stats"]["skipped"], 2);
 }
+
+#[tokio::test]
+async fn an_audience_frozen_during_the_erasure_leaves_the_account_out() {
+    let env = Env::new().await;
+    let (_, _) = env.sending().await;
+    let mut tx = env.t.db().pool().begin().await.unwrap();
+    AccountDataService.anonymise(&mut tx, uid(2)).await.unwrap();
+    // The run starts while the erasure is not committed yet.
+    let commit = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        tx.commit().await.unwrap();
+    };
+    tokio::join!(env.run(), commit);
+    assert_eq!(rows_of(&env, 2).await, 0);
+    let sent = env.sent_to();
+    assert!(sent.contains("u1@example.test") && !sent.contains("u2@example.test"));
+}

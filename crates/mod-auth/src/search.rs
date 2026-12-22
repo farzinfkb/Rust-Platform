@@ -45,17 +45,19 @@ pub(crate) struct PhoneNeedle {
 }
 
 impl PhoneNeedle {
-    /// Reads digits, `+`, spaces and dashes (Persian and Arabic-Indic digits too), without leading
-    /// zeros, so `0912...` finds `+98912...`. `None` for any other text.
+    /// Reads digits, `+`, spaces and dashes (Persian and Arabic-Indic digits too). The start of a number
+    /// is looked up without leading zeros, so `0912...` finds `+98912...`; its end as typed, so `0012`
+    /// finds `...0012`. `None` for any other text.
     pub(crate) fn parse(needle: &str) -> Option<Self> {
-        let digits = phone_digits(needle)?;
+        let typed = phone_digits(needle)?;
+        let digits = typed.trim_start_matches('0');
         let enough = digits.len() >= MIN_DIGITS;
         // The home country code is on nearly every number: it does not count as a digit of it.
-        let known = digits.strip_prefix(HOME).unwrap_or(&digits).len();
+        let known = digits.strip_prefix(HOME).unwrap_or(digits).len();
         Some(Self {
             international: (known >= MIN_DIGITS).then(|| format!("+{digits}")),
             national: enough.then(|| format!("+{HOME}{digits}")),
-            ending: enough.then(|| digits.chars().rev().collect()),
+            ending: (typed.len() >= MIN_DIGITS).then(|| typed.chars().rev().collect()),
         })
     }
 }
@@ -69,8 +71,7 @@ fn phone_digits(needle: &str) -> Option<String> {
             _ => return None,
         }
     }
-    let t = out.trim_start_matches('0');
-    (!t.is_empty()).then(|| t.to_owned())
+    (!out.is_empty()).then_some(out)
 }
 
 #[cfg(test)]
@@ -78,16 +79,19 @@ mod tests {
     use super::{PhoneNeedle, phone_digits};
 
     #[test]
-    fn phone_needles_lose_leading_zeros_and_accept_persian_digits() {
-        assert_eq!(phone_digits("0912 123-4567").as_deref(), Some("9121234567"));
+    fn phone_needles_accept_any_notation_and_persian_digits() {
+        assert_eq!(
+            phone_digits("0912 123-4567").as_deref(),
+            Some("09121234567")
+        );
         assert_eq!(phone_digits("+98912").as_deref(), Some("98912"));
         assert_eq!(
             phone_digits("\u{6f0}\u{6f9}\u{6f1}\u{6f2}").as_deref(),
-            Some("912")
+            Some("0912")
         );
         assert_eq!(phone_digits("ali"), None);
         assert_eq!(phone_digits("a@b.c"), None);
-        assert_eq!(phone_digits("000"), None);
+        assert_eq!(phone_digits("+ -"), None);
     }
 
     #[test]
@@ -95,7 +99,12 @@ mod tests {
         let n = PhoneNeedle::parse("0912").expect("phone");
         assert_eq!(n.international.as_deref(), Some("+912"));
         assert_eq!(n.national.as_deref(), Some("+98912"));
-        assert_eq!(n.ending.as_deref(), Some("219"));
+        assert_eq!(n.ending.as_deref(), Some("2190"));
+        for (typed, reversed) in [("0012", "2100"), ("012", "210"), ("0000", "0000")] {
+            let n = PhoneNeedle::parse(typed).expect("phone");
+            assert_eq!(n.ending.as_deref(), Some(reversed), "{typed}");
+            assert_eq!((n.international, n.national), (None, None), "{typed}");
+        }
     }
 
     #[test]
@@ -105,7 +114,7 @@ mod tests {
             national: None,
             ending: None,
         };
-        for short in ["9", "09", "12", "+98"] {
+        for short in ["9", "09", "12", "00", "+98"] {
             assert_eq!(PhoneNeedle::parse(short), Some(nothing.clone()), "{short}");
         }
         let n = PhoneNeedle::parse("+989").expect("phone");

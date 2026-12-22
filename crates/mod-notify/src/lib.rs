@@ -263,6 +263,7 @@ const DELETE_ERRORS: &[ErrorSpec] = &[
 ];
 const PREVIEW_ERRORS: &[ErrorSpec] = &[err(404, "not_found"), err(422, "validation_failed")];
 const PREFERENCES_ERRORS: &[ErrorSpec] = &[
+    err(403, "account_deleted"),
     err(422, "validation_failed"),
     err(422, "notification_locked"),
     err(422, "notification_channel_not_linked"),

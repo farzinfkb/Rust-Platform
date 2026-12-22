@@ -161,6 +161,9 @@ impl LlmConfig {
         let provider = Provider::parse(&kind)
             .ok_or("LLM_PROVIDER must be `anthropic` or `openai_compatible`".to_owned())?;
         let api_key = var("LLM_API_KEY").ok_or("LLM_API_KEY is required with LLM_PROVIDER")?;
+        if header::HeaderValue::from_str(&api_key).is_err() {
+            return Err("LLM_API_KEY has a character that no HTTP header can carry".into());
+        }
         let base_url = match (var("LLM_BASE_URL"), provider) {
             (Some(u), _) => u,
             (None, Provider::Anthropic) => DEFAULT_ANTHROPIC_BASE_URL.to_owned(),
@@ -577,6 +580,11 @@ mod tests {
         let e = |p: &[(&str, &str)]| LlmConfig::from_lookup(lookup(p)).unwrap_err();
         assert!(e(&[("LLM_PROVIDER", "nope")]).contains("LLM_PROVIDER"));
         assert!(e(&[("LLM_PROVIDER", "anthropic")]).contains("LLM_API_KEY"));
+        let broken = e(&[("LLM_PROVIDER", "anthropic"), ("LLM_API_KEY", "sk-1\nsk-2")]);
+        assert!(
+            broken.contains("LLM_API_KEY") && !broken.contains("sk-"),
+            "{broken}"
+        );
         assert!(
             e(&[("LLM_PROVIDER", "openai_compatible"), ("LLM_API_KEY", "k")])
                 .contains("LLM_BASE_URL")

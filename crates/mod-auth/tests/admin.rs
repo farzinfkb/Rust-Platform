@@ -2298,7 +2298,53 @@ async fn every_admin_route_refuses_anonymous_and_callers_without_the_permission(
             None,
         ),
         ("GET", "/api/v1/admin/audit/auth".to_owned(), None),
+        ("GET", "/api/v1/admin/deletion-requests".to_owned(), None),
+        (
+            "POST",
+            format!("/api/v1/admin/deletion-requests/{nil}/approve"),
+            None,
+        ),
+        (
+            "POST",
+            format!("/api/v1/admin/deletion-requests/{nil}/reject"),
+            Some(json!({"reason": "still in use"})),
+        ),
+        ("GET", format!("/api/v1/admin/users/{nil}/api-tokens"), None),
+        (
+            "POST",
+            format!("/api/v1/admin/users/{nil}/api-tokens/{nil}/revoke"),
+            None,
+        ),
     ];
+    // A new route cannot be forgotten here.
+    let shape = |path: &str| -> String {
+        path.split('/')
+            .map(|s| match s {
+                s if s.starts_with('{') || s == nil.to_string() || s == "support" => "*",
+                s => s,
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    let mut listed: Vec<String> = routes
+        .iter()
+        .map(|(m, p, _)| format!("{m} {}", shape(p)))
+        .collect();
+    let mut declared: Vec<String> = mod_auth::routes::<Auth>()
+        .iter()
+        .filter(|r| r.path.starts_with("/api/v1/admin/"))
+        .map(|r| {
+            format!("{:?} {}", r.method, shape(r.path))
+                .to_uppercase()
+                .replace("/API/V1/ADMIN", "")
+        })
+        .collect();
+    for l in &mut listed {
+        *l = l.to_uppercase().replace("/API/V1/ADMIN", "");
+    }
+    listed.sort();
+    declared.sort();
+    assert_eq!(listed, declared);
     for (m, p, body) in routes {
         let (st, v, _) = e.call(m, &p, body.clone(), None).await;
         assert_eq!(st, StatusCode::UNAUTHORIZED, "anonymous {m} {p}");
@@ -3624,8 +3670,16 @@ async fn sessions_past_their_end_or_their_longest_life_are_neither_shown_nor_cou
     let revoke = format!("/api/v1/admin/users/{user}/sessions/revoke-all");
     let (st, v, _) = e.call("POST", &revoke, None, Some(&t)).await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    // The expired one has ended by itself; the over-aged one is ended for good.
-    assert_eq!(v["revoked"], 2, "{v}");
+    // As many as the list showed; the other two are ended for good all the same.
+    assert_eq!(v["revoked"], 1, "{v}");
+    let open: i64 = kit_db::sqlx::query_scalar(
+        "SELECT count(*) FROM auth.sessions WHERE user_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(user)
+    .fetch_one(e.pool())
+    .await
+    .expect("sessions");
+    assert_eq!(open, 0);
 }
 
 #[tokio::test]

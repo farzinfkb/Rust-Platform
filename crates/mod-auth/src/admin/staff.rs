@@ -249,7 +249,7 @@ where
     .execute(&mut *tx)
     .await
     .map_err(db_err)?;
-    let revoked = end_sessions(&mut tx, id).await?;
+    let revoked = end_sessions(&auth, &mut tx, id).await?;
     let passkeys = crate::webauthn::remove_all(&mut tx, id).await?;
     clear_throttle(&auth, &mut tx, id, &email)
         .await

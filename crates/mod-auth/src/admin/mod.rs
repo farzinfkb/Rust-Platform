@@ -326,16 +326,12 @@ pub(crate) async fn is_owner(conn: &mut Conn, user: Uuid) -> Result<bool, ApiErr
 
 /// Ends every live session, API token, pending staff sign-in and Telegram sign-in of `user`; returns how many
 /// sessions (every caller: block, disable, TOTP reset and "sign out everywhere" ends the tokens too).
-pub(crate) async fn end_sessions(conn: &mut Conn, user: Uuid) -> Result<u64, ApiError> {
-    let n = kit_db::sqlx::query(
-        "UPDATE auth.sessions SET revoked_at = now()
-          WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now()",
-    )
-    .bind(user)
-    .execute(&mut *conn)
-    .await
-    .map_err(db_err)?
-    .rows_affected();
+pub(crate) async fn end_sessions(
+    auth: &Auth,
+    conn: &mut Conn,
+    user: Uuid,
+) -> Result<u64, ApiError> {
+    let n = crate::session::end(auth, conn, user, None).await?;
     crate::api_tokens::revoke_all(conn, user).await?;
     for sql in [
         "DELETE FROM auth.staff_challenges WHERE user_id = $1",

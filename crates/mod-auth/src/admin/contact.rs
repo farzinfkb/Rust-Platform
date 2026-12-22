@@ -202,7 +202,7 @@ where
 
     // Whoever held the account's sessions held the old contact: all of them end (also API
     // tokens and pending staff sign-ins, as for a block).
-    let revoked = super::end_sessions(&mut tx, target).await?;
+    let revoked = super::end_sessions(&auth, &mut tx, target).await?;
 
     let (notice, has_address) =
         crate::contact::store_notice(&mut tx, target, kind, old.clone()).await?;

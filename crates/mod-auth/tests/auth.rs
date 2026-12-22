@@ -978,6 +978,16 @@ async fn users_list_and_end_their_own_sessions_only() {
         .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED, "{me_laptop}");
 
+    // A session past its longest life signs nobody in, so it is ended but not counted.
+    kit_db::sqlx::query(
+        "INSERT INTO auth.sessions (id, token_hash, user_id, kind, created_at, expires_at)
+         SELECT gen_random_uuid(), 'old', user_id, kind, now() - interval '100 days', now() + interval '1 day'
+           FROM auth.sessions WHERE id = $1::uuid",
+    )
+    .bind(&laptop_id)
+    .execute(e.auth.db().pool())
+    .await
+    .expect("old session");
     // "Sign out everywhere else" ends the tablet but neither this phone nor the other user.
     let (st, v, _) = phone
         .call(&e.app, "POST", "/api/v1/me/sessions/revoke-others", None)

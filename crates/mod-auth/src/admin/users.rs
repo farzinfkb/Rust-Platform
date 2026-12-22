@@ -377,7 +377,7 @@ pub(super) async fn change_status_in_tx(
         .map_err(db_err)?;
     let mut detail = json!({"from": t.status, "to": to});
     if change == Change::Block {
-        detail["sessions_revoked"] = json!(end_sessions(tx, id).await?);
+        detail["sessions_revoked"] = json!(end_sessions(auth, tx, id).await?);
         if let Some(r) = &edit.reason {
             detail["reason"] = json!(r);
         }
@@ -564,7 +564,7 @@ where
     let (mut tx, caller) = caller.begin(&auth, USERS_MANAGE, Some(id)).await?;
     let t = lock_target(&mut tx, id).await?;
     guard_staff(&auth, &mut tx, &caller, id, &t).await?;
-    let revoked = end_sessions(&mut tx, id).await?;
+    let revoked = end_sessions(&auth, &mut tx, id).await?;
     let kind = if t.is_staff { "staff" } else { "user" };
     audit(
         &mut tx,

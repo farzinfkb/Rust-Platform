@@ -19,7 +19,7 @@ pub enum NotificationSource {
 /// A notification as the customer sees it. For personal items `title` and `body` are rendered in
 /// the request locale; for broadcasts (`source = broadcast`, `kind = broadcast`) they are the
 /// author's text as stored and `params` is empty.
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Clone, Serialize, JsonSchema)]
 #[schemars(rename = "Notification")]
 pub struct Notification<K> {
     /// Id of the notification or broadcast; used to mark it as read.
@@ -42,6 +42,19 @@ pub struct Notification<K> {
     pub read_at: Option<DateTime<Utc>>,
     /// Raw event parameters (amounts are rial decimal strings).
     pub params: Value,
+}
+
+/// Leaves out the text and the event data: they are personal.
+impl<K: std::fmt::Debug> std::fmt::Debug for Notification<K> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Notification")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("source", &self.source)
+            .field("created_at", &self.created_at)
+            .field("read_at", &self.read_at)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Filter and paging of the caller's notification list.
@@ -285,7 +298,7 @@ pub(crate) const MIN_REASON: usize = 3;
 pub(crate) const MAX_REASON: usize = 500;
 
 /// A plain-text message from staff to chosen users.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SendNotification {
     /// 1..=500 user ids, duplicates included; a user listed twice gets the message once. Each is checked against the user directory.
@@ -296,6 +309,15 @@ pub struct SendNotification {
     pub body: String,
     /// Why staff send this, 3..=500 characters. Kept in the audit row, never shown to users.
     pub reason: String,
+}
+
+/// Leaves out the message and the reason: they are personal.
+impl std::fmt::Debug for SendNotification {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SendNotification")
+            .field("recipients", &self.user_ids.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// What one send did. The three outcome counts add up to `requested`.

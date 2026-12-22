@@ -135,6 +135,11 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             name: "live_index",
             sql: include_str!("../migrations/0010_live_index.sql"),
         },
+        Migration {
+            version: 11,
+            name: "owner_erased",
+            sql: include_str!("../migrations/0011_owner_erased.sql"),
+        },
     ],
 };
 

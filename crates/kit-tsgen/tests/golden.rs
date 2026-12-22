@@ -47,3 +47,34 @@ fn a_shared_path_item_is_refused_instead_of_losing_its_operations() {
         ))
     );
 }
+
+#[test]
+fn a_component_that_is_a_reference_itself_is_followed() {
+    let reference = |to: &str| serde_json::json!({"$ref": format!("#/components/{to}")});
+    let doc = serde_json::json!({
+        "openapi": "3.1.0",
+        "paths": {"/a": {"get": {
+            "parameters": [reference("parameters/Outer"), reference("parameters/Loop")],
+            "responses": {}}}},
+        "components": {
+            "parameters": {
+                "Outer": reference("parameters/Inner"),
+                "Inner": {"name": "page", "in": "query", "schema": {"type": "integer"}},
+                "Loop": reference("parameters/Loop"),
+            },
+            "requestBodies": {
+                "Outer": reference("requestBodies/Inner"),
+                "Inner": {"content": {"application/json": {"schema": {"type": "string"}}}},
+            },
+        },
+    });
+    let ts = kit_tsgen::generate(&doc).unwrap_or_default();
+    assert!(
+        ts.contains("page?: components[\"parameters\"][\"Outer\"];"),
+        "{ts}"
+    );
+    assert!(
+        ts.contains("Outer: components[\"requestBodies\"][\"Inner\"];"),
+        "{ts}"
+    );
+}

@@ -285,6 +285,9 @@ fn desc_doc(d: Option<&str>, ind: usize) -> String {
         .unwrap_or_default()
 }
 
+/// References followed from one to the next.
+const MAX_REFS: usize = 32;
+
 struct Gen<'a> {
     doc: &'a Value,
 }
@@ -294,18 +297,22 @@ impl<'a> Gen<'a> {
         Gen { doc }
     }
 
-    fn resolve(&self, v: &'a Value) -> &'a Value {
-        match v
-            .get("$ref")
-            .and_then(Value::as_str)
-            .and_then(|r| r.strip_prefix('#'))
-        {
-            Some(p) => self
+    /// what `v` stands for: a component may itself be a reference (one that leads back to itself is nothing)
+    fn resolve(&self, mut v: &'a Value) -> &'a Value {
+        for _ in 0..MAX_REFS {
+            let Some(path) = v
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|r| r.strip_prefix('#'))
+            else {
+                return v;
+            };
+            v = self
                 .doc
-                .pointer(&percent_decoded(p))
-                .unwrap_or(&Value::Null),
-            None => v,
+                .pointer(&percent_decoded(path))
+                .unwrap_or(&Value::Null);
         }
+        &Value::Null
     }
 
     /// the TypeScript type of a schema; `ind` is the depth its object literals open at
@@ -755,6 +762,9 @@ impl<'a> Gen<'a> {
             format!("{d}{}{}: {};\n", pad(2), key(k), self.param_type(v, 2))
         });
         s += &section("requestBodies", &|k, v| {
+            if let Some(r) = v.get("$ref").and_then(Value::as_str) {
+                return format!("{}{}: {};\n", pad(2), key(k), ref_type(r));
+            }
             let opt = if v["required"] == Value::Bool(true) {
                 ""
             } else {

@@ -187,6 +187,11 @@ where
     Ok(Json(BroadcastPage { results, count }))
 }
 
+/// The time as the database keeps it, in microseconds: what is compared must be what is stored.
+fn stored(t: DateTime<Utc>) -> DateTime<Utc> {
+    chrono::SubsecRound::trunc_subsecs(t, 6)
+}
+
 pub(crate) async fn create<S, C: InboxCatalog>(
     State(s): State<S>,
     caller: Caller,
@@ -202,10 +207,11 @@ where
     let title = p.text("title", &body.title, MAX_TITLE);
     let text = p.text("body", &body.body, MAX_BODY);
     let link = p.link(C::LINK_PREFIX, body.link.as_deref());
-    let starts_at = body.starts_at.unwrap_or_else(Utc::now);
+    let starts_at = stored(body.starts_at.unwrap_or_else(Utc::now));
+    let ends_at = body.ends_at.map(stored);
     p.year("starts_at", Some(starts_at));
-    p.year("ends_at", body.ends_at);
-    if body.ends_at.is_some_and(|e| e <= starts_at) {
+    p.year("ends_at", ends_at);
+    if ends_at.is_some_and(|e| e <= starts_at) {
         p.0.push(("ends_at", "field_invalid"));
     }
     p.done()?;
@@ -223,7 +229,7 @@ where
     .bind(&link)
     .bind(body.active.unwrap_or(true))
     .bind(starts_at)
-    .bind(body.ends_at)
+    .bind(ends_at)
     .bind(actor)
     .execute(&mut *tx)
     .await
@@ -293,7 +299,7 @@ where
         None => cur.audience.clone(),
     };
     let active = body.active.unwrap_or(cur.active);
-    let ends_at = body.ends_at.unwrap_or(cur.ends_at);
+    let ends_at = body.ends_at.map_or(cur.ends_at, |e| e.map(stored));
     p.year("ends_at", ends_at);
     if C::parse_audience(&audience).is_none() {
         // Its audience is gone from the catalog: the answer could not name it.

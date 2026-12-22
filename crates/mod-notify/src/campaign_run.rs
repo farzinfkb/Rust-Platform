@@ -404,6 +404,9 @@ impl Notify {
         else {
             return Ok(StartEnd::None);
         };
+        crate::account::hold_erasures(&mut tx)
+            .await
+            .map_err(job_db)?;
         // On the transaction's own connection: a second one from the pool could deadlock it.
         let audience = match evaluate(
             self,

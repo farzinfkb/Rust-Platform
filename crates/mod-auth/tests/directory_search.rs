@@ -82,6 +82,19 @@ async fn search_matches_name_email_and_phone_in_any_notation_and_nothing_else() 
     for n in ["zzz", "%", "_", "r_zaei", "a%i", "ezaei", "ali zzz", "a\0b"] {
         assert!(find(n).await.is_empty(), "{n}");
     }
+    // Last digits that begin with a zero count as typed.
+    let mut ends = Vec::new();
+    for phone in [
+        "+989127770012",
+        "+989127770123",
+        "+989127771123",
+        "+989127770000",
+    ] {
+        ends.push(user(&db, None, &[("phone", phone)]).await);
+    }
+    for (needle, i) in [("0012", 0), ("012", 0), ("0123", 1), ("0000", 3)] {
+        assert_eq!(find(needle).await, [ends[i]], "{needle}");
+    }
     // The limit holds.
     let mut conn = db.db().pool().acquire().await.unwrap();
     let limited = UserDirectoryService

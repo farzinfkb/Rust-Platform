@@ -198,7 +198,7 @@ pub async fn reset_staff_totp(auth: &Auth, email: &str) -> Result<TotpReset, Str
     .execute(&mut *tx)
     .await
     .map_err(db)?;
-    let sessions_revoked = end_sessions(&mut tx, t.id).await.map_err(api)?;
+    let sessions_revoked = end_sessions(auth, &mut tx, t.id).await.map_err(api)?;
     let passkeys = crate::webauthn::remove_all(&mut tx, t.id)
         .await
         .map_err(api)?;
@@ -262,7 +262,7 @@ pub async fn grant_staff_role(auth: &Auth, email: &str, role: &str) -> Result<bo
 pub async fn revoke_staff_sessions(auth: &Auth, email: &str) -> Result<u64, String> {
     let mut tx = auth.db().pool().begin().await.map_err(db)?;
     let (_, t) = lock_staff(&mut tx, email).await?;
-    let revoked = end_sessions(&mut tx, t.id).await.map_err(api)?;
+    let revoked = end_sessions(auth, &mut tx, t.id).await.map_err(api)?;
     audit_cli(
         &mut tx,
         "user.sessions_revoke",
@@ -295,7 +295,7 @@ pub async fn set_staff_password(auth: &Auth, email: &str, password: &str) -> Res
     .execute(&mut *tx)
     .await
     .map_err(db)?;
-    let sessions_revoked = end_sessions(&mut tx, t.id).await.map_err(api)?;
+    let sessions_revoked = end_sessions(auth, &mut tx, t.id).await.map_err(api)?;
     // The new password must work at once, whoever filled the limits.
     clear_throttle(auth, &mut tx, t.id, &email)
         .await

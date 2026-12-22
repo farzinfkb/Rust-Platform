@@ -108,7 +108,8 @@ pub(crate) async fn fetch(conn: &mut PgConnection, id: Uuid) -> Result<Option<Ro
 }
 
 /// Marks a pending or ready row deleted and queues the object's removal, in the caller's
-/// transaction. `by` is `None` for system clean-up. Returns false when the row was not live.
+/// transaction. `by` is `None` for system clean-up. Returns false when the row was not live. The name
+/// goes when nobody needs it: the owner was erased, or the upload was never completed.
 pub(crate) async fn retire(
     conn: &mut PgConnection,
     id: Uuid,
@@ -117,7 +118,8 @@ pub(crate) async fn retire(
     let done: Option<Uuid> = sqlx::query_scalar(
         // The purge job gets an hour before the clean-up takes over.
         "UPDATE media.media SET status = 'deleted', deleted_at = now(), deleted_by = $2,
-                purge_due_at = now() + interval '1 hour'
+                purge_due_at = now() + interval '1 hour',
+                filename = CASE WHEN owner_erased OR status = 'pending' THEN '' ELSE filename END
           WHERE id = $1 AND status <> 'deleted' RETURNING id",
     )
     .bind(id)
@@ -222,7 +224,7 @@ impl<P: MediaPurpose> Media<P> {
                  SELECT id FROM media.media WHERE status = 'pending' AND created_at < $1
                   ORDER BY created_at LIMIT $2 FOR UPDATE SKIP LOCKED)
              UPDATE media.media m
-                SET status = 'deleted', deleted_at = now(), purge_due_at = now()
+                SET status = 'deleted', deleted_at = now(), purge_due_at = now(), filename = ''
                FROM old WHERE m.id = old.id",
         )
         .bind(cutoff)

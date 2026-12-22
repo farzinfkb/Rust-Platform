@@ -498,7 +498,7 @@ async fn link(auth: &Auth, by: &SessionInfo, who: &Verified) -> Result<(), &'sta
     if added == 0 {
         return Err("google_in_use");
     }
-    crate::contact::end_other_sessions(&mut tx, by)
+    session::end(auth, &mut tx, user, Some(by.id))
         .await
         .map_err(|_| "google_failed")?;
     crate::contact::queue_notice(&mut tx, user, "google", None)
@@ -602,7 +602,7 @@ where
         .execute(&mut *tx)
         .await
         .map_err(session::db_err)?;
-    crate::contact::end_other_sessions(&mut tx, &who).await?;
+    session::end(&auth, &mut tx, user, Some(who.id)).await?;
     tx.commit().await.map_err(session::db_err)?;
     tracing::info!(user_id = %user, "google account unlinked");
     Ok(StatusCode::NO_CONTENT)
