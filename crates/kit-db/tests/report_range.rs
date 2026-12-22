@@ -105,6 +105,8 @@ async fn ranges_resolve_to_exact_instants() {
             Some("2026-12-14"),
             Err(("to", "field_invalid")),
         ),
+        // Without an end, the start is what the caller has to change.
+        (Some("2999-01-01"), None, Err(("from", "field_invalid"))),
     ] {
         let got = match resolve(&mut conn, from, to).await {
             Ok(r) => Ok((r.from, r.to)),

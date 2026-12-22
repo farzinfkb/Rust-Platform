@@ -97,9 +97,13 @@ const NETWORK_FACTOR: i64 = 20;
 
 /// Window of the limit on wrong codes.
 const GUESS_WINDOW: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
-/// Wrong codes for one identifier in a window, over all its codes and all unknown networks. With
-/// six digits that is a chance of one in 20,000 a day; without it every new code brings new guesses.
-const GUESS_LIMIT: u32 = 50;
+/// Comparisons of a wrong code with an open one, for one identifier in a window over all unknown
+/// networks: a guess at three open codes counts three times. With six digits that is a chance of one
+/// in 10,000 a day, however many codes are open; without it every new code brings new guesses.
+const GUESS_LIMIT: u32 = 100;
+/// Wrong codes for one identifier from one unknown network in a window. Far below [`GUESS_LIMIT`], so
+/// that a single stranger cannot use that one up and lock the others out.
+const NETWORK_GUESS_LIMIT: u32 = 10;
 
 /// What a code was asked for; a code only completes the flow it was issued for.
 pub(crate) const LOGIN: &str = "login";
@@ -248,8 +252,9 @@ where
 /// are counted apart, `max_attempts` each: a stranger's guesses cannot kill the owner's code, and
 /// the owner may still move from Wi-Fi to mobile data in between.
 ///
-/// Wrong codes also count per identifier over a day; past the limit the answer is 429, for the right
-/// code too. A network a stored session of the account was last used from has its own count.
+/// Wrong codes also count per identifier over a day, for each network and for all together; past a
+/// limit the answer is 429, for the right code too. A network a stored session of the account was last
+/// used from has its own count and is not held up by the others.
 pub(crate) async fn consume(
     auth: &Auth,
     headers: &HeaderMap,
@@ -260,10 +265,14 @@ pub(crate) async fn consume(
     user: Option<Uuid>,
 ) -> Result<kit_db::sqlx::Transaction<'static, kit_db::sqlx::Postgres>, ApiError> {
     let network = ratelimit::network_tag(auth, headers);
-    let mut guesses = format!("otp-guess:{}", subject(auth, id));
-    if ratelimit::known_network(auth, &mut tx, headers, id.kind(), id.value()).await? {
-        guesses = format!("{guesses}:{network}");
-    }
+    let sub = subject(auth, id);
+    let known = ratelimit::known_network(auth, &mut tx, headers, id.kind(), id.value()).await?;
+    let (guesses, from_here) = if known {
+        (format!("otp-guess:{sub}:{network}"), None)
+    } else {
+        let from_here = format!("otp-guess-net:{sub}:{network}");
+        (format!("otp-guess:{sub}"), Some(from_here))
+    };
     let open: Vec<(Uuid, Vec<u8>)> = kit_db::sqlx::query_as(
         "SELECT id, code_hash FROM auth.otp_challenges
          WHERE kind = $1 AND value = $2 AND purpose = $3 AND user_id IS NOT DISTINCT FROM $4
@@ -285,9 +294,16 @@ pub(crate) async fn consume(
         return Err(otp_error("otp_expired"));
     }
     // Read under the lock on the codes, so parallel guesses at them count one after the other.
-    if let Some(left) = ratelimit::spent(&mut tx, &guesses, GUESS_WINDOW, GUESS_LIMIT).await? {
-        tracing::warn!(kind = id.kind(), "too many wrong codes for one identifier");
-        return Err(ratelimit::limited(left));
+    let limits = [
+        (from_here.as_deref(), NETWORK_GUESS_LIMIT),
+        (Some(guesses.as_str()), GUESS_LIMIT),
+    ];
+    for (key, limit) in limits {
+        let Some(key) = key else { continue };
+        if let Some(left) = ratelimit::spent(&mut tx, key, GUESS_WINDOW, limit).await? {
+            tracing::warn!(kind = id.kind(), "too many wrong codes for one identifier");
+            return Err(ratelimit::limited(left));
+        }
     }
     let code = normalize_digits(code);
     // Every hash is compared, so the time does not tell which code was close.
@@ -307,15 +323,10 @@ pub(crate) async fn consume(
         .execute(&mut *tx)
         .await
         .map_err(session::db_err)?;
-        kit_db::ratelimit::hit(
-            &mut tx,
-            ratelimit::TABLE,
-            &guesses,
-            GUESS_WINDOW,
-            GUESS_LIMIT,
-        )
-        .await
-        .map_err(session::db_err)?;
+        if let Some(key) = &from_here {
+            ratelimit::count(&mut tx, key, GUESS_WINDOW, 1).await?;
+        }
+        ratelimit::count(&mut tx, &guesses, GUESS_WINDOW, ids.len()).await?;
         tx.commit().await.map_err(session::db_err)?;
         return Err(otp_error("otp_invalid"));
     }

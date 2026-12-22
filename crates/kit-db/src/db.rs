@@ -29,6 +29,10 @@ pub struct Db {
 /// hold row locks forever. `None` leaves the server default (normally off); `Some(ZERO)` turns the
 /// limit off explicitly.
 ///
+/// The server enforces them, so they do not help when the server or the way to it dies without a word
+/// during a query: that query waits until the operating system gives up. Work that needs a bound then
+/// too goes into a `tokio::time::timeout`.
+///
 /// Work that needs more time (migrations, long jobs) raises its own limits inside its transaction
 /// with [`SessionTimeouts::set_local`]; [`crate::migrate`] does so by itself.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

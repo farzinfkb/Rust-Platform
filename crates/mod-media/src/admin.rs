@@ -31,9 +31,12 @@ where
     };
     let purpose = q.purpose.map(MediaPurpose::as_str);
     let status = q.status.map(MediaStatus::as_str);
+    // Rows of a purpose this build does not have (retired, or newer than a server still running) are
+    // left out: they could not be shown.
+    let known: Vec<&str> = P::all().iter().map(|p| p.as_str()).collect();
     // Deleted rows only when asked for.
-    const FILTER: &str =
-        "($1::text IS NULL OR purpose = $1) AND ($2::uuid IS NULL OR owner_id = $2)
+    const FILTER: &str = "($1::text IS NULL OR purpose = $1) AND purpose = ANY($4)
+        AND ($2::uuid IS NULL OR owner_id = $2)
         AND (($3::text IS NULL AND status <> 'deleted') OR status = $3)";
     let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM media.media WHERE {FILTER}"
@@ -41,6 +44,7 @@ where
     .bind(purpose)
     .bind(q.owner_id)
     .bind(status)
+    .bind(&known)
     .fetch_one(media.db().pool())
     .await
     .map_err(db_err)?;
@@ -49,11 +53,12 @@ where
     }
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLS} FROM media.media WHERE {FILTER}
-          ORDER BY created_at DESC, id DESC LIMIT $4 OFFSET $5"
+          ORDER BY created_at DESC, id DESC LIMIT $5 OFFSET $6"
     )))
     .bind(purpose)
     .bind(q.owner_id)
     .bind(status)
+    .bind(&known)
     .bind(page.limit())
     .bind(page.offset())
     .fetch_all(media.db().pool())

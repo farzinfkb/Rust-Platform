@@ -707,27 +707,45 @@ async fn a_provider_that_is_down_costs_nobody_the_mail_until_the_campaign_is_giv
         }
     }
     assert_eq!(env.statuses().await, [("pending".to_owned(), 6)]);
-    let age = async |days: i32| {
-        sqlx::query("UPDATE notify.campaigns SET started_at = now() - make_interval(days => $1)")
-            .bind(days)
+    let set = async |trouble: &str| {
+        let sql = format!("UPDATE notify.campaigns SET {trouble}");
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .execute(env.t.db().pool())
             .await
             .unwrap();
     };
-    age(2).await;
+    // Days in which the job did not run are not the provider's: they count for an hour.
+    let days_ago = "trouble_at = now() - interval '9 days'";
+    set(&format!(
+        "started_at = now() - interval '9 days', {days_ago}"
+    ))
+    .await;
     assert_eq!(env.run().await.failed, 0);
-    // Old, but the provider took something lately.
-    age(4).await;
-    let one = "UPDATE notify.campaign_recipients SET status = $1
-                WHERE user_id = (SELECT min(user_id::text)::uuid FROM notify.campaign_recipients)";
-    for (status, failed) in [("sent", 0), ("pending", 6)] {
-        sqlx::query(one)
-            .bind(status)
-            .execute(env.t.db().pool())
+    set(&format!("trouble_for = interval '70 hours', {days_ago}")).await;
+    assert_eq!(env.run().await.failed, 0);
+    // One accepted message, and the count starts again.
+    env.sink.errors.lock().unwrap().clear();
+    *env.sink.error.lock().unwrap() = None;
+    assert_eq!(env.run().await.sent, 6);
+    let clean = "SELECT trouble_at IS NULL AND trouble_for = '0' FROM notify.campaigns";
+    assert!(
+        sqlx::query_scalar::<_, bool>(clean)
+            .fetch_one(env.t.db().pool())
             .await
-            .unwrap();
-        assert_eq!(env.run().await.failed, failed);
-    }
+            .unwrap()
+    );
+
+    env.sink.sent.lock().unwrap().clear();
+    *env.sink.error.lock().unwrap() = Some(NotifyError::Unreachable);
+    sqlx::query("UPDATE notify.campaign_recipients SET status = 'pending', attempts = 0")
+        .execute(env.t.db().pool())
+        .await
+        .unwrap();
+    set(&format!(
+        "status = 'sending', total_count = NULL, trouble_for = interval '71 hours', {days_ago}"
+    ))
+    .await;
+    assert_eq!(env.run().await.failed, 6);
     let c = get(&app, id).await;
     assert_eq!(
         (&c["status"], &c["stats"]["failed"]),

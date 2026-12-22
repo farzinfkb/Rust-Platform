@@ -525,7 +525,7 @@ async fn other_methods(
         .filter(|k| match k.as_str() {
             "phone" => channel("sms"),
             "email" => channel("email"),
-            "telegram" => cfg.telegram.is_some(),
+            "telegram" => auth.sign_in_bot().is_some(),
             _ => false,
         })
         .count())

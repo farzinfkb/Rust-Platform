@@ -180,6 +180,7 @@ where
             "settings",
             "The public part of the site settings; cacheable for a minute, ETag from the versions, 304 on If-None-Match",
         )
+        .conditional_get()
         .returns::<C::Public>(200, C::public_example),
         Route::new(
             Method::Get,

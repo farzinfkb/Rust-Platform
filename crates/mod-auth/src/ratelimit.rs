@@ -93,6 +93,31 @@ pub(crate) async fn spent(
         .map(|(_, left)| u64::try_from(left).unwrap_or(1).max(1)))
 }
 
+/// Counts `times` hits on `key` without refusing anything; [`spent`] does that before.
+pub(crate) async fn count(
+    conn: &mut PgConnection,
+    key: &str,
+    window: Duration,
+    times: usize,
+) -> Result<(), ApiError> {
+    kit_db::ratelimit::hit(&mut *conn, TABLE, key, window, u32::MAX)
+        .await
+        .map_err(session::db_err)?;
+    let more = i32::try_from(times.saturating_sub(1)).unwrap_or(i32::MAX);
+    if more > 0 {
+        kit_db::sqlx::query(
+            "UPDATE auth.rate_limits SET count = least(count::bigint + $2, 2147483647)::integer
+              WHERE key = $1",
+        )
+        .bind(key)
+        .bind(more)
+        .execute(conn)
+        .await
+        .map_err(session::db_err)?;
+    }
+    Ok(())
+}
+
 fn client_subject(raw: &str) -> String {
     match raw.parse::<IpAddr>() {
         Ok(IpAddr::V6(a)) => match a.to_ipv4_mapped() {

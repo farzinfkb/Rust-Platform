@@ -219,3 +219,15 @@ fn a_bad_sample_does_not_spoil_the_sum() {
         "{text}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_collector_that_hangs_does_not_cost_the_scrape() {
+    let m = Metrics::new();
+    m.record("/r", "GET", 200, 0.001);
+    let c: Collector = Arc::new(|| Box::pin(std::future::pending()));
+    let a = app(&m, Some("tok-0123456789abcdef"), Some(c));
+    let (st, body) = call(&a, "/metrics", Some("Bearer tok-0123456789abcdef")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("app_http_requests_total{route=\"/r\""));
+    assert!(body.ends_with("app_metrics_collector_up 0\n"), "{body}");
+}

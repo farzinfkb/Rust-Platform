@@ -92,7 +92,7 @@ impl Row {
     }
 }
 
-/// A row the CHECK constraints should make impossible.
+/// A row of a purpose the app no longer has, or a value the CHECK constraints should make impossible.
 fn corrupt() -> ApiError {
     tracing::error!("media row has an unknown purpose, visibility or status");
     ApiError::internal()

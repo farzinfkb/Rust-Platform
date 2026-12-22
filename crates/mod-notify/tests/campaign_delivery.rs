@@ -146,6 +146,47 @@ async fn a_provider_that_refuses_the_sender_does_not_use_up_the_audience() {
 }
 
 #[tokio::test]
+async fn refusals_of_a_run_that_died_are_looked_at_again() {
+    let env = Env::new().await;
+    let _ = env.sending().await;
+    env.sink.down.store(true, Ordering::Relaxed);
+    env.run().await;
+    env.sink.down.store(false, Ordering::Relaxed);
+    exec(
+        &env,
+        "UPDATE notify.campaign_recipients
+            SET status = 'failed', attempts = 1, refused_by = gen_random_uuid()",
+    )
+    .await;
+    assert_eq!(env.run().await.sent, 6);
+    assert_eq!(count(&env, "refused_by IS NOT NULL").await, 0);
+}
+
+#[tokio::test]
+async fn a_provider_that_never_answers_costs_fewer_and_fewer_recipients() {
+    let mut env = Env::new().await;
+    env.run.retry_delay = Duration::from_secs(600);
+    let _ = env.sending().await;
+    *env.sink.error.lock().unwrap() = Some(NotifyError::Uncertain);
+    for minutes in [1, 2, 4] {
+        assert_eq!(env.run().await.failed, 1);
+        // The next runs leave the campaign alone.
+        assert_eq!(env.run().await.failed, 0);
+        let pause: f64 = sqlx::query_scalar(
+            "SELECT extract(epoch FROM paused_until - now())::float8 FROM notify.campaigns",
+        )
+        .fetch_one(env.t.db().pool())
+        .await
+        .unwrap();
+        let expected = f64::from(minutes) * 60.0;
+        assert!((expected - 20.0..=expected).contains(&pause), "{pause}");
+        exec(&env, "UPDATE notify.campaigns SET paused_until = now()").await;
+    }
+    *env.sink.error.lock().unwrap() = None;
+    assert_eq!(env.run().await.sent, 3);
+}
+
+#[tokio::test]
 async fn a_list_of_bad_addresses_still_ends() {
     let env = Env::new().await;
     let (app, id) = env.sending().await;

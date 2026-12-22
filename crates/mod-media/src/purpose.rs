@@ -18,6 +18,9 @@ pub const DEFAULT_WIDTHS: &[u32] = &[480, 960, 1600];
 
 /// What a file is for: the app's purpose enum. Decides bucket, allowed types, size limit,
 /// permissions, renditions and erasure.
+///
+/// Keep a purpose for as long as files of it are stored: reading a file of an unknown one answers 500,
+/// and the staff list leaves it out.
 pub trait MediaPurpose:
     Copy + Eq + Hash + Debug + Send + Sync + Serialize + DeserializeOwned + JsonSchema + 'static
 {

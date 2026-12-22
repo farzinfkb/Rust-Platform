@@ -116,7 +116,8 @@ pub(crate) struct CustomerBulkItem {
     pub id: Uuid,
     pub status: CustomerBulkStatus,
     /// With `invalid`: `self_action_denied`, `staff_account_protected`, `invalid_state` (deleted
-    /// account), `last_all_permissions_holder` or `internal`.
+    /// account), `last_all_permissions_holder` or `internal`; `not_authenticated` or
+    /// `permission_denied` when the caller lost the session or the permission during the run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
 }

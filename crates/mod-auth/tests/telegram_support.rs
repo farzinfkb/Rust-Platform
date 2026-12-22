@@ -60,6 +60,10 @@ struct Env {
 }
 
 async fn env(support: bool) -> Env {
+    env_with(support, true).await
+}
+
+async fn env_with(support: bool, sign_in: bool) -> Env {
     let db = source_roles::test_db().await;
     let cfg = AuthConfig {
         server_key: [7u8; 32],
@@ -88,6 +92,9 @@ async fn env(support: bool) -> Env {
     kit_jobs::migrate(db.db().pool()).await.unwrap();
     let port = Arc::new(FakePort::default());
     let mut auth = Auth::new(db.db().clone(), cfg, Arc::new(MemorySender::default())).unwrap();
+    if !sign_in {
+        auth = auth.without_telegram_sign_in();
+    }
     if support {
         auth = auth.with_support(
             port.clone(),
@@ -267,4 +274,22 @@ async fn without_support_the_bot_only_signs_in() {
     let (st, v) = e.post("hook-secret", private(2, None, "en")).await;
     assert_eq!((st, v), (StatusCode::OK, Value::Null));
     assert_eq!(e.calls(), 0);
+}
+
+#[tokio::test]
+async fn a_bot_without_sign_in_never_talks_about_it() {
+    let e = env_with(true, false).await;
+    let link = private(1, Some("/start spring-sale"), "en");
+    let (_, plain) = e
+        .post("hook-secret", private(2, Some("/start"), "en"))
+        .await;
+    let (_, v) = e.post("hook-secret", link.clone()).await;
+    assert_eq!(text_of(&v), text_of(&plain), "the support introduction");
+    assert_eq!(e.calls(), 0);
+
+    let e = env_with(false, false).await;
+    for update in [link, private(3, Some("hello"), "en")] {
+        let (st, v) = e.post("hook-secret", update).await;
+        assert_eq!((st, v), (StatusCode::OK, Value::Null));
+    }
 }

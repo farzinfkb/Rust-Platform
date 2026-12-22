@@ -75,7 +75,8 @@ pub async fn prune(auth: &Auth) -> Result<Pruned, sqlx::Error> {
 
 /// Deletes the dead sessions, except the latest of every user. The kept ones stay in the range for
 /// ever, so the pages walk over them once instead of every batch starting at the oldest again. A page
-/// is only read; nothing but the rows to delete is locked or written.
+/// is only read; nothing but the rows to delete is locked or written, and a row somebody else holds
+/// (an account erasure deletes them all) is left for the next run.
 async fn sessions(auth: &Auth) -> Result<u64, sqlx::Error> {
     let mut after = (DateTime::<Utc>::UNIX_EPOCH, Uuid::nil());
     let mut total = 0;
@@ -86,12 +87,13 @@ async fn sessions(auth: &Auth) -> Result<u64, sqlx::Error> {
                    SELECT id, user_id, last_seen_at, expires_at FROM auth.sessions
                     WHERE expires_at < now() - interval '90 days' AND (expires_at, id) > ($1, $2)
                     ORDER BY expires_at, id LIMIT $3),
-                 gone AS (
-                   DELETE FROM auth.sessions s USING page p
-                    WHERE s.id = p.id
-                      AND EXISTS (SELECT 1 FROM auth.sessions n
+                 dead AS (
+                   SELECT s.id FROM auth.sessions s JOIN page p ON p.id = s.id
+                    WHERE EXISTS (SELECT 1 FROM auth.sessions n
                                    WHERE n.user_id = p.user_id AND n.last_seen_at > p.last_seen_at)
-                   RETURNING s.id),
+                      FOR UPDATE OF s SKIP LOCKED),
+                 gone AS (
+                   DELETE FROM auth.sessions WHERE id IN (SELECT id FROM dead) RETURNING id),
                  last AS (SELECT expires_at, id FROM page ORDER BY expires_at DESC, id DESC LIMIT 1)
                  SELECT (SELECT count(*) FROM page), (SELECT count(*) FROM gone),
                         (SELECT expires_at FROM last), (SELECT id FROM last)",

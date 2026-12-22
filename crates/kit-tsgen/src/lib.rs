@@ -13,13 +13,14 @@
 //! default `fs` feature.
 
 mod aliases;
+mod error;
 mod refs;
 
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 
 use serde_json::{Map, Value};
 
+pub use error::Error;
 use refs::{BadRef, bad_ref, percent_decoded, ref_type};
 
 const METHODS: [&str; 8] = [
@@ -440,6 +441,23 @@ impl<'a> Gen<'a> {
             .and_then(Value::as_object)
             .filter(|p| !p.is_empty());
         let extra = o.get("additionalProperties");
+        // A map with number keys: schemars writes the values under a pattern of the key.
+        let patterns = o.get("patternProperties").and_then(Value::as_object);
+        if let (None, Some(patterns)) = (props, patterns.filter(|p| !p.is_empty())) {
+            let mut types: Vec<String> = Vec::new();
+            for schema in patterns.values() {
+                let t = self.ty(schema, ind + 1).0;
+                if !types.contains(&t) {
+                    types.push(t);
+                }
+            }
+            return atom(format!(
+                "{{\n{}[key: string]: {};\n{}}}",
+                pad(ind + 1),
+                types.join(" | "),
+                pad(ind)
+            ));
+        }
         let Some(props) = props else {
             return match extra {
                 Some(Value::Bool(false)) => atom("Record<string, never>"),
@@ -819,51 +837,16 @@ fn types_of(o: &Map<String, Value>) -> Vec<&str> {
     match o.get("type") {
         Some(Value::String(t)) => vec![t.as_str()],
         Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
-        _ if o.contains_key("properties") || o.contains_key("additionalProperties") => {
+        _ if ["properties", "additionalProperties", "patternProperties"]
+            .iter()
+            .any(|k| o.contains_key(*k)) =>
+        {
             vec!["object"]
         }
         _ if o.contains_key("items") || o.contains_key("prefixItems") => vec!["array"],
         _ => vec![],
     }
 }
-
-/// Why a document could not be turned into types.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Error {
-    /// the document is not a JSON object
-    NotAnObject,
-    /// no `openapi` version string, or one that is not 3.x
-    UnsupportedVersion(String),
-    /// A `$ref` that points inside a component's schema, such as
-    /// `#/components/schemas/User/properties/name`.
-    InnerRef(String),
-    /// A `$ref` to anything but an existing component of the same document
-    /// (`#/components/<section>/<name>`).
-    UnknownRef(String),
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::NotAnObject => f.write_str("the OpenAPI document is not a JSON object"),
-            Error::UnsupportedVersion(v) if v.is_empty() => {
-                f.write_str("the document has no `openapi` version")
-            }
-            Error::UnsupportedVersion(v) => {
-                write!(f, "unsupported OpenAPI version `{v}` (3.x only)")
-            }
-            Error::InnerRef(r) => {
-                write!(
-                    f,
-                    "`{r}` points inside a schema: give that part a name of its own"
-                )
-            }
-            Error::UnknownRef(r) => write!(f, "`{r}` is no component of this document"),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
 
 /// TypeScript declarations (the text of a `.d.ts` file) for an OpenAPI 3.x document.
 ///
@@ -998,6 +981,14 @@ mod tests {
         assert_eq!(
             ty(json!({"type": ["object", "null"], "additionalProperties": {"type": "string"}})),
             "{\n    [key: string]: string;\n} | null"
+        );
+        // A map with integer keys, as schemars writes it.
+        assert_eq!(
+            ty(json!({
+                "type": "object", "additionalProperties": false,
+                "patternProperties": {"^\\d+$": {"type": "string"}}
+            })),
+            "{\n    [key: string]: string;\n}"
         );
     }
 

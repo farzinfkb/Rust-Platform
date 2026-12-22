@@ -250,6 +250,9 @@ impl<C> Inbox<C> {
 
 async fn connect(pool: &sqlx::PgPool) -> Result<PgListener, sqlx::Error> {
     let mut l = PgListener::connect_with(pool).await?;
+    // [`listen_loop`] replaces a lost connection itself. sqlx would do it inside the wait, where the
+    // time limit can cut it off and nobody learns that notifications were lost.
+    l.eager_reconnect(false);
     l.listen(CHANNEL).await?;
     Ok(l)
 }
@@ -295,9 +298,10 @@ async fn listen_loop(
             };
             match received {
                 Ok(Some(n)) => hub.send(Signal::parse(n.payload())),
-                // The connection dropped; sqlx has reconnected it, but anything sent in the gap
-                // is gone.
-                Ok(None) => hub.send(Signal::All),
+                Ok(None) => {
+                    tracing::warn!("inbox listener lost its connection");
+                    break;
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, "inbox listener lost its connection");
                     break;
@@ -694,6 +698,52 @@ mod tests {
             .unwrap();
         task.abort();
         drop(conn);
+        t.cleanup().await;
+    }
+
+    /// The reconnect may take longer than the wait for a notification; it must still be announced.
+    #[tokio::test]
+    async fn a_slow_reconnect_is_announced() {
+        let t = kit_db::testing::TestDb::new(&[]).await;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with((*t.db().pool().connect_options()).clone())
+            .await
+            .unwrap();
+        let hub = Arc::new(Hub::new());
+        let mut all = hub.all.subscribe();
+        let mut first = connect(&pool).await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut first)
+            .await
+            .unwrap();
+        let task = {
+            let (pool, hub) = (pool.clone(), Arc::clone(&hub));
+            let (after, answer) = (Duration::from_millis(300), Duration::from_secs(5));
+            tokio::spawn(async move { listen_loop(&pool, &hub, Some(first), after, answer).await })
+        };
+        // Queued before the listener, so it gets the only connection once that is lost.
+        let waiting = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.acquire().await.unwrap() }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        sqlx::query("SELECT pg_terminate_backend($1)")
+            .bind(pid)
+            .execute(t.db().pool())
+            .await
+            .unwrap();
+        let held = waiting.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!all.has_changed().unwrap(), "there is no connection yet");
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(10), all.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        task.abort();
+        let _ = task.await;
+        pool.close().await;
         t.cleanup().await;
     }
 }

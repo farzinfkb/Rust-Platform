@@ -75,9 +75,9 @@ pub trait InvoicePort: Send + Sync {
     ) -> Result<bool, SettleError>;
 
     /// [`InvoicePort::settle`] for exactly `total`, all that `payer` paid (the gateway part plus the
-    /// wallet part). The implementation locks the invoice first, then compares: `NotFound` when it
-    /// is not `payer`'s, `AmountMismatch` when the amount still to pay is not `total`; nothing is
-    /// changed then. Default: an error, so an implementation that cannot check never passes for one
+    /// wallet part). The implementation locks the invoice first, then checks in this order: `NotFound`
+    /// when it is not `payer`'s; `Ok(false)` when it is already paid, as after a repeated callback;
+    /// `AmountMismatch` when the amount to pay is not `total`. Nothing is changed in these cases. Default: an error, so an implementation that cannot check never passes for one
     /// that did.
     async fn settle_exact(
         &self,

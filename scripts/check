@@ -18,7 +18,7 @@
 # skips it instead (not valid before a tag).
 #
 # Machine-local settings (consumers, interim sources, brand words) live in .dev/gate.env, a shell
-# file outside git; values already in the environment win.
+# file outside git. Write them as `: "${NAME:=value}"`, so that values already in the environment win.
 #
 # Disk: each consumer build needs several GB. The gate refuses to start below MIN_FREE_GB
 # (default 15) and deletes each consumer's build output when that consumer is done

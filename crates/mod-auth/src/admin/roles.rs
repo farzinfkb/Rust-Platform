@@ -6,7 +6,7 @@
 //! permissions) is fixed. Built-in staff roles (`support`, `hr_manager`) cannot be renamed or
 //! deleted, and their permissions change only at the hand of a caller holding every permission.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use axum::{
     Json,
@@ -36,7 +36,6 @@ pub(super) struct RoleRow {
     pub perms: Vec<String>,
     pub built_in: bool,
     pub created_at: DateTime<Utc>,
-    pub members: i64,
 }
 
 type Tuple = (
@@ -48,12 +47,10 @@ type Tuple = (
     Vec<String>,
     bool,
     DateTime<Utc>,
-    i64,
 );
 
 const SELECT: &str =
-    "SELECT r.id, r.name, r.description, r.staff, r.all_perms, r.perms, r.built_in,
-    r.created_at, (SELECT count(*) FROM auth.user_roles ur WHERE ur.role_id = r.id)
+    "SELECT r.id, r.name, r.description, r.staff, r.all_perms, r.perms, r.built_in, r.created_at
     FROM auth.roles r";
 
 fn row(t: Tuple) -> RoleRow {
@@ -66,7 +63,6 @@ fn row(t: Tuple) -> RoleRow {
         perms: t.5,
         built_in: t.6,
         created_at: t.7,
-        members: t.8,
     }
 }
 
@@ -108,7 +104,28 @@ pub(super) fn effective(auth: &Auth, r: &RoleRow) -> BTreeSet<String> {
     declared(auth, r.all_perms, &r.perms)
 }
 
-fn view(auth: &Auth, r: &RoleRow) -> RoleView {
+/// How many accounts hold each of `roles`. Only for answers that show it: every customer counts for
+/// the customer role.
+async fn members(conn: &mut Conn, roles: &[Uuid]) -> Result<HashMap<Uuid, i64>, ApiError> {
+    let counts: Vec<(Uuid, i64)> = kit_db::sqlx::query_as(
+        "SELECT r.id, (SELECT count(*) FROM auth.user_roles ur WHERE ur.role_id = r.id)
+           FROM unnest($1::uuid[]) r (id)",
+    )
+    .bind(roles)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    Ok(counts.into_iter().collect())
+}
+
+/// The role as the API shows it, read back on `conn`.
+async fn load_view(auth: &Auth, conn: &mut Conn, id: Uuid) -> Result<RoleView, ApiError> {
+    let r = by_id(conn, id, false).await?;
+    let count = members(conn, &[id]).await?;
+    Ok(view(auth, &r, count.get(&id).copied().unwrap_or(0)))
+}
+
+fn view(auth: &Auth, r: &RoleRow, member_count: i64) -> RoleView {
     RoleView {
         id: r.id,
         name: r.name.clone(),
@@ -117,7 +134,7 @@ fn view(auth: &Auth, r: &RoleRow) -> RoleView {
         all_permissions: r.all_perms,
         staff: r.staff,
         built_in: r.built_in,
-        member_count: r.members,
+        member_count,
         created_at: r.created_at,
     }
 }
@@ -228,13 +245,20 @@ where
 {
     caller.require_any(&[ROLES_MANAGE, STAFF_MANAGE])?;
     let auth = Auth::from_ref(&s);
+    let mut conn = auth.db().pool().acquire().await.map_err(db_err)?;
     let rows: Vec<Tuple> = kit_db::sqlx::query_as(kit_db::sqlx::AssertSqlSafe(format!(
         "{SELECT} ORDER BY r.built_in DESC, r.name"
     )))
-    .fetch_all(auth.db().pool())
+    .fetch_all(&mut *conn)
     .await
     .map_err(db_err)?;
-    let results: Vec<RoleView> = rows.into_iter().map(|t| view(&auth, &row(t))).collect();
+    let rows: Vec<RoleRow> = rows.into_iter().map(row).collect();
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+    let counts = members(&mut conn, &ids).await?;
+    let results: Vec<RoleView> = rows
+        .iter()
+        .map(|r| view(&auth, r, counts.get(&r.id).copied().unwrap_or(0)))
+        .collect();
     let count = i64::try_from(results.len()).unwrap_or(i64::MAX);
     Ok(Json(RolePage { results, count }))
 }
@@ -251,8 +275,8 @@ where
     caller.require_any(&[ROLES_MANAGE, STAFF_MANAGE])?;
     let auth = Auth::from_ref(&s);
     let mut conn = auth.db().pool().acquire().await.map_err(db_err)?;
-    let r = by_id(&mut conn, parse_id(&id)?, false).await?;
-    Ok(Json(view(&auth, &r)))
+    let id = parse_id(&id)?;
+    load_view(&auth, &mut conn, id).await.map(Json)
 }
 
 pub(crate) async fn permissions<S>(
@@ -320,9 +344,9 @@ where
         json!({"name": name, "permissions": list}),
     )
     .await?;
-    let r = by_id(&mut tx, id, false).await?;
+    let created = load_view(&auth, &mut tx, id).await?;
     tx.commit().await.map_err(db_err)?;
-    let mut resp = (StatusCode::CREATED, Json(view(&auth, &r))).into_response();
+    let mut resp = (StatusCode::CREATED, Json(created)).into_response();
     if let Ok(v) = HeaderValue::from_str(&format!("/api/v1/admin/roles/{id}")) {
         resp.headers_mut().insert(header::LOCATION, v);
     }
@@ -417,9 +441,9 @@ where
         )
         .await?;
     }
-    let r = by_id(&mut tx, id, false).await?;
+    let updated = load_view(&auth, &mut tx, id).await?;
     tx.commit().await.map_err(db_err)?;
-    Ok(Json(view(&auth, &r)))
+    Ok(Json(updated))
 }
 
 pub(crate) async fn remove<S>(
@@ -440,7 +464,14 @@ where
     }
     guard_own_role(&auth, &mut tx, &caller, &role).await?;
     let in_use = || conflict("role_in_use", "The role still has members");
-    if role.members > 0 {
+    let held: bool = kit_db::sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM auth.user_roles WHERE role_id = $1)",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    if held {
         return Err(in_use());
     }
     kit_db::sqlx::query("DELETE FROM auth.roles WHERE id = $1")
@@ -448,7 +479,7 @@ where
         .execute(&mut *tx)
         .await
         .map_err(|e| {
-            // A grant of the role committed after the members were counted.
+            // A grant of the role committed after the look at its members.
             if is_foreign_key_violation(&e) {
                 in_use()
             } else {

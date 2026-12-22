@@ -258,3 +258,23 @@ async fn a_dead_route_opens_the_breaker_when_the_total_timeout_is_the_shorter_on
     let h = e.health();
     assert!(h.len() == 1 && h[0].open, "{h:?}");
 }
+
+/// Following one would reach an address nobody checked, a private one after a `public_only` request too.
+#[tokio::test]
+async fn a_redirect_is_returned_not_followed() {
+    let inner = spawn(Mode::Respond("200 OK", "secret")).await;
+    let outer = spawn(Mode::Redirect(inner.addr)).await;
+    let relayed = format!(
+        "{}\n[[rules]]\nhosts = [\"blocked.example\"]\nroutes = [\"a\"]\n",
+        relay("a", outer.addr, "alice", "pw-a"),
+    );
+    let direct = format!("http://{}/", outer.addr);
+    for (cfg, url) in [
+        ("", direct.as_str()),
+        (relayed.as_str(), "http://blocked.example/"),
+    ] {
+        let resp = egress(cfg).get(url).unwrap().send().await.unwrap();
+        assert_eq!(resp.status(), 302, "{url}");
+    }
+    assert_eq!((outer.hits(), inner.hits()), (2, 0));
+}

@@ -21,6 +21,8 @@ use tokio::{
 pub enum Mode {
     /// Reply with this status line and body.
     Respond(&'static str, &'static str),
+    /// Redirect to this path-less address.
+    Redirect(SocketAddr),
     /// Accept, read, never answer.
     Hang,
 }
@@ -87,6 +89,13 @@ pub async fn spawn(mode: Mode) -> TestServer {
                         let resp = format!(
                             "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                             body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.shutdown().await;
+                    }
+                    Mode::Redirect(to) => {
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nlocation: http://{to}/\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
                         );
                         let _ = sock.write_all(resp.as_bytes()).await;
                         let _ = sock.shutdown().await;

@@ -408,6 +408,13 @@ async fn unreachable_provider_and_bad_requests() {
         c.complete(r).await.unwrap_err(),
         LlmError::InvalidRequest(_)
     ));
+    // An unfinished answer to go on with: the newer models refuse it.
+    let mut r = request();
+    r.messages.push(LlmMessage::assistant("{"));
+    assert!(matches!(
+        c.complete(r).await.unwrap_err(),
+        LlmError::InvalidRequest(_)
+    ));
     let mut r = request();
     r.max_tokens = 0;
     assert!(matches!(

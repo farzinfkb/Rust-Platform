@@ -183,7 +183,7 @@ widths.
   sweep makes their renditions again and the job replaces the old files.
 - No API change. Consumers only move the tag; the sweep re-runs on the next deploy.
 
-
+## v0.2.3 — 2026-12-20
 
 New crate `mod-inbox`, moved from the web shop `5e27c617` and made generic over the app's
 notification kinds, broadcast audiences and link prefix (contract:
@@ -245,7 +245,7 @@ Additive:
 
 **Breaking — what consumers change:**
 
-- `kit_db::migrate::ModuleMigrations` has a new field `baseline`: add `baseline: None,` to each
+- `kit_db::ModuleMigrations` has a new field `baseline`: add `baseline: None,` to each
   struct literal, or use `ModuleMigrations::new(schema, items)`.
 - `mod_settings::Settings` is now `Settings<C: SettingsCatalog>`: `Settings::new(db, catalog,
   lists)`, `routes::<State, C>()`. The shop group types (`SiteGroup`, `SiteBrand`, …), their

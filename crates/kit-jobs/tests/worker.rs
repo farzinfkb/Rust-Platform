@@ -333,3 +333,63 @@ async fn a_handler_stops_when_its_lease_cannot_be_renewed() {
     h.await.unwrap();
     db.drop_db().await;
 }
+
+#[tokio::test]
+async fn a_database_that_does_not_answer_does_not_hold_the_shutdown_up() {
+    let db = TestDb::new().await;
+    let mut tx = db.pool.begin().await.unwrap();
+    // The reaper and the claim wait for this lock.
+    sqlx::query("LOCK TABLE kit_jobs.jobs IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for reap in [Duration::from_millis(100), Duration::from_secs(3600)] {
+        let cancel = CancellationToken::new();
+        let w = fast_worker(&db.pool)
+            .reap_interval(reap)
+            .shutdown_grace(Duration::from_millis(300))
+            .register("k", |_, _| async { Ok(()) });
+        let h = tokio::spawn(w.run(cancel.clone()));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), h)
+            .await
+            .expect("the worker returns")
+            .unwrap();
+    }
+    drop(tx);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_claim_answered_after_its_lease_is_not_run() {
+    let db = TestDb::new().await;
+    enqueue(&db.pool, Job::new("k", json!({}))).await.unwrap();
+    // The claim takes longer than the lease it asks for.
+    sqlx::raw_sql(
+        "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN IF NEW.status = 'running' THEN PERFORM pg_sleep(0.5); END IF; RETURN NEW; END $$;
+         CREATE TRIGGER slow BEFORE UPDATE ON kit_jobs.jobs FOR EACH ROW EXECUTE FUNCTION slow();",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let ran = Arc::new(Mutex::new(false));
+    let seen = Arc::clone(&ran);
+    let cancel = CancellationToken::new();
+    let w = fast_worker(&db.pool)
+        .lease(Duration::from_millis(200))
+        .register("k", move |_, _| {
+            *seen.lock().unwrap() = true;
+            async { Ok(()) }
+        });
+    let h = tokio::spawn(w.run(cancel.clone()));
+    wait_for("a claim", || async {
+        count(&db.pool, "attempts > 0").await == 1
+    })
+    .await;
+    cancel.cancel();
+    h.await.unwrap();
+    assert!(!*ran.lock().unwrap());
+    db.drop_db().await;
+}

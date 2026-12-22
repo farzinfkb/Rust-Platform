@@ -3234,6 +3234,63 @@ async fn a_stranger_cannot_use_up_the_codes_or_the_guesses_of_a_phone_number() {
     assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
 }
 
+#[tokio::test]
+async fn one_stranger_cannot_fill_the_daily_limit_on_wrong_codes() {
+    let e = env().await;
+    let at = |ip: &str| Client {
+        ip: Some(ip.into()),
+        ..Client::default()
+    };
+    let (mut stranger, mut owner) = (at("203.0.113.7"), at("198.51.100.1"));
+    for c in [&mut stranger, &mut owner] {
+        c.call(&e.app, "GET", "/api/v1/public/config", None).await;
+    }
+    let mut refused = 0;
+    for _ in 0..6 {
+        assert_eq!(
+            request_code(&e, &mut stranger, OLD_PHONE).await,
+            StatusCode::OK
+        );
+        let code = code_for(&e, Identifier::Phone(OLD_INTL.into()));
+        let wrong = if code == "000000" { "111111" } else { "000000" };
+        for _ in 0..5 {
+            let st = verify_code(&e, &mut stranger, wrong).await;
+            refused += u32::from(st == StatusCode::TOO_MANY_REQUESTS);
+        }
+        // As if the code had expired before the next one was asked for.
+        kit_db::sqlx::query("UPDATE auth.otp_challenges SET expires_at = now()")
+            .execute(e.auth.db().pool())
+            .await
+            .expect("expire");
+    }
+    assert_eq!(refused, 20, "ten wrong codes a day from one network");
+    assert_eq!(
+        request_code(&e, &mut owner, OLD_PHONE).await,
+        StatusCode::OK
+    );
+    let code = code_for(&e, Identifier::Phone(OLD_INTL.into()));
+    assert_eq!(verify_code(&e, &mut owner, &code).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_wrong_code_counts_for_every_open_code_it_was_compared_with() {
+    let e = env().await;
+    let mut c = Client::default();
+    c.call(&e.app, "GET", "/api/v1/public/config", None).await;
+    for _ in 0..3 {
+        assert_eq!(request_code(&e, &mut c, OLD_PHONE).await, StatusCode::OK);
+    }
+    // Longer than a code: equal to none of the three.
+    verify_code(&e, &mut c, "0000000").await;
+    let counted: Vec<i32> = kit_db::sqlx::query_scalar(
+        "SELECT count FROM auth.rate_limits WHERE key LIKE 'otp-guess%' ORDER BY count",
+    )
+    .fetch_all(e.auth.db().pool())
+    .await
+    .expect("counters");
+    assert_eq!(counted, [1, 3]);
+}
+
 async fn request_code(e: &Env, c: &mut Client, phone: &str) -> StatusCode {
     kit_db::sqlx::query("DELETE FROM auth.rate_limits WHERE key LIKE 'otp-cool:%'")
         .execute(e.auth.db().pool())
@@ -3288,7 +3345,7 @@ async fn wrong_codes_are_limited_over_all_codes_but_not_for_a_network_the_owner_
         verify_code(&e, &mut stranger, wrong).await,
         StatusCode::UNPROCESSABLE_ENTITY
     );
-    fill(&e, "otp-guess:", 50).await;
+    fill(&e, "otp-guess:", 100).await;
     // Every request over all networks is used up as well.
     fill(&e, "otp-id:", 1000).await;
 

@@ -528,7 +528,14 @@ impl Smtp {
         let mut builder = Message::builder()
             .from(self.from.clone())
             .to(to)
-            .subject(subject);
+            .subject(subject)
+            // Set here, once per message: a copy sent through the second transport is recognised as the
+            // same mail, and servers that do not add one themselves do not pass it on without.
+            .message_id(Some(format!(
+                "<{}@{}>",
+                kit_db::new_id().simple(),
+                self.from.email.domain()
+            )));
         if let Some(url) = unsubscribe_url {
             builder = builder
                 .raw_header(HeaderValue::new(
@@ -959,6 +966,11 @@ mod tests {
         assert!(head.contains("To: User@Example.org"), "{head}");
         assert!(head.contains("Subject: "), "{head}");
         assert!(head.contains("MIME-Version: 1.0"), "{head}");
+        let id = head.lines().find_map(|l| l.strip_prefix("Message-ID: "));
+        assert!(
+            id.is_some_and(|i| i.starts_with('<') && i.ends_with("@example.com>")),
+            "{head}"
+        );
         assert!(head.contains("multipart/alternative"), "{head}");
         assert!(raw.contains("text/plain"));
         assert!(raw.contains("text/html"));

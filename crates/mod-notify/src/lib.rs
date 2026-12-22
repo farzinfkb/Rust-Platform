@@ -27,6 +27,7 @@ mod campaign;
 mod campaign_admin;
 mod campaign_audience;
 mod campaign_run;
+mod campaign_trouble;
 mod catalog;
 mod kavenegar;
 mod mail;
@@ -559,6 +560,8 @@ where
             "public-unsubscribe",
             "HTML page asking the customer to confirm leaving marketing e-mail (changes nothing; link scanners may open it); 400 page for a bad token",
         )
+        .html_page()
+        .errors(UNSUBSCRIBE_ERRORS)
         .no_mcp(),
         Route::new(
             Method::Post,
@@ -573,6 +576,7 @@ where
         )
         .no_csrf()
         .returns::<UnsubscribeResult>(200, unsubscribe::result_example)
+        .html_page()
         .errors(UNSUBSCRIBE_ERRORS)
         .no_mcp(),
     ]

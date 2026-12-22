@@ -64,7 +64,7 @@ impl LlmMessage {
 pub struct LlmRequest {
     /// Instructions for the model (may be empty).
     pub system: String,
-    /// Alternating turns, the first one from the user.
+    /// Alternating turns, the first and the last one from the user.
     pub messages: Vec<LlmMessage>,
     /// Upper bound of generated tokens (required by every provider). A model that thinks before it
     /// answers spends them on that too: with a low limit the answer may be cut or empty, with

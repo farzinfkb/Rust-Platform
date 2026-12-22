@@ -208,6 +208,7 @@ struct Opts {
     channels: Vec<&'static str>,
     google: bool,
     telegram: bool,
+    support_only: bool,
     kyc_level: Option<u8>,
     refetch_secs: Option<u64>,
 }
@@ -218,6 +219,7 @@ impl Default for Opts {
             channels: vec!["email", "sms"],
             google: true,
             telegram: false,
+            support_only: false,
             kyc_level: None,
             refetch_secs: None,
         }
@@ -257,6 +259,9 @@ async fn env_with(o: Opts) -> Env {
     let mut auth = Auth::new(db.db().clone(), cfg, sender.clone()).expect("auth");
     if let Some(level) = o.kyc_level {
         auth = auth.with_kyc(Arc::new(KycLevel(level)));
+    }
+    if o.support_only {
+        auth = auth.without_telegram_sign_in();
     }
     if o.google {
         let mut g = GoogleConfig::new(CLIENT_ID, CLIENT_SECRET, REDIRECT);
@@ -1665,12 +1670,14 @@ async fn the_only_sign_in_method_cannot_be_unlinked() {
 
 #[tokio::test]
 async fn telegram_counts_as_another_method_only_when_configured() {
-    for (telegram, want) in [
-        (true, StatusCode::NO_CONTENT),
-        (false, StatusCode::CONFLICT),
+    for (telegram, support_only, want) in [
+        (true, false, StatusCode::NO_CONTENT),
+        (true, true, StatusCode::CONFLICT),
+        (false, false, StatusCode::CONFLICT),
     ] {
         let e = env_with(Opts {
             telegram,
+            support_only,
             ..Opts::default()
         })
         .await;
@@ -1690,7 +1697,10 @@ async fn telegram_counts_as_another_method_only_when_configured() {
         .await
         .expect("telegram");
         let a = c.call(&e.app, "DELETE", "/api/v1/me/google", None).await;
-        assert_eq!(a.status, want, "telegram configured: {telegram}");
+        assert_eq!(
+            a.status, want,
+            "telegram: {telegram}, support only: {support_only}"
+        );
     }
 }
 

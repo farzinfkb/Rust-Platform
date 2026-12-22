@@ -81,6 +81,28 @@ fn summary(r: Row) -> AdminUserSummary {
     }
 }
 
+/// The condition for the status in `$6`. Every filter has a text of its own, so that each can use its
+/// index; one text for all cases (`$6 IS NULL OR ...`) reads every account.
+fn status_filter(status: Option<&str>) -> &'static str {
+    match status {
+        None => "$6::text IS NULL",
+        Some("active") => "u.status = $6::text",
+        // The second half is what lets the partial index `users_not_active` serve.
+        Some(_) => "(u.status = $6::text AND u.status <> 'active')",
+    }
+}
+
+/// The condition for the `staff` filter in `$7`.
+fn staff_filter(staff: Option<bool>) -> &'static str {
+    match staff {
+        None => "$7::bool IS NULL",
+        Some(true) => "($7::bool AND u.id IN (SELECT user_id FROM auth.staff_credentials))",
+        Some(false) => {
+            "(NOT $7::bool AND NOT EXISTS (SELECT 1 FROM auth.staff_credentials c WHERE c.user_id = u.id))"
+        }
+    }
+}
+
 pub(crate) async fn list<S>(
     State(s): State<S>,
     Query(q): Query<UserListQuery>,
@@ -115,8 +137,9 @@ where
         "num_nonnulls($1::text, $2::text, $3::text, $4::text, $5::uuid) = 0".to_owned()
     };
     let filter = format!(
-        "{matches} AND ($6::text IS NULL OR u.status = $6)
-         AND ($7::bool IS NULL OR EXISTS (SELECT 1 FROM auth.staff_credentials c WHERE c.user_id = u.id) = $7)"
+        "{matches} AND {} AND {}",
+        status_filter(q.status.as_deref()),
+        staff_filter(q.staff)
     );
     let count: i64 = kit_db::sqlx::query_scalar(kit_db::sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM auth.users u WHERE {filter}"
@@ -562,4 +585,58 @@ where
     .await?;
     tx.commit().await.map_err(db_err)?;
     Ok(Json(Revoked { revoked }))
+}
+
+#[cfg(test)]
+mod tests {
+    use kit_db::sqlx::{self, AssertSqlSafe};
+
+    /// Reads the plans of the lookups a large customer base would slow down.
+    #[tokio::test]
+    async fn rare_accounts_and_role_members_are_found_by_index() {
+        let db = kit_db::testing::TestDb::new(&[&crate::MIGRATIONS]).await;
+        let mut tx = db.db().pool().begin().await.expect("tx");
+        sqlx::raw_sql(
+            "INSERT INTO auth.users (id, display_name, status)
+             SELECT gen_random_uuid(), 'n' || n, CASE WHEN n % 1000 = 0 THEN 'blocked' ELSE 'active' END
+               FROM generate_series(1, 20000) n;
+             INSERT INTO auth.user_roles (user_id, role_id)
+             SELECT u.id, r.id FROM auth.users u, auth.roles r WHERE r.name = 'customer';
+             INSERT INTO auth.staff_credentials (user_id, email, password_hash, totp_sealed)
+             SELECT id, id || '@example.test', 'x', 'x' FROM auth.users ORDER BY id LIMIT 5;
+             ANALYZE auth.users;
+             ANALYZE auth.user_roles;
+             ANALYZE auth.staff_credentials;",
+        )
+        .execute(&mut *tx)
+        .await
+        .expect("rows");
+        let page = |filter: &str| {
+            format!(
+                "SELECT u.id FROM auth.users u WHERE {filter}
+                  ORDER BY u.created_at DESC, u.id DESC LIMIT 20"
+            )
+        };
+        let blocked = super::status_filter(Some("blocked")).replace("$6", "'blocked'");
+        let staff = super::staff_filter(Some(true)).replace("$7", "true");
+        for (sql, index) in [
+            (page(&blocked), "users_not_active"),
+            (page(&staff), "users_pkey"),
+            (
+                "SELECT 1 FROM auth.user_roles WHERE role_id = '00000000-0000-0000-0000-000000000001'"
+                    .to_owned(),
+                "user_roles_role",
+            ),
+        ] {
+            let plan: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!("EXPLAIN {sql}")))
+                .fetch_all(&mut *tx)
+                .await
+                .expect("plan");
+            let plan = plan.join("\n");
+            assert!(plan.contains(index), "{index}:\n{plan}");
+            assert!(!plan.contains("Seq Scan on users"), "{plan}");
+        }
+        drop(tx);
+        db.cleanup().await;
+    }
 }

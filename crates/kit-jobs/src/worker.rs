@@ -243,25 +243,45 @@ impl Worker {
         let this = Arc::new(self);
         let mut set: JoinSet<()> = JoinSet::new();
         let mut last_reap: Option<Instant> = None;
+        // Ends `shutdown_grace` after the shutdown began.
+        let grace_over = async {
+            cancel.cancelled().await;
+            tokio::time::sleep(this.shutdown_grace).await;
+        };
+        tokio::pin!(grace_over);
 
         while !cancel.is_cancelled() {
             while set.try_join_next().is_some() {}
 
             if last_reap.is_none_or(|t| t.elapsed() >= this.reap_interval) {
                 last_reap = Some(Instant::now());
-                if let Err(e) = reap_expired(&this.pool).await {
-                    tracing::error!(error = %e, "kit-jobs reap failed");
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    reaped = reap_expired(&this.pool) => if let Err(e) = reaped {
+                        tracing::error!(error = %e, "kit-jobs reap failed");
+                    }
                 }
             }
 
             let free = this.concurrency.saturating_sub(set.len());
             if free > 0 {
-                match this.claim(&kinds, free).await {
+                // The lease runs from the claim in the database, which is no earlier than this.
+                let asked = tokio::time::Instant::now();
+                let claimed = tokio::select! {
+                    biased;
+                    claimed = this.claim(&kinds, free) => claimed,
+                    // Jobs it may still have claimed are reclaimed when their lease ends.
+                    () = &mut grace_over => {
+                        tracing::warn!("kit-jobs shutdown grace exceeded; the claim got no answer");
+                        return;
+                    }
+                };
+                match claimed {
                     Ok(claimed) => {
                         for c in claimed {
                             let w = Arc::clone(&this);
                             let token = cancel.clone();
-                            set.spawn(async move { w.execute(c, token).await });
+                            set.spawn(async move { w.execute(c, asked, token).await });
                         }
                     }
                     Err(e) => tracing::error!(error = %e, "kit-jobs claim failed"),
@@ -285,11 +305,12 @@ impl Worker {
             }
         }
 
-        let drain = async { while set.join_next().await.is_some() {} };
-        if tokio::time::timeout(this.shutdown_grace, drain)
-            .await
-            .is_err()
-        {
+        let drained = tokio::select! {
+            biased;
+            () = async { while set.join_next().await.is_some() {} } => true,
+            () = &mut grace_over => false,
+        };
+        if !drained {
             tracing::warn!(
                 left = set.len(),
                 "kit-jobs shutdown grace exceeded; abandoning jobs"
@@ -323,7 +344,18 @@ impl Worker {
         .await
     }
 
-    async fn execute(&self, job: Claimed, shutdown: CancellationToken) {
+    /// Runs one claimed job. `asked` is when the claim was sent: the lease is counted from there.
+    async fn execute(
+        &self,
+        job: Claimed,
+        asked: tokio::time::Instant,
+        shutdown: CancellationToken,
+    ) {
+        let mut lease_end = asked + self.lease;
+        if lease_end <= tokio::time::Instant::now() {
+            tracing::warn!(job = %job.id, "kit-jobs claim answered after its lease; not started");
+            return;
+        }
         let Some(handler) = self.handlers.get(&job.kind).cloned() else {
             return;
         };
@@ -342,10 +374,13 @@ impl Worker {
         let mut handle = AbortOnDrop(tokio::spawn(async move { handler(ctx, payload).await }));
         let mut beat = tokio::time::interval(self.lease / 3);
         beat.tick().await;
-        let mut lease_end = tokio::time::Instant::now() + self.lease;
         let outcome = loop {
             tokio::select! {
                 res = &mut handle.0 => break res,
+                () = tokio::time::sleep_until(lease_end) => {
+                    tracing::warn!(job = %job.id, "kit-jobs lease ran out; handler stopped");
+                    return;
+                }
                 _ = beat.tick() => {
                     let asked = tokio::time::Instant::now();
                     let renewal = self.renew(job.id, job.attempts);
@@ -364,10 +399,6 @@ impl Worker {
                         }
                         Err(e) => {
                             tracing::warn!(job = %job.id, error = %e, "kit-jobs lease renewal failed");
-                            if tokio::time::Instant::now() + self.lease / 3 > lease_end {
-                                tracing::warn!(job = %job.id, "kit-jobs lease ran out; handler stopped");
-                                return;
-                            }
                         }
                     }
                 }

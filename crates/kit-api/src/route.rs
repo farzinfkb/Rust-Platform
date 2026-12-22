@@ -125,6 +125,8 @@ pub struct Route<S> {
     pub stream: bool,
     /// The success body is a `text/csv` file download; `example` is a short sample of its text.
     pub csv: bool,
+    /// The success body is, or with `response` can also be, an HTML page. See [`Route::html_page`].
+    pub html: bool,
     /// False when the host's CSRF check lets the route through, see [`Route::no_csrf`].
     pub csrf: bool,
     /// The axum handler for `method`; [`Api::router`] wraps it in the access check.
@@ -164,6 +166,7 @@ impl<S> Route<S> {
             mcp: true,
             stream: false,
             csv: false,
+            html: false,
             csrf: true,
             handler,
         }
@@ -235,6 +238,15 @@ impl<S> Route<S> {
         self.response = Some(schema::<String>);
         self.example = Some(example);
         self.csv = true;
+        self
+    }
+
+    /// The success answer is an HTML page for a browser. Beside [`Route::returns`] both types are
+    /// documented; alone, the route's own errors are pages too.
+    #[must_use]
+    pub fn html_page(mut self) -> Self {
+        self.status = 200;
+        self.html = true;
         self
     }
 
@@ -458,9 +470,11 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
         router
     }
 
+    pub(crate) fn settings() -> SchemaSettings {
+        SchemaSettings::draft2020_12().with(|s| s.definitions_path = "#/components/schemas".into())
+    }
+
     pub(crate) fn generator() -> SchemaGenerator {
-        SchemaSettings::draft2020_12()
-            .with(|s| s.definitions_path = "#/components/schemas".into())
-            .into_generator()
+        Self::settings().into_generator()
     }
 }

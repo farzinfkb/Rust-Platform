@@ -1,7 +1,7 @@
 # Rust-Platform — architecture decisions
 
 Status: **locked** (owner approval 2026-12-20). Append-only: new decisions go at the end;
-superseded entries are struck, not deleted.
+the text of an older one stays, and the later entry names what it supersedes (§16 on §6, §18 on §1 and §15).
 
 Technical names (crates, schemas, tables, routes, env vars) never contain a brand.
 
@@ -18,7 +18,7 @@ Shared Rust kits and generic domain modules for several projects. Consumers toda
 | Social CRM | rewrite after the platform matures |
 
 Conventions are inherited from the web shop `docs/rebuild/decisions.md` §3–§7 (stack, module
-architecture, API contract = svelte-dashboard `docs/contract/api-contract.md`, data rules).
+architecture, API contract = the document of its front end, data rules).
 
 ## 2. Ownership
 
@@ -49,7 +49,7 @@ CHANGELOG.md
   Every breaking change is listed in `CHANGELOG.md` and announced to every consumer.
 - Code moved from a consumer is copied without history; the source commit is recorded in
   `CHANGELOG.md`.
-- `kit-api` changes reach FrontEnd's generated types through consumers, so they are additive only.
+- `kit-api` changes reach the front ends' generated types through consumers, so they are additive only.
 
 ## 5. Core and adapters
 
@@ -57,7 +57,7 @@ CHANGELOG.md
   building for `wasm32-unknown-unknown` with `--no-default-features`. The wasm32 check grows to
   more crates over time; separate core crates only if a real need appears.
 - Each module keeps its own Postgres schema and forward-only migrations in its crate, registered
-  through `kit_db::migrate::ModuleMigrations`; consumers run them through the shared runner.
+  through `kit_db::ModuleMigrations`; consumers run them through the shared runner.
 
 ## 6. Quality gate
 
@@ -152,8 +152,8 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 
 - Work for the bot shop, the web shop and, once it becomes a consumer, the gateway panel always comes before
   the social CRM's. Its requests (reviews, freezes, copies, releases) are taken only when
-  nothing from those three is pending; a ready Social freeze waits behind their work.
-- So the bot shop's v0.3.0 goes before any Social module; Social's #1–#3 land in later releases.
+  nothing from those three is pending; a ready contract for the social CRM waits behind their work.
+- So the bot shop's v0.3.0 goes before any Social module; the first modules for the social CRM land in later releases.
 
 ## 14. Shared crypto and rate limits (2026-12-22, the web shop audit)
 

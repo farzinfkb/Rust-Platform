@@ -18,7 +18,7 @@ so each feature (sign-in, jobs, notifications, media, audit) is built and secure
   the database you already have.
 - **Secure by default.** Argon2id with TOTP and passkeys, constant-time comparison, sealed secrets,
   redacted `Debug` output, `unsafe` forbidden.
-- **Tested against real databases.** Every test that touches SQL gets its own fresh database. A release is
+- **Tested against real databases.** Every kit and module test that touches SQL gets its own fresh database. A release is
   tagged only after the projects that use the platform build and pass on it.
 
 ## Architecture

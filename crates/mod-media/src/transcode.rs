@@ -229,13 +229,22 @@ fn to_srgb(img: DynamicImage, icc: &[u8]) -> DynamicImage {
     img
 }
 
+/// Memory for what a PNG carries beside its pixels (a colour profile, texts) while [`is_animated`] looks at it.
+const MAX_METADATA: u64 = 16 * 1024 * 1024;
+
+/// Opens a PNG. Its compressed colour profile is unpacked here already, and one of a few megabytes can hold
+/// gigabytes: one over [`MAX_METADATA`] is dropped.
+fn open_png(src: &[u8]) -> image::ImageResult<PngDecoder<Cursor<&[u8]>>> {
+    let mut limits = Limits::no_limits();
+    limits.max_alloc = Some(MAX_METADATA);
+    PngDecoder::with_limits(Cursor::new(src), limits)
+}
+
 /// Whether the file holds an animation.
 fn is_animated(src: &[u8], format: ImageFormat) -> bool {
     match format {
         ImageFormat::WebP => WebPDecoder::new(Cursor::new(src)).is_ok_and(|d| d.has_animation()),
-        ImageFormat::Png => PngDecoder::new(Cursor::new(src))
-            .and_then(|d| d.is_apng())
-            .unwrap_or(false),
+        ImageFormat::Png => open_png(src).and_then(|d| d.is_apng()).unwrap_or(false),
         _ => false,
     }
 }
@@ -352,6 +361,25 @@ mod tests {
         img.write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
             .unwrap();
         out
+    }
+
+    #[test]
+    fn a_huge_colour_profile_is_not_unpacked() {
+        let with_profile = |bytes: u64| {
+            let mut out = Vec::new();
+            let mut enc = image::codecs::png::PngEncoder::new(&mut out);
+            enc.set_icc_profile(vec![0; usize::try_from(bytes).unwrap()])
+                .unwrap();
+            enc.write_image(&[1, 2, 3], 1, 1, ExtendedColorType::Rgb8)
+                .unwrap();
+            out
+        };
+        let small = with_profile(1000);
+        assert!(open_png(&small).unwrap().icc_profile().unwrap().is_some());
+        let bomb = with_profile(MAX_METADATA + 1);
+        assert!(bomb.len() < 1024 * 1024, "{}", bomb.len());
+        assert!(open_png(&bomb).unwrap().icc_profile().unwrap().is_none());
+        assert!(!is_animated(&bomb, ImageFormat::Png));
     }
 
     #[test]

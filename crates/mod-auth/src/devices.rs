@@ -46,7 +46,8 @@ pub struct SessionView {
 /// How many sessions were ended.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct Revoked {
-    /// Number of sessions that were signed out. API tokens are not counted and stay valid.
+    /// Number of sessions that were signed out. API tokens are not counted; the route says whether
+    /// they end too.
     pub revoked: u64,
 }
 

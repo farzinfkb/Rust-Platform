@@ -86,7 +86,8 @@ pub trait UserDirectoryPort: Send + Sync {
 
     /// The preferred locales of many users at once (`None` = never chose one); ids the directory
     /// does not know are absent. Default: one [`UserDirectoryPort::locale`] call per id, so
-    /// existing implementations keep working; the real directory answers in one query.
+    /// existing implementations keep working. It cannot tell an unknown id and lists it with `None`;
+    /// the real directory leaves it out and answers in one query.
     async fn locales(
         &self,
         conn: &mut PgConnection,

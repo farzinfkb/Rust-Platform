@@ -316,7 +316,10 @@ fn openai_body(model: &str, token_field: TokenField, req: &LlmRequest) -> Value 
     }
     let mut body = json!({"model": model, "messages": messages});
     body[token_field.as_str()] = json!(req.max_tokens);
-    if let Some(t) = req.temperature {
+    // The models that want `max_completion_tokens` refuse a temperature.
+    if let Some(t) = req.temperature
+        && token_field == TokenField::MaxTokens
+    {
         body["temperature"] = json!(t);
     }
     if let Some(schema) = &req.response_format {
@@ -431,6 +434,11 @@ impl LlmPort for HttpLlm {
         if request.messages.first().map(|m| m.role) != Some(LlmRole::User) {
             return Err(LlmError::InvalidRequest(
                 "first message must be from the user",
+            ));
+        }
+        if request.messages.last().map(|m| m.role) != Some(LlmRole::User) {
+            return Err(LlmError::InvalidRequest(
+                "last message must be from the user",
             ));
         }
         if request.prompt_chars() > MAX_PROMPT_CHARS {
@@ -651,7 +659,8 @@ mod tests {
                 ("LLM_TOKEN_FIELD", field),
             ]))
         };
-        let request = LlmRequest::new("", vec![LlmMessage::user("Hi")], 300);
+        let mut request = LlmRequest::new("", vec![LlmMessage::user("Hi")], 300);
+        request.temperature = Some(0.5);
         for (field, sent, absent) in [
             ("", "max_tokens", "max_completion_tokens"),
             ("max_tokens", "max_tokens", "max_completion_tokens"),
@@ -665,6 +674,8 @@ mod tests {
             let body = openai_body(&c.model, c.token_field, &request);
             assert_eq!(body[sent], 300, "{field}");
             assert!(body.get(absent).is_none(), "{field}");
+            let warm = body.get("temperature").is_some();
+            assert_eq!(warm, sent == "max_tokens", "{field}");
         }
         assert!(with("openai_compatible", "tokens").is_err());
         assert!(with("anthropic", "max_tokens").is_err());

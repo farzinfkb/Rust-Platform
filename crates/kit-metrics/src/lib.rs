@@ -268,7 +268,8 @@ pub struct Endpoint {
     pub metrics: Metrics,
     /// Bearer token; `None` or an empty one makes the endpoint answer 503.
     pub token: Option<Arc<str>>,
-    /// Extra lines appended to the HTTP metrics on each authorised scrape.
+    /// Extra lines appended to the HTTP metrics on each authorised scrape. After two seconds the scrape goes
+    /// on without them: the collector is dropped and `app_metrics_collector_up` is 0.
     pub collector: Option<Collector>,
 }
 
@@ -301,6 +302,10 @@ fn plain(status: StatusCode, body: &'static str) -> Response {
     r
 }
 
+/// How long a scrape waits for the collector. Scrapers give up after ten seconds, and a collector that
+/// waits for a busy database must not take the HTTP metrics down with it.
+const COLLECTOR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// `GET /metrics` handler.
 pub async fn endpoint(State(e): State<Endpoint>, headers: HeaderMap) -> Response {
     let Some(token) = e.token.as_deref().filter(|t| !t.is_empty()) else {
@@ -316,7 +321,14 @@ pub async fn endpoint(State(e): State<Endpoint>, headers: HeaderMap) -> Response
     }
     let mut body = e.metrics.render();
     if let Some(c) = &e.collector {
-        body.push_str(&c().await);
+        let extra = tokio::time::timeout(COLLECTOR_TIMEOUT, c()).await;
+        body.push_str("# TYPE app_metrics_collector_up gauge\n");
+        body.push_str(if extra.is_ok() {
+            "app_metrics_collector_up 1\n"
+        } else {
+            "app_metrics_collector_up 0\n"
+        });
+        body.push_str(&extra.unwrap_or_default());
     }
     let mut r = Response::new(Body::from(body));
     r.headers_mut().insert(

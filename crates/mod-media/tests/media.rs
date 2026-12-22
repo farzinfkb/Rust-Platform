@@ -1251,6 +1251,15 @@ async fn library_lists_filters_and_pages() {
         get(&lib, "/api/v1/admin/media?purpose=weird").await.0,
         StatusCode::UNPROCESSABLE_ENTITY
     );
+
+    // A purpose another version of the app knows: the others still show.
+    sqlx::query("UPDATE media.media SET purpose = 'from_another_version' WHERE id = $1")
+        .bind(a1.parse::<Uuid>().unwrap())
+        .execute(e.t.db().pool())
+        .await
+        .unwrap();
+    let (st, v) = get(&lib, "/api/v1/admin/media").await;
+    assert_eq!((st, &v["count"]), (StatusCode::OK, &json!(3)));
 }
 
 #[tokio::test]

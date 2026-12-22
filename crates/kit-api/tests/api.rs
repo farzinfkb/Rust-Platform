@@ -763,3 +763,109 @@ fn a_signed_in_only_get_documents_the_refusal_of_api_tokens() {
         "{refused}"
     );
 }
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct Shared {
+    note: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Answer {
+    always: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sometimes: Option<String>,
+    parts: Vec<Part>,
+    shared: Shared,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(dead_code, reason = "only its schema is used")]
+enum Part {
+    Text { text: String, lang: Option<String> },
+}
+
+#[test]
+fn an_answer_requires_the_fields_the_server_always_sends() {
+    let route = |id, path| {
+        Route::<()>::new(
+            Method::Post,
+            path,
+            id,
+            Access::Public,
+            post(|| async { StatusCode::OK }),
+        )
+        .doc("t", "T")
+    };
+    let api = Api::new().module(vec![
+        route("a", "/a").returns::<Answer>(200, || json!({})),
+        route("b", "/b").body::<Shared>(),
+    ]);
+    let doc = api.openapi(&INFO);
+    let schemas = &doc["components"]["schemas"];
+    assert_eq!(
+        schemas["Answer"]["required"],
+        json!(["always", "parts", "shared"])
+    );
+    let part = &schemas["Part"]["oneOf"][0]["required"];
+    assert_eq!(part, &json!(["kind", "text", "lang"]));
+    // Also a request body: there the field may be left out.
+    assert!(schemas["Shared"].get("required").is_none());
+}
+
+#[test]
+fn the_names_of_the_error_envelope_are_taken() {
+    #[derive(Serialize, JsonSchema)]
+    struct Error {
+        own: bool,
+    }
+    let api = Api::<()>::new().module(vec![
+        Route::new(
+            Method::Get,
+            "/a",
+            "a",
+            Access::Public,
+            get(|| async { StatusCode::OK }),
+        )
+        .doc("t", "T")
+        .returns::<Error>(200, || json!({"own": true})),
+    ]);
+    let e = api.validate_components(&INFO).expect_err("name taken");
+    assert!(e.contains("Error"), "{e}");
+}
+
+#[test]
+fn pages_are_documented_as_html() {
+    let page = |id, path| {
+        Route::<()>::new(
+            Method::Get,
+            path,
+            id,
+            Access::Public,
+            get(|| async { StatusCode::OK }),
+        )
+        .doc("t", "T")
+        .errors(NOT_FOUND)
+        .html_page()
+    };
+    let api = Api::new().module(vec![
+        page("a", "/a"),
+        page("b", "/b").returns::<Product>(200, || json!({})),
+    ]);
+    let doc = api.openapi(&INFO);
+    let types = |path: &str, status: &str| {
+        let content = &doc["paths"][path]["get"]["responses"][status]["content"];
+        let types: Vec<&String> = content.as_object().expect("content").keys().collect();
+        format!("{types:?}")
+    };
+    assert_eq!(types("/a", "200"), r#"["text/html"]"#);
+    assert_eq!(types("/a", "404"), r#"["text/html"]"#);
+    assert_eq!(types("/b", "200"), r#"["application/json", "text/html"]"#);
+    assert_eq!(types("/b", "404"), r#"["application/json"]"#);
+}
+
+const INFO: ApiInfo = ApiInfo {
+    title: "t",
+    version: "1",
+    description: "",
+};

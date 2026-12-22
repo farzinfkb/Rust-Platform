@@ -55,11 +55,16 @@ fn reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
+        410 => "Gone",
         412 => "Precondition Failed",
         413 => "Content Too Large",
         422 => "Unprocessable Entity",
         428 => "Precondition Required",
         429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Response",
     }
 }
@@ -100,8 +105,22 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
             .collect()
     }
 
-    /// Fails when a [`Api::key_component`] names a component the document does not have.
+    /// Fails when a [`Api::key_component`] names a component the document does not have, or when a type
+    /// of a route is called `Error` or `ErrorCode`: the error envelope takes these names.
     pub fn validate_components(&self, info: &ApiInfo) -> Result<(), String> {
+        let mut own = Self::generator();
+        for r in &self.routes {
+            operation(r, &mut own);
+        }
+        let own = own.take_definitions(true);
+        if let Some(name) = ["Error", "ErrorCode"]
+            .iter()
+            .find(|n| own.contains_key(**n))
+        {
+            return Err(format!(
+                "the component name {name} is taken by the error envelope"
+            ));
+        }
         let doc = self.openapi(info);
         let schemas = &doc["components"]["schemas"];
         for (name, _) in &self.overrides {
@@ -110,6 +129,34 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
             }
         }
         Ok(())
+    }
+
+    /// Schemas are made from what a type accepts, where a field with a default is optional. A type that
+    /// only occurs in answers is described by what the server sends instead: a field is optional only
+    /// when it can really be missing.
+    fn require_what_is_sent(&self, paths: &Map<String, Value>, schemas: &mut Map<String, Value>) {
+        let mut sent = Self::settings().for_serialize().into_generator();
+        for r in &self.routes {
+            operation(r, &mut sent);
+        }
+        let sent = sent.take_definitions(true);
+        let mut accepted = BTreeSet::new();
+        for op in paths
+            .values()
+            .filter_map(Value::as_object)
+            .flat_map(Map::values)
+        {
+            for input in [&op["requestBody"], &op["parameters"]] {
+                collect_refs(input, schemas, &mut accepted);
+            }
+        }
+        for (name, schema) in schemas.iter_mut() {
+            if !accepted.contains(name)
+                && let Some(as_sent) = sent.get(name)
+            {
+                copy_required(schema, as_sent);
+            }
+        }
     }
 
     /// The OpenAPI 3.1 document.
@@ -136,6 +183,7 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
 
         let mut schemas: Map<String, Value> =
             generator.take_definitions(true).into_iter().collect();
+        self.require_what_is_sent(&paths, &mut schemas);
         // Keep the component's own keys (description, ...); replace only its value set.
         for (name, schema) in &self.overrides {
             if let Some(Value::Object(existing)) = schemas.get_mut(*name) {
@@ -196,6 +244,60 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
             "x-permissions": perms,
         })
     }
+}
+
+/// Adds the components `v` refers to, and those they refer to.
+fn collect_refs(v: &Value, schemas: &Map<String, Value>, found: &mut BTreeSet<String>) {
+    match v {
+        Value::Array(a) => a.iter().for_each(|x| collect_refs(x, schemas, found)),
+        Value::Object(o) => {
+            let name = o
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|r| r.strip_prefix("#/components/schemas/"));
+            if let Some(name) = name
+                && found.insert(name.to_owned())
+                && let Some(schema) = schemas.get(name)
+            {
+                collect_refs(schema, schemas, found);
+            }
+            o.values().for_each(|x| collect_refs(x, schemas, found));
+        }
+        _ => {}
+    }
+}
+
+/// Takes over the `required` lists of `from` wherever both schemas have the same properties.
+fn copy_required(to: &mut Value, from: &Value) {
+    match (to, from) {
+        (Value::Array(to), Value::Array(from)) if to.len() == from.len() => {
+            to.iter_mut()
+                .zip(from)
+                .for_each(|(t, f)| copy_required(t, f));
+        }
+        (Value::Object(to), Value::Object(from)) => {
+            let same = match (properties(to), properties(from)) {
+                (Some(a), Some(b)) => a.len() == b.len() && a.keys().all(|k| b.contains_key(k)),
+                _ => false,
+            };
+            if same {
+                match from.get("required") {
+                    Some(r) => to.insert("required".into(), r.clone()),
+                    None => to.remove("required"),
+                };
+            }
+            for (key, t) in to.iter_mut() {
+                if let Some(f) = from.get(key) {
+                    copy_required(t, f);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn properties(schema: &Map<String, Value>) -> Option<&Map<String, Value>> {
+    schema.get("properties").and_then(Value::as_object)
 }
 
 /// Replaces whole string values inside `example` objects.
@@ -277,6 +379,13 @@ fn add_errors<S>(r: &Route<S>, responses: &mut Map<String, Value>) {
         }
         let mut seen = BTreeSet::new();
         codes.retain(|c| seen.insert(*c));
+        // A page has no code; what the layers around the handler refuse is JSON all the same.
+        if r.html && r.response.is_none() && r.errors.iter().any(|e| e.status == st) {
+            let page = json!({"text/html": {"schema": {"type": "string"}}});
+            let resp = json!({"description": reason(st), "content": page});
+            responses.insert(st.to_string(), resp);
+            continue;
+        }
         let mut resp = json!({
             "description": reason(st),
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
@@ -358,6 +467,9 @@ fn operation<S>(r: &Route<S>, g: &mut schemars::SchemaGenerator) -> Value {
             media["example"] = ex();
         }
         ok["content"] = json!({"application/json": media});
+    }
+    if r.html {
+        ok["content"]["text/html"] = json!({"schema": {"type": "string"}});
     }
     if r.conditional_get {
         ok["headers"] = json!({"ETag": {"description": "Send back as If-None-Match", "schema": {"type": "string"}}});

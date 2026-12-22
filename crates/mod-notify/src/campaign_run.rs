@@ -36,8 +36,6 @@ pub const CAMPAIGNS_JOB: &str = "notify.campaigns_run";
 const MAX_REJECTIONS: usize = 5;
 /// Temporary refusals in a row after which the provider, not the recipients, is the likely cause.
 const MAX_DEFERRALS: u32 = 3;
-/// A campaign is given up when the provider has taken none of its messages for this long.
-const GIVE_UP_DAYS: i32 = 3;
 /// Delivery claims older than this are deleted; no job is retried or replayed after so long.
 const DELIVERY_RETENTION_DAYS: i32 = 180;
 /// How long a lease lasts without being renewed. Longer than one message can take on two
@@ -56,8 +54,12 @@ pub struct RunConfig {
     pub budget: Duration,
     /// Sends tried per recipient before it counts as failed: after temporary refusals of the address,
     /// and after refusals that may have been about the sender. Trouble that hits everyone (a refused
-    /// login, a TLS error, a rate limit, a provider that is down) counts for nobody; a campaign of which
-    /// the provider takes nothing for three days is given up, its waiting recipients as failed.
+    /// login, a TLS error, a rate limit, a provider that is down) counts for nobody; after three days of
+    /// it without one accepted message a campaign is given up, its waiting recipients as failed.
+    ///
+    /// A message that ends without an answer may have arrived, so its recipient counts as failed at
+    /// once. The campaign then pauses before the next one: a tenth of `retry_delay`, twice as long after
+    /// each further one in a row, an hour at most.
     pub max_attempts: i16,
     /// How long a recipient waits after the first temporary failure; twice as long after the
     /// second, and so on. Greylisting servers want several minutes.
@@ -113,7 +115,7 @@ struct Loaded {
     audience_paid_days: Option<i32>,
 }
 
-fn job_db(e: sqlx::Error) -> JobError {
+pub(crate) fn job_db(e: sqlx::Error) -> JobError {
     tracing::error!(error = %e, "campaign job database error");
     JobError::retry("database error")
 }
@@ -233,10 +235,10 @@ impl Notify {
         streaks: &mut HashMap<Uuid, Streak>,
         report: &mut TickReport,
     ) -> Result<(), JobError> {
-        self.sweep_claims(run.id).await?;
+        self.sweep_claims(run).await?;
         let sent = self.send_batches(run, streaks, report).await;
         // Also after an error: these recipients must not stay failed because of it.
-        let returned = self.settle_refusals(streaks, run.config).await;
+        let returned = self.settle_refusals(run, streaks).await;
         sent?;
         report.failed = report.failed.saturating_sub(returned?);
         report.finished += self.finish_done_campaigns().await?;
@@ -247,7 +249,7 @@ impl Notify {
     /// lost the lease and cannot send it any more. One handed over may have been sent, so it is not
     /// repeated. The same goes for a claim without `claim_run`: a process of a version before that
     /// column made it, and such a process never recorded the handing over.
-    async fn sweep_claims(&self, run: Uuid) -> Result<(), JobError> {
+    async fn sweep_claims(&self, run: &Run<'_>) -> Result<(), JobError> {
         sqlx::query(
             "UPDATE notify.campaign_recipients
                 SET status = CASE WHEN handed_at IS NULL AND claim_run IS NOT NULL
@@ -257,7 +259,21 @@ impl Notify {
                 AND (claimed_at < now() - interval '1 hour'
                      OR (handed_at IS NULL AND claim_run <> $1))",
         )
-        .bind(run)
+        .bind(run.id)
+        .execute(self.db().pool())
+        .await
+        .map_err(job_db)?;
+        // Refusals nobody looked at again (see `settle_refusals`): the run died before.
+        sqlx::query(
+            "UPDATE notify.campaign_recipients r
+                SET status = CASE WHEN c.status = 'sending' AND r.attempts < $2
+                                  THEN 'pending' ELSE 'failed' END,
+                    refused_by = NULL, handed_at = NULL, claim_run = NULL, updated_at = now()
+               FROM notify.campaigns c
+              WHERE c.id = r.campaign_id AND r.refused_by <> $1",
+        )
+        .bind(run.id)
+        .bind(run.config.max_attempts)
         .execute(self.db().pool())
         .await
         .map_err(job_db)?;
@@ -308,31 +324,40 @@ impl Notify {
     /// than `max_attempts` times, so a list of bad addresses still ends. Returns how many wait.
     async fn settle_refusals(
         &self,
+        run: &Run<'_>,
         streaks: &mut HashMap<Uuid, Streak>,
-        config: RunConfig,
     ) -> Result<u32, JobError> {
         let mut returned = 0;
         for (campaign, s) in streaks.iter_mut() {
             let refused = std::mem::take(&mut s.refused);
-            if refused.is_empty() || (s.accepted && refused.len() < MAX_REJECTIONS) {
+            if refused.is_empty() {
                 continue;
             }
-            let r = sqlx::query(
+            let believed = s.accepted && refused.len() < MAX_REJECTIONS;
+            let waiting: Vec<bool> = sqlx::query_scalar(
                 "UPDATE notify.campaign_recipients r
-                    SET status = 'pending', handed_at = NULL, claim_run = NULL, updated_at = now(),
-                        next_attempt_at = now() + make_interval(secs => $3::float8 * r.attempts)
+                    SET status = CASE WHEN $4 OR c.status <> 'sending' OR r.attempts >= $5
+                                      THEN 'failed' ELSE 'pending' END,
+                        refused_by = NULL, handed_at = NULL, claim_run = NULL, updated_at = now(),
+                        next_attempt_at = now() + make_interval(secs => $6::float8 * r.attempts)
                    FROM notify.campaigns c
-                  WHERE c.id = $1 AND c.status = 'sending' AND r.campaign_id = $1
-                    AND r.user_id = ANY($2) AND r.status = 'failed' AND r.attempts < $4",
+                  WHERE c.id = $1 AND r.campaign_id = $1 AND r.user_id = ANY($2)
+                    AND r.refused_by = $3
+              RETURNING r.status = 'pending'",
             )
             .bind(campaign)
             .bind(refused)
-            .bind(config.retry_delay.as_secs_f64())
-            .bind(config.max_attempts)
-            .execute(self.db().pool())
+            .bind(run.id)
+            .bind(believed)
+            .bind(run.config.max_attempts)
+            .bind(run.config.retry_delay.as_secs_f64())
+            .fetch_all(self.db().pool())
             .await
             .map_err(job_db)?;
-            let n = u32::try_from(r.rows_affected()).unwrap_or(u32::MAX);
+            if believed {
+                continue;
+            }
+            let n = u32::try_from(waiting.iter().filter(|w| **w).count()).unwrap_or(u32::MAX);
             tracing::warn!(%campaign, returned = n, "campaign addresses refused in a row, trying again later");
             returned += n;
         }
@@ -506,6 +531,7 @@ impl Notify {
                    JOIN notify.campaigns c ON c.id = r.campaign_id
                   WHERE r.campaign_id = $1 AND r.status = 'pending' AND c.status = 'sending'
                     AND r.next_attempt_at <= now()
+                    AND (c.paused_until IS NULL OR c.paused_until <= now())
                   ORDER BY r.next_attempt_at, r.user_id LIMIT $2 FOR UPDATE OF r SKIP LOCKED)
              UPDATE notify.campaign_recipients r
                 SET status = 'claimed', claimed_at = now(), handed_at = NULL, claim_run = $3,
@@ -597,6 +623,9 @@ impl Notify {
                 Ok(()) => {
                     self.set_recipient(id, *user, "sent").await?;
                     report.sent += 1;
+                    if !streak.accepted || streak.troubled {
+                        self.trouble_over(id).await?;
+                    }
                     *streak = Streak {
                         accepted: true,
                         ..Streak::default()
@@ -606,7 +635,7 @@ impl Notify {
                 // About this address only: the next recipient may well work. Failed for now; see
                 // `settle_refusals`.
                 Err(e) if e == NotifyError::BadRecipient || is_recipient_rejection(&e) => {
-                    self.set_recipient(id, *user, "failed").await?;
+                    self.refused(run.id, id, *user).await?;
                     report.failed += 1;
                     streak.refused.push(*user);
                     streak.refused.len() < MAX_REJECTIONS
@@ -615,6 +644,8 @@ impl Notify {
                 Err(NotifyError::Uncertain) => {
                     self.set_recipient(id, *user, "failed").await?;
                     report.failed += 1;
+                    self.pause(id, run.config.retry_delay / 10).await?;
+                    report.failed += self.trouble(id).await?;
                     false
                 }
                 Err(e) => {
@@ -630,7 +661,8 @@ impl Notify {
                         self.retry_later(id, *user, delay, own).await?;
                     }
                     if !own {
-                        report.failed += self.give_up_if_hopeless(id).await?;
+                        streak.troubled = true;
+                        report.failed += self.trouble(id).await?;
                     }
                     streak.deferred += 1;
                     // One server may refuse for now (greylisting), or one domain not resolve. Anything
@@ -704,30 +736,20 @@ impl Notify {
         Ok(())
     }
 
-    /// Fails everyone still waiting when the provider has taken no message of the campaign for
-    /// [`GIVE_UP_DAYS`], so that it ends; returns how many. Only the holder of the lease calls it, so
-    /// the claims are its own.
-    async fn give_up_if_hopeless(&self, campaign: Uuid) -> Result<u32, JobError> {
-        let r = sqlx::query(
-            "UPDATE notify.campaign_recipients r
-                SET status = 'failed', claim_run = NULL, updated_at = now()
-               FROM notify.campaigns c
-              WHERE c.id = $1 AND c.started_at < now() - make_interval(days => $2)
-                AND r.campaign_id = $1 AND r.status IN ('pending', 'claimed')
-                AND NOT EXISTS (SELECT 1 FROM notify.campaign_recipients s
-                                 WHERE s.campaign_id = $1 AND s.status = 'sent'
-                                   AND s.updated_at >= now() - make_interval(days => $2))",
+    /// Marks a recipient failed whose address the provider refused, until `settle_refusals`.
+    async fn refused(&self, run: Uuid, campaign: Uuid, user: Uuid) -> Result<(), JobError> {
+        sqlx::query(
+            "UPDATE notify.campaign_recipients
+                SET status = 'failed', refused_by = $3, updated_at = now()
+              WHERE campaign_id = $1 AND user_id = $2",
         )
         .bind(campaign)
-        .bind(GIVE_UP_DAYS)
+        .bind(user)
+        .bind(run)
         .execute(self.db().pool())
         .await
         .map_err(job_db)?;
-        let n = u32::try_from(r.rows_affected()).unwrap_or(u32::MAX);
-        if n > 0 {
-            tracing::error!(%campaign, failed = n, "campaign given up: the provider took nothing for days");
-        }
-        Ok(n)
+        Ok(())
     }
 
     async fn set_recipient(
@@ -857,6 +879,8 @@ struct Streak {
     accepted: bool,
     /// Whose addresses were refused since then.
     refused: Vec<Uuid>,
+    /// Trouble was noted since then.
+    troubled: bool,
     deferred: u32,
 }
 

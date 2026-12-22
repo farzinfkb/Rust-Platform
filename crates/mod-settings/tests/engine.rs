@@ -247,6 +247,8 @@ fn openapi_keeps_component_names_and_registry_enum() {
     api.validate().unwrap();
     api.validate_components(&info).unwrap();
     let doc = api.openapi(&info);
+    let public = &doc["paths"]["/api/v1/settings/public"]["get"]["responses"];
+    assert!(public.get("304").is_some(), "{public}");
     let c = &doc["components"]["schemas"];
     for name in [
         "SiteAuditEntry",

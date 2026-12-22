@@ -241,6 +241,16 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             name: "rate_limits_prefix",
             sql: include_str!("../migrations/0028_rate_limits_prefix.sql"),
         },
+        Migration {
+            version: 29,
+            name: "user_roles_role",
+            sql: include_str!("../migrations/0029_user_roles_role.sql"),
+        },
+        Migration {
+            version: 30,
+            name: "users_not_active",
+            sql: include_str!("../migrations/0030_users_not_active.sql"),
+        },
     ],
     // New databases get today's schema with only the module's own roles (owner, customer).
     baseline: Some(kit_db::Baseline {
@@ -249,8 +259,8 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
     }),
 };
 
-/// OTP policy. Besides these limits, 50 wrong codes a day for one identifier are the most that
-/// networks unknown to its account get.
+/// OTP policy. Besides these limits, a network unknown to the account gets 10 wrong codes a day for one
+/// identifier, and all such networks together 100 comparisons with an open code.
 #[derive(Debug, Clone)]
 pub struct OtpPolicy {
     /// Number of digits of a generated code.

@@ -35,8 +35,10 @@ pub const SEND_TIMEOUT: Duration = Duration::from_secs(60);
 /// A spreadsheet set to `;` or tabs splits the file in other places, and a quote in the middle of such a
 /// piece no longer protects it, so what follows a `;`, a tab or a line break is made safe as well.
 pub fn text(s: &str) -> String {
-    // Spreadsheets skip leading spaces before deciding that a cell is a formula.
-    let formula = |rest: &str, start: &[char]| rest.trim_start_matches(' ').starts_with(start);
+    // Spreadsheets skip leading spaces before deciding that a cell is a formula. A quote opens a quoted
+    // cell for one that splits elsewhere, so what counts is behind it.
+    let formula =
+        |rest: &str, start: &[char]| rest.trim_start_matches([' ', '"']).starts_with(start);
     let mut t = String::with_capacity(s.len() + 2);
     if formula(s, &['=', '+', '-', '@', '\t', '\r', '\n']) {
         t.push('\'');
@@ -230,6 +232,8 @@ mod tests {
         assert_eq!(text("a;=1+1"), "a;'=1+1");
         assert_eq!(text("a\t @x"), "a\t' @x");
         assert_eq!(text("a\n-1"), "\"a\n'-1\"");
+        assert_eq!(text("a;\"=1+1;b"), "\"a;'\"\"=1+1;b\"");
+        assert_eq!(text("a; \" =1"), "\"a;' \"\" =1\"");
         assert_eq!(text("a;b - c"), "a;b - c");
         assert_eq!(text("a,b"), "\"a,b\"");
         assert_eq!(text("say \"hi\""), "\"say \"\"hi\"\"\"");

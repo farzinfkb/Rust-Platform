@@ -299,13 +299,17 @@ where
         .strip_prefix("/start ")
         .map(str::trim)
         .filter(|t| !t.is_empty());
-    let Some(token) = login_token else {
-        let Some(support) = support else {
-            return Ok(reply(chat_id, texts(lang_of(msg)).sign_in_hint));
-        };
-        return support_message(&auth, &support, &update, chat_id, from_id, text).await;
-    };
-    claim(&auth, msg, chat_id, from_id, token).await
+    let signs_in = auth.sign_in_bot().is_some();
+    match (login_token, support) {
+        (Some(token), _) if signs_in => claim(&auth, msg, chat_id, from_id, token).await,
+        // Without sign-in the text behind `/start ` is the payload of some other link to the bot.
+        (payload, Some(support)) => {
+            let text = if payload.is_some() { "/start" } else { text };
+            support_message(&auth, &support, &update, chat_id, from_id, text).await
+        }
+        (_, None) if signs_in => Ok(reply(chat_id, texts(lang_of(msg)).sign_in_hint)),
+        (_, None) => Ok(StatusCode::OK.into_response()),
+    }
 }
 
 /// Callback data of the buttons: this, the one-time token, `:` and the number of the button or

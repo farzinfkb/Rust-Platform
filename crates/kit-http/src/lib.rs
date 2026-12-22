@@ -28,10 +28,12 @@ use serde::Serialize;
 pub struct ErrorCode(pub &'static str);
 
 impl ErrorCode {
-    /// A 503 that only says an optional feature is switched off or not set up
-    /// (`*_not_configured`, `*_unavailable`): expected, not a fault to report.
+    /// Whether the code only says that something optional is switched off, not set up or not offered
+    /// (`*_not_configured`, `*_unavailable`): expected, not a fault to report. It judges by the name;
+    /// `kyc_unavailable` is a failed lookup and does not count.
     pub fn is_feature_off(self) -> bool {
-        self.0.ends_with("_not_configured") || self.0.ends_with("_unavailable")
+        self.0 != "kyc_unavailable"
+            && (self.0.ends_with("_not_configured") || self.0.ends_with("_unavailable"))
     }
 }
 
@@ -227,6 +229,16 @@ mod tests {
             let b = resp.into_body().collect().await.expect("body").to_bytes();
             let v: serde_json::Value = serde_json::from_slice(&b).expect("json");
             assert_eq!(v["error"]["message"], want, "{lang}");
+        }
+    }
+
+    #[test]
+    fn a_failed_lookup_is_not_a_feature_that_is_off() {
+        for off in ["llm_not_configured", "google_unavailable"] {
+            assert!(super::ErrorCode(off).is_feature_off(), "{off}");
+        }
+        for fault in ["kyc_unavailable", "internal", "unavailable"] {
+            assert!(!super::ErrorCode(fault).is_feature_off(), "{fault}");
         }
     }
 

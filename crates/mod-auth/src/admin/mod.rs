@@ -608,6 +608,11 @@ const STAFF_CREATE_ERRORS: &[ErrorSpec] = &[
         status: 409,
         code: "email_taken",
     },
+    // Every place for a password hash is taken.
+    ErrorSpec {
+        status: 429,
+        code: "rate_limited",
+    },
 ];
 const ROLE_ERRORS: &[ErrorSpec] = &[
     ErrorSpec {
@@ -662,6 +667,29 @@ const GRANT_ERRORS: &[ErrorSpec] = &[
     },
 ];
 
+const REVOKE_ERRORS: &[ErrorSpec] = &[
+    ErrorSpec {
+        status: 403,
+        code: "escalation_denied",
+    },
+    ErrorSpec {
+        status: 403,
+        code: "self_action_denied",
+    },
+    ErrorSpec {
+        status: 404,
+        code: "not_found",
+    },
+    ErrorSpec {
+        status: 409,
+        code: "role_immutable",
+    },
+    ErrorSpec {
+        status: 409,
+        code: "last_all_permissions_holder",
+    },
+];
+
 /// The admin routes. Everything that can hand out access (staff, roles, TOTP) stays out of the
 /// MCP tool catalog.
 pub(crate) fn routes<S>() -> Vec<Route<S>>
@@ -709,12 +737,12 @@ where
             .errors(ACTION_ERRORS)
             .no_mcp(),
         Route::new(Method::Post, "/api/v1/admin/users/{id}/sessions/revoke-all", "adminRevokeAllUserSessions", Access::Perm(USERS_MANAGE), post(users::revoke_sessions::<S>))
-            .doc("admin-users", "Sign the account out everywhere (same as sessions/revoke); audited as user.sessions_revoke")
+            .doc("admin-users", "Sign the account out everywhere, API tokens included (same as sessions/revoke); audited as user.sessions_revoke")
             .returns::<Revoked>(200, model::revoked_example)
             .errors(ACTION_ERRORS)
             .no_mcp(),
         Route::new(Method::Post, "/api/v1/admin/users/{id}/contact", "adminChangeUserContact", Access::Perm(contact::CONTACT_MANAGE), post(contact::change::<S>))
-            .doc("admin-users", "Replace a customer's phone or e-mail with a new verified one (also at KYC level 2): mandatory reason, 5 per hour per staff member, ends the customer's sessions, notifies the old contact; audited with masked values")
+            .doc("admin-users", "Replace a customer's phone or e-mail with a new verified one (also at KYC level 2): mandatory reason, 5 per hour per staff member, ends the customer's sessions, notifies the old contact; linked Google and Telegram accounts stay and can still sign in; audited with masked values")
             .body::<ContactChangeBody>()
             .returns::<ContactChanged>(200, model::contact_changed_example)
             .errors(CONTACT_ERRORS)
@@ -817,9 +845,9 @@ where
             .no_mcp(),
         Route::new(Method::Delete, "/api/v1/admin/users/{id}/roles/{role}", "adminRevokeRole", Access::Perm(ROLES_MANAGE), delete(roles::revoke::<S>))
             .doc("admin-roles", "Take a staff role away from a staff account (idempotent)")
-            .describe("Needs roles.manage, with the same checks as granting; an unknown role name is 404 not_found. Taking the all-permissions role from its last active holder is 409 last_all_permissions_holder. A role the account does not hold changes nothing; a revoke is audited as user.role_revoke.")
+            .describe("Needs roles.manage. Your own account is 403 self_action_denied, and the caller must hold every permission of both the target and the role (403 escalation_denied). An unknown role name is 404 not_found and a non-staff role 409 role_immutable. Taking the all-permissions role from its last active holder is 409 last_all_permissions_holder. A role the account does not hold changes nothing, for a customer account too; a revoke is audited as user.role_revoke.")
             .no_content()
-            .errors(GRANT_ERRORS)
+            .errors(REVOKE_ERRORS)
             .no_mcp(),
         Route::new(Method::Get, "/api/v1/admin/audit/auth", "adminListAuthAudit", Access::AnyOf(ROLES_OR_STAFF), get(audit::list::<S>))
             .doc("admin-audit", "Changes made through the admin API, newest first (roles.manage or staff.manage)")

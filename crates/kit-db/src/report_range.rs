@@ -115,6 +115,7 @@ pub async fn resolve(
 ) -> Result<ReportRange, ResolveError> {
     let from_b = parse("from", from).map_err(ResolveError::Range)?;
     let to_b = parse("to", to).map_err(ResolveError::Range)?;
+    let ends_today = to_b.is_none();
     let to = match to_b {
         Some(Bound::At(t)) => t,
         Some(Bound::Day(d)) => local_midnight(conn, d).await?,
@@ -133,7 +134,8 @@ pub async fn resolve(
     };
     if from >= to {
         return Err(ResolveError::Range(RangeError {
-            field: "to",
+            // The caller can only change what they sent.
+            field: if ends_today { "from" } else { "to" },
             code: "field_invalid",
         }));
     }

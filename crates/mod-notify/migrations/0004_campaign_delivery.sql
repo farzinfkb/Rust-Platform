@@ -8,13 +8,18 @@ CREATE INDEX notification_preferences_enabled_idx
 -- before this migration made it. Such a process never sets `handed_at`, so its claim counts as
 -- handed over.
 -- `next_attempt_at`: a recipient whose server refused for now waits without holding up the rest.
+-- `refused_by`: the run that marked the row failed because the provider refused the address, until that
+-- run has decided whether to believe it. The next run decides for one that died.
 ALTER TABLE campaign_recipients
     ADD COLUMN handed_at timestamptz,
     ADD COLUMN claim_run uuid,
+    ADD COLUMN refused_by uuid,
     ADD COLUMN next_attempt_at timestamptz NOT NULL DEFAULT '-infinity';
 DROP INDEX campaign_recipients_pending_idx;
 CREATE INDEX campaign_recipients_pending_idx
     ON campaign_recipients (campaign_id, next_attempt_at, user_id) WHERE status = 'pending';
+CREATE INDEX campaign_recipients_refused_idx
+    ON campaign_recipients (campaign_id) WHERE refused_by IS NOT NULL;
 CREATE INDEX campaign_recipients_unsubscribed_idx
     ON campaign_recipients (campaign_id) WHERE unsubscribed_at IS NOT NULL;
 
@@ -25,6 +30,15 @@ CREATE TABLE campaign_run (
     holder       uuid,
     leased_until timestamptz NOT NULL
 );
+
+-- Trouble with the provider since it last took a message of the campaign: when it was last seen, for how
+-- long in all (time in which nothing was tried does not count), the messages in a row that ended without
+-- an answer, and until when the campaign waits because of those.
+ALTER TABLE campaigns
+    ADD COLUMN trouble_at      timestamptz,
+    ADD COLUMN trouble_for     interval NOT NULL DEFAULT '0',
+    ADD COLUMN uncertain_count integer NOT NULL DEFAULT 0,
+    ADD COLUMN paused_until    timestamptz;
 
 -- Counts of a closed campaign, so that a list does not count its recipients again. NULL until the
 -- job has closed it.
