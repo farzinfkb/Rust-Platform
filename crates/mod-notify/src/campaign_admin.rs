@@ -632,12 +632,14 @@ where
     let immediate = when <= now + chrono::Duration::seconds(1);
     sqlx::query(
         "UPDATE notify.campaigns
-            SET status = 'scheduled', scheduled_at = $2, send_key = $3, sent_by = $4,
+            SET status = 'scheduled', scheduled_at = COALESCE($2, now()), send_key = $3, sent_by = $4,
                 version = version + 1, updated_at = now()
           WHERE id = $1",
     )
     .bind(id)
-    .bind(when)
+    // "Now" takes the database clock: the run compares `scheduled_at` with the database's `now()`,
+    // and an app server clock ahead of it would hold an immediate send back.
+    .bind((!immediate).then_some(when))
     .bind(&key)
     .bind(actor)
     .execute(&mut *tx)

@@ -622,6 +622,20 @@ async fn schedule_waits_for_its_time() {
 }
 
 #[tokio::test]
+async fn send_now_is_due_on_the_database_clock() {
+    // "Now" (or within a second of it) is stamped with the database clock, so a run right after
+    // the send starts it even when the app server's clock is ahead of the database's.
+    let env = Env::new().await;
+    env.seed_consent().await;
+    let app = env.full();
+    let (id, etag) = create(&app, json!({})).await;
+    let ahead = (Utc::now() + chrono::Duration::milliseconds(900)).to_rfc3339();
+    let r = send(&app, id, &etag, "k", Some(json!({"scheduled_at": ahead}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(env.run().await.started, 1);
+}
+
+#[tokio::test]
 async fn cancel_before_start_sends_nothing() {
     let env = Env::new().await;
     env.seed_consent().await;

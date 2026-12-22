@@ -14,6 +14,12 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
   `validation_failed` with `field_invalid` on `Idempotency-Key`; a missing required key is
   `field_required`, as `Route::idempotent_required()` documents.
 
+`mod-notify`, fix:
+
+- A campaign sent "now" is stamped with the database clock (`COALESCE($2, now())`). It was stamped
+  with the app server's clock, and the run compares with the database's `now()`, so a server clock
+  ahead of the database held an immediate send back until the next run.
+
 ## v0.2.10 — 2026-12-22
 
 `kit-api`, additive (OpenAPI output changes, so apps regenerate their generated files):
