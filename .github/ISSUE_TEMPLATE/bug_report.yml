@@ -1,0 +1,18 @@
+name: Bug report
+description: Something behaves differently from its documentation
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes: { label: Version, placeholder: v0.2.15 }
+    validations: { required: true }
+  - type: input
+    id: crate
+    attributes: { label: Crate, placeholder: kit-jobs }
+    validations: { required: true }
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens, and what you expected
+      description: A failing test or a minimal snippet helps most. Leave out secrets and personal data.
+    validations: { required: true }

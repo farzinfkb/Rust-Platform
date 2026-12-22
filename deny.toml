@@ -1,0 +1,38 @@
+# cargo-deny: advisories, licenses, sources and duplicate versions. Run: cargo deny check
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not vulnerable; it is part of the public API of ports and sqlx, a move to jiff or time is a breaking release of its own" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3: only nightly builds select the AVX-512 backend; this workspace builds on stable" },
+]
+
+[licenses]
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "NCSA",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

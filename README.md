@@ -1,45 +1,115 @@
 # Rust-Platform
 
-Shared Rust kits and generic domain modules for several projects. Architecture and the release
-plan: [`docs/decisions.md`](docs/decisions.md). Changes per release: [`CHANGELOG.md`](CHANGELOG.md).
+[![CI](https://github.com/farzinfkb/Rust-Platform/actions/workflows/ci.yml/badge.svg)](https://github.com/farzinfkb/Rust-Platform/actions/workflows/ci.yml)
+![Rust 1.100+](https://img.shields.io/badge/rust-1.100%2B-orange)
+![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-success)
 
-## Crates (v0.2.1)
+A modular backend platform in Rust: infrastructure kits, domain modules and a starter app for
+building web products on **axum**, **sqlx** and **PostgreSQL**. Several production projects share it,
+so each feature (sign-in, jobs, notifications, media, audit) is built and secured once.
 
-| Crate | What it is |
+## Highlights
+
+- **One route table, everything derived.** An endpoint is declared once. The router with its access
+  checks, the OpenAPI 3.1 document, the TypeScript types and an MCP action catalog come from it.
+- **Modules that cannot tangle.** Each has its own crate, Postgres schema and forward-only migrations.
+  They meet only at the traits in `ports`, by ID and through outbox events.
+- **Postgres is the only dependency.** Durable jobs, scheduling, rate limits and idempotency run on
+  the database you already have.
+- **Secure by default.** Argon2id with TOTP and passkeys, constant-time comparison, sealed secrets,
+  redacted `Debug` output, `unsafe` forbidden.
+- **Tested against real databases.** Every test that touches SQL gets its own fresh database. A release is
+  tagged only after the projects that use the platform build and pass on it.
+
+## Architecture
+
+```mermaid
+flowchart TB
+    app["Your app<br/>(app-server, app-cli)"]
+    subgraph modules["Domain modules"]
+        direction LR
+        auth[mod-auth] ~~~ notify[mod-notify] ~~~ media[mod-media] ~~~ inbox[mod-inbox]
+        audit[mod-audit] ~~~ settings[mod-settings] ~~~ backup[mod-backup]
+    end
+    ports["ports<br/>traits and DTOs between modules"]
+    subgraph kits["Infrastructure kits"]
+        direction LR
+        api[kit-api] ~~~ db[kit-db] ~~~ http[kit-http] ~~~ jobs[kit-jobs] ~~~ egress[kit-egress]
+        crypto[kit-crypto] ~~~ metrics[kit-metrics] ~~~ money[kit-money] ~~~ llm[kit-llm] ~~~ tsgen[kit-tsgen]
+    end
+    pg[(PostgreSQL)]
+    app --> modules --> ports --> kits --> pg
+    app --> kits
+    modules --> kits
+```
+
+## A route, end to end
+
+```rust
+Route::new(Method::Get, "/readyz", "readyz", Access::Public, get(readyz))
+    .doc("system", "Readiness: the database answers")
+    .returns::<Health>(200, || json!({"status": "ok"}))
+```
+
+This one declaration mounts the handler, enforces its access rule, documents it in
+`/api/v1/openapi.json` and gives the frontend a typed response.
+
+## Crates
+
+### Kits
+
+| Crate | What it does |
 |---|---|
-| `kit-api` | Route table → axum router with access checks, OpenAPI 3.1, MCP action catalog |
-| `kit-db` | Postgres pool, per-module forward-only migrations, UUIDv7, test harness (`testing`) |
-| `kit-crypto` | Keys, sealing (ChaCha20-Poly1305), HKDF/HMAC derivation, MACs, constant-time compare |
-| `kit-egress` | Outbound HTTP through a configurable egress (relay/proxy) |
-| `kit-http` | Contract error envelope, i18n messages, JSON body, CSV |
-| `kit-jobs` | Durable Postgres jobs, worker, scheduler, retention |
-| `kit-llm` | LLM provider clients behind `ports::llm` |
-| `kit-metrics` | Prometheus text metrics, request layer, scrape endpoint |
-| `kit-money` | Integer minor-unit money with currency |
-| `kit-tsgen` | OpenAPI → TypeScript generator (wasm32-safe) |
-| `ports` | Traits and DTOs that modules talk through, one file per domain |
-| `mod-auth` | Accounts, sessions, roles and permissions, API tokens, account deletion |
-| `mod-audit` | Unified staff audit trail over pluggable sources |
-| `mod-settings` | Versioned settings groups over an app-supplied catalog, saved filters |
-| `mod-backup` | Database backups and restore checks |
-| `mod-media` | Uploads to S3-compatible storage over app-supplied purposes, image renditions |
-| `mod-inbox` | In-app notifications and staff broadcasts over app-supplied kinds and audiences, live unread count |
-| `mod-notify` | Customer messages over an app catalog: editable templates, per-user channel preferences, SMTP, Telegram and SMS providers, marketing campaigns with one-click unsubscribe |
+| [`kit-api`](crates/kit-api) | Route table → axum router with access checks, OpenAPI 3.1, MCP action catalog |
+| [`kit-crypto`](crates/kit-crypto) | Keys, sealing (ChaCha20-Poly1305), HKDF/HMAC derivation, webhook signatures |
+| [`kit-db`](crates/kit-db) | Postgres pool, per-module forward-only migrations, UUIDv7, test databases |
+| [`kit-egress`](crates/kit-egress) | Outbound HTTP through configurable relays and proxies, with circuit breakers |
+| [`kit-http`](crates/kit-http) | Error envelope, localized messages, JSON body, CSV export |
+| [`kit-jobs`](crates/kit-jobs) | Durable Postgres jobs: worker, scheduler, retention |
+| [`kit-llm`](crates/kit-llm) | LLM provider clients behind `ports::llm` |
+| [`kit-metrics`](crates/kit-metrics) | Prometheus text metrics, request layer, scrape endpoint |
+| [`kit-money`](crates/kit-money) | Money in integer minor units, with its currency |
+| [`kit-tsgen`](crates/kit-tsgen) | OpenAPI → TypeScript generator (builds for wasm32) |
 
-## Using it
+### Modules
+
+| Crate | What it does |
+|---|---|
+| [`ports`](crates/ports) | Traits and DTOs that modules talk through, one file per domain |
+| [`mod-auth`](crates/mod-auth) | Accounts, OTP, TOTP and passkey sign-in, sessions, roles, API tokens, account deletion |
+| [`mod-audit`](crates/mod-audit) | One staff audit trail over pluggable sources |
+| [`mod-backup`](crates/mod-backup) | Database backups and restore checks |
+| [`mod-inbox`](crates/mod-inbox) | In-app notifications and broadcasts with a live unread count |
+| [`mod-media`](crates/mod-media) | Uploads to S3-compatible storage, image renditions |
+| [`mod-notify`](crates/mod-notify) | E-mail, SMS and Telegram: templates, preferences, campaigns with one-click unsubscribe |
+| [`mod-settings`](crates/mod-settings) | Versioned settings over an app-supplied catalog, saved filters |
+
+## Quick start
+
+The [`template`](template) is a small app on the kits: health checks, OpenAPI, metrics, migrations.
+
+```bash
+git clone https://github.com/farzinfkb/Rust-Platform && cd Rust-Platform
+docker compose up -d --wait          # or scripts/dev-db with a local PostgreSQL
+cd template
+APP_DEV=1 cargo run -p app-server    # http://127.0.0.1:8080/api/v1/openapi.json
+```
+
+To use the crates in a project, pin all of them to the same tag:
 
 ```toml
 [dependencies]
 kit-api = { git = "https://github.com/farzinfkb/Rust-Platform", tag = "v0.2.15" }
+kit-db  = { git = "https://github.com/farzinfkb/Rust-Platform", tag = "v0.2.15" }
 ```
-
-Pin every platform crate to the same tag. New projects start from [`template/`](template/).
 
 ## Development
 
 ```bash
-scripts/dev-db      # create the local dev database (postgres://app:app_dev@127.0.0.1:5432/app_dev)
-scripts/check       # quality gate: platform, template and every consumer
+SKIP_CONSUMERS=1 scripts/check    # format, lints, tests, docs, wasm32 and the template
+cargo deny check                  # advisories, licenses, sources
 ```
 
-Requests: issues labelled `platform`. Urgent-fix PRs are welcome.
+- [Architecture decisions](docs/decisions.md): what was decided, and why
+- [Changelog](CHANGELOG.md): every release, with breaking changes spelled out
+- [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)

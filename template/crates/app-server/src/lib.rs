@@ -4,7 +4,7 @@
 //! document and the generated TypeScript types all come from it. Add a module by appending its
 //! routes with `Api::module` and its migrations to [`MIGRATIONS`].
 
-use axum::{Json, Router, extract::State, middleware, routing::get};
+use axum::{Json, Router, extract::State, http::header, middleware, routing::get};
 use kit_api::{Access, Api, ApiInfo, Method, Route};
 use kit_db::{Db, ModuleMigrations};
 use kit_http::ApiError;
@@ -78,14 +78,15 @@ pub fn openapi() -> Value {
 
 /// The full router: route table, OpenAPI endpoint and request metrics.
 pub fn router(state: AppState) -> Router {
-    let doc = openapi();
+    // Serialized once: the document never changes while the process runs.
+    let doc = axum::body::Bytes::from(openapi().to_string());
     api()
         .router()
         .route(
             "/api/v1/openapi.json",
             get(move || {
                 let doc = doc.clone();
-                async move { Json(doc) }
+                async move { ([(header::CONTENT_TYPE, "application/json")], doc) }
             }),
         )
         .layer(middleware::from_fn_with_state(

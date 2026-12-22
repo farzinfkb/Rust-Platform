@@ -3,6 +3,10 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
+## Unreleased
+
+Security and reliability fixes.
+
 ## v0.2.15 — 2026-12-22
 
 `kit-crypto`, additive (no OpenAPI output change):

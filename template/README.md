@@ -14,4 +14,5 @@ Start a project:
 
 Run locally: `APP_DEV=1 cargo run -p app-server` (API on 127.0.0.1:8080, `APP_LISTEN` to override).
 
-Auth, roles, audit and settings join the template in v0.2.0 with their modules.
+Sign-in, roles, audit and settings are not wired in yet: add `mod-auth`, `mod-audit` and
+`mod-settings` as in step 3 when the app needs them.

@@ -1,0 +1,13 @@
+name: Feature request
+description: A capability a consumer of the platform needs
+labels: [platform]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: The need
+      description: What you are building and what stops you today.
+    validations: { required: true }
+  - type: textarea
+    id: api
+    attributes: { label: Proposed API }

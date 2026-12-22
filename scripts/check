@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Platform quality gate (no CI yet). Run before every merge and before every tag.
+# Platform quality gate. CI runs it without consumers; the maintainer runs the full gate. Run before every merge and before every tag.
 #
 #   scripts/check                 # full gate: platform, template, every consumer
 #   SKIP_CONSUMERS=1 scripts/check  # platform + template only (fast inner loop, never before a tag)
@@ -11,10 +11,13 @@
 #   * a consumer's pending switch patch, .dev/consumer-patches/<name>.patch, is applied first
 #     (a breaking release is gated on consumers as they will be after switching);
 #   * a consumer that depends on platform crates by git gets them from this checkout (this
-#     repo's URL: rewritten to paths; the interim source the web shop: a [patch]);
+#     repo's URL: rewritten to paths; an interim source, PLATFORM_PATCH_URLS: a [patch]);
 #   * a consumer that still carries its own copies of platform crates gets them replaced by ours.
-# Consumer list: PLATFORM_CONSUMERS (space-separated name=path), default below. A consumer whose
-# path is missing or has no Cargo.toml is reported and skipped.
+# Consumer list: PLATFORM_CONSUMERS (space-separated name=path). A consumer whose path is missing
+# or has no Cargo.toml is reported and skipped.
+#
+# Machine-local settings (consumers, interim sources, brand words) live in .dev/gate.env, a shell
+# file outside git; values already in the environment win.
 #
 # Disk: each consumer build needs several GB. The gate refuses to start below MIN_FREE_GB
 # (default 15) and deletes each consumer's build output when that consumer is done
@@ -22,6 +25,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
+
+if [[ -f .dev/gate.env ]]; then
+  # shellcheck source=/dev/null
+  . .dev/gate.env
+fi
 
 free_gb() { df -Pk "$ROOT" | awk 'NR==2 {print int($4 / 1048576)}'; }
 MIN_FREE_GB=${MIN_FREE_GB:-15}
@@ -31,17 +39,19 @@ if (( $(free_gb) < MIN_FREE_GB )); then
 fi
 REPO_URL="https://github.com/farzinfkb/Rust-Platform"
 # Git sources whose platform crates are redirected to this checkout.
-PATCH_URLS=("$REPO_URL" "https://github.com/example/web-shop.git")
+read -ra PATCH_URLS <<<"$REPO_URL ${PLATFORM_PATCH_URLS:-}"
 
 # Crates that must also build for the browser/edge (decisions.md §5).
 WASM_CRATES=(kit-tsgen kit-money kit-crypto)
 
-DEFAULT_CONSUMERS="web-shop=$HOME/Desktop/web-shop shop-bot=$HOME/Desktop/shop-bot"
-CONSUMERS=${PLATFORM_CONSUMERS:-$DEFAULT_CONSUMERS}
+CONSUMERS=${PLATFORM_CONSUMERS:-}
 
 echo "== brand names"
 # Technical names never contain a brand (decisions.md header).
-if grep -rniE 'acme|farzin|example' crates template/crates --include='*.rs' --include='*.toml' --include='*.sql'; then
+# The words come from PLATFORM_BRANDS (an extended regular expression).
+if [[ -z "${PLATFORM_BRANDS:-}" ]]; then
+  echo "skipped (PLATFORM_BRANDS is not set)"
+elif grep -rniE "$PLATFORM_BRANDS" crates template/crates --include='*.rs' --include='*.toml' --include='*.sql'; then
   echo "brand name in code"; exit 1
 fi
 
@@ -57,6 +67,7 @@ shopt -u nullglob
 echo "== fmt";    cargo fmt --all --check
 echo "== clippy"; cargo clippy --workspace --all-targets --all-features -- -D warnings
 echo "== test";   cargo test --workspace --all-features
+echo "== docs";   RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
 echo "== wasm32"; for c in "${WASM_CRATES[@]}"; do cargo check -q -p "$c" --target wasm32-unknown-unknown --no-default-features; done
 
 echo "== template"
@@ -66,6 +77,11 @@ echo "== template"
 
 if [[ "${SKIP_CONSUMERS:-}" == 1 ]]; then
   echo "consumers SKIPPED (SKIP_CONSUMERS=1) — not valid before a tag"
+  echo "OK"; exit 0
+fi
+
+if [[ -z "$CONSUMERS" ]]; then
+  echo "no consumers configured (PLATFORM_CONSUMERS) — not valid before a tag"
   echo "OK"; exit 0
 fi
 

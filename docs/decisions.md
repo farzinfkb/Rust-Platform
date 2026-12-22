@@ -11,11 +11,11 @@ Technical names (crates, schemas, tables, routes, env vars) never contain a bran
 
 Shared Rust kits and generic domain modules for several projects. Consumers today:
 
-| Consumer | Repo | State |
-|---|---|---|
-| Web shop rewrite | `example/web-shop` | source of the first crates; switches stage by stage |
-| Telegram shop bot rewrite | `example/shop-bot` | phase 0; first consumer of the new modules |
-| Social CRM | `example/social-app` | rewrite after the platform matures |
+| Consumer | State |
+|---|---|
+| Web shop | source of the first crates; switches stage by stage |
+| Bot shop (Telegram) | phase 0; first consumer of the new modules |
+| Social CRM | rewrite after the platform matures |
 
 Conventions are inherited from the web shop `docs/rebuild/decisions.md` §3–§7 (stack, module
 architecture, API contract = svelte-dashboard `docs/contract/api-contract.md`, data rules).
@@ -26,7 +26,7 @@ architecture, API contract = svelte-dashboard `docs/contract/api-contract.md`, d
   `scripts/check`. Consumers own their `app-*` crates and project-only modules.
 - Consumers request changes with issues labelled `platform`; urgent-fix PRs are welcome.
   Shared kit contracts and security-critical code (auth, ledger, payments, crypto signer) are
-  reviewed by the platform session before merge.
+  reviewed by the platform maintainer before merge.
 
 ## 3. Repository layout
 
@@ -46,7 +46,7 @@ CHANGELOG.md
 - One workspace version and one git tag `vX.Y.Z` for all crates. Consumers use cargo git
   dependencies pinned to that tag.
 - Before 1.0, a minor bump (`0.2` → `0.3`) may contain breaking changes; patch bumps never do.
-  Every breaking change is listed in `CHANGELOG.md` and announced to every consumer session.
+  Every breaking change is listed in `CHANGELOG.md` and announced to every consumer.
 - Code moved from a consumer is copied without history; the source commit is recorded in
   `CHANGELOG.md`.
 - `kit-api` changes reach FrontEnd's generated types through consumers, so they are additive only.
@@ -70,19 +70,19 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 | Release | Content | Consumer need |
 |---|---|---|
 | v0.1.0 | kit-api, kit-db, kit-egress, kit-http, kit-jobs, kit-llm, kit-metrics, kit-money, kit-tsgen, ports; template skeleton (health, OpenAPI, TS types, migrations) | all |
-| v0.2.0 | mod-auth, mod-audit, mod-settings, mod-media, mod-notify, mod-inbox, mod-backup; full template (auth, roles, audit, settings) | the shop bot phase 0 |
-| v0.3.0 | kit-telegram (new), mod-fx, mod-wallet, mod-payments, top-up matcher port | the shop bot 1a |
-| v0.4.0 | mod-catalog, mod-pricing, mod-inventory, mod-orders, mod-vouchers (+ gift top-up codes), mod-provisioning (new, the gateway adapter + HMAC webhook intake) | the shop bot 1b |
-| v0.5.0 | mod-subscriptions (new) | the shop bot 1c |
-| v0.6.0 | mod-referral (configurable rules), mod-cms + mod-proposals, mod-tickets, mod-reviews, Telegram broadcast | the shop bot 1d |
-| v0.7.0 | support conversations (the social app-aligned model), AI Suggest pipeline on kit-llm | the shop bot 1e |
+| v0.2.0 | mod-auth, mod-audit, mod-settings, mod-media, mod-notify, mod-inbox, mod-backup; full template (auth, roles, audit, settings) | the bot shop phase 0 |
+| v0.3.0 | kit-telegram (new), mod-fx, mod-wallet, mod-payments, top-up matcher port | the bot shop 1a |
+| v0.4.0 | mod-catalog, mod-pricing, mod-inventory, mod-orders, mod-vouchers (+ gift top-up codes), mod-provisioning (new, gateway-panel adapter + HMAC webhook intake) | the bot shop 1b |
+| v0.5.0 | mod-subscriptions (new) | the bot shop 1c |
+| v0.6.0 | mod-referral (configurable rules), mod-cms + mod-proposals, mod-tickets, mod-reviews, Telegram broadcast | the bot shop 1d |
+| v0.7.0 | support conversations (social-CRM-aligned model), AI Suggest pipeline on kit-llm | the bot shop 1e |
 
 - Stay in the web shop: app-server, tool-import, mod-reseller, mod-hr, mod-training, mod-seo,
   mod-kyc. Not moved for now: mod-cryptopay, mod-social (only when a second consumer needs them).
 - mod-audit's cross-module dev tests stay in the web shop.
 - Freeze rule: a stage's crates are frozen in the web shop from the platform copy until its
   switch PR merges (target ≤ 2 days); kits any time, other stages with a day's notice.
-- Referral reversal on refund is a configurable rule in the generic module: on for the shop bot,
+- Referral reversal on refund is a configurable rule in the generic module: on for the bot shop,
   off for the web shop until the owner sets that policy.
 
 ## 8. v0.1.0 notes (2026-12-20)
@@ -106,7 +106,7 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - **API types stay closed:** each registry emits a closed JSON Schema enum of its registered keys
   when the OpenAPI document is built. Acceptance test for a consumer's switch: its generated
   `schema.ts` is byte-identical.
-- Split: **v0.2.0** = mod-auth, mod-audit, mod-settings, mod-backup (the shop bot phase 0);
+- Split: **v0.2.0** = mod-auth, mod-audit, mod-settings, mod-backup (the bot shop phase 0);
   **v0.2.x** = mod-media, mod-notify, mod-inbox. Registry APIs are sent to the web shop for
   review before each copy; the freeze starts at the copy.
 
@@ -122,15 +122,15 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   (`kit_db::testing::baseline_diff`), not `pg_dump` text.
 - A breaking release is gated on consumers as they will be: `scripts/check` applies each
   consumer's switch patch (kept in `.dev/consumer-patches/`, never in the consumer's repo).
-- the shop bot uses the web shop's `mod-wallet` (pinned at `7865fe4`), whose `ModuleMigrations`
-  literal cannot build against v0.2.0 kits. the shop bot moves to v0.2.0 once the web shop's
+- The bot shop uses the web shop's `mod-wallet` (pinned at `7865fe4`), whose `ModuleMigrations`
+  literal cannot build against v0.2.0 kits. The bot shop moves to v0.2.0 once the web shop's
   switch is merged (pin `mod-wallet` at that commit) or once `mod-wallet` moves here; until then
-  the v0.2.0 gate runs without the shop bot (`PLATFORM_CONSUMERS`), and the shop bot stays on its pins.
+  the v0.2.0 gate runs without the bot shop (`PLATFORM_CONSUMERS`), and the bot shop stays on its pins.
 
 ## 11. mod-provisioning and mod-subscriptions (owner decision 2026-12-20)
 
-- Built in the shop bot first, then moved here as generic modules (same path as the v0.2.0 modules:
-  contract, copy, freeze in the shop bot, switch patch). the shop bot keeps them brand-free and inside
+- Built in the bot shop first, then moved here as generic modules (same path as the v0.2.0 modules:
+  contract, copy, freeze in the bot shop, switch patch). The bot shop keeps them brand-free and inside
   the module rules (own crate and schema, ports and IDs only, forward-only migrations) so the
   move needs no rewrite.
 
@@ -150,10 +150,10 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 
 ## 13. Consumer priority (owner decision 2026-12-20)
 
-- Work for the shop bot, the web shop and, once it becomes a consumer, the gateway always comes before
-  the social app's. Social's requests (reviews, freezes, copies, releases) are taken only when
+- Work for the bot shop, the web shop and, once it becomes a consumer, the gateway panel always comes before
+  the social CRM's. Its requests (reviews, freezes, copies, releases) are taken only when
   nothing from those three is pending; a ready Social freeze waits behind their work.
-- So the shop bot's v0.3.0 goes before any Social module; Social's #1–#3 land in later releases.
+- So the bot shop's v0.3.0 goes before any Social module; Social's #1–#3 land in later releases.
 
 ## 14. Shared crypto and rate limits (2026-12-22, the web shop audit)
 
@@ -181,3 +181,13 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   `CREATE INDEX CONCURRENTLY`), one statement per file, written to be re-runnable.
 - `kit-http` owns no request layer, so the request span (request id, method, matched route) stays
   in the app's own observer layer.
+
+## 16. Public repository hygiene (owner decision 2026-12-22)
+
+- The tracked files name no private project: consumers are "the web shop", "the bot shop" and
+  "the social CRM". This rewording is the one exception to the append-only rule. The gate's
+  consumer list, interim sources and brand words are machine-local (`.dev/gate.env`).
+- §6 is superseded where it says "No CI for now": CI runs the gate without consumers, plus
+  `cargo deny`. The consumer gate stays local and is still required before a tag.
+- An API token is refused on `Access::Authenticated` routes, so the OpenAPI document no longer
+  lists `bearer` there; the kit's own codes `session_required` and `payload_too_large` are declared.
