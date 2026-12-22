@@ -55,7 +55,7 @@ impl GoogleState {
 
     /// The signing key for `kid`: from the cache while it is fresh, otherwise (also for an
     /// unknown `kid`, i.e. rotation) from Google. Google is contacted at most once per
-    /// `jwks_min_refetch_secs`, or once per [`RETRY_SECS`] while fetches fail.
+    /// `jwks_min_refetch_secs`, or once per [`RETRY_SECS`] while fetches fail or are cut off.
     async fn key_for(&self, kid: &str) -> Result<Jwk, &'static str> {
         if let Some(k) = self.fresh_key(kid) {
             return Ok(k);
@@ -67,11 +67,13 @@ impl GoogleState {
         }
         let now = Instant::now();
         let min_refetch = StdDuration::from_secs(self.cfg.jwks_min_refetch_secs);
+        let retry = min_refetch.min(StdDuration::from_secs(RETRY_SECS));
         let fetch = {
             let mut c = lock(&self.jwks);
             let allowed = c.next_attempt.is_none_or(|t| now >= t);
             if allowed {
-                c.next_attempt = Some(now + min_refetch);
+                // The short pause first: when the browser hangs up, this future ends inside the fetch.
+                c.next_attempt = Some(now + retry);
             }
             allowed
         };
@@ -79,6 +81,7 @@ impl GoogleState {
             match self.fetch_jwks().await {
                 Ok((keys, ttl)) => {
                     let mut c = lock(&self.jwks);
+                    c.next_attempt = Some(now + min_refetch);
                     c.keys = keys;
                     c.fetched_at = Some(Instant::now());
                     c.fresh_until = Some(Instant::now() + StdDuration::from_secs(ttl));
@@ -91,7 +94,6 @@ impl GoogleState {
                 }
                 Err(reason) => {
                     tracing::warn!(reason, "google jwks fetch failed");
-                    let retry = min_refetch.min(StdDuration::from_secs(RETRY_SECS));
                     lock(&self.jwks).next_attempt = Some(Instant::now() + retry);
                 }
             }

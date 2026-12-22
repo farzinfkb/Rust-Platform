@@ -1,0 +1,71 @@
+//! `AccountDataPort` for notifications: a deleted account keeps no preferences and no trace of the
+//! campaigns it was in.
+
+use async_trait::async_trait;
+use ports::account::{AccountDataPort, EXPORT_MAX_ROWS, ExportSection, rows_section};
+use ports::{PgConnection, PortError, Uuid};
+
+/// Erases a deleted account's notification choices, the marketing consent included, and takes its id off
+/// the campaigns it was a recipient of. The recipient rows stay, under a random id, so that the totals of
+/// a campaign do not change; a mail that was not sent yet is not sent.
+///
+/// Stateless: works inside the caller's connection. The app registers it with the account deletion,
+/// next to the other modules' ports.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AccountDataService;
+
+#[async_trait]
+impl AccountDataPort for AccountDataService {
+    async fn anonymise(&self, conn: &mut PgConnection, user: Uuid) -> Result<(), PortError> {
+        for sql in [
+            "DELETE FROM notify.notification_preferences WHERE user_id = $1",
+            "UPDATE notify.campaign_recipients
+                SET user_id = gen_random_uuid(), claimed_at = NULL, claim_run = NULL, refused_by = NULL,
+                    status = CASE WHEN status IN ('pending', 'claimed') THEN 'skipped' ELSE status END
+              WHERE user_id = $1",
+        ] {
+            sqlx::query(sql).bind(user).execute(&mut *conn).await?;
+        }
+        Ok(())
+    }
+
+    /// Sections `notification_preferences` (the choices the user made; what they left alone has the
+    /// default) and `campaigns` (the marketing mails the user was sent, newest first).
+    async fn export(
+        &self,
+        conn: &mut PgConnection,
+        user: Uuid,
+    ) -> Result<Vec<ExportSection>, PortError> {
+        let choices: serde_json::Value = sqlx::query_scalar(
+            "SELECT COALESCE(jsonb_agg(to_jsonb(p) ORDER BY p.category, p.channel), '[]')
+               FROM (SELECT category, channel, enabled, updated_at
+                       FROM notify.notification_preferences WHERE user_id = $1) p",
+        )
+        .bind(user)
+        .fetch_one(&mut *conn)
+        .await?;
+        let (mails, total): (serde_json::Value, i64) = sqlx::query_as(
+            "WITH own AS (
+                 SELECT c.id AS campaign_id, c.subject, r.updated_at AS sent_at, r.unsubscribed_at
+                   FROM notify.campaign_recipients r JOIN notify.campaigns c ON c.id = r.campaign_id
+                  WHERE r.user_id = $1 AND r.status = 'sent')
+             SELECT COALESCE((SELECT jsonb_agg(to_jsonb(o) ORDER BY o.sent_at DESC, o.campaign_id)
+                                FROM (SELECT * FROM own ORDER BY sent_at DESC, campaign_id LIMIT $2) o), '[]'),
+                    (SELECT count(*) FROM own)",
+        )
+        .bind(user)
+        .bind(EXPORT_MAX_ROWS)
+        .fetch_one(conn)
+        .await?;
+        Ok(vec![
+            ExportSection {
+                key: "notification_preferences",
+                data: rows_section(choices, 0),
+            },
+            ExportSection {
+                key: "campaigns",
+                data: rows_section(mails, total),
+            },
+        ])
+    }
+}

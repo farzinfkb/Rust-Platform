@@ -20,6 +20,8 @@
 //!   batches with signed one-click unsubscribe links (RFC 8058), and counts-only stats.
 //! * Logs carry event keys and actor ids only, never template texts, values or addresses.
 
+mod account;
+pub use account::AccountDataService;
 mod audit_source;
 pub use audit_source::AuditService;
 mod admin;
@@ -113,6 +115,11 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             version: 4,
             name: "campaign_delivery",
             sql: include_str!("../migrations/0004_campaign_delivery.sql"),
+        },
+        Migration {
+            version: 5,
+            name: "campaign_recipients_user",
+            sql: include_str!("../migrations/0005_campaign_recipients_user.sql"),
         },
     ],
 };

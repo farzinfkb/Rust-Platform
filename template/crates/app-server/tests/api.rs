@@ -140,6 +140,8 @@ async fn a_failed_readiness_check_logs_the_cause_and_hides_it_from_the_caller() 
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
+    // With one subscriber alive, a line first reached by another test's thread is switched off for all.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let guard = tracing::subscriber::set_default(subscriber);
     let (status, body) = send(&app, Request::get("/readyz")).await;
     drop(guard);

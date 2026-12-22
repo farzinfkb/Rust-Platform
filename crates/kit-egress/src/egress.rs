@@ -247,6 +247,9 @@ impl Egress {
     /// address, private ones included: the check of [`EgressRequest::public_only`] is not part of
     /// it. It also sends every request along the route of `host`, whatever host the request names.
     ///
+    /// **Set a timeout on each request.** Only the rule's connect timeout is built in; `timeout_ms` is
+    /// applied by [`Egress::request`], so without one a server that never answers is waited for forever.
+    ///
     /// # Errors
     ///
     /// [`EgressError::ClientBuild`] if the client of the chosen route cannot be built.

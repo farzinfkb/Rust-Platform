@@ -111,7 +111,7 @@ echo "== file size"
 # A source file holds at most MAX_CODE_LINES lines of code (comments, blanks and its unit tests not
 # counted). Split it by responsibility instead of raising the limit (docs/quality.md).
 MAX_CODE_LINES=800
-find crates -path '*/src/*' -name '*.rs' -print0 | xargs -0 awk -v max=$MAX_CODE_LINES '
+find crates template/crates -path '*/src/*' -name '*.rs' -print0 | xargs -0 awk -v max=$MAX_CODE_LINES '
   FNR == 1 { if (n > max) { print file ": " n; bad = 1 } n = 0; tests = 0; file = FILENAME }
   /^mod tests? \{/ { tests = 1 }
   !tests && !/^[[:space:]]*($|\/\/)/ { n++ }
@@ -163,7 +163,8 @@ fi
 echo "== template"
 (cd template && cargo fmt --all --check \
   && cargo clippy --locked --workspace --all-targets -- -D warnings \
-  && cargo test --locked --workspace)
+  && cargo test --locked --workspace \
+  && RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps)
 
 if [[ "${SKIP_CONSUMERS:-}" == 1 ]]; then
   echo "consumers SKIPPED (SKIP_CONSUMERS=1) — not valid before a tag"

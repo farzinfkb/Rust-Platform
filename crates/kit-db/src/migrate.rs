@@ -251,6 +251,9 @@ async fn apply_baseline(
 /// starting with [`NO_TRANSACTION`] runs outside a transaction.
 ///
 /// While another process migrates, this one waits without a limit; after 3 s it logs one warning.
+///
+/// There is no way back: a build that does not declare a migration the database has fails with
+/// [`Error::AppliedMissing`]. Going back to an older release means restoring a backup from before.
 pub async fn migrate(db: &Db, modules: &[&ModuleMigrations]) -> Result<()> {
     migrate_with(db, modules, &MigrateOptions::default()).await
 }

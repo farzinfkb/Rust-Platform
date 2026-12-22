@@ -7,7 +7,7 @@ use crate::{ApiInfo, openapi};
 
 impl<S: Clone + Send + Sync + 'static> Api<S> {
     /// Fails when the example of a response does not fit its schema: a required field is missing, or a
-    /// value has another type or is not one of the listed ones. Meant for a test of the route table.
+    /// value (of a map or tuple, too) has another type or is not one of the listed ones. Meant for a test of the route table.
     ///
     /// # Errors
     /// The operation and the place inside its example.
@@ -39,6 +39,9 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
 
 /// Checks `v` against the keywords schemars writes for Rust types; others are not looked at.
 fn fits(schema: &Value, v: &Value, all: &Map<String, Value>, at: &str) -> Result<(), String> {
+    if schema == &Value::Bool(false) {
+        return Err(format!("{at} is not in the schema"));
+    }
     let Some(s) = schema.as_object() else {
         return Ok(());
     };
@@ -86,9 +89,18 @@ fn fits(schema: &Value, v: &Value, all: &Map<String, Value>, at: &str) -> Result
             last?;
         }
     }
-    if let (Some(items), Some(values)) = (s.get("items"), v.as_array()) {
+    if let Some(values) = v.as_array() {
+        let first = s.get("prefixItems").and_then(Value::as_array);
+        let first = first.map_or(&[][..], Vec::as_slice);
         for (i, value) in values.iter().enumerate() {
-            fits(items, value, all, &format!("{at}[{i}]"))?;
+            if let Some(item) = first.get(i).or_else(|| s.get("items")) {
+                fits(item, value, all, &format!("{at}[{i}]"))?;
+            }
+        }
+        let bound = |key: &str, default| s.get(key).and_then(Value::as_u64).unwrap_or(default);
+        let n = values.len() as u64;
+        if n < bound("minItems", 0) || n > bound("maxItems", u64::MAX) {
+            return Err(format!("{at} has {n} items"));
         }
     }
     let Some(object) = v.as_object() else {
@@ -102,7 +114,13 @@ fn fits(schema: &Value, v: &Value, all: &Map<String, Value>, at: &str) -> Result
     }
     let properties = s.get("properties").and_then(Value::as_object);
     for (name, value) in object {
-        if let Some(p) = properties.and_then(|p| p.get(name)) {
+        let named = properties.and_then(|p| p.get(name));
+        // With `patternProperties` the rest is not simply "every other name"; those are not looked at.
+        let other = || match s.get("patternProperties") {
+            None => s.get("additionalProperties"),
+            Some(_) => None,
+        };
+        if let Some(p) = named.or_else(other) {
             fits(p, value, all, &format!("{at}.{name}"))?;
         }
     }

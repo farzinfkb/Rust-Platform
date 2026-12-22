@@ -282,10 +282,8 @@ pub(crate) async fn erase_user(conn: &mut PgConnection, user: Uuid) -> Result<()
         "DELETE FROM auth.otp_challenges WHERE user_id = $1",
         "DELETE FROM auth.otp_challenges
           WHERE (kind, value) IN (SELECT kind, value FROM auth.identities WHERE user_id = $1)",
-        // These rows hold the Telegram id and name. `value` is text, so only a number is cast.
-        "DELETE FROM auth.telegram_logins WHERE telegram_id IN (
-            SELECT CASE WHEN value ~ '^[0-9]{1,18}$' THEN value::bigint END
-              FROM auth.identities WHERE user_id = $1 AND kind = 'telegram')",
+        // These rows hold the Telegram id and name.
+        crate::telegram::FORGET_LOGINS,
         "DELETE FROM auth.sessions WHERE user_id = $1",
         "DELETE FROM auth.api_tokens WHERE user_id = $1",
         "DELETE FROM auth.staff_challenges WHERE user_id = $1",

@@ -1234,6 +1234,25 @@ async fn a_failed_key_fetch_is_retried_soon_but_not_at_once() {
 }
 
 #[tokio::test]
+async fn a_browser_that_leaves_during_the_key_fetch_does_not_stop_the_others() {
+    // The default interval: a minute.
+    let e = env().await;
+    let mut gone = Client::default();
+    tokio::select! {
+        _ = login(&e, &mut gone, "sub-a", "a@example.com") => panic!("the fetch was too fast"),
+        () = async {
+            while e.idp.jwks_calls.load(SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        } => {}
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(3100)).await;
+    let mut c = Client::default();
+    assert_signed_in(&login(&e, &mut c, "sub-b", "b@example.com").await);
+    assert_eq!(e.idp.jwks_calls.load(SeqCst), 2);
+}
+
+#[tokio::test]
 async fn a_sign_in_whose_session_cannot_be_stored_creates_no_account() {
     let e = env().await;
     kit_db::sqlx::query("ALTER TABLE auth.sessions ADD CONSTRAINT refuse CHECK (false) NOT VALID")
@@ -1424,7 +1443,10 @@ async fn link_rules() {
     open_session(&e, &mut b_s, bob, "customer").await;
 
     async fn link(e: &Env, s: &mut Client, sub: &str) -> Answer {
-        let (flow, _) = start(e, s, "/api/v1/auth/google/link").await;
+        link_from(e, s, sub, "").await
+    }
+    async fn link_from(e: &Env, s: &mut Client, sub: &str, query: &str) -> Answer {
+        let (flow, _) = start(e, s, &format!("/api/v1/auth/google/link{query}")).await;
         let token = sign(
             google_keys::KEY1_PKCS8_B64,
             KID1,
@@ -1447,6 +1469,9 @@ async fn link_rules() {
     // Linking the same Google account again is a no-op success.
     let a = link(&e, &mut a_s, "sub-ana").await;
     assert_eq!(a.location(), "/panel/profile?google=linked");
+    // A page whose address is not ASCII is found again, too.
+    let a = link_from(&e, &mut a_s, "sub-ana", "?next=/p%3Ftab%3D%D8%A7").await;
+    assert_eq!(a.location(), "/p?tab=%D8%A7&google=linked");
     // Another customer cannot take a Google account that is already linked.
     let a = link(&e, &mut b_s, "sub-ana").await;
     assert_eq!(a.location(), "/panel/profile?google_error=google_in_use");

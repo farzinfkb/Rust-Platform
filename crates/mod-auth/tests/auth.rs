@@ -3521,7 +3521,6 @@ async fn checking_a_code_uses_one_connection() {
             .expect("one connection");
     let e = env_on(t, Some(one), &["email", "sms"], None, None).await;
     let mut c = Client::default();
-    let started = std::time::Instant::now();
     sign_in(&e, &mut c, OLD_PHONE, OLD_INTL, "Chrome").await;
     let body = json!({"phone": "09123334455"});
     let (st, v) = contact_otp(&e, &mut c, body.clone()).await;
@@ -3533,12 +3532,11 @@ async fn checking_a_code_uses_one_connection() {
     let path = "/api/v1/me/deletion-request";
     let (st, v, _) = c.call(&e.app, "POST", &format!("{path}/otp"), None).await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    let (_, v, _) = c
+    // A second connection never comes: the wait for it ends in a 500.
+    let (st, v, _) = c
         .call(&e.app, "POST", path, Some(json!({"code": "000000"})))
         .await;
-    assert_ne!(v["error"]["code"], "internal_error", "{v}");
-    // Waiting for a connection takes ten seconds before it fails.
-    assert!(started.elapsed().as_secs() < 9);
+    assert!(st.is_client_error(), "{st} {v}");
 }
 
 #[tokio::test]

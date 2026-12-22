@@ -81,6 +81,10 @@ fn check<'a>(doc: &Value, r: &'a str) -> Option<BadRef<'a>> {
     if name.contains('/') {
         return Some(BadRef::Inner(r));
     }
+    // No type is made for a shared path item: the path that names it would have no operations.
+    if section == "pathItems" {
+        return Some(BadRef::Unknown(r));
+    }
     let known = doc
         .get("components")
         .and_then(|c| c.get(section))

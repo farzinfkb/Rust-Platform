@@ -34,6 +34,12 @@ use serde_json::{Value, json};
 
 use crate::{Auth, crypto, ratelimit, session};
 
+/// Deletes the sign-ins the Telegram accounts of user `$1` have claimed. `value` is text, so only a
+/// number is cast.
+pub(crate) const FORGET_LOGINS: &str = "DELETE FROM auth.telegram_logins WHERE telegram_id IN (
+    SELECT CASE WHEN value ~ '^[0-9]{1,18}$' THEN value::bigint END
+      FROM auth.identities WHERE user_id = $1 AND kind = 'telegram')";
+
 pub(crate) const BROWSER_COOKIE: &str = "tg_login";
 const TTL_SECONDS: i64 = 300;
 /// The browser cookie outlives the login, so that a page polling an expired one is told so (410)

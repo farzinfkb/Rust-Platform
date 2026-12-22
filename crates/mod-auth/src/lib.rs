@@ -3,7 +3,8 @@
 //!
 //! Security notes:
 //! - OTP codes are HMAC'ed with the server key, expire, are attempt-capped and rate limited; the
-//!   request answer is the same for known and unknown identifiers.
+//!   request answer is the same for known and unknown identifiers (except once the limit over all
+//!   networks is used up: a network the account was used from still gets a code).
 //! - Staff API tokens (`pat_...`) authenticate as scopes ∩ the owner's current
 //!   permissions and can never manage tokens.
 //! - Session tokens are stored as SHA-256 only. Customer sessions never carry staff-role
@@ -250,6 +251,11 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             version: 30,
             name: "users_not_active",
             sql: include_str!("../migrations/0030_users_not_active.sql"),
+        },
+        Migration {
+            version: 31,
+            name: "google_logins_user",
+            sql: include_str!("../migrations/0031_google_logins_user.sql"),
         },
     ],
     // New databases get today's schema with only the module's own roles (owner, customer).

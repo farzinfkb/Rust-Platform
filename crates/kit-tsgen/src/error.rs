@@ -13,7 +13,7 @@ pub enum Error {
     /// `#/components/schemas/User/properties/name`.
     InnerRef(String),
     /// A `$ref` to anything but an existing component of the same document
-    /// (`#/components/<section>/<name>`).
+    /// (`#/components/<section>/<name>`), or to a shared path item (`pathItems`), which is not supported.
     UnknownRef(String),
 }
 
@@ -33,7 +33,10 @@ impl fmt::Display for Error {
                     "`{r}` points inside a schema: give that part a name of its own"
                 )
             }
-            Error::UnknownRef(r) => write!(f, "`{r}` is no component of this document"),
+            Error::UnknownRef(r) => write!(
+                f,
+                "`{r}` is no component of this document, or a path item, which cannot be shared"
+            ),
         }
     }
 }

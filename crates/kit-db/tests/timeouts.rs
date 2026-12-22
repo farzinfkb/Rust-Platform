@@ -361,6 +361,8 @@ async fn a_long_wait_for_the_migration_lock_is_logged_once() {
         .unwrap();
     let modules = [&BASE];
     let log = Log::default();
+    // With one subscriber alive, a line first reached by another test's thread is switched off for all.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let guard = tracing::subscriber::set_default(log.clone());
     let release = async {
         tokio::time::sleep(Duration::from_secs(5)).await;

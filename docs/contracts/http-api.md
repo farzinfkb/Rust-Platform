@@ -76,6 +76,8 @@ changed.
 
 ## Values
 
-- Money is `{"amount": "<decimal string>", "currency": "<code>"}`, never a JSON number.
+- Money is `{"amount": "<decimal string>", "currency": "<code>"}`, never a JSON number. One
+  exception until the next breaking release: the amounts of `FxPaidToday` on the dashboard are plain
+  numbers, `amount_h` in hundredths of a unit and `total_irr` in rials.
 - CSV downloads are UTF-8 with a byte-order mark and CRLF lines. A transfer that breaks off is
   incomplete; discard it.

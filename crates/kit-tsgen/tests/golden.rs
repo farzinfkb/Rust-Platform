@@ -32,3 +32,18 @@ fn generation_is_deterministic() {
     let doc = fixture();
     assert_eq!(kit_tsgen::generate(&doc), kit_tsgen::generate(&doc));
 }
+
+#[test]
+fn a_shared_path_item_is_refused_instead_of_losing_its_operations() {
+    let doc = serde_json::json!({
+        "openapi": "3.1.0",
+        "paths": {"/a": {"$ref": "#/components/pathItems/X"}},
+        "components": {"pathItems": {"X": {"get": {"responses": {}}}}},
+    });
+    assert_eq!(
+        kit_tsgen::generate(&doc),
+        Err(kit_tsgen::Error::UnknownRef(
+            "#/components/pathItems/X".into()
+        ))
+    );
+}

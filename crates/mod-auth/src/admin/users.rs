@@ -453,15 +453,7 @@ where
     Auth: FromRef<S>,
     S: Clone + Send + Sync + 'static,
 {
-    let body = body.map_err(|e| match e.status() {
-        StatusCode::PAYLOAD_TOO_LARGE => ApiError::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "payload_too_large",
-            "The request body is too large",
-        ),
-        _ => ApiError::validation().field("body", "field_invalid"),
-    })?;
-    let reason = block_reason(&body)?;
+    let reason = block_reason(&body?)?;
     change_status(
         &Auth::from_ref(&s),
         &caller,

@@ -1,4 +1,4 @@
-//! Date ranges of admin reports (decisions: "Admin reports").
+//! Date ranges of admin reports.
 //!
 //! Reports take `from` and `to` as either a calendar date (`2026-12-14`, read in Asia/Tehran:
 //! the instant is that day's local midnight) or an RFC 3339 instant. The range is half-open,

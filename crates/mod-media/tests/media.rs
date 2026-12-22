@@ -62,6 +62,8 @@ struct FakeStore {
     status_at_put: Mutex<Option<String>>,
     /// Where to look it up, and an SQL statement to run then.
     on_put: Mutex<Option<(kit_db::sqlx::PgPool, &'static str)>>,
+    /// An SQL statement to run when somebody asks for the head of an object.
+    on_head: Mutex<Option<(kit_db::sqlx::PgPool, &'static str)>>,
 }
 
 /// How a real file of the type begins.
@@ -112,6 +114,10 @@ impl ObjectStore for FakeStore {
     ) -> Result<Option<ObjectHead>, StoreError> {
         if *self.fail.lock().unwrap() {
             return Err(StoreError("storage down".into()));
+        }
+        let hook = self.on_head.lock().unwrap().take();
+        if let Some((pool, sql)) = hook {
+            kit_db::sqlx::query(sql).execute(&pool).await.unwrap();
         }
         Ok(self
             .objects
@@ -1041,6 +1047,31 @@ async fn a_mismatching_object_is_rejected_and_removed() {
     );
 }
 
+#[tokio::test]
+async fn a_failed_check_does_not_remove_what_another_complete_accepted() {
+    let e = Env::new().await;
+    let a = e.alice();
+    let (_, v) = post(&a, "/api/v1/media/uploads", png(500)).await;
+    let id = v["id"].as_str().unwrap().to_owned();
+    let (vis, key) = key_of(&e, &id).await;
+    e.store.put(vis, &key, 501, "image/png");
+    // Between the first read of the row and the end of the check.
+    *e.store.on_head.lock().unwrap() = Some((
+        e.t.db().pool().clone(),
+        "UPDATE media.media SET status = 'ready', ready_at = now()",
+    ));
+    let (st, v) = post(&a, &format!("/api/v1/media/{id}/complete"), json!({})).await;
+    assert_eq!(
+        (st, code(&v)),
+        (StatusCode::UNPROCESSABLE_ENTITY, "media_size_mismatch")
+    );
+    assert_eq!(
+        e.count("SELECT count(*) FROM media.media WHERE status = 'ready'")
+            .await,
+        1
+    );
+}
+
 // ------------------------------------------------------------------ read
 
 #[tokio::test]
@@ -1558,6 +1589,13 @@ async fn account_erasure_retires_only_the_users_personal_files() {
     let kyc = upload_ready(&e, &e.alice(), "kyc_document", "application/pdf", 10).await;
     let ticket = upload_ready(&e, &e.alice(), "ticket_attachment", "text/plain", 10).await;
     let bobs = upload_ready(&e, &e.bob(), "avatar", "image/png", 10).await;
+    // Never completed: nobody's record can point at it.
+    let unfinished = upload_ready(&e, &e.alice(), "ticket_attachment", "text/plain", 10).await;
+    kit_db::sqlx::query("UPDATE media.media SET status = 'pending', ready_at = NULL WHERE id = $1")
+        .bind(Uuid::parse_str(&unfinished).unwrap())
+        .execute(e.t.db().pool())
+        .await
+        .unwrap();
 
     let mut tx = e.t.db().pool().begin().await.unwrap();
     AccountDataService::<Purpose>::new()
@@ -1580,13 +1618,14 @@ async fn account_erasure_retires_only_the_users_personal_files() {
     assert_eq!(status(kyc).await, "deleted");
     assert_eq!(status(ticket).await, "ready");
     assert_eq!(status(bobs).await, "ready");
+    assert_eq!(status(unfinished).await, "deleted");
     let purges: i64 =
         kit_db::sqlx::query_scalar("SELECT count(*) FROM kit_jobs.jobs WHERE kind = $1")
             .bind(mod_media::PURGE_JOB)
             .fetch_one(e.t.db().pool())
             .await
             .unwrap();
-    assert_eq!(purges, 2);
+    assert_eq!(purges, 3);
 }
 
 #[tokio::test]

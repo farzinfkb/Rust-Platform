@@ -495,6 +495,8 @@ async fn an_unreadable_stored_document_can_be_replaced() {
     let s = Settings::new(t.db().clone(), Toy, support::lists());
     let a = app(&s, ALL);
     let log = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    // With one subscriber alive, a line first reached by another test's thread is switched off for all.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let guard = tracing::subscriber::set_default(Log(log.clone()));
 
     // Only staff see defaults in its place, and are told so.

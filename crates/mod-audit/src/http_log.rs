@@ -230,9 +230,12 @@ enum Failure {
 
 fn classify(e: &sqlx::Error) -> Failure {
     match e {
-        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut | sqlx::Error::WorkerCrashed => {
-            Failure::Transient
-        }
+        sqlx::Error::Io(_)
+        | sqlx::Error::Tls(_)
+        | sqlx::Error::PoolTimedOut
+        | sqlx::Error::WorkerCrashed => Failure::Transient,
+        // A read-only server: a standby that is about to be promoted.
+        sqlx::Error::Database(d) if d.code().as_deref() == Some("25006") => Failure::Transient,
         sqlx::Error::Database(d) => match d.code().as_deref().and_then(|c| c.get(..2)) {
             // Connection, transaction rollback, resources, lock or state, operator, system.
             Some("08" | "40" | "53" | "55" | "57" | "58") => Failure::Transient,

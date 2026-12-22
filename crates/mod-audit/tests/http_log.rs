@@ -405,17 +405,19 @@ fn plain() -> HttpRecord {
 
 #[tokio::test]
 async fn a_short_outage_loses_nothing() {
-    let (db, _app, log) = env().await;
-    // 57P03: the server is starting up or shutting down.
-    let repair = break_inserts(&db, "57P03").await;
-    for _ in 0..300 {
-        log.record(plain());
+    // The server is starting up or shutting down; it is a standby and not promoted yet.
+    for code in ["57P03", "25006"] {
+        let (db, _app, log) = env().await;
+        let repair = break_inserts(&db, code).await;
+        for _ in 0..300 {
+            log.record(plain());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        sqlx::query(repair).execute(db.db().pool()).await.unwrap();
+        log.shutdown(Duration::from_secs(20)).await;
+        wait_rows(&db, 300).await;
+        assert_eq!((log.failed(), log.dropped()), (0, 0), "{code}");
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    sqlx::query(repair).execute(db.db().pool()).await.unwrap();
-    log.shutdown(Duration::from_secs(20)).await;
-    wait_rows(&db, 300).await;
-    assert_eq!((log.failed(), log.dropped()), (0, 0));
 }
 
 #[tokio::test]

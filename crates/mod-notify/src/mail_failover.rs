@@ -751,6 +751,7 @@ mod tests {
             ("501 syntax error", 550, false),
             ("554 5.1.1 no such user", 550, false),
             ("450 4.1.2 domain not found", 450, true),
+            ("452 4.2.2 mailbox full", 450, true),
         ] {
             let (p, f) = (
                 fake(Mode::RcptLine(line)).await,

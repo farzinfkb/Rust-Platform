@@ -616,7 +616,7 @@ pub(crate) async fn send<S>(
     caller: Caller,
     Path(id): Path<Uuid>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: Result<axum::body::Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Result<Response, ApiError>
 where
     Notify: FromRef<S>,
@@ -627,6 +627,7 @@ where
     let key = kit_api::idempotency::require_key(&headers)?;
     let version = if_match(&headers)?;
     // The body is optional: none (or an empty one) means "now".
+    let body = body?;
     let wanted = if body.iter().all(u8::is_ascii_whitespace) {
         None
     } else {

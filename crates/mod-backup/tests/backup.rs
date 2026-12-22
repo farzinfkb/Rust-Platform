@@ -577,6 +577,8 @@ impl tracing::Subscriber for Log {
 async fn the_exit_code_of_a_failed_dump_is_logged() {
     let env = Env::new(Arc::new(BrokenDump(DumpError::Failed(Some(1)))), 1_000).await;
     let log = Log::default();
+    // With one subscriber alive, a line first reached by another test's thread is switched off for all.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let guard = tracing::subscriber::set_default(log.clone());
     env.backup.run_job().await.unwrap_err();
     drop(guard);

@@ -96,7 +96,9 @@ const GUESS_WINDOW: std::time::Duration = std::time::Duration::from_secs(24 * 36
 /// in 10,000 a day, however many codes are open; without it every new code brings new guesses.
 const GUESS_LIMIT: u32 = 100;
 /// Wrong codes for one identifier from one unknown network in a window. Far below [`GUESS_LIMIT`], so
-/// that a single stranger cannot use that one up and lock the others out.
+/// that a single stranger cannot use that one up and lock the others out. Somebody with three networks
+/// can, within minutes: for the rest of the window codes then work only from networks the account was
+/// used from. That is the price of the bound on guessing above.
 const NETWORK_GUESS_LIMIT: u32 = 10;
 
 /// What a code was asked for; a code only completes the flow it was issued for.
@@ -105,8 +107,9 @@ pub(crate) const CONTACT_CHANGE: &str = "contact_change";
 pub(crate) const ACCOUNT_DELETION: &str = "account_deletion";
 
 /// Checks the channel and the rate limits, stores a fresh code for `id` and sends it. The
-/// answer depends on the channel only, never on whether an account exists. Shared by sign-in
-/// and the contact change. `user` is the signed-in user who asked, `None` for a sign-in; only the
+/// answer depends on the channel and the limits, not on whether an account exists, with one exception:
+/// a client in a network the account was used from is let through when strangers have used up the limit
+/// over all networks. Shared by sign-in and the contact change. `user` is the signed-in user who asked, `None` for a sign-in; only the
 /// same user can use the code.
 ///
 /// Codes sent earlier stay valid until they expire: a request needs no proof of anything, so

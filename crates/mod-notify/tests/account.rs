@@ -1,0 +1,109 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a failed test should panic"
+)]
+
+//! Account erasure and data export.
+
+#[path = "support/campaigns.rs"]
+mod support;
+
+use axum::http::StatusCode;
+use mod_notify::AccountDataService;
+use ports::account::AccountDataPort;
+use serde_json::{Value, json};
+use support::{BASE, Env, call, get, uid};
+
+async fn erase(env: &Env, user: u128) {
+    let mut tx = env.t.db().pool().begin().await.unwrap();
+    // Twice: the port asks for an idempotent one.
+    for _ in 0..2 {
+        AccountDataService
+            .anonymise(&mut tx, uid(user))
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+}
+
+async fn export(env: &Env, user: u128) -> Vec<(&'static str, Value)> {
+    let mut conn = env.t.db().pool().acquire().await.unwrap();
+    let sections = AccountDataService
+        .export(&mut conn, uid(user))
+        .await
+        .unwrap();
+    sections.into_iter().map(|s| (s.key, s.data)).collect()
+}
+
+async fn rows_of(env: &Env, user: u128) -> i64 {
+    sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM notify.notification_preferences WHERE user_id = $1)
+              + (SELECT count(*) FROM notify.campaign_recipients WHERE user_id = $1)",
+    )
+    .bind(uid(user))
+    .fetch_one(env.t.db().pool())
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn an_erased_account_leaves_only_the_totals() {
+    let env = Env::new().await;
+    let (app, id) = env.sending().await;
+    env.run().await;
+    let before = get(&app, id).await["stats"].clone();
+    let link = {
+        let sent = env.sink.sent.lock().unwrap();
+        let mail = sent.iter().find(|m| m.0 == "u2@example.test").unwrap();
+        mail.2.strip_prefix(BASE).unwrap().to_owned()
+    };
+
+    let sections = export(&env, 2).await;
+    assert_eq!(sections[0].0, "notification_preferences");
+    let choice = &sections[0].1["rows"][0];
+    assert_eq!(
+        (&choice["category"], &choice["enabled"]),
+        (&json!("marketing"), &json!(true))
+    );
+    assert_eq!(sections[1].0, "campaigns");
+    assert_eq!(sections[1].1["rows"][0]["campaign_id"], json!(id));
+    assert_eq!(sections[1].1["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(sections[1].1["truncated"], false);
+
+    let others = rows_of(&env, 1).await;
+    erase(&env, 2).await;
+    assert_eq!(rows_of(&env, 2).await, 0);
+    assert_eq!(rows_of(&env, 1).await, others);
+    assert_eq!(get(&app, id).await["stats"], before);
+    // The link in an old mail still answers, and writes nothing about the account.
+    let r = call(&app, "POST", &link, &[], None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(rows_of(&env, 2).await, 0);
+    for (key, data) in export(&env, 2).await {
+        assert_eq!(data, json!({"rows": [], "truncated": false}), "{key}");
+    }
+}
+
+#[tokio::test]
+async fn a_mail_that_waits_is_not_sent_to_an_erased_account() {
+    let env = Env::new().await;
+    let (app, id) = env.sending().await;
+    // The audience is frozen, nobody was mailed yet; one recipient is claimed by a run.
+    sqlx::query(
+        "INSERT INTO notify.campaign_recipients (campaign_id, user_id, status, claimed_at, claim_run)
+         VALUES ($1, $2, 'claimed', now(), gen_random_uuid()), ($1, $3, 'pending', NULL, NULL)",
+    )
+    .bind(id)
+    .bind(uid(2))
+    .bind(uid(3))
+    .execute(env.t.db().pool())
+    .await
+    .unwrap();
+    erase(&env, 2).await;
+    erase(&env, 3).await;
+    env.run().await;
+    let sent = env.sent_to();
+    assert!(!sent.contains("u2@example.test") && !sent.contains("u3@example.test"));
+    assert_eq!(get(&app, id).await["stats"]["skipped"], 2);
+}

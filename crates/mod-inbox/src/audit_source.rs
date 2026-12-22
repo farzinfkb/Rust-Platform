@@ -51,3 +51,17 @@ impl AuditSource for AuditService {
         audit::run_all(SOURCES, conn, filter, after, limit).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_kinds_written_in_the_sql_are_listed() {
+        for source in super::SOURCES {
+            let written = source.literal_kinds();
+            assert!(!written.is_empty(), "{}", source.source);
+            for kind in written {
+                assert!(source.kinds.contains(&kind.as_str()), "{kind}");
+            }
+        }
+    }
+}

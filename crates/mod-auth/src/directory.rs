@@ -77,6 +77,10 @@ impl UserDirectoryPort for UserDirectoryService {
         needle: &str,
         limit: i64,
     ) -> Result<Vec<Uuid>, PortError> {
+        // No stored text has one, and Postgres refuses it as a parameter.
+        if needle.contains('\0') {
+            return Ok(Vec::new());
+        }
         // A phone-like needle matches phone numbers only.
         let phone = PhoneNeedle::parse(needle);
         let ids: Vec<Uuid> = kit_db::sqlx::query_scalar(kit_db::sqlx::AssertSqlSafe(format!(

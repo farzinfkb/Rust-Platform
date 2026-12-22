@@ -706,9 +706,28 @@ async fn customer_actions_block_unblock_and_end_sessions() {
 
     // End sessions on demand.
     e.session(c, "customer").await;
+    kit_db::sqlx::raw_sql(kit_db::sqlx::AssertSqlSafe(format!(
+        "INSERT INTO auth.identities (id, user_id, kind, value)
+         VALUES (gen_random_uuid(), '{c}', 'telegram', '555001');
+         INSERT INTO auth.telegram_logins (id, token_hash, browser_hash, telegram_id, status, expires_at)
+         VALUES (gen_random_uuid(), 'a', 'a', 555001, 'confirmed', now() + interval '5 minutes'),
+                (gen_random_uuid(), 'b', 'b', 555002, 'confirmed', now() + interval '5 minutes')"
+    )))
+    .execute(e.pool())
+    .await
+    .expect("telegram sign-ins");
     let path = format!("/api/v1/admin/users/{c}/sessions/revoke");
     let (st, v, _) = e.call("POST", &path, None, Some(&at)).await;
     assert_eq!((st, v["revoked"].as_u64()), (StatusCode::OK, Some(2)));
+    let left: Vec<i64> = kit_db::sqlx::query_scalar("SELECT telegram_id FROM auth.telegram_logins")
+        .fetch_all(e.pool())
+        .await
+        .expect("left");
+    assert_eq!(
+        left,
+        [555_002],
+        "a confirmed sign-in would open a new session"
+    );
     assert_eq!(e.audits("user.sessions_revoke", c).await, 1);
     // `revoke-all` is the same action under the name the session screens use; also audited.
     let live = e.session(c, "customer").await;

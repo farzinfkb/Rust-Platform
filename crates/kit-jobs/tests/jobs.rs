@@ -499,18 +499,16 @@ async fn a_handler_that_lost_its_lease_is_stopped() {
 }
 
 #[tokio::test]
-async fn a_huge_error_is_cut_and_a_zero_lease_does_not_panic() {
+async fn a_huge_error_is_cut() {
     let db = TestDb::new().await;
     let id = enqueue(&db.pool, Job::new("k", json!({})).max_attempts(1))
         .await
         .unwrap()
         .unwrap();
     let cancel = CancellationToken::new();
-    let w = fast_worker(&db.pool)
-        .lease(Duration::ZERO)
-        .register("k", |_c, _p| async {
-            Err(JobError::fatal("\u{e9}".repeat(1_000_000)))
-        });
+    let w = fast_worker(&db.pool).register("k", |_c, _p| async {
+        Err(JobError::fatal("\u{e9}".repeat(1_000_000)))
+    });
     let h = tokio::spawn(w.run(cancel.clone()));
     let pool = db.pool.clone();
     wait_for("dead", || async {
@@ -524,6 +522,30 @@ async fn a_huge_error_is_cut_and_a_zero_lease_does_not_panic() {
         .await
         .unwrap();
     assert_eq!(len, 4_000);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_zero_lease_does_not_panic() {
+    let db = TestDb::new().await;
+    let id = enqueue(&db.pool, Job::new("k", json!({})).max_attempts(1))
+        .await
+        .unwrap()
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let w = fast_worker(&db.pool)
+        .lease(Duration::ZERO)
+        .register("k", |_c, _p| async { Ok(()) });
+    let h = tokio::spawn(w.run(cancel.clone()));
+    let pool = db.pool.clone();
+    // On a busy machine so short a lease may end before the outcome is stored: dead is fine, too.
+    wait_for("an end", || async {
+        let status = get_job(&pool, id).await.unwrap().unwrap().status;
+        matches!(status, JobStatus::Done | JobStatus::Dead)
+    })
+    .await;
+    cancel.cancel();
+    h.await.expect("no panic");
     db.drop_db().await;
 }
 

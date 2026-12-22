@@ -2,7 +2,8 @@
 //!
 //! Every endpoint is declared once in the [`api`] route table; the axum router, the OpenAPI
 //! document and the generated TypeScript types all come from it. Add a module by appending its
-//! routes with `Api::module` and its migrations to [`MIGRATIONS`].
+//! routes with `Api::module` and its migrations to [`MIGRATIONS`], and by registering its `MESSAGES` with
+//! `kit_http::i18n::register` at startup.
 
 use std::sync::Arc;
 

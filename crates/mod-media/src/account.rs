@@ -1,7 +1,7 @@
 //! `AccountDataPort` for the media module: the private identity documents and the
 //! avatar of a deleted account are retired, and the files are removed from storage by the
 //! existing purge job. The names of all the user's deleted files are blanked: they can hold a
-//! person's name, and the rows stay. Other uploads of the customer (ticket attachments, order
+//! person's name, and the rows stay. Uploads that were never completed go too. Other uploads of the customer (ticket attachments, order
 //! files) stay: other people's records point at them, and they keep their names. The export lists
 //! the user's files, without the private personal ones.
 
@@ -54,7 +54,7 @@ impl<P: MediaPurpose> AccountDataPort for AccountDataService<P> {
                     purge_due_at = CASE WHEN status = 'deleted' THEN purge_due_at
                                         ELSE now() + interval '1 hour' END
               WHERE owner_id = $1
-                AND ((status <> 'deleted' AND purpose = ANY($2))
+                AND (status = 'pending' OR (status <> 'deleted' AND purpose = ANY($2))
                      OR (status = 'deleted' AND filename <> ''))
              RETURNING id, COALESCE(deleted_at = now(), false) AS retired",
         )

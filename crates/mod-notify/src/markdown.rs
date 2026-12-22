@@ -121,16 +121,16 @@ fn bullet(line: &str) -> Option<&str> {
         .filter(|r| !r.is_empty())
 }
 
-fn numbered(line: &str) -> Option<&str> {
+/// The number an item was written with, and its text.
+fn numbered(line: &str) -> Option<(u32, &str)> {
     let t = line.trim_start();
     let digits = t.chars().take_while(char::is_ascii_digit).count();
     if digits == 0 || digits > 3 {
         return None;
     }
-    t.get(digits..)?
-        .strip_prefix(". ")
-        .map(str::trim)
-        .filter(|r| !r.is_empty())
+    let (number, rest) = t.split_at_checked(digits)?;
+    let text = rest.strip_prefix(". ")?.trim();
+    (!text.is_empty()).then_some((number.parse().ok()?, text))
 }
 
 fn paragraph(lines: &[&str]) -> (String, String) {
@@ -149,14 +149,25 @@ fn paragraph(lines: &[&str]) -> (String, String) {
 
 fn list(lines: &[&str], ordered: bool) -> (String, String) {
     let tag = if ordered { "ol" } else { "ul" };
-    let mut html = format!("<{tag} style=\"margin:0 0 12px;padding-inline-start:24px\">");
+    // Items with blank lines between them are lists of their own: each goes on from its number.
+    let first = lines.first().and_then(|l| numbered(l)).map_or(1, |n| n.0);
+    let start = match first {
+        1 => String::new(),
+        n => format!(" start=\"{n}\""),
+    };
+    let mut html = format!("<{tag}{start} style=\"margin:0 0 12px;padding-inline-start:24px\">");
     let mut text: Vec<String> = Vec::new();
-    for (i, l) in lines.iter().enumerate() {
-        let item = if ordered { numbered(l) } else { bullet(l) }.unwrap_or_default();
+    for (number, l) in (first..).zip(lines) {
+        let item = if ordered {
+            numbered(l).map(|n| n.1)
+        } else {
+            bullet(l)
+        }
+        .unwrap_or_default();
         let (h, t) = inline(item);
         html.push_str(&format!("<li>{h}</li>"));
         text.push(if ordered {
-            format!("{}. {t}", i + 1)
+            format!("{number}. {t}")
         } else {
             format!("- {t}")
         });
@@ -325,6 +336,15 @@ mod tests {
         reason = "a failed test should panic"
     )]
     use super::*;
+
+    #[test]
+    fn a_numbered_list_with_blank_lines_keeps_its_numbers() {
+        let b = render_markdown("1. one\n\n2. two\n3. three\n\n- dot");
+        assert_eq!(b.text, "1. one\n\n2. two\n3. three\n\n- dot");
+        assert_eq!(b.html.matches("<ol start=\"2\" ").count(), 1, "{}", b.html);
+        assert_eq!(b.html.matches("<ol style").count(), 1, "{}", b.html);
+        assert!(b.html.contains("<ul style"), "{}", b.html);
+    }
 
     #[test]
     fn raw_html_is_escaped_everywhere() {

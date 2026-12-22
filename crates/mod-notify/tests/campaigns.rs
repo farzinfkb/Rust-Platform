@@ -974,3 +974,14 @@ async fn starting_a_campaign_needs_no_second_connection() {
         .expect("one connection is enough");
     assert_eq!(report.started, 1);
 }
+
+#[tokio::test]
+async fn a_send_body_over_the_limit_is_413_in_the_usual_shape() {
+    let env = Env::new().await;
+    let app = env.full();
+    let (id, etag) = create(&app, json!({})).await;
+    let body = json!({"scheduled_at": "x".repeat(3 * 1024 * 1024)});
+    let r = send(&app, id, &etag, "k", Some(body)).await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(r.json()["error"]["code"], "payload_too_large");
+}

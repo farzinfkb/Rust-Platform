@@ -345,7 +345,12 @@ fn map_error(e: &Error, step: Step) -> NotifyError {
         && e.is_transient()
         && e.source()
             .and_then(|s| enhanced(&s.to_string()))
-            .is_some_and(|c| matches!(c, [4, 1, detail] if !matches!(detail, 7 | 8)))
+            .is_some_and(|c| match c {
+                [4, 1, detail] => !matches!(detail, 7 | 8),
+                // The mailbox: full, or not in use for now.
+                [4, 2, _] => true,
+                _ => false,
+            })
     {
         NotifyError::Provider(ADDRESS_UNCHECKED)
     } else if e.is_client() || e.is_tls() {

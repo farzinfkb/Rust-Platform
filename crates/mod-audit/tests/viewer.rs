@@ -569,6 +569,8 @@ async fn every_export_leaves_a_trace_of_how_it_ended() {
     let db = TestDb::new(&[&mod_audit::MIGRATIONS]).await;
     let large = app(endless(&db, 20_000));
     let log = Arc::new(std::sync::Mutex::new(String::new()));
+    // With one subscriber alive, a line first reached by another test's thread is switched off for all.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let _guard = tracing::subscriber::set_default(Log(log.clone()));
     let ended = async |outcome: &str| {
         let outcome = format!("outcome=\"{outcome}\"");

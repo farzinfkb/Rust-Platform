@@ -116,7 +116,8 @@ pub struct SqlSource {
     pub inner_sql: &'static str,
     /// Builds the masked summary from the (namespaced) action and the `meta` column.
     pub summarize: fn(&str, &Value) -> String,
-    /// Every `object_kind` the SELECT can produce (a test checks the SQL literals are listed).
+    /// Every `object_kind` the SELECT can produce. A test of the module should compare it with
+    /// [`SqlSource::literal_kinds`].
     pub kinds: &'static [&'static str],
 }
 
@@ -181,29 +182,49 @@ impl SqlSource {
         Ok(q.build_query_as().fetch_all(&mut *conn).await?)
     }
 
-    /// The `object_kind` string literals written in `inner_sql` (`'order' AS object_kind`, and
-    /// the branches of a `CASE ... END AS object_kind`). A kind that comes from a column is not
-    /// found here; it has to be listed in `kinds` by hand.
+    /// The `object_kind` string literals written in `inner_sql`: `'order' AS object_kind`, and what the
+    /// branches of a `CASE ... END AS object_kind` give (not what they compare with). A kind that comes
+    /// from a column is not found here; it has to be listed in `kinds` by hand.
     pub fn literal_kinds(&self) -> Vec<String> {
         let Some(end) = self.inner_sql.find(" AS object_kind") else {
             return Vec::new();
         };
         let head = &self.inner_sql[..end];
-        // The expression starts after the previous top-level `, ` of the select list; for a
-        // CASE it starts at the last `CASE`.
-        let expr = match head.rfind("CASE ") {
-            Some(i) => &head[i..],
-            None => &head[head.rfind(", ").map_or(0, |i| i + 2)..],
-        };
-        let mut out = Vec::new();
-        let mut rest = expr;
-        while let Some(a) = rest.find('\'') {
-            let after = &rest[a + 1..];
-            let Some(b) = after.find('\'') else { break };
-            out.push(after[..b].to_owned());
-            rest = &after[b + 1..];
+        let bare = |w: &str| w.trim_matches(['(', ')']).to_ascii_uppercase();
+        let words: Vec<&str> = head.split_whitespace().collect();
+        if words.last().is_none_or(|w| bare(w) != "END") {
+            // The expression starts after the previous `, ` of the select list.
+            let expr = &head[head.rfind(", ").map_or(0, |i| i + 2)..];
+            return expr
+                .split('\'')
+                .skip(1)
+                .step_by(2)
+                .map(Into::into)
+                .collect();
         }
-        out
+        // Back to the CASE of this END: there may be others inside it and in the columns before.
+        let mut depth = 0;
+        let start = words.iter().rposition(|w| {
+            match bare(w).as_str() {
+                "END" => depth += 1,
+                "CASE" => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        });
+        let expr = words[start.unwrap_or(0)..].join(" ");
+        let parts: Vec<&str> = expr.split('\'').collect();
+        let gives = |code: &str| {
+            let word = code.split_whitespace().last().map(bare);
+            matches!(word.as_deref(), Some("THEN" | "ELSE"))
+        };
+        parts
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter(|p| gives(p[0]))
+            .map(|p| p[1].to_owned())
+            .collect()
     }
 
     /// Runs the filters, the cursor and the limit around `inner_sql`.

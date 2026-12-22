@@ -35,6 +35,16 @@ where
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        // No stored text holds a NUL and Postgres refuses it as a parameter, which would be a 500.
+        if parts.uri.query().is_some_and(|q| q.contains("%00")) {
+            let pairs = axum::extract::Query::<Vec<(String, String)>>::try_from_uri(&parts.uri);
+            let name = pairs.ok().and_then(|p| {
+                let mut bad = p.0.into_iter().filter(|(_, v)| v.contains('\0'));
+                bad.next().map(|(name, _)| name)
+            });
+            let name = name.unwrap_or_else(|| "query".to_owned());
+            return Err(ApiError::validation().field(name, "field_invalid"));
+        }
         axum::extract::Query::<T>::from_request_parts(parts, state)
             .await
             .map(|axum::extract::Query(v)| Self(v))
@@ -138,6 +148,9 @@ mod tests {
         assert_eq!(v["error"]["code"], "validation_failed");
         let text = lookup("field_invalid", Locale::Fa).expect("registered by the kit");
         assert_eq!(v["error"]["fields"]["query"][0], text);
+        let (status, v) = call("/list?other=a%00b").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(v["error"]["fields"]["other"][0], text);
     }
 
     #[tokio::test]

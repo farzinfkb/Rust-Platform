@@ -324,7 +324,7 @@ pub(crate) async fn is_owner(conn: &mut Conn, user: Uuid) -> Result<bool, ApiErr
     .map_err(db_err)
 }
 
-/// Ends every live session, API token and pending staff sign-in of `user`; returns how many
+/// Ends every live session, API token, pending staff sign-in and Telegram sign-in of `user`; returns how many
 /// sessions (every caller: block, disable, TOTP reset and "sign out everywhere" ends the tokens too).
 pub(crate) async fn end_sessions(conn: &mut Conn, user: Uuid) -> Result<u64, ApiError> {
     let n = kit_db::sqlx::query(
@@ -337,16 +337,18 @@ pub(crate) async fn end_sessions(conn: &mut Conn, user: Uuid) -> Result<u64, Api
     .map_err(db_err)?
     .rows_affected();
     crate::api_tokens::revoke_all(conn, user).await?;
-    kit_db::sqlx::query("DELETE FROM auth.staff_challenges WHERE user_id = $1")
-        .bind(user)
-        .execute(&mut *conn)
-        .await
-        .map_err(db_err)?;
-    kit_db::sqlx::query("DELETE FROM auth.webauthn_challenges WHERE user_id = $1")
-        .bind(user)
-        .execute(&mut *conn)
-        .await
-        .map_err(db_err)?;
+    for sql in [
+        "DELETE FROM auth.staff_challenges WHERE user_id = $1",
+        "DELETE FROM auth.webauthn_challenges WHERE user_id = $1",
+        // One confirmed in the bot becomes a session as soon as the browser asks.
+        crate::telegram::FORGET_LOGINS,
+    ] {
+        kit_db::sqlx::query(sql)
+            .bind(user)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_err)?;
+    }
     Ok(n)
 }
 
@@ -732,7 +734,7 @@ where
             .errors(ACTION_ERRORS),
         Route::new(Method::Post, "/api/v1/admin/users/{id}/sessions/revoke", "adminRevokeUserSessions", Access::Perm(USERS_MANAGE), post(users::revoke_sessions::<S>))
             .doc("admin-users", "Sign the account out everywhere")
-            .describe("Needs users.manage; a staff account also needs staff.manage and every permission it holds (403 escalation_denied). Your own account is 403 self_action_denied (use revokeMyOtherSessions). Ends every session, API token and pending sign-in of the account and answers how many sessions there were. Audited as user.sessions_revoke.")
+            .describe("Needs users.manage; a staff account also needs staff.manage and every permission it holds (403 escalation_denied). Your own account is 403 self_action_denied (use revokeMyOtherSessions). Ends every session, API token, pending staff sign-in and Telegram sign-in already claimed by the account and answers how many sessions there were. Audited as user.sessions_revoke.")
             .returns::<Revoked>(200, model::revoked_example)
             .errors(ACTION_ERRORS)
             .no_mcp(),

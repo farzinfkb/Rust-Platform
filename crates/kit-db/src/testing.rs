@@ -363,7 +363,8 @@ impl SilentProxy {
                 tokio::spawn(async move {
                     tokio::select! {
                         _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
-                        _ = seen.changed() => std::future::pending::<()>().await,
+                        // An error means that the proxy was dropped, not that it was told to go silent.
+                        Ok(()) = seen.changed() => std::future::pending::<()>().await,
                     }
                 });
             }

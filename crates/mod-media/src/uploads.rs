@@ -208,9 +208,19 @@ where
             .map(|_| "media_type_mismatch"),
     };
     if let Some(code) = wrong {
-        // Whatever is in storage is not what was announced: remove it, free the slot.
+        // Whatever is in storage is not what was announced: remove it, free the slot. Not a file that
+        // a `complete` at the same time has accepted: a record may point at it by now.
         let mut tx = media.db().pool().begin().await.map_err(db_err)?;
-        retire(&mut tx, id, Some(user)).await.map_err(db_err)?;
+        let pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM media.media WHERE id = $1 AND status = 'pending' FOR UPDATE)",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if pending {
+            retire(&mut tx, id, Some(user)).await.map_err(db_err)?;
+        }
         tx.commit().await.map_err(db_err)?;
         return Err(unprocessable(code));
     }

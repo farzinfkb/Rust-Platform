@@ -2,7 +2,10 @@
 
 use axum::{
     Json,
-    extract::{FromRequest, Request, rejection::JsonRejection},
+    extract::{
+        FromRequest, Request,
+        rejection::{BytesRejection, JsonRejection},
+    },
     http::StatusCode,
 };
 use serde::de::DeserializeOwned;
@@ -25,11 +28,7 @@ where
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
         match Json::<T>::from_request(req, state).await {
             Ok(Json(v)) => Ok(JsonBody(v)),
-            Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => Err(ApiError::new(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "payload_too_large",
-                "The request body is too large",
-            )),
+            Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => Err(too_large()),
             Err(e) => {
                 let code = match &e {
                     JsonRejection::MissingJsonContentType(_) => "body_content_type",
@@ -39,6 +38,25 @@ where
                 };
                 Err(ApiError::validation().field("body", code))
             }
+        }
+    }
+}
+
+fn too_large() -> ApiError {
+    ApiError::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload_too_large",
+        "The request body is too large",
+    )
+}
+
+/// For handlers that read the raw body as `Result<Bytes, BytesRejection>`: `body?` answers like
+/// [`JsonBody`], 413 `payload_too_large` or 422 on `body`.
+impl From<BytesRejection> for ApiError {
+    fn from(e: BytesRejection) -> Self {
+        match e.status() {
+            StatusCode::PAYLOAD_TOO_LARGE => too_large(),
+            _ => ApiError::validation().field("body", "field_invalid"),
         }
     }
 }

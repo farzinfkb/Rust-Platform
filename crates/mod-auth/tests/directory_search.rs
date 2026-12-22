@@ -79,7 +79,7 @@ async fn search_matches_name_email_and_phone_in_any_notation_and_nothing_else() 
     assert_eq!(find("rez al").await, vec![ali]);
     assert_eq!(find("كريمي").await, vec![sara], "Arabic letters");
     // Nothing matches by accident; wildcards are literal.
-    for n in ["zzz", "%", "_", "r_zaei", "a%i", "ezaei", "ali zzz"] {
+    for n in ["zzz", "%", "_", "r_zaei", "a%i", "ezaei", "ali zzz", "a\0b"] {
         assert!(find(n).await.is_empty(), "{n}");
     }
     // The limit holds.
@@ -92,7 +92,7 @@ async fn search_matches_name_email_and_phone_in_any_notation_and_nothing_else() 
 }
 
 #[tokio::test]
-async fn the_actor_and_customer_lists_can_use_their_indexes() {
+async fn lists_and_erasure_can_use_their_indexes() {
     let db = source_roles::test_db().await;
     let mut tx = db.db().pool().begin().await.unwrap();
     kit_db::sqlx::query("SET LOCAL enable_seqscan = off")
@@ -107,6 +107,10 @@ async fn the_actor_and_customer_lists_can_use_their_indexes() {
         (
             "SELECT id FROM auth.users u ORDER BY u.created_at DESC, u.id DESC LIMIT 20",
             "users_recent",
+        ),
+        (
+            "DELETE FROM auth.google_logins WHERE user_id = '00000000-0000-0000-0000-000000000001'",
+            "google_logins_user",
         ),
     ] {
         let plan: Vec<String> =

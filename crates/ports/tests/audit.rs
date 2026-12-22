@@ -279,3 +279,29 @@ async fn activity_counts_each_source_and_the_total() {
     let nobody = activity.counts(&mut conn, to, from, None).await.unwrap();
     assert!(nobody.is_empty());
 }
+
+#[test]
+fn literal_kinds_are_the_values_and_nothing_else() {
+    let kinds = |inner_sql: &'static str| {
+        SqlSource {
+            source: "s",
+            inner_sql,
+            summarize: |_, _| String::new(),
+            kinds: &[],
+        }
+        .literal_kinds()
+    };
+    let simple =
+        "SELECT id, CASE WHEN x THEN 'a.on' ELSE 'a.off' END AS action, 'thing' AS object_kind, y";
+    assert_eq!(kinds(simple), ["thing"]);
+    let case = "SELECT id, 'a.x' AS action,
+                CASE WHEN t = 'x' THEN 'order'
+                     WHEN t = 'y' THEN CASE WHEN u THEN 'item' ELSE 'part' END
+                     ELSE 'ticket' END AS object_kind FROM t";
+    assert_eq!(kinds(case), ["order", "item", "part", "ticket"]);
+    assert_eq!(
+        kinds("SELECT 'a.x' AS action, target_kind AS object_kind"),
+        [""; 0]
+    );
+    assert_eq!(kinds("SELECT 1"), [""; 0]);
+}

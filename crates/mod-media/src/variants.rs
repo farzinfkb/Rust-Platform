@@ -48,8 +48,9 @@ const SWEEP_LOOK: i64 = 100;
 /// Runs without a result (five per job) after which the sweep gives an image up. Enough to outlast
 /// a few hours without storage.
 const MAX_TRIES: i32 = 25;
-/// Pause before a job that found the encoder busy looks again.
-const BUSY_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
+/// Seconds before a job that found the encoder busy looks again: a quarter of the time the image has been
+/// ready, within these. Each look is a row in the job table, and a backlog may hold thousands of images.
+const BUSY_DELAY: (f64, f64) = (20.0, 300.0);
 /// Same short shared caching as the CMS public answers.
 const PUBLIC_CACHE: &str = "public, max-age=60, stale-while-revalidate=300";
 
@@ -107,16 +108,31 @@ pub(crate) async fn enqueue(
 
 /// Queues the job again for an image whose turn has not come, under a key of its own: the job that asks
 /// is still running, so a key both could have would drop the image. A running job makes at most one
-/// waiting one, so they do not multiply.
-async fn enqueue_later(pool: &sqlx::PgPool, id: Uuid) -> Result<(), sqlx::Error> {
+/// waiting one, and the sweep leaves an image alone that was looked at within the hour, so they do not
+/// multiply. `false` when the image needs no renditions any more.
+async fn enqueue_later(pool: &sqlx::PgPool, id: Uuid) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let ready_for: Option<f64> = sqlx::query_scalar(
+        "UPDATE media.media SET variants_checked_at = now()
+          WHERE id = $1 AND status = 'ready' AND visibility = 'public' AND variants_state IS NULL
+         RETURNING COALESCE(extract(epoch FROM now() - ready_at), 0)::float8",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(ready_for) = ready_for else {
+        return Ok(false);
+    };
+    let delay = (ready_for / 4.0).clamp(BUSY_DELAY.0, BUSY_DELAY.1);
     kit_jobs::enqueue(
-        pool,
+        &mut *tx,
         kit_jobs::Job::new(VARIANTS_JOB, serde_json::json!({"media_id": id}))
-            .delay(BUSY_DELAY)
+            .delay(std::time::Duration::from_secs_f64(delay))
             .dedupe_key(format!("{VARIANTS_JOB}:{id}:later:{}", kit_db::new_id())),
     )
-    .await
-    .map(|_| ())
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Version of the rules that decide which renditions are made. Part of the dedupe key: bump it
@@ -217,8 +233,11 @@ impl<P: MediaPurpose> Media<P> {
         };
         // Before the source is loaded, too: it is held in memory.
         let Ok(slot) = Arc::clone(&self.0.encode_slot).try_acquire_owned() else {
-            enqueue_later(self.db().pool(), id).await?;
-            return Ok(VariantsOutcome::Deferred);
+            return if enqueue_later(self.db().pool(), id).await? {
+                Ok(VariantsOutcome::Deferred)
+            } else {
+                self.nothing_to_make(id).await
+            };
         };
         // Counted before the work, so a run that takes the process down counts too.
         let row: Option<(String, String, String)> = sqlx::query_as(
@@ -556,8 +575,10 @@ impl<P: MediaPurpose> Media<P> {
                 break;
             }
             let mut fresh_next = false;
-            let state = match P::parse(&purpose).filter(|p| eligible(*p, &ct)) {
-                None => Some("skipped"),
+            let state = match P::parse(&purpose) {
+                // Perhaps from a newer version of the app that runs beside this one: not ours to settle.
+                None => None,
+                Some(p) if !eligible(p, &ct) => Some("skipped"),
                 Some(_) if tries >= MAX_TRIES => {
                     tracing::warn!(media_id = %id, tries, "image variants: given up");
                     Some("failed")

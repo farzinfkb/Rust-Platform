@@ -904,23 +904,34 @@ async fn an_aborted_job_keeps_the_encode_slot_until_its_encode_ends() {
     first.abort();
     assert!(first.await.unwrap_err().is_cancelled());
 
-    // The second image does not wait in its place of the worker: its job comes back later.
-    for _ in 0..2 {
-        let second = run(&ids[1]).await.unwrap().unwrap();
-        assert_eq!(second, VariantsOutcome::Deferred);
-    }
+    // The second image does not wait in its place of the worker: its job comes back later, the later
+    // the longer the image has waited.
+    sqlx::query("UPDATE media.media SET ready_at = now() - interval '1 day' WHERE id = $1::uuid")
+        .bind(&ids[1])
+        .execute(e.t.db().pool())
+        .await
+        .unwrap();
+    let second = run(&ids[1]).await.unwrap().unwrap();
+    assert_eq!(second, VariantsOutcome::Deferred);
     assert_eq!(started(), 1, "two encodes at once");
+    // The sweep adds no job for an image that waits.
+    assert_eq!(e.state.variants_sweep().await.unwrap(), 0);
+    let deleted = uid(77);
+    assert_eq!(
+        run(&deleted.to_string()).await.unwrap().unwrap(),
+        VariantsOutcome::Gone,
+        "nothing to wait for"
+    );
     let later: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM kit_jobs.jobs
           WHERE kind = 'media.variants' AND payload->>'media_id' = $1
-            AND run_at > now() + interval '10 seconds'",
+            AND run_at > now() + interval '4 minutes'",
     )
     .bind(&ids[1])
     .fetch_one(e.t.db().pool())
     .await
     .unwrap();
-    // Two at a turn of the round.
-    assert!((1..=2).contains(&later), "{later} jobs");
+    assert_eq!(later, 1);
     let tries: i32 =
         sqlx::query_scalar("SELECT variants_tries FROM media.media WHERE id = $1::uuid")
             .bind(&ids[1])
@@ -1614,4 +1625,17 @@ async fn an_animated_image_loses_the_still_renditions_of_an_earlier_version() {
     assert_eq!(e.state_of(&id).await.as_deref(), Some("skipped"));
     assert_eq!(e.count("SELECT count(*) FROM media.variants").await, 0);
     assert_eq!(e.store.keys().into_iter().collect::<Vec<_>>(), [original]);
+}
+
+/// During a rolling deploy the older version meets purposes it does not know.
+#[tokio::test]
+async fn the_sweep_leaves_images_of_an_unknown_purpose_to_others() {
+    let e = Env::new(Some(fake(vec![]))).await;
+    let id = waiting_images(&e, "new", 1, 0).await[0].to_string();
+    sqlx::query("UPDATE media.media SET purpose = 'from_the_next_version'")
+        .execute(e.t.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(e.state.variants_sweep().await.unwrap(), 0);
+    assert_eq!(e.state_of(&id).await, None);
 }

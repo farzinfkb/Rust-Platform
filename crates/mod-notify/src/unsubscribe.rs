@@ -118,7 +118,8 @@ impl UnsubscribeSigner {
 }
 
 /// Switches the customer's marketing e-mail consent off and notes it on the campaign row.
-/// Idempotent: a repeat writes nothing new.
+/// Idempotent: a repeat writes nothing new. No row means no consent, so none is made: the account may
+/// have been erased since.
 pub(crate) async fn apply(
     pool: &sqlx::PgPool,
     user: Uuid,
@@ -126,11 +127,8 @@ pub(crate) async fn apply(
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query(
-        "INSERT INTO notify.notification_preferences (user_id, category, channel, enabled)
-         VALUES ($1, $2, $3, false)
-         ON CONFLICT (user_id, category, channel)
-         DO UPDATE SET enabled = false, updated_at = now()
-         WHERE notify.notification_preferences.enabled",
+        "UPDATE notify.notification_preferences SET enabled = false, updated_at = now()
+          WHERE user_id = $1 AND category = $2 AND channel = $3 AND enabled",
     )
     .bind(user)
     .bind(CAT_MARKETING)

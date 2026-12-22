@@ -8,6 +8,8 @@ use kit_egress::Url;
 ///
 /// The path part also has no empty segment and no `.` or `..` segment (percent-encoded dots
 /// count): a page that normalizes `/.//host` would end up with `//host`, another site.
+///
+/// Characters outside ASCII come back percent-encoded: a `Location` header cannot hold them.
 pub(crate) fn safe_next(raw: &str) -> Option<String> {
     let n = raw.trim();
     let path = n.split(['?', '#']).next().unwrap_or_default();
@@ -21,7 +23,19 @@ pub(crate) fn safe_next(raw: &str) -> Option<String> {
         && !path.split('/').any(dots)
         && !n.contains('\\')
         && !n.chars().any(char::is_control);
-    ok.then(|| n.to_owned())
+    ok.then(|| {
+        n.chars()
+            .fold(String::with_capacity(n.len()), |mut out, c| {
+                if c.is_ascii() {
+                    out.push(c);
+                } else {
+                    for b in c.encode_utf8(&mut [0; 4]).bytes() {
+                        out.push_str(&format!("%{b:02X}"));
+                    }
+                }
+                out
+            })
+    })
 }
 
 #[allow(clippy::expect_used, reason = "the URL is a valid constant")]
@@ -63,6 +77,8 @@ mod tests {
         ] {
             assert_eq!(safe_next(ok).as_deref(), Some(ok), "{ok}");
         }
+        let encoded = safe_next("/p?tab=\u{627}\u{645}#x");
+        assert_eq!(encoded.as_deref(), Some("/p?tab=%D8%A7%D9%85#x"));
         for bad in [
             "",
             "panel",

@@ -250,6 +250,7 @@ impl Scheduler {
             .iter()
             .map(|t| t.next_after(Utc::now()).map(Slot::new))
             .collect();
+        let mut seen = Utc::now();
         loop {
             let Some(due) = next.iter().flatten().map(|s| s.wake).min() else {
                 cancel.cancelled().await;
@@ -260,6 +261,12 @@ impl Scheduler {
                 () = cancel.cancelled() => return,
                 () = tokio::time::sleep(wait) => {}
             }
+            let now = Utc::now();
+            if now < seen {
+                tracing::warn!("the clock was set back; planning the ticks again");
+                replan(&self.tasks, &mut next, now);
+            }
+            seen = now;
             for (task, slot) in self.tasks.iter().zip(next.iter_mut()) {
                 let now = Utc::now();
                 let at = match slot {
@@ -292,6 +299,17 @@ impl Scheduler {
                     tracing::error!(kind = %task.kind, "schedule has no further tick; the task has ended");
                 }
             }
+        }
+    }
+}
+
+/// After the clock was set back: ticks planned by the wrong time may be hours away. One that was
+/// enqueued already does nothing the second time, its key is taken.
+fn replan(tasks: &[Task], slots: &mut [Option<Slot>], now: DateTime<Utc>) {
+    for (task, slot) in tasks.iter().zip(slots) {
+        let next = task.next_after(now);
+        if next.is_some_and(|n| slot.as_ref().is_none_or(|s| n < s.at)) {
+            *slot = next.map(Slot::new);
         }
     }
 }
@@ -357,6 +375,24 @@ mod tests {
         assert_eq!(after(-5), Duration::ZERO);
         assert_eq!(after(7), Duration::from_secs(7));
         assert_eq!(after(86_400), MAX_SLEEP);
+    }
+
+    #[test]
+    fn a_clock_set_back_does_not_leave_ticks_hours_away() {
+        let t = |s| Utc.timestamp_opt(s, 0).single().unwrap_or_default();
+        let tasks = [
+            every(Duration::from_secs(60)),
+            every(Duration::from_secs(60)),
+        ];
+        // Planned three hours ahead of the right time; the other one's tick is due and was not stored.
+        let mut slots = [
+            Some(Slot::new(t(10_860))),
+            Some(Slot::after_failure(&tasks[1], t(0), t(1))),
+        ];
+        replan(&tasks, &mut slots, t(30));
+        let at = |i: usize| slots[i].as_ref().map(|s: &Slot| (s.at, s.retry));
+        assert_eq!(at(0), Some((t(60), false)));
+        assert_eq!(at(1), Some((t(0), true)));
     }
 
     #[tokio::test]

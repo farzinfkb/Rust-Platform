@@ -899,3 +899,38 @@ fn an_example_must_fit_its_schema() {
     let e = check(|| json!({"always": 1, "parts": [], "shared": {}}));
     assert!(e.expect_err("a number").contains("example.always"));
 }
+
+#[test]
+fn an_example_of_a_map_or_a_tuple_must_fit_too() {
+    #[derive(serde::Serialize, schemars::JsonSchema)]
+    struct Mixed {
+        counts: std::collections::HashMap<String, i64>,
+        pair: (String, i64),
+    }
+    let check = |example: fn() -> serde_json::Value| {
+        let handler = get(|| async { StatusCode::OK });
+        Api::<()>::new()
+            .module(vec![
+                Route::new(Method::Get, "/m", "getM", Access::Public, handler)
+                    .doc("t", "T")
+                    .returns::<Mixed>(200, example),
+            ])
+            .validate_examples(&INFO)
+    };
+    check(|| json!({"counts": {"a": 1}, "pair": ["x", 2]})).expect("fits");
+    for (example, place) in [
+        (
+            (|| json!({"counts": {"a": "x"}, "pair": ["x", 2]})) as fn() -> serde_json::Value,
+            "example.counts.a",
+        ),
+        (|| json!({"counts": {}, "pair": [1, 2]}), "example.pair[0]"),
+        (|| json!({"counts": {}, "pair": ["x"]}), "example.pair has"),
+        (
+            || json!({"counts": {}, "pair": ["x", 2, 3]}),
+            "example.pair",
+        ),
+    ] {
+        let e = check(example).expect_err(place);
+        assert!(e.contains(place), "{e}");
+    }
+}
