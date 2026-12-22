@@ -7,8 +7,11 @@ use crate::{PgConnection, PortError, Uuid};
 /// One cart line offered to a voucher: its total in rials.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoucherLine {
+    /// The product of the line.
     pub product_id: Uuid,
+    /// The product's category, if it has one (for category-restricted vouchers).
     pub category_id: Option<Uuid>,
+    /// Total of the line in rials.
     pub amount: i64,
 }
 
@@ -27,10 +30,14 @@ pub struct VoucherDiscount {
 /// for `voucher_min_subtotal` the minimum in rials.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoucherRefusal {
+    /// Error code of the refusal, e.g. `voucher_min_subtotal`.
     pub code: &'static str,
+    /// The required minimum in rials; set for `voucher_min_subtotal`.
     pub min_subtotal: Option<i64>,
 }
 
+/// The lifecycle of a voucher on an invoice: preview, reserve, then redeem or release.
+/// `has_paid_orders` tells the module whether the customer has paid for an order before.
 #[async_trait]
 pub trait VoucherPort: Send + Sync {
     /// Validates `code` for `user` on these lines and reserves it for `invoice` inside the
@@ -93,4 +100,28 @@ pub trait AudiencePort: Send + Sync {
         conn: &mut PgConnection,
         user: Uuid,
     ) -> Result<bool, PortError>;
+}
+
+/// Lock-out for guessing voucher codes, shared by every route that looks up a typed code.
+/// Implemented by the vouchers module.
+#[async_trait]
+pub trait VoucherGuessPort: Send + Sync {
+    /// Seconds to wait while `user` or the client address `ip` is locked out, else `None`. Only
+    /// reads, so it may run in the caller's transaction.
+    ///
+    /// # Errors
+    ///
+    /// The lookup failed; callers must then refuse the code, not skip the check.
+    async fn locked_for(
+        &self,
+        conn: &mut PgConnection,
+        user: Uuid,
+        ip: &str,
+    ) -> Result<Option<u64>, PortError>;
+
+    /// Counts a refusal when `refusal` (the [`VoucherRefusal::code`]) is a miss. Commits on its
+    /// own connection, so call it after the caller's transaction has ended: a second connection
+    /// inside it could exhaust the pool. A failure to count is logged by the implementation, never
+    /// returned.
+    async fn record(&self, user: Uuid, ip: &str, refusal: &str);
 }

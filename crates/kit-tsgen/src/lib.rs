@@ -1,24 +1,42 @@
-//! Dependency-free OpenAPI 3.x to TypeScript generator.
+//! OpenAPI 3.x to TypeScript generator; `serde_json` is its only dependency.
 //!
-//! The output has the shape openapi-typescript 7 gives (`paths`, `components`, `operations`), followed by named
-//! aliases: a schema by its name, and for each operation (by its operationId in PascalCase) its path parameters,
-//! query, JSON body and success body. A schema named `ErrorCode` that is an `enum` is the list of codes of the
-//! `{"error":{"code","message","fields"}}` envelope and gets a documented alias.
+//! The output has the shape openapi-typescript 7 gives (`paths`, `components`, `operations`),
+//! followed by named aliases: a schema by its name, and for each operation (by its operationId in
+//! PascalCase) its path parameters, query, JSON body and success body. A schema named `ErrorCode`
+//! that is an `enum` is the list of codes of the `{"error":{"code","message","fields"}}` envelope
+//! and gets a documented alias.
 //!
 //! What JSON Schema says that TypeScript cannot (minimum, maxLength, pattern) is left to the server's checks;
 //! `format`, `default` and `description` become doc comments. `example`/`examples` are ignored.
 //!
-//! [`generate`] is pure (it builds anywhere, wasm32 included); [`write_if_changed`] needs the default `fs` feature.
+//! [`generate`] is pure (it builds anywhere, wasm32 included); [`write_if_changed`] needs the
+//! default `fs` feature.
+
+mod aliases;
+mod refs;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use serde_json::{Map, Value};
 
+use refs::{inner_ref, percent_decoded, ref_type};
+
 const METHODS: [&str; 8] = [
     "get", "put", "post", "delete", "options", "head", "patch", "trace",
 ];
 const GROUPS: [&str; 4] = ["query", "header", "path", "cookie"];
+/// keywords that narrow the type of the `$ref` they stand beside
+const NARROWING: [&str; 8] = [
+    "const",
+    "enum",
+    "properties",
+    "items",
+    "prefixItems",
+    "allOf",
+    "oneOf",
+    "anyOf",
+];
 /// names an alias may not take: what the file declares or uses, and TypeScript's own types
 const TAKEN: &[&str] = &[
     "paths",
@@ -200,27 +218,6 @@ fn literal(v: &Value) -> String {
     }
 }
 
-/// `#/components/schemas/User` -> `components["schemas"]["User"]`
-fn ref_type(r: &str) -> String {
-    let Some(p) = r.strip_prefix("#/") else {
-        return "unknown".into();
-    };
-    let mut parts = p
-        .split('/')
-        .map(|s| s.replace("~1", "/").replace("~0", "~"));
-    let mut out = parts.next().unwrap_or_default();
-    // the first segment is written bare: anything but a plain name would be code
-    if !is_ident(&out) {
-        return "unknown".into();
-    }
-    for s in parts {
-        out.push('[');
-        out.push_str(&lit_str(&s));
-        out.push(']');
-    }
-    out
-}
-
 /// `users.set_password` -> `UsersSetPassword`
 fn pascal(id: &str) -> String {
     let mut out = String::new();
@@ -302,7 +299,10 @@ impl<'a> Gen<'a> {
             .and_then(Value::as_str)
             .and_then(|r| r.strip_prefix('#'))
         {
-            Some(p) => self.doc.pointer(p).unwrap_or(&Value::Null),
+            Some(p) => self
+                .doc
+                .pointer(&percent_decoded(p))
+                .unwrap_or(&Value::Null),
             None => v,
         }
     }
@@ -323,8 +323,24 @@ impl<'a> Gen<'a> {
             }
         };
         if let Some(r) = o.get("$ref").and_then(Value::as_str) {
-            return with_null(atom(ref_type(r)));
+            let mut parts = vec![atom(ref_type(r))];
+            // JSON Schema applies what stands beside a `$ref` too: serde's tag of an enum variant
+            // is there. Annotations and a bare `type` add nothing to the type.
+            if NARROWING.iter().any(|k| o.contains_key(*k)) {
+                parts.extend(self.parts(o, ind));
+            }
+            return with_null(inter(parts));
         }
+        let parts = self.parts(o, ind);
+        with_null(if parts.is_empty() {
+            atom("unknown")
+        } else {
+            inter(parts)
+        })
+    }
+
+    /// what each keyword of a schema (its `$ref` aside) says of the type; all of it holds at once
+    fn parts(&self, o: &Map<String, Value>, ind: usize) -> Vec<Ts> {
         let mut parts = Vec::new();
         let types = types_of(o);
         if let Some(c) = o.get("const") {
@@ -348,11 +364,7 @@ impl<'a> Gen<'a> {
                 parts.push(union(xs.iter().map(|x| self.ty(x, ind)).collect()));
             }
         }
-        with_null(if parts.is_empty() {
-            atom("unknown")
-        } else {
-            inter(parts)
-        })
+        parts
     }
 
     fn one_type(&self, o: &Map<String, Value>, t: &str, ind: usize) -> Ts {
@@ -361,6 +373,7 @@ impl<'a> Gen<'a> {
             "integer" | "number" => atom("number"),
             "boolean" => atom("boolean"),
             "null" => atom("null"),
+            "array" if o.contains_key("prefixItems") => self.tuple(o, ind),
             "array" => {
                 let item = o
                     .get("items")
@@ -374,6 +387,51 @@ impl<'a> Gen<'a> {
             "object" => self.object(o, ind),
             _ => atom("unknown"),
         }
+    }
+
+    /// `prefixItems`: `[A, B?, ...C[]]`. Items past `minItems` are optional; the rest is left out when
+    /// `items` is `false` or `maxItems` leaves no room for it.
+    fn tuple(&self, o: &Map<String, Value>, ind: usize) -> Ts {
+        let bound = |k: &str| {
+            let n = o.get(k).and_then(Value::as_u64)?;
+            usize::try_from(n).ok()
+        };
+        let (min, max) = (bound("minItems").unwrap_or(0), bound("maxItems"));
+        let mut prefix: Vec<&Value> = o
+            .get("prefixItems")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .collect();
+        let open =
+            max.is_none_or(|m| m > prefix.len()) && o.get("items") != Some(&Value::Bool(false));
+        prefix.truncate(max.unwrap_or(usize::MAX));
+        let group = |t: Ts| {
+            if t.1 == Prec::Atom {
+                t.0
+            } else {
+                format!("({})", t.0)
+            }
+        };
+        let mut parts: Vec<String> = prefix
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let t = self.ty(s, ind);
+                if i < min {
+                    t.0
+                } else {
+                    format!("{}?", group(t))
+                }
+            })
+            .collect();
+        if open {
+            let rest = o
+                .get("items")
+                .map_or_else(|| atom("unknown"), |i| self.ty(i, ind));
+            parts.push(format!("...{}[]", group(rest)));
+        }
+        atom(format!("[{}]", parts.join(", ")))
     }
 
     fn object(&self, o: &Map<String, Value>, ind: usize) -> Ts {
@@ -735,138 +793,6 @@ impl<'a> Gen<'a> {
         m.keys().next().map(String::as_str)
     }
 
-    /// the named aliases: not openapi-typescript's (its `--root-types` names them otherwise), only for reading
-    fn aliases(&self) -> String {
-        let mut taken: HashSet<String> = TAKEN.iter().map(|s| s.to_string()).collect();
-        let mut s = String::from(
-            "// Named aliases (not part of openapi-typescript's output): each schema by its name, and each\n\
-             // operation's path parameters, query, JSON body and success body by its operationId in PascalCase.\n",
-        );
-        let mut skipped = Vec::new();
-        for name in self.doc["components"]["schemas"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .map(|(k, _)| k)
-        {
-            if is_ident(name) && taken.insert(name.clone()) {
-                if name == "ErrorCode"
-                    && self.is_enum(&self.doc["components"]["schemas"][name.as_str()])
-                {
-                    s += &doc_lines(
-                        &[
-                            "every `code` of the `{\"error\":{...}}` envelope the document names"
-                                .into(),
-                        ],
-                        0,
-                    );
-                }
-                s += &format!(
-                    "export type {name} = components[\"schemas\"][{}];\n",
-                    lit_str(name)
-                );
-            } else {
-                skipped.push(name.clone());
-            }
-        }
-        // two ids that read the same in PascalCase (`a.b_c` and `a.b.c`) keep their dots as `_` (`A_BC`, `A_B_C`)
-        let mut same: HashMap<String, usize> = std::collections::HashMap::new();
-        for (_, _, op) in self.ops() {
-            if let Some(id) = op.get("operationId").and_then(Value::as_str) {
-                *same.entry(pascal(id)).or_default() += 1;
-            }
-        }
-        for (path, method, op) in self.ops() {
-            let Some(id) = op.get("operationId").and_then(Value::as_str) else {
-                continue;
-            };
-            let mut base = pascal(id);
-            if same.get(&base).copied().unwrap_or(0) > 1 {
-                base = id.split('.').map(pascal).collect::<Vec<_>>().join("_");
-            }
-            let o = format!("operations[{}]", lit_str(id));
-            let mut lines = Vec::new();
-            let r = self.resolve(op);
-            let params: Vec<&Value> = self.doc["paths"][path]["parameters"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .chain(r["parameters"].as_array().into_iter().flatten())
-                .map(|p| self.resolve(p))
-                .collect();
-            for (g, suffix) in [("path", "Path"), ("query", "Query")] {
-                let mine: Vec<&&Value> = params.iter().filter(|p| p["in"] == g).collect();
-                if mine.is_empty() {
-                    continue;
-                }
-                let t = if mine.iter().any(|p| p["required"] == Value::Bool(true)) {
-                    format!("{o}[\"parameters\"][\"{g}\"]")
-                } else {
-                    format!("NonNullable<{o}[\"parameters\"][\"{g}\"]>")
-                };
-                lines.push((format!("{base}{suffix}"), t));
-            }
-            if let Some(b) = op.get("requestBody")
-                && let Some(ct) = Self::media(&self.resolve(b)["content"])
-            {
-                lines.push((
-                    format!("{base}Body"),
-                    format!(
-                        "NonNullable<{o}[\"requestBody\"]>[\"content\"][{}]",
-                        lit_str(ct)
-                    ),
-                ));
-            }
-            let ok = op["responses"]
-                .as_object()
-                .into_iter()
-                .flatten()
-                .find(|(st, r)| {
-                    st.starts_with('2')
-                        && self
-                            .resolve(r)
-                            .get("content")
-                            .is_some_and(|c| Self::media(c).is_some())
-                });
-            if let Some((st, resp)) = ok
-                && let Some(ct) = Self::media(&self.resolve(resp)["content"])
-            {
-                let idx = if st.bytes().all(|b| b.is_ascii_digit()) {
-                    st.clone()
-                } else {
-                    lit_str(st)
-                };
-                lines.push((
-                    format!("{base}Response"),
-                    format!("{o}[\"responses\"][{idx}][\"content\"][{}]", lit_str(ct)),
-                ));
-            }
-            if lines.is_empty() {
-                continue;
-            }
-            let summary = op
-                .get("summary")
-                .and_then(Value::as_str)
-                .map(|t| format!(": {t}"))
-                .unwrap_or_default();
-            s += &doc_lines(&[format!("{} {path}{summary}", method.to_uppercase())], 0);
-            for (name, t) in lines {
-                if is_ident(&name) && taken.insert(name.clone()) {
-                    s += &format!("export type {name} = {t};\n");
-                } else {
-                    skipped.push(name);
-                }
-            }
-        }
-        if !skipped.is_empty() {
-            s += &format!(
-                "// no alias (the name is taken or not an identifier): {}\n",
-                line_comment(&skipped.join(", "))
-            );
-        }
-        s
-    }
-
     /// the whole file
     fn dts(&self) -> String {
         let info = &self.doc["info"];
@@ -896,7 +822,7 @@ fn types_of(o: &Map<String, Value>) -> Vec<&str> {
         _ if o.contains_key("properties") || o.contains_key("additionalProperties") => {
             vec!["object"]
         }
-        _ if o.contains_key("items") => vec!["array"],
+        _ if o.contains_key("items") || o.contains_key("prefixItems") => vec!["array"],
         _ => vec![],
     }
 }
@@ -908,6 +834,9 @@ pub enum Error {
     NotAnObject,
     /// no `openapi` version string, or one that is not 3.x
     UnsupportedVersion(String),
+    /// A `$ref` that points inside a component's schema, such as
+    /// `#/components/schemas/User/properties/name`.
+    InnerRef(String),
 }
 
 impl fmt::Display for Error {
@@ -920,6 +849,12 @@ impl fmt::Display for Error {
             Error::UnsupportedVersion(v) => {
                 write!(f, "unsupported OpenAPI version `{v}` (3.x only)")
             }
+            Error::InnerRef(r) => {
+                write!(
+                    f,
+                    "`{r}` points inside a schema: give that part a name of its own"
+                )
+            }
         }
     }
 }
@@ -928,8 +863,8 @@ impl std::error::Error for Error {}
 
 /// TypeScript declarations (the text of a `.d.ts` file) for an OpenAPI 3.x document.
 ///
-/// Pure: no I/O, deterministic for equal input (object keys come in the order `serde_json::Map` iterates: sorted, or the
-/// document's own with serde_json's `preserve_order` feature).
+/// Pure: no I/O, deterministic for equal input (object keys come in the order `serde_json::Map`
+/// iterates: sorted, or the document's own with serde_json's `preserve_order` feature).
 pub fn generate(doc: &Value) -> Result<String, Error> {
     let Some(o) = doc.as_object() else {
         return Err(Error::NotAnObject);
@@ -938,11 +873,14 @@ pub fn generate(doc: &Value) -> Result<String, Error> {
     if !version.starts_with("3.") {
         return Err(Error::UnsupportedVersion(version.to_string()));
     }
+    if let Some(r) = inner_ref(doc) {
+        return Err(Error::InnerRef(r.to_owned()));
+    }
     Ok(Gen::new(doc).dts())
 }
 
-/// Write `contents` to `path` unless the file already holds exactly that; the parent directory is created when
-/// missing. Returns whether the file was written.
+/// Write `contents` to `path` unless the file already holds exactly that; the parent directory is
+/// created when missing. Returns whether the file was written.
 #[cfg(feature = "fs")]
 pub fn write_if_changed(
     path: impl AsRef<std::path::Path>,
@@ -1009,6 +947,31 @@ mod tests {
             r#"components["schemas"]["A/b"][]"#
         );
         assert_eq!(ty(json!({"type": "array"})), "unknown[]");
+        // A Rust tuple as schemars writes it.
+        assert_eq!(
+            ty(json!({"type": "array", "minItems": 2, "maxItems": 2,
+                      "prefixItems": [{"type": "string"}, {"type": ["integer", "null"]}]})),
+            "[string, number | null]"
+        );
+        let pair = json!([{"type": "string"}, {"type": ["integer", "null"]}]);
+        assert_eq!(
+            ty(json!({"prefixItems": pair, "items": false, "minItems": 1})),
+            "[string, (number | null)?]"
+        );
+        assert_eq!(
+            ty(json!({"prefixItems": pair, "minItems": 2, "items": {"type": ["string", "null"]}})),
+            "[string, number | null, ...(string | null)[]]"
+        );
+        assert_eq!(
+            ty(json!({"prefixItems": pair, "minItems": 1, "maxItems": 1})),
+            "[string]"
+        );
+        assert_eq!(
+            ty(
+                json!({"type": "array", "items": {"type": "array", "prefixItems": pair, "minItems": 2, "maxItems": 2}})
+            ),
+            "[string, number | null][]"
+        );
         assert_eq!(ty(json!({})), "unknown");
         assert_eq!(
             ty(json!({"description": "as the engine gives it"})),
@@ -1029,6 +992,34 @@ mod tests {
         assert_eq!(
             ty(json!({"type": ["object", "null"], "additionalProperties": {"type": "string"}})),
             "{\n    [key: string]: string;\n} | null"
+        );
+    }
+
+    #[test]
+    fn what_stands_beside_a_ref_narrows_it() {
+        let a = r#"components["schemas"]["A"]"#;
+        // A newtype variant of an internally tagged enum, as schemars writes it.
+        let variant = json!({
+            "$ref": "#/components/schemas/A", "type": "object", "required": ["kind"],
+            "properties": {"kind": {"type": "string", "const": "a"}}
+        });
+        let tagged = format!("{a} & {{\n    kind: \"a\";\n}}");
+        assert_eq!(ty(variant.clone()), tagged);
+        assert_eq!(
+            ty(json!({"type": "array", "items": variant})),
+            format!("({tagged})[]")
+        );
+        assert_eq!(
+            ty(json!({"$ref": "#/components/schemas/A", "enum": ["x", "y"], "nullable": true})),
+            format!(r#"{a} & ("x" | "y") | null"#)
+        );
+        // Annotations, and a type without structure, change nothing.
+        assert_eq!(
+            ty(json!({
+                "$ref": "#/components/schemas/A", "type": "object", "description": "d",
+                "default": {}, "examples": [{}], "deprecated": true
+            })),
+            a
         );
     }
 

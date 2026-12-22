@@ -19,10 +19,13 @@ pub struct CommerceFlags {
 /// Wallet top-up bounds in IRR rials (`None` = no bound configured).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TopupLimits {
+    /// Smallest amount a customer may top up.
     pub min: Option<i64>,
+    /// Largest amount a customer may top up.
     pub max: Option<i64>,
 }
 
+/// Read access to the site settings.
 #[async_trait]
 pub trait SettingsPort: Send + Sync {
     /// Current maintenance and orders-paused switches (both off on an unconfigured site).
@@ -32,7 +35,7 @@ pub trait SettingsPort: Send + Sync {
     async fn topup_limits(&self, conn: &mut PgConnection) -> Result<TopupLimits, PortError>;
 }
 
-/// The e-mail sender name staff chose in the brand settings, for the mailer (decisions §108).
+/// The e-mail sender name staff chose in the brand settings, for the mailer.
 ///
 /// Only the display name is read from settings. The address stays in the environment because
 /// SPF and DKIM are bound to it.

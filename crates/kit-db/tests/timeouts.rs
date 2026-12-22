@@ -1,6 +1,13 @@
-#![cfg(feature = "testing")]
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! Session timeouts on pools and migrations, and migrations outside a transaction.
 
+#![cfg(feature = "testing")]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a failed test should panic"
+)]
+
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kit_db::testing::TestDb;
@@ -69,7 +76,7 @@ async fn no_transaction_migration_builds_an_index_concurrently() {
             .await
             .unwrap();
     assert_eq!(recorded, 2);
-    // Running again changes nothing, and the session settings are back.
+    // Running again changes nothing, and the pool never sees the migration's settings.
     migrate(t.db(), &[&CONCURRENT]).await.unwrap();
     assert_eq!(setting(t.db(), "search_path").await, before);
     t.cleanup().await;
@@ -164,5 +171,206 @@ async fn pool_timeouts_apply_and_migrations_lift_them() {
     assert_eq!(setting(&short, "statement_timeout").await, "200ms");
     db.close().await;
     short.close().await;
+    t.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_restart_does_not_wait_for_a_reader_of_the_version_table() {
+    let t = TestDb::new(&[&BASE]).await;
+    // What a running `pg_dump` holds.
+    let mut holder = PgConnection::connect_with(&t.connect_options())
+        .await
+        .unwrap();
+    let mut tx = holder.begin().await.unwrap();
+    sqlx::raw_sql("LOCK TABLE kit.schema_migrations, gamma.things IN ACCESS SHARE MODE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), migrate(t.db(), &[&BASE]))
+        .await
+        .expect("a start waits for a reader")
+        .unwrap();
+    tx.rollback().await.unwrap();
+    // A version table from before baselines still gets its column.
+    sqlx::raw_sql("ALTER TABLE kit.schema_migrations DROP COLUMN baseline")
+        .execute(t.db().pool())
+        .await
+        .unwrap();
+    migrate(t.db(), &[&BASE]).await.unwrap();
+    sqlx::query("SELECT baseline FROM kit.schema_migrations")
+        .fetch_all(t.db().pool())
+        .await
+        .unwrap();
+    drop(holder);
+    t.cleanup().await;
+}
+
+#[tokio::test]
+async fn an_invalid_index_is_never_recorded_as_success() {
+    static UNIQUE: ModuleMigrations = ModuleMigrations::new(
+        "gamma",
+        &[
+            INIT,
+            Migration {
+                version: 2,
+                name: "label_unique",
+                sql: "-- kit:no-transaction
+                      CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS things_label ON things (label);",
+            },
+        ],
+    );
+    let t = TestDb::new(&[&BASE]).await;
+    let run = async |sql: &'static str| {
+        sqlx::raw_sql(sql).execute(t.db().pool()).await.unwrap();
+    };
+    run("INSERT INTO gamma.things VALUES (1, 'same'), (2, 'same')").await;
+    let err = migrate(t.db(), &[&UNIQUE]).await.unwrap_err();
+    assert!(
+        matches!(err, Error::MigrationFailed { version: 2, .. }),
+        "{err:?}"
+    );
+    run("DELETE FROM gamma.things WHERE id = 2").await;
+    // `IF NOT EXISTS` finds the leftover and does nothing: that is no success, however often.
+    for _ in 0..2 {
+        let err = migrate(t.db(), &[&UNIQUE]).await.unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidIndex { version: 2, .. }),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("DROP INDEX CONCURRENTLY gamma.things_label;"),
+            "{err}"
+        );
+    }
+    run("DROP INDEX CONCURRENTLY gamma.things_label").await;
+    migrate(t.db(), &[&UNIQUE]).await.unwrap();
+    let recorded: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM kit.schema_migrations WHERE schema = 'gamma'")
+            .fetch_one(t.db().pool())
+            .await
+            .unwrap();
+    assert_eq!(recorded, 2);
+    t.cleanup().await;
+}
+
+#[tokio::test]
+async fn processes_starting_together_do_not_break_a_concurrent_index() {
+    static INDEXED: ModuleMigrations = ModuleMigrations::new(
+        "gamma",
+        &[
+            INIT,
+            Migration {
+                version: 2,
+                name: "label_idx",
+                sql: "-- kit:no-transaction
+                      CREATE INDEX CONCURRENTLY IF NOT EXISTS things_label ON things (label);",
+            },
+        ],
+    );
+    let t = TestDb::new(&[&BASE]).await;
+    // Keeps the build waiting until the other processes have reached the lock.
+    let mut writer = t.db().pool().begin().await.unwrap();
+    sqlx::raw_sql("INSERT INTO gamma.things VALUES (1, 'open')")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let release = async {
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        writer.commit().await.unwrap();
+    };
+    let start = async || migrate(t.db(), &[&INDEXED]).await;
+    let (a, b, c, ()) = tokio::join!(start(), start(), start(), release);
+    for r in [a, b, c] {
+        r.unwrap();
+    }
+    let valid: bool = sqlx::query_scalar(
+        "SELECT indisvalid FROM pg_index WHERE indexrelid = 'gamma.things_label'::regclass",
+    )
+    .fetch_one(t.db().pool())
+    .await
+    .unwrap();
+    assert!(valid);
+    t.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_failed_statement_outside_a_transaction_reports_its_own_error() {
+    // Takes the connection with it, so nothing sent afterwards can succeed.
+    static LOST: ModuleMigrations = ModuleMigrations::new(
+        "gamma",
+        &[
+            INIT,
+            Migration {
+                version: 2,
+                name: "lost",
+                sql: "-- kit:no-transaction
+                      SELECT pg_terminate_backend(pg_backend_pid());",
+            },
+        ],
+    );
+    let t = TestDb::new(&[&BASE]).await;
+    let err = migrate(t.db(), &[&LOST]).await.unwrap_err();
+    let Error::MigrationFailed { source, .. } = &err else {
+        panic!("{err:?}");
+    };
+    let code = source.as_database_error().and_then(|e| e.code());
+    assert_eq!(code.as_deref(), Some("57P01"), "{err:?}");
+    t.cleanup().await;
+}
+
+/// Collects the text of every event.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<String>>>);
+
+impl tracing::field::Visit for Log {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0.lock().unwrap().push(format!("{value:?}"));
+        }
+    }
+}
+
+impl tracing::Subscriber for Log {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        event.record(&mut self.clone());
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn a_long_wait_for_the_migration_lock_is_logged_once() {
+    let t = TestDb::new(&[&BASE]).await;
+    let mut holder = PgConnection::connect_with(&t.connect_options())
+        .await
+        .unwrap();
+    // The runner's lock key ("kitmigr").
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(0x006b_6974_6d69_6772_i64)
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    let modules = [&BASE];
+    let log = Log::default();
+    let guard = tracing::subscriber::set_default(log.clone());
+    let release = async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        holder.close().await.unwrap();
+    };
+    let (done, ()) = tokio::join!(migrate(t.db(), &modules), release);
+    drop(guard);
+    done.unwrap();
+    let lines = log.0.lock().unwrap().clone();
+    let told = lines.iter().filter(|l| l.contains("migration lock"));
+    assert_eq!(told.count(), 1, "{lines:?}");
     t.cleanup().await;
 }

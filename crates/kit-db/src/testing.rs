@@ -25,7 +25,11 @@ pub struct TestDb {
 impl TestDb {
     /// Creates an empty database on the server of `DATABASE_URL` (dev default if unset) and
     /// runs the given migrations in it. Panics on failure (test helper).
-    #[allow(clippy::expect_used)]
+    #[allow(
+        clippy::expect_used,
+        clippy::missing_panics_doc,
+        reason = "test helper: failing is a panic"
+    )]
     pub async fn new(modules: &[&ModuleMigrations]) -> Self {
         let url = crate::database_url(true).expect("DATABASE_URL");
         let admin = PgConnectOptions::from_str(&url).expect("parse DATABASE_URL");
@@ -59,6 +63,7 @@ impl TestDb {
         this
     }
 
+    /// Pool of up to 5 connections to the test database.
     #[must_use]
     pub fn db(&self) -> &Db {
         &self.db
@@ -78,7 +83,11 @@ impl TestDb {
 
     /// Async cleanup: closes the pool and drops the database. Prefer this over relying on
     /// `Drop` when the runtime is about to shut down.
-    #[allow(clippy::expect_used)]
+    #[allow(
+        clippy::expect_used,
+        clippy::missing_panics_doc,
+        reason = "test helper: failing is a panic"
+    )]
     pub async fn cleanup(mut self) {
         self.dropped = true;
         self.db.close().await;
@@ -88,7 +97,23 @@ impl TestDb {
     }
 }
 
+/// Tried a few times: many tests at once can use up the server's connections for a moment, and a
+/// database that is not dropped then stays for good.
 async fn drop_database(admin: &PgConnectOptions, name: &str) -> Result<(), sqlx::Error> {
+    let mut tries = 0;
+    loop {
+        match try_drop_database(admin, name).await {
+            Err(e) if tries < 10 => {
+                tracing::debug!(database = name, error = %e, "test database not dropped yet");
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            done => return done,
+        }
+    }
+}
+
+async fn try_drop_database(admin: &PgConnectOptions, name: &str) -> Result<(), sqlx::Error> {
     let mut conn = PgConnection::connect_with(admin).await?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
@@ -128,7 +153,11 @@ impl Drop for TestDb {
 /// triggers. Two databases with equal snapshots have the same schema for that module. Built
 /// from the catalog rather than `pg_dump`, so it needs no client binary of a matching version.
 /// The schema name is replaced by `$schema` so snapshots of different modules' copies compare.
-#[allow(clippy::expect_used)]
+#[allow(
+    clippy::expect_used,
+    clippy::missing_panics_doc,
+    reason = "test helper: failing is a panic"
+)]
 pub async fn schema_snapshot(db: &Db, schema: &str) -> Vec<String> {
     const SQL: &str = r"
         SELECT 'column ' || c.relname || '.' || a.attname || ' ' || format_type(a.atttypid, a.atttypmod)
@@ -198,7 +227,11 @@ pub async fn schema_snapshot(db: &Db, schema: &str) -> Vec<String> {
 }
 
 /// Row count of every table in `schema`, sorted by table name.
-#[allow(clippy::expect_used)]
+#[allow(
+    clippy::expect_used,
+    clippy::missing_panics_doc,
+    reason = "test helper: failing is a panic"
+)]
 pub async fn row_counts(db: &Db, schema: &str) -> Vec<(String, i64)> {
     let tables: Vec<(String,)> = sqlx::query_as(
         "SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -235,7 +268,11 @@ pub struct BaselineDiff {
 /// Migrates two fresh databases: one with `m` as declared (baseline, then the remaining items)
 /// and one with every item of `m` run in order (baseline ignored), each after `deps`. Returns
 /// the differences in `m.schema`. Panics if `m` has no baseline.
-#[allow(clippy::expect_used)]
+#[allow(
+    clippy::expect_used,
+    clippy::missing_panics_doc,
+    reason = "test helper: failing is a panic"
+)]
 pub async fn baseline_diff(m: &ModuleMigrations, deps: &[&ModuleMigrations]) -> BaselineDiff {
     assert!(m.baseline.is_some(), "{} has no baseline", m.schema);
     let history = ModuleMigrations {
@@ -258,12 +295,14 @@ pub async fn baseline_diff(m: &ModuleMigrations, deps: &[&ModuleMigrations]) -> 
 
     let only_history = hs.iter().filter(|l| !bs.contains(l)).cloned().collect();
     let only_baseline = bs.iter().filter(|l| !hs.contains(l)).cloned().collect();
-    let rows = hr
-        .iter()
-        .filter_map(|(t, n)| {
-            let m = br.iter().find(|(bt, _)| bt == t).map_or(0, |(_, n)| *n);
-            (m != *n).then(|| (t.clone(), *n, m))
-        })
+    let count = |rows: &[(String, i64)], table: &str| {
+        rows.iter().find(|(t, _)| t == table).map_or(0, |(_, n)| *n)
+    };
+    let tables: std::collections::BTreeSet<&String> = hr.iter().chain(&br).map(|r| &r.0).collect();
+    let rows = tables
+        .into_iter()
+        .map(|t| (t.clone(), count(&hr, t), count(&br, t)))
+        .filter(|(_, history, baseline)| history != baseline)
         .collect();
     BaselineDiff {
         only_history,

@@ -1,3 +1,5 @@
+//! Route tables end to end: access checks, the OpenAPI document and the conditional headers.
+
 use axum::{
     Json,
     body::Body,
@@ -18,7 +20,7 @@ struct Product {
 }
 
 #[derive(Deserialize, JsonSchema)]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "only its schema is used")]
 struct ListQuery {
     /// 1-based page number
     page: Option<u32>,
@@ -298,9 +300,17 @@ fn without_key_component_the_document_is_unchanged() {
     };
     let mut reg = kit_api::KeyRegistry::new("Purpose");
     reg.add("x", ());
-    // A validation-only registry: never passed to key_component.
-    assert_eq!(upload_api().openapi(&info), upload_api().openapi(&info));
-    assert!(reg.contains("x"));
+    // A validation-only registry changes nothing: the enum is the Rust type's own.
+    let mut plain = upload_api().openapi(&info);
+    let own = json!(["avatar", "other"]);
+    assert_eq!(plain["components"]["schemas"]["Purpose"]["enum"], own);
+    // Passed to key_component it changes that component and nothing else.
+    let mut keyed = upload_api().key_component(&reg).openapi(&info);
+    assert_ne!(plain, keyed);
+    for doc in [&mut plain, &mut keyed] {
+        doc["components"]["schemas"]["Purpose"] = json!(null);
+    }
+    assert_eq!(plain, keyed);
 }
 
 #[test]
@@ -513,11 +523,219 @@ async fn idempotency_extractors_reject_with_422() {
     );
     let (st, body) = call("/req", None).await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    let text = |code| kit_http::i18n::lookup(code, kit_http::i18n::Locale::Fa).expect("registered");
     assert!(
-        body.contains("field_required") && body.contains("Idempotency-Key"),
+        body.contains(text("field_required")) && body.contains("Idempotency-Key"),
         "{body}"
     );
     let (st, body) = call("/opt", Some("a b")).await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(body.contains("field_invalid"), "{body}");
+    assert!(body.contains(text("field_invalid")), "{body}");
+}
+
+#[test]
+fn implied_errors_and_catch_all_parameters_are_documented() {
+    let api: Api<()> = Api::new().module(vec![
+        Route::new(
+            Method::Post,
+            "/api/v1/notes",
+            "createNote",
+            Access::Public,
+            post(|| async {}),
+        )
+        .doc("t", "Create a note")
+        .body::<Product>()
+        .no_content(),
+        Route::new(
+            Method::Post,
+            "/api/v1/notes/{id}/send",
+            "sendNote",
+            Access::Public,
+            post(|| async {}),
+        )
+        .doc("t", "Send a note")
+        .no_content()
+        .idempotent(),
+        Route::new(
+            Method::Get,
+            "/api/v1/files/{*rest}",
+            "getFile",
+            Access::Perm("files.view"),
+            get(|| async {}),
+        )
+        .doc("t", "One file")
+        .no_content(),
+    ]);
+    api.validate().expect("valid");
+    let doc = api.openapi(&ApiInfo {
+        title: "t",
+        version: "1",
+        description: "",
+    });
+    let create = &doc["paths"]["/api/v1/notes"]["post"]["responses"];
+    assert_eq!(create["413"]["x-error-codes"], json!(["payload_too_large"]));
+    let send = &doc["paths"]["/api/v1/notes/{id}/send"]["post"]["responses"];
+    assert_eq!(send["422"]["x-error-codes"], json!(["validation_failed"]));
+    assert!(send["413"].is_null(), "no body, nothing to be too large");
+
+    let file = &doc["paths"]["/api/v1/files/{rest}"]["get"];
+    assert_eq!(file["parameters"][0]["name"], "rest");
+    assert!(file["responses"]["413"].is_null() && file["responses"]["422"].is_null());
+    let tools = api.mcp_tools();
+    assert_eq!(tools[0].path_params, ["rest"]);
+    // The router keeps the axum spelling.
+    assert_eq!(tools[0].path, "/api/v1/files/{*rest}");
+}
+
+#[tokio::test]
+async fn any_of_needs_one_of_its_permissions_and_says_so() {
+    let ok = || get(|| async { StatusCode::OK });
+    let api = Api::<()>::new().module(vec![
+        Route::new(
+            Method::Get,
+            "/any",
+            "any",
+            Access::AnyOf(&["a.b", "c.d"]),
+            ok(),
+        )
+        .doc("t", "either"),
+        Route::new(Method::Get, "/none", "none", Access::AnyOf(&[]), ok()).doc("t", "nobody"),
+    ]);
+    let doc = api.openapi(&ApiInfo {
+        title: "t",
+        version: "1",
+        description: "d",
+    });
+    let op = &doc["paths"]["/any"]["get"];
+    assert_eq!(op["x-permissions-any"], serde_json::json!(["a.b", "c.d"]));
+    assert!(op["x-permissions"].is_null(), "not both are required");
+    assert_eq!(doc["x-permissions"], serde_json::json!(["a.b", "c.d"]));
+    assert!(op["responses"]["403"].is_object() && op["responses"]["401"].is_object());
+    assert_eq!(api.catalog()[0].permission, None);
+    assert!(api.mcp_tools().is_empty());
+    let codes = &doc["components"]["schemas"]["ErrorCode"]["enum"];
+    assert!(
+        codes
+            .as_array()
+            .is_some_and(|c| c.contains(&"ambiguous_credentials".into()))
+    );
+
+    let app = api.router();
+    let call = |path: &'static str, user: Option<&str>, perms: &[&str]| {
+        let mut req = Request::get(path).body(Body::empty()).expect("req");
+        req.extensions_mut().insert(Principal {
+            user_id: user.map(str::to_owned),
+            permissions: perms.iter().map(|p| (*p).to_owned()).collect(),
+            ..Principal::default()
+        });
+        let app = app.clone();
+        async move { app.oneshot(req).await.expect("resp").status() }
+    };
+    assert_eq!(call("/any", Some("u"), &["c.d"]).await, StatusCode::OK);
+    assert_eq!(call("/any", Some("u"), &["a.b"]).await, StatusCode::OK);
+    assert_eq!(
+        call("/any", Some("u"), &["x.y"]).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(call("/any", None, &[]).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        call("/none", Some("u"), &["a.b"]).await,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[test]
+fn every_code_the_kits_emit_is_declared_and_field_codes_are_not() {
+    let empty = Api::<()>::new();
+    let declared = empty.error_codes();
+    for m in kit_http::i18n::KIT_MESSAGES {
+        assert!(declared.contains(m.code), "{}", m.code);
+    }
+    // Emitted by the kits' own code, whatever the message list says.
+    for code in [
+        kit_http::ApiError::not_found().code,
+        kit_http::ApiError::method_not_allowed().code,
+        kit_http::ApiError::account_deleted().code,
+        kit_http::ApiError::validation().code,
+        kit_http::ApiError::internal().code,
+        "ambiguous_credentials",
+        "csrf_failed",
+        "idempotency_conflict",
+        "idempotency_mismatch",
+        "not_authenticated",
+        "payload_too_large",
+        "permission_denied",
+        "precondition_failed",
+        "precondition_required",
+        "rate_limited",
+        "session_required",
+    ] {
+        assert!(declared.contains(code), "{code}");
+    }
+    for m in kit_http::i18n::KIT_FIELD_MESSAGES {
+        assert!(!declared.contains(m.code), "{} is no error.code", m.code);
+    }
+}
+
+#[test]
+fn paths_the_router_cannot_tell_apart_are_an_error() {
+    let api = |other: &'static str| -> Api<()> {
+        let route = |method, path, id| {
+            let handler = if method == Method::Get {
+                get(|| async {})
+            } else {
+                delete(|| async {})
+            };
+            Route::new(method, path, id, Access::Public, handler).doc("t", "s")
+        };
+        Api::new().module(vec![
+            route(Method::Get, "/a/{id}", "one"),
+            route(Method::Delete, other, "two"),
+        ])
+    };
+    let e = api("/a/{slug}").validate().expect_err("two names");
+    assert!(e.contains("/a/{slug}") && e.contains("/a/{id}"), "{e}");
+    assert!(api("/a/{*rest}").validate().is_err());
+    for fine in ["/a/{id}", "/a/new", "/a/{slug}/x"] {
+        api(fine).validate().expect(fine);
+        let _ = api(fine).router();
+    }
+}
+
+#[test]
+fn a_query_documents_its_422_and_no_csrf_drops_the_header() {
+    let hook = |id| {
+        Route::<()>::new(
+            Method::Post,
+            "/api/v1/hook",
+            id,
+            Access::Public,
+            post(|| async {}),
+        )
+        .doc("t", "Hook")
+        .no_content()
+    };
+    let document = |route| {
+        let doc = Api::new().module(vec![route]).openapi(&ApiInfo {
+            title: "t",
+            version: "1",
+            description: "",
+        });
+        doc["paths"]["/api/v1/hook"]["post"].clone()
+    };
+    let with_query = document(hook("a").query::<Product>());
+    assert_eq!(
+        with_query["responses"]["422"]["x-error-codes"],
+        json!(["validation_failed"])
+    );
+    assert!(document(hook("b"))["responses"]["422"].is_null());
+
+    assert!(with_query.to_string().contains("CsrfToken"));
+    assert_eq!(
+        with_query["responses"]["403"]["x-error-codes"],
+        json!(["csrf_failed"])
+    );
+    let signed = document(hook("c").no_csrf());
+    assert!(!signed.to_string().contains("CsrfToken"));
+    assert!(signed["responses"]["403"].is_null());
 }

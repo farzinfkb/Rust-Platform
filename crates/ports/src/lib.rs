@@ -29,17 +29,19 @@ use std::fmt;
 pub use kit_db::Uuid;
 pub use kit_db::sqlx::PgConnection;
 
-/// What a ledger entry, payment or event is about: a generic reference (decisions §5).
+/// What a ledger entry, payment or event is about: a generic reference.
 #[derive(
     Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
 )]
 pub struct Subject {
     /// e.g. `invoice`, `order`, `topup`, `adjustment`, `referral`.
     pub kind: String,
+    /// Id of the referenced object, in the schema of the module that `kind` points to.
     pub id: Uuid,
 }
 
 impl Subject {
+    /// A reference to the object `id` of type `kind`.
     pub fn new(kind: impl Into<String>, id: Uuid) -> Self {
         Subject {
             kind: kind.into(),

@@ -11,11 +11,13 @@ use crate::{PgConnection, PortError, Uuid};
 /// An order a customer may refer to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderRef {
+    /// Id of the order.
     pub id: Uuid,
     /// Short human-readable order number.
     pub number: String,
 }
 
+/// Read access to single orders; implemented by orders.
 #[async_trait]
 pub trait OrderLookupPort: Send + Sync {
     /// Resolves `reference` (an order id or an order number) among the orders of `user`.
@@ -28,7 +30,7 @@ pub trait OrderLookupPort: Send + Sync {
         reference: &str,
     ) -> Result<Option<OrderRef>, PortError>;
 
-    /// What the expiry-reminder consumer needs to know about the order right now (decisions §58).
+    /// What the expiry-reminder consumer needs to know about the order right now.
     /// `None` when there is no such order or it is not `user`'s. Default: none, so existing
     /// implementations (and test fakes) keep working; every reminder is then discarded.
     async fn expiry_facts(
@@ -41,7 +43,7 @@ pub trait OrderLookupPort: Send + Sync {
     }
 
     /// The order's owner, number and product slug, but only while its status is `completed`
-    /// (decisions §112). `None` otherwise. Default: none, so existing implementations keep working.
+    ///. `None` otherwise. Default: none, so existing implementations keep working.
     async fn completed_facts(
         &self,
         _conn: &mut PgConnection,
@@ -51,21 +53,27 @@ pub trait OrderLookupPort: Send + Sync {
     }
 }
 
-/// A completed order as the social event channel reads it (decisions §112).
+/// A completed order as the social event channel reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletedOrder {
+    /// The customer who placed the order.
     pub user_id: Uuid,
+    /// Short human-readable order number.
     pub number: String,
+    /// Slug of the ordered product.
     pub product_slug: String,
 }
 
 /// An order's state as the expiry-reminder consumer reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpiryFacts {
+    /// Short human-readable order number.
     pub number: String,
     /// Order status code (`completed`, `expired`, ...).
     pub status: String,
+    /// When what was bought expires; `None` when the order has no expiry.
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The ordered product.
     pub product_id: Uuid,
     /// The order-line title as snapshotted when sold (Persian, includes the variant label).
     pub title: String,
@@ -74,8 +82,11 @@ pub struct ExpiryFacts {
 /// A product name in the three site languages (Persian is the fallback of the others).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LocalizedName {
+    /// Persian name.
     pub fa: String,
+    /// English name; may be empty.
     pub en: String,
+    /// Arabic name; may be empty.
     pub ar: String,
 }
 
@@ -92,12 +103,16 @@ impl LocalizedName {
 }
 
 /// The reminder a customer is told about: shared by the in-app item and the e-mail so both say the
-/// same thing (decisions §58).
+/// same thing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpiryReminder {
+    /// The order that is about to expire.
     pub order_id: Uuid,
+    /// Short human-readable order number.
     pub number: String,
+    /// Name of the ordered product.
     pub product: LocalizedName,
+    /// When it expires.
     pub expires_at: chrono::DateTime<chrono::Utc>,
     /// Whole days left when the reminder was handled (rounded up, at least 1).
     pub days_left: i64,
@@ -174,17 +189,20 @@ pub trait PurchasePort: Send + Sync {
 /// A paid invoice as the referral programme needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaidInvoice {
+    /// Id of the invoice.
     pub id: Uuid,
     /// Amount paid in IRR (0 for free invoices).
     pub total: i64,
     /// How it was settled: `free`, `wallet` or `payment` (gateway).
     pub via: String,
     /// How much of `total` came out of the customer's wallet: all of it when `via` is `wallet`,
-    /// the wallet part of a split payment, else 0 (decisions §60).
+    /// the wallet part of a split payment, else 0.
     pub wallet_part: i64,
+    /// When the invoice was paid.
     pub paid_at: chrono::DateTime<chrono::Utc>,
 }
 
+/// A customer's payment history; implemented by orders.
 #[async_trait]
 pub trait PurchaseHistoryPort: Send + Sync {
     /// The user's earliest paid invoice (by `paid_at`, then id), if any.
@@ -196,7 +214,7 @@ pub trait PurchaseHistoryPort: Send + Sync {
 }
 
 /// Which of a set of customers paid an invoice recently (implemented by orders). Marketing
-/// campaigns narrow their audience with it (decisions §100); it returns ids only.
+/// campaigns narrow their audience with it; it returns ids only.
 #[async_trait]
 pub trait PaidCustomersPort: Send + Sync {
     /// The users among `users` with at least one invoice paid at or after `since`. Read-only; an
@@ -228,7 +246,9 @@ pub trait PriceOverridePort: Send + Sync {
 /// One line of a bulk cart import. `Debug` shows the input keys, never their values.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CartImportLine {
+    /// The variant to put in the cart.
     pub variant_id: Uuid,
+    /// Number of units; the cart accepts 1 to 10.
     pub quantity: i64,
     /// Values of the product's input fields by key (secret ones included, sealed on storage).
     pub inputs: BTreeMap<String, String>,
@@ -254,8 +274,10 @@ pub struct CartImportLineResult {
     pub errors: Vec<(String, String)>,
 }
 
+/// Outcome of [`CartPort::import_lines`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct CartImportResult {
+    /// One result per input line, in the same order.
     pub lines: Vec<CartImportLineResult>,
     /// The user's cart now holds exactly these lines. False for a dry run and when any line had errors.
     pub applied: bool,
@@ -281,7 +303,9 @@ pub trait CartPort: Send + Sync {
 pub struct OrderCounts {
     /// Paid and waiting for review or for the customer.
     pub waiting: i64,
+    /// Orders being worked on.
     pub in_progress: i64,
+    /// Delivered orders.
     pub completed: i64,
     /// Paid in the last 30 days (any status).
     pub paid_last_30_days: i64,
@@ -289,15 +313,19 @@ pub struct OrderCounts {
     pub reseller_orders: i64,
 }
 
+/// Per-customer order figures; implemented by orders.
 #[async_trait]
 pub trait OrderStatsPort: Send + Sync {
+    /// The order counts of `user`.
     async fn counts(&self, conn: &mut PgConnection, user: Uuid) -> Result<OrderCounts, PortError>;
 }
 
 /// Units sold of one product in a window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProductSales {
+    /// The product sold.
     pub product_id: Uuid,
+    /// Units sold in the window.
     pub units: i64,
 }
 
@@ -317,7 +345,11 @@ pub trait SalesRankPort: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        reason = "a failed test should panic"
+    )]
     use super::*;
     use chrono::{TimeZone, Utc};
 

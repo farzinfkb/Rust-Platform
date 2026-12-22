@@ -6,6 +6,9 @@
 //! own clock, and compares the signature in constant time. Pure functions, no I/O or clock: the
 //! caller passes `now`.
 //!
+//! An empty secret (an unset setting) protects nothing, since anyone can compute its HMAC: `verify`
+//! refuses every request with it and `sign` returns no signature.
+//!
 //! [`standard`] is the Standard Webhooks format (standardwebhooks.com) for apps whose receivers
 //! already expect it.
 
@@ -54,7 +57,7 @@ fn within_window(timestamp: i64, now: i64) -> Result<(), VerifyError> {
 
 fn mac(secret: &[u8], timestamp: i64, body: &[u8]) -> Hmac<Sha256> {
     // HMAC (RFC 2104) takes a key of any length; `new_from_slice` cannot fail for it.
-    #[allow(clippy::expect_used)]
+    #[allow(clippy::expect_used, reason = "HMAC takes a key of any length")]
     let mut m = <Hmac<Sha256> as Mac>::new_from_slice(secret).expect("any key length");
     m.update(timestamp.to_string().as_bytes());
     m.update(b".");
@@ -86,9 +89,13 @@ fn from_hex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// The [`SIGNATURE_HEADER`] value for `body` sent at `timestamp` (Unix seconds).
+/// The [`SIGNATURE_HEADER`] value for `body` sent at `timestamp` (Unix seconds). Empty when
+/// `secret` is empty: no receiver accepts that, and nothing forgeable is sent.
 #[must_use]
 pub fn sign(secret: &[u8], timestamp: i64, body: &[u8]) -> String {
+    if secret.is_empty() {
+        return String::new();
+    }
     format!(
         "{SIGNATURE_PREFIX}{}",
         to_hex(&mac(secret, timestamp, body).finalize().into_bytes())
@@ -111,7 +118,7 @@ pub fn parse_timestamp(t: &str) -> Option<i64> {
 
 /// Checks a request received at `now` (Unix seconds), given its [`TIMESTAMP_HEADER`] and
 /// [`SIGNATURE_HEADER`] values: the timestamp and its window first, then the signature in
-/// constant time.
+/// constant time. With an empty `secret` every signature is [`VerifyError::BadSignature`].
 pub fn verify(
     secret: &[u8],
     timestamp_header: Option<&str>,
@@ -127,6 +134,7 @@ pub fn verify(
         .map(str::trim)
         .and_then(|s| s.strip_prefix(SIGNATURE_PREFIX))
         .and_then(from_hex)
+        .filter(|_| !secret.is_empty())
         .ok_or(VerifyError::BadSignature)?;
     // `verify_slice` compares in constant time and refuses a wrong length.
     mac(secret, timestamp, body)
@@ -191,7 +199,8 @@ pub mod standard {
             Ok(Self(key))
         }
 
-        /// A secret from raw key bytes.
+        /// A secret from raw key bytes. An empty key is kept but useless: [`sign`] leaves it out and
+        /// [`verify`] never matches it.
         #[must_use]
         pub fn from_bytes(key: &[u8]) -> Self {
             Self(Zeroizing::new(key.to_vec()))
@@ -200,12 +209,17 @@ pub mod standard {
         /// The text form, `whsec_<base64>`, to hand to a receiver once.
         #[must_use]
         pub fn to_text(&self) -> Zeroizing<String> {
-            Zeroizing::new(format!("{SECRET_PREFIX}{}", B64.encode(&*self.0)))
+            // One buffer, large enough from the start: a growing one would leave copies behind.
+            let size = SECRET_PREFIX.len() + self.0.len().div_ceil(3) * 4;
+            let mut text = Zeroizing::new(String::with_capacity(size));
+            text.push_str(SECRET_PREFIX);
+            B64.encode_string(&*self.0, &mut text);
+            text
         }
 
         fn mac(&self, id: &str, timestamp: i64, body: &[u8]) -> Hmac<Sha256> {
             // HMAC (RFC 2104) takes a key of any length; `new_from_slice` cannot fail for it.
-            #[allow(clippy::expect_used)]
+            #[allow(clippy::expect_used, reason = "HMAC takes a key of any length")]
             let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&self.0).expect("any key length");
             m.update(id.as_bytes());
             m.update(b".");
@@ -217,10 +231,12 @@ pub mod standard {
     }
 
     /// The `webhook-signature` value: one `v1,<base64>` per secret, space-separated, in order.
+    /// Empty secrets are left out; with no other secret the value is empty.
     #[must_use]
     pub fn sign(secrets: &[&Secret], id: &str, timestamp: i64, body: &[u8]) -> String {
         secrets
             .iter()
+            .filter(|s| !s.0.is_empty())
             .map(|s| {
                 format!(
                     "v1,{}",
@@ -233,8 +249,8 @@ pub mod standard {
 
     /// Checks a request received at `now`: the timestamp and its window first, then accepts it
     /// when any `v1` signature (among the first [`MAX_SIGNATURES`]) matches any of `secrets`,
-    /// compared in constant time. Other versions (such as `v1a`) are skipped. A missing or empty
-    /// id is `BadSignature`.
+    /// compared in constant time. An empty secret matches nothing. Other versions (such as `v1a`)
+    /// are skipped. A missing or empty id is `BadSignature`.
     pub fn verify(
         secrets: &[&Secret],
         id_header: Option<&str>,
@@ -258,10 +274,13 @@ pub mod standard {
             .filter_map(|b| B64.decode(b).ok())
             .collect();
         let mut ok = false;
-        for secret in secrets {
+        for secret in secrets.iter().filter(|s| !s.0.is_empty()) {
+            // Once per secret: hashing the body again for each signature would let a sender multiply
+            // the work of a request it cannot sign.
+            let mac = secret.mac(id, timestamp, body).finalize().into_bytes();
             for sig in &given {
                 // Every pair is checked, so timing does not tell which one matched.
-                ok |= secret.mac(id, timestamp, body).verify_slice(sig).is_ok();
+                ok |= crate::ct_eq(&mac, sig);
             }
         }
         if ok {
@@ -387,6 +406,27 @@ pub mod standard {
         }
 
         #[test]
+        fn an_empty_secret_neither_signs_nor_verifies() {
+            let (empty, good) = (Secret::from_bytes(b""), spec_secret());
+            assert_eq!(sign(&[&empty], "msg_1", NOW, b"{}"), "");
+            assert_eq!(
+                sign(&[&empty, &good], "msg_1", NOW, b"{}"),
+                sign(&[&good], "msg_1", NOW, b"{}")
+            );
+            let forged = format!(
+                "v1,{}",
+                B64.encode(empty.mac("msg_1", NOW, b"{}").finalize().into_bytes())
+            );
+            let ts = NOW.to_string();
+            for secrets in [&[&empty][..], &[&good, &empty][..]] {
+                assert_eq!(
+                    verify(secrets, Some("msg_1"), Some(&ts), Some(&forged), b"{}", NOW),
+                    Err(VerifyError::BadSignature)
+                );
+            }
+        }
+
+        #[test]
         fn secrets_parse_strictly_and_never_print() {
             assert_eq!(Secret::parse("whsec_").map(|_| ()), Err(InvalidSecret));
             assert_eq!(
@@ -486,6 +526,22 @@ mod tests {
             verify(SECRET, Some(&ts), None, b"body", NOW),
             Err(VerifyError::BadSignature)
         );
+    }
+
+    #[test]
+    fn an_empty_secret_neither_signs_nor_verifies() {
+        assert_eq!(sign(b"", NOW, b"body"), "");
+        let forged = format!(
+            "{SIGNATURE_PREFIX}{}",
+            to_hex(&mac(b"", NOW, b"body").finalize().into_bytes())
+        );
+        let ts = NOW.to_string();
+        for sig in [forged.as_str(), ""] {
+            assert_eq!(
+                verify(b"", Some(&ts), Some(sig), b"body", NOW),
+                Err(VerifyError::BadSignature)
+            );
+        }
     }
 
     #[test]

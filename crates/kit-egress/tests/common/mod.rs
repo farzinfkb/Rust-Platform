@@ -1,5 +1,9 @@
 //! Shared helpers: local origin/relay servers and config builders.
-#![allow(dead_code, clippy::unwrap_used)]
+#![allow(
+    dead_code,
+    clippy::unwrap_used,
+    reason = "shared by several test binaries, not all use everything"
+)]
 
 use std::{
     net::SocketAddr,

@@ -1,6 +1,6 @@
 //! Log-redaction test. Lives in its own test binary because tracing caches
 //! callsite interest process-wide, which other tests (no subscriber) would poison.
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, reason = "a failed test should panic")]
 
 mod common;
 

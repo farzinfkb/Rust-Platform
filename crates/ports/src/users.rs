@@ -8,7 +8,9 @@ use crate::{PgConnection, PortError, Uuid};
 /// What other modules may know about a user. `Debug` leaves out the contact data and the name.
 #[derive(Clone, PartialEq, Eq)]
 pub struct UserSummary {
+    /// The user's id.
     pub id: Uuid,
+    /// When the account was created.
     pub created_at: DateTime<Utc>,
     /// `active`, `blocked` or `deleted`.
     pub status: String,
@@ -29,28 +31,40 @@ impl std::fmt::Debug for UserSummary {
     }
 }
 
-/// Who owns a verified Telegram identity (decisions §112). Ids only.
+/// Who owns a verified Telegram identity. Ids only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TelegramOwner {
+    /// The user the identity belongs to.
     pub user_id: Uuid,
     /// The account is `active` (not blocked, not erased).
     pub active: bool,
 }
 
-/// An active staff member, as shown in pickers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An active staff member, as shown in pickers. `Debug` leaves out the name, which can be an e-mail.
+#[derive(Clone, PartialEq, Eq)]
 pub struct StaffMember {
+    /// The staff member's user id.
     pub id: Uuid,
     /// Display name, else the staff sign-in e-mail.
     pub name: String,
 }
 
+impl std::fmt::Debug for StaffMember {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaffMember")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
 impl UserSummary {
+    /// Whether `status` is `active`, i.e. the account is neither blocked nor deleted.
     pub fn is_active(&self) -> bool {
         self.status == "active"
     }
 }
 
+/// Read-only lookups of users and staff.
 #[async_trait]
 pub trait UserDirectoryPort: Send + Sync {
     /// Summaries of the given users; unknown ids are simply absent.
@@ -88,33 +102,38 @@ pub trait UserDirectoryPort: Send + Sync {
     /// Takes a shared row lock on the user (`FOR SHARE`, held until the caller's transaction ends)
     /// and returns the status (`active`, `blocked`, `deleted`); `None` when the user is unknown.
     /// Account deletion approval locks the same row `FOR UPDATE`, so a start path that calls this
-    /// inside its own transaction either finishes before the erasure or sees `deleted` (§79.9).
-    /// Default: `active`, so test doubles keep working; the real directory overrides it.
+    /// inside its own transaction either finishes before the erasure or sees `deleted`.
+    ///
+    /// Default: the status [`UserDirectoryPort::summaries`] reports, without a lock: an erased
+    /// account is refused, but one erased during the caller's transaction is not noticed. A
+    /// directory of real accounts must override it.
     async fn lock_status(
         &self,
-        _conn: &mut PgConnection,
-        _user: Uuid,
+        conn: &mut PgConnection,
+        user: Uuid,
     ) -> Result<Option<String>, PortError> {
-        Ok(Some("active".to_owned()))
+        let found = self.summaries(conn, &[user]).await?;
+        Ok(found.into_iter().find(|u| u.id == user).map(|u| u.status))
     }
 
-    /// Whether the user holds any staff role. Default: no, so existing implementations keep
-    /// working; callers that must exclude staff (welcome voucher) wire the real implementation.
+    /// Whether the user holds any staff role. Callers use it to exclude staff (a welcome voucher),
+    /// so the default is an error, never "no": an implementation that cannot tell must not let
+    /// staff through.
     async fn has_staff_role(
         &self,
         _conn: &mut PgConnection,
         _user: Uuid,
     ) -> Result<bool, PortError> {
-        Ok(false)
+        Err(PortError("staff role lookup is not supported".into()))
     }
 
-    /// Whether the user has a verified linked Telegram identity (decisions §77). Default: no, so
+    /// Whether the user has a verified linked Telegram identity. Default: no, so
     /// existing implementations keep working.
     async fn has_telegram(&self, _conn: &mut PgConnection, _user: Uuid) -> Result<bool, PortError> {
         Ok(false)
     }
 
-    /// The Telegram user id verified for `user`, if any (decisions §112: the social event channel
+    /// The Telegram user id verified for `user`, if any (the social event channel
     /// sends it on link events only). Personal data: never log it. Default: none.
     async fn telegram_user_id(
         &self,
@@ -124,7 +143,7 @@ pub trait UserDirectoryPort: Send + Sync {
         Ok(None)
     }
 
-    /// The owner of a verified Telegram identity, if any (decisions §112). Default: none.
+    /// The owner of a verified Telegram identity, if any. Default: none.
     async fn find_by_telegram(
         &self,
         _conn: &mut PgConnection,
@@ -134,7 +153,7 @@ pub trait UserDirectoryPort: Send + Sync {
     }
 
     /// Users whose display name, e-mail or phone number contains `needle` (case-insensitive), at
-    /// most `limit` ids (staff order search, decisions §81). The needle is personal data: never
+    /// most `limit` ids (staff order search). The needle is personal data: never
     /// log it. Default: unsupported, so existing implementations keep working.
     async fn search_ids(
         &self,
@@ -187,12 +206,15 @@ pub trait RolePort: Send + Sync {
     ) -> Result<bool, PortError>;
 }
 
-/// A notice about a staff-made contact change that still has to go out by e-mail (decisions §64).
+/// A notice about a change of a user's contact data or sign-in methods, made by staff or by the
+/// customer, that still has to go out by e-mail. It does not say who made the change.
 /// `Debug` hides the address.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ContactNotice {
+    /// The user whose account was changed.
     pub user_id: Uuid,
-    /// What changed: `phone` or `email`. Never the old or the new value.
+    /// What changed: `phone`, `email` or `google` (a Google account was linked). Never the old or the
+    /// new value.
     pub kind: String,
     /// Where the e-mail goes: the customer's OLD e-mail when the e-mail was changed, otherwise
     /// the e-mail on file (an old phone cannot be reached until SMS exists). `None`: no address.

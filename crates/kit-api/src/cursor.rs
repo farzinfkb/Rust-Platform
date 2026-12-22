@@ -7,7 +7,7 @@
 //! as big-endian microseconds since the epoch (`i64`), the id (16 bytes).
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike as _, Utc};
 use kit_http::ApiError;
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -16,12 +16,22 @@ use uuid::Uuid;
 const VERSION: u8 = 1;
 const LEN: usize = 1 + 8 + 16;
 
+/// Whether `at` lies in the years 1 to 9999. RFC 3339 text and a forged cursor can carry instants
+/// far outside, which Postgres refuses with an error: check every caller-supplied time with this
+/// before it reaches a query, and answer `field_invalid`.
+#[must_use]
+pub fn in_range(at: DateTime<Utc>) -> bool {
+    (1..=9999).contains(&at.year())
+}
+
 /// A page of a list that can also be walked with a cursor: `{results, count, next_cursor}`.
 /// `next_cursor` is `null` on the last page and for orderings that cannot be walked by cursor.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 #[schemars(rename = "CursorPage{T}")]
 pub struct CursorPage<T> {
+    /// The rows of this page, newest first.
     pub results: Vec<T>,
+    /// Total number of items in the list.
     pub count: i64,
     /// Pass as `cursor` to get the next (older) page; `null` when there is none.
     pub next_cursor: Option<String>,
@@ -30,7 +40,9 @@ pub struct CursorPage<T> {
 /// Position after a row: its sort timestamp and id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cursor {
+    /// Sort timestamp of the last row served, encoded with microsecond precision.
     pub at: DateTime<Utc>,
+    /// Id of that row; breaks ties between equal timestamps.
     pub id: Uuid,
 }
 
@@ -58,7 +70,9 @@ impl Cursor {
             return Err(bad());
         }
         let micros = i64::from_be_bytes(b[1..9].try_into().map_err(|_| bad())?);
-        let at = DateTime::from_timestamp_micros(micros).ok_or_else(bad)?;
+        let at = DateTime::from_timestamp_micros(micros)
+            .filter(|at| in_range(*at))
+            .ok_or_else(bad)?;
         let id = Uuid::from_slice(&b[9..]).map_err(|_| bad())?;
         Ok(Cursor { at, id })
     }
@@ -96,5 +110,20 @@ mod tests {
             assert!(Cursor::decode(s).is_err(), "{s}");
         }
         assert!(Cursor::decode(&URL_SAFE_NO_PAD.encode([1u8; LEN + 1])).is_err());
+    }
+
+    #[test]
+    fn rejects_times_outside_years_1_to_9999() {
+        let decode = |t: &str| {
+            let at: DateTime<Utc> = t.parse().expect("a time chrono can hold");
+            Cursor::decode(&Cursor::after(at, Uuid::nil()).encode())
+        };
+        for ok in ["0001-01-01T00:00:00Z", "9999-12-31T23:59:59Z"] {
+            assert!(decode(ok).is_ok(), "{ok}");
+        }
+        for bad in ["0000-12-31T23:59:59Z", "+10000-01-01T00:00:00Z"] {
+            let e = decode(bad).expect_err(bad);
+            assert_eq!(e.fields["cursor"], ["field_invalid"], "{bad}");
+        }
     }
 }

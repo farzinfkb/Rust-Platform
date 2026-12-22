@@ -15,6 +15,7 @@ pub struct RateQuote {
     pub source: String,
 }
 
+/// The active exchange rate of a currency.
 #[async_trait]
 pub trait RatePort: Send + Sync {
     /// The active rate of `currency` in rials, `None` when no rate is set (the caller must then
@@ -26,7 +27,7 @@ pub trait RatePort: Send + Sync {
     ) -> Result<Option<RateQuote>, PortError>;
 }
 
-/// The active rate of one currency together with the time it was set (decisions §105).
+/// The active rate of one currency together with the time it was set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RateSnapshot {
     /// Rials for one whole unit of the currency.
@@ -57,6 +58,7 @@ pub const RATE_CHANGED_JOB: &str = "pricing.rate_changed";
 /// One currency's active rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rate {
+    /// The currency the rate is for.
     pub currency: Currency,
     /// Rials for one whole unit of the currency.
     pub rials_per_unit: i64,

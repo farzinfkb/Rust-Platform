@@ -8,6 +8,9 @@ version = "0.2.15"
 edition = "2024"
 rust-version = "1.100"
 publish = false
+license-file = "LICENSE"
+authors = ["Farzin Kashani"]
+repository = "https://github.com/farzinfkb/Rust-Platform"
 
 [workspace.dependencies]
 axum = "0.8"
@@ -19,11 +22,20 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+missing_docs = "warn"
+unreachable_pub = "warn"
 
 [workspace.lints.clippy]
 dbg_macro = "deny"
 print_stdout = "warn"
 unwrap_used = "warn"
+expect_used = "warn"
+allow_attributes_without_reason = "warn"
+missing_panics_doc = "warn"
+todo = "warn"
+unimplemented = "warn"
+await_holding_lock = "warn"
+too_many_lines = "warn"
 
 [profile.release]
 lto = "thin"

@@ -1,9 +1,9 @@
-//! Account deletion and data export (decisions §79). Implemented by every module that holds a
+//! Account deletion and data export. Implemented by every module that holds a
 //! customer's data; `mod-auth` drives them from one transaction.
 //!
 //! A module only ever touches its own schema: it answers what stops a deletion, erases or replaces
 //! the personal fields of its own rows, and hands over the customer's own rows for the export.
-//! Financial history (orders, invoices, ledger rows) is never removed (decisions §7): those rows
+//! Financial history (orders, invoices, ledger rows) is never removed: those rows
 //! keep pointing at the same user id, which after the deletion is a tombstone.
 
 use async_trait::async_trait;
@@ -38,13 +38,18 @@ impl DeletionBlocker {
 /// One named part of the export. The key becomes a top-level key of the JSON document.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportSection {
+    /// Top-level key in the export document. Must be unique across modules and must not be
+    /// `profile`; a collision fails the export.
     pub key: &'static str,
+    /// The section's JSON, usually the shape built by [`rows_section`].
     pub data: serde_json::Value,
 }
 
 /// Rows one export section carries at most; a section that hit the cap says `"truncated": true`.
 pub const EXPORT_MAX_ROWS: i64 = 10_000;
 
+/// A module's part in account deletion and data export. Every method has a default for a module
+/// with nothing to contribute.
 #[async_trait]
 pub trait AccountDataPort: Send + Sync {
     /// The first reason this module has against deleting `user`, or `None`. Called inside the

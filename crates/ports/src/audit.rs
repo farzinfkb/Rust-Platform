@@ -1,15 +1,24 @@
-//! Read-only audit trail contract (decisions §80). Every module that keeps an audit table
+//! Read-only audit trail contract. Every module that keeps an audit table
 //! implements [`AuditSource`] over its own schema; `mod-audit` merges the answers by time.
 //!
 //! A source never returns a secret or personal data: the summary is built by the helpers in
 //! [`summary`] from an allow-list of keys and from values that look like identifiers, numbers or
-//! short codes. Free text (reasons, notes, names, addresses, message bodies) never gets through.
+//! short codes. Text of several words, addresses, phone and card numbers never get through; one
+//! word does, and it could be somebody's name, so a source must not allow-list a key that holds one.
+//!
+//! Every table behind a [`SqlSource`] needs two indexes: `(at DESC, id DESC)` for the merged list
+//! and `(actor, at DESC, id DESC)` for the actor filter and [`SqlSource::actors`]. The other filters
+//! have no index of their own: they walk one of these two (see [`AuditFilter::action_prefix`]).
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use kit_db::sqlx::{Postgres, QueryBuilder};
 use serde_json::Value;
 
 use crate::{PgConnection, PortError, Uuid};
+
+/// Most rows one [`AuditSource::entries`] call returns, whatever `limit` asks for.
+pub const MAX_ENTRIES: i64 = 1000;
 
 /// One audit row in the shared shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,7 +33,9 @@ pub struct AuditEntry {
     pub action: String,
     /// What it was done to: `order`, `user`, `ticket`, ...
     pub object_kind: String,
+    /// Id of the object, when the row names one.
     pub object_id: Option<Uuid>,
+    /// When the action happened.
     pub at: DateTime<Utc>,
     /// Masked, one line, no PII or secrets.
     pub summary: String,
@@ -37,10 +48,17 @@ pub struct AuditFilter {
     pub from: Option<DateTime<Utc>>,
     /// Exclusive.
     pub to: Option<DateTime<Utc>>,
+    /// Only rows by this user.
     pub actor: Option<Uuid>,
     /// Matches actions that start with this text (`orders.`, `auth.user.`).
+    ///
+    /// Checked row by row while walking the rows by time until the page is full: a prefix that few
+    /// rows have, or none, reads every row between `from` and `to`. Give a range, or an `actor`,
+    /// with it when the trail is long. The same holds for `object_kind` and `object_id`.
     pub action_prefix: Option<String>,
+    /// Only rows with exactly this [`AuditEntry::object_kind`].
     pub object_kind: Option<String>,
+    /// Only rows about this object.
     pub object_id: Option<Uuid>,
 }
 
@@ -48,17 +66,21 @@ pub struct AuditFilter {
 /// `(at, id)` in the order (time, then id), both descending.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuditCursor {
+    /// [`AuditEntry::at`] of the last row already returned.
     pub at: DateTime<Utc>,
+    /// [`AuditEntry::id`] of the last row already returned.
     pub id: Uuid,
 }
 
+/// One module's audit rows, served from its own schema.
 #[async_trait]
 pub trait AuditSource: Send + Sync {
     /// Short stable module name used by the `source` filter.
     fn source(&self) -> &'static str;
 
     /// Up to `limit` rows of this module's own audit tables that match `filter` and come after
-    /// `after`, newest first (time, then id, descending).
+    /// `after`, newest first (time, then id, descending). A larger `limit` than [`MAX_ENTRIES`] may
+    /// be cut to it.
     async fn entries(
         &self,
         conn: &mut PgConnection,
@@ -88,7 +110,9 @@ pub trait AuditSource: Send + Sync {
 /// `id, at, actor, action, object_kind, object_id, meta` (a `jsonb` the summarizer reads).
 /// `inner_sql` is a constant written by the module (never user text); filters are bound.
 pub struct SqlSource {
+    /// The [`AuditEntry::source`] stamped on every row of this SELECT.
     pub source: &'static str,
+    /// The SELECT, without filters, ordering or limit.
     pub inner_sql: &'static str,
     /// Builds the masked summary from the (namespaced) action and the `meta` column.
     pub summarize: fn(&str, &Value) -> String,
@@ -107,18 +131,29 @@ type RawRow = (
 );
 
 impl SqlSource {
-    /// The distinct non-null actors of the SELECT, at most `limit`.
+    /// The distinct non-null actors of the SELECT, at most `limit`, in id order.
+    ///
+    /// Steps from one actor to the next instead of reading every row, so the cost follows the number
+    /// of actors. Without an index that starts with the actor column each step scans the table.
     pub async fn actors(
         &self,
         conn: &mut PgConnection,
         limit: i64,
     ) -> Result<Vec<Uuid>, PortError> {
         let sql = format!(
-            "SELECT DISTINCT actor FROM ({}) t WHERE actor IS NOT NULL LIMIT $1",
-            self.inner_sql
+            "WITH RECURSIVE step (actor) AS (
+                 (SELECT t.actor FROM ({inner}) t
+                   WHERE t.actor IS NOT NULL ORDER BY t.actor LIMIT 1)
+                 UNION ALL
+                 SELECT (SELECT t.actor FROM ({inner}) t
+                          WHERE t.actor > step.actor ORDER BY t.actor LIMIT 1)
+                   FROM step WHERE step.actor IS NOT NULL
+             )
+             SELECT actor FROM step WHERE actor IS NOT NULL LIMIT $1",
+            inner = self.inner_sql
         );
         let rows: Vec<(Uuid,)> = kit_db::sqlx::query_as(kit_db::sqlx::AssertSqlSafe(sql))
-            .bind(limit.clamp(1, 1000))
+            .bind(limit.clamp(1, MAX_ENTRIES))
             .fetch_all(&mut *conn)
             .await?;
         Ok(rows.into_iter().map(|r| r.0).collect())
@@ -133,19 +168,17 @@ impl SqlSource {
         to: DateTime<Utc>,
         actor: Option<Uuid>,
     ) -> Result<Vec<(Uuid, i64)>, PortError> {
-        let sql = format!(
-            "SELECT actor, count(*) FROM ({}) t
-              WHERE actor IS NOT NULL AND at >= $1 AND at < $2 AND ($3::uuid IS NULL OR actor = $3)
-              GROUP BY actor",
-            self.inner_sql
-        );
-        let rows: Vec<(Uuid, i64)> = kit_db::sqlx::query_as(kit_db::sqlx::AssertSqlSafe(sql))
-            .bind(from)
-            .bind(to)
-            .bind(actor)
-            .fetch_all(&mut *conn)
-            .await?;
-        Ok(rows)
+        let mut q = QueryBuilder::<Postgres>::new("SELECT actor, count(*) FROM (");
+        q.push(self.inner_sql)
+            .push(") t WHERE actor IS NOT NULL AND at >= ")
+            .push_bind(from)
+            .push(" AND at < ")
+            .push_bind(to);
+        if let Some(v) = actor {
+            q.push(" AND actor = ").push_bind(v);
+        }
+        q.push(" GROUP BY actor");
+        Ok(q.build_query_as().fetch_all(&mut *conn).await?)
     }
 
     /// The `object_kind` string literals written in `inner_sql` (`'order' AS object_kind`, and
@@ -181,30 +214,39 @@ impl SqlSource {
         after: Option<&AuditCursor>,
         limit: i64,
     ) -> Result<Vec<AuditEntry>, PortError> {
-        let sql = format!(
-            "SELECT id, at, actor, action, object_kind, object_id, meta FROM ({}) t
-              WHERE ($1::timestamptz IS NULL OR at >= $1)
-                AND ($2::timestamptz IS NULL OR at < $2)
-                AND ($3::uuid IS NULL OR actor = $3)
-                AND ($4::text IS NULL OR starts_with(action, $4))
-                AND ($5::text IS NULL OR object_kind = $5)
-                AND ($6::uuid IS NULL OR object_id = $6)
-                AND ($7::timestamptz IS NULL OR (at, id) < ($7, $8::uuid))
-              ORDER BY at DESC, id DESC LIMIT $9",
-            self.inner_sql
+        // Only the filters in use reach the SQL, so the planner can pick the matching index.
+        let mut q = QueryBuilder::<Postgres>::new(
+            "SELECT id, at, actor, action, object_kind, object_id, meta FROM (",
         );
-        let rows: Vec<RawRow> = kit_db::sqlx::query_as(kit_db::sqlx::AssertSqlSafe(sql))
-            .bind(filter.from)
-            .bind(filter.to)
-            .bind(filter.actor)
-            .bind(filter.action_prefix.as_deref())
-            .bind(filter.object_kind.as_deref())
-            .bind(filter.object_id)
-            .bind(after.map(|c| c.at))
-            .bind(after.map(|c| c.id))
-            .bind(limit.clamp(1, 1000))
-            .fetch_all(&mut *conn)
-            .await?;
+        q.push(self.inner_sql).push(") t WHERE true");
+        if let Some(v) = filter.from {
+            q.push(" AND at >= ").push_bind(v);
+        }
+        if let Some(v) = filter.to {
+            q.push(" AND at < ").push_bind(v);
+        }
+        if let Some(v) = filter.actor {
+            q.push(" AND actor = ").push_bind(v);
+        }
+        if let Some(v) = filter.action_prefix.as_deref() {
+            q.push(" AND starts_with(action, ").push_bind(v).push(")");
+        }
+        if let Some(v) = filter.object_kind.as_deref() {
+            q.push(" AND object_kind = ").push_bind(v);
+        }
+        if let Some(v) = filter.object_id {
+            q.push(" AND object_id = ").push_bind(v);
+        }
+        if let Some(c) = after {
+            q.push(" AND (at, id) < (")
+                .push_bind(c.at)
+                .push(", ")
+                .push_bind(c.id)
+                .push(")");
+        }
+        q.push(" ORDER BY at DESC, id DESC LIMIT ")
+            .push_bind(limit.clamp(1, MAX_ENTRIES));
+        let rows: Vec<RawRow> = q.build_query_as().fetch_all(&mut *conn).await?;
         Ok(rows
             .into_iter()
             .map(
@@ -224,7 +266,7 @@ impl SqlSource {
 }
 
 /// Runs several [`SqlSource`]s of one module and merges them newest first (time, then id,
-/// descending), at most `limit` rows.
+/// descending), at most `limit` rows and never more than [`MAX_ENTRIES`].
 pub async fn run_all(
     sources: &[SqlSource],
     conn: &mut PgConnection,
@@ -232,6 +274,9 @@ pub async fn run_all(
     after: Option<&AuditCursor>,
     limit: i64,
 ) -> Result<Vec<AuditEntry>, PortError> {
+    // Each source stops at the maximum. A longer merged list would go on with older rows of one source
+    // past the point where another was cut, and a cursor taken from it would skip the rest.
+    let limit = limit.min(MAX_ENTRIES);
     let mut all = Vec::new();
     for s in sources {
         all.extend(s.run(&mut *conn, filter, after, limit).await?);
@@ -270,29 +315,114 @@ pub fn kinds_all(sources: &[SqlSource]) -> Vec<&'static str> {
 
 /// Helpers that build masked summaries.
 pub mod summary {
+    use chrono::{DateTime, Datelike as _, NaiveDate};
     use serde_json::Value;
 
-    /// Key-name parts that are never shown, even if a module lists them by mistake.
+    /// Key-name parts that are never shown, even if a module lists them by mistake. Singular: a
+    /// plural counts as the same word.
     const DENIED_PARTS: &[&str] = &[
         "secret", "password", "passwd", "token", "card", "cvv", "phone", "email", "mobile", "iban",
         "sheba", "otp", "reason", "note", "body", "subject", "text", "address", "pan", "national",
         "message",
     ];
 
+    /// Key-name parts of quantities: their numbers may be as long as they are.
+    const QUANTITY_PARTS: &[&str] = &[
+        "amount", "amounts", "balance", "bytes", "count", "fee", "irr", "limit", "micro", "minor",
+        "price", "rial", "rials", "size", "sum", "total",
+    ];
+
+    /// Digits from which a text is taken for a phone, card or national number.
+    const LONG_TEXT_DIGITS: usize = 7;
+    /// The same for a JSON number: a mobile number without its leading zero has ten.
+    const LONG_NUMBER_DIGITS: usize = 10;
+    const MAX_TOKEN_CHARS: usize = 48;
     const MAX_ITEMS: usize = 10;
 
-    fn key_denied(key: &str) -> bool {
-        key.split(['_', '.', '-'])
-            .any(|p| DENIED_PARTS.contains(&p.to_ascii_lowercase().as_str()))
+    /// The words of a key in lower case, without trailing digits: `access_token`, `accessToken`,
+    /// `APIToken2`.
+    fn words(key: &str) -> Vec<String> {
+        let chars: Vec<char> = key.chars().collect();
+        let mut words = vec![String::new()];
+        for (i, &c) in chars.iter().enumerate() {
+            let after_lower = i > 0 && !chars[i - 1].is_ascii_uppercase();
+            let before_lower = chars.get(i + 1).is_some_and(char::is_ascii_lowercase);
+            if !c.is_ascii_alphanumeric() || c.is_ascii_uppercase() && (after_lower || before_lower)
+            {
+                words.push(String::new());
+            }
+            if let Some(word) = words.last_mut()
+                && c.is_ascii_alphanumeric()
+            {
+                word.push(c.to_ascii_lowercase());
+            }
+        }
+        for word in &mut words {
+            word.truncate(word.trim_end_matches(|c: char| c.is_ascii_digit()).len());
+        }
+        words
     }
 
-    /// An identifier, a short code, a status, a field or permission name or a uuid: nothing that
-    /// can be a name, an address, a phone or card number, a key or a hash.
+    /// Whether the key names something that is never shown.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Denied {
+        No,
+        /// Only by a plural (`tokens`, `prompt_tokens`): a lone number under it is a count.
+        Plural,
+        Yes,
+    }
+
+    fn denied(words: &[String]) -> Denied {
+        let is = |w: &str| DENIED_PARTS.contains(&w);
+        let plural = |w: &str| {
+            w.strip_suffix("ies").is_some_and(|s| is(&format!("{s}y")))
+                || w.strip_suffix("es").is_some_and(is)
+                || w.strip_suffix('s').is_some_and(is)
+        };
+        if words.iter().any(|w| is(w)) {
+            Denied::Yes
+        } else if words.iter().any(|w| plural(w)) {
+            Denied::Plural
+        } else {
+            Denied::No
+        }
+    }
+
+    /// A number, or a change from one number to another.
+    fn is_count(v: &Value) -> bool {
+        match v {
+            Value::Number(_) => true,
+            Value::Object(o) => {
+                o.len() == 2
+                    && ["from", "to"]
+                        .iter()
+                        .all(|k| o.get(*k).is_some_and(Value::is_number))
+            }
+            _ => false,
+        }
+    }
+
+    /// `2026-12-22` or an RFC 3339 time, in a year a phone number cannot be read as.
+    fn is_date(s: &str) -> bool {
+        let year = if s.len() == 10 {
+            NaiveDate::parse_from_str(s, "%Y-%m-%d").map(|d| d.year())
+        } else {
+            DateTime::parse_from_rfc3339(s).map(|d| d.year())
+        };
+        year.is_ok_and(|y| (1900..2200).contains(&y))
+    }
+
+    /// Whether `s` has the shape of an identifier, a short code, a status, a field or permission
+    /// name, a date or a uuid. Text with spaces or non-Latin letters, an address, a phone or card
+    /// number (with or without separators), a key and a hash do not pass.
+    ///
+    /// A single Latin word passes even when it is a person's name (`Ali` looks like `Gold`): never
+    /// use it on a field that may hold one.
     pub fn safe_token(s: &str) -> bool {
         if crate::Uuid::parse_str(s).is_ok() {
             return true;
         }
-        if s.is_empty() || s.chars().count() > 48 {
+        if s.is_empty() || s.chars().count() > MAX_TOKEN_CHARS {
             return false;
         }
         if !s
@@ -301,39 +431,45 @@ pub mod summary {
         {
             return false;
         }
-        // Long digit runs are phone, card or national numbers.
-        let mut run = 0;
-        for c in s.chars() {
-            if c.is_ascii_digit() {
-                run += 1;
-                if run >= 7 {
-                    return false;
-                }
-            } else {
-                run = 0;
-            }
+        // Counted across separators: `0912-123-4567` is as much a phone number as `09121234567`.
+        let digits = s.chars().filter(char::is_ascii_digit).count();
+        if digits >= LONG_TEXT_DIGITS && !is_date(s) {
+            return false;
         }
         // Long hex strings are keys, hashes or transaction ids.
         !(s.len() >= 24 && s.chars().all(|c| c.is_ascii_hexdigit()))
     }
 
-    fn scalar(v: &Value) -> Option<String> {
+    /// The number as text, unless it is long enough for a phone or card number and its key does not
+    /// say that it is a quantity.
+    fn number(n: &serde_json::Number, quantity: bool) -> Option<String> {
+        let text = n.to_string();
+        let whole = text.split('.').next().unwrap_or_default();
+        let digits = whole.chars().filter(char::is_ascii_digit).count();
+        (quantity || digits < LONG_NUMBER_DIGITS).then_some(text)
+    }
+
+    fn scalar(v: &Value, quantity: bool) -> Option<String> {
         match v {
             Value::Bool(b) => Some(b.to_string()),
-            Value::Number(n) => Some(n.to_string()),
+            Value::Number(n) => number(n, quantity),
             Value::String(s) if safe_token(s) => Some(s.clone()),
             Value::Null => Some("none".to_owned()),
             _ => None,
         }
     }
 
-    fn render(v: &Value) -> Option<String> {
-        if let Some(s) = scalar(v) {
+    fn render(v: &Value, quantity: bool) -> Option<String> {
+        if let Some(s) = scalar(v, quantity) {
             return Some(s);
         }
         match v {
             Value::Array(a) => {
-                let items: Vec<String> = a.iter().filter_map(scalar).take(MAX_ITEMS).collect();
+                let items: Vec<String> = a
+                    .iter()
+                    .filter_map(|x| scalar(x, quantity))
+                    .take(MAX_ITEMS)
+                    .collect();
                 if items.is_empty() {
                     return None;
                 }
@@ -347,22 +483,37 @@ pub mod summary {
             // `{"from": x, "to": y}` pairs.
             Value::Object(o) if o.len() == 2 => {
                 let (f, t) = (o.get("from")?, o.get("to")?);
-                Some(format!("{}>{}", scalar(f)?, scalar(t)?))
+                Some(format!("{}>{}", scalar(f, quantity)?, scalar(t, quantity)?))
             }
             _ => None,
         }
     }
 
     /// `key=value` pairs for the listed keys of `meta`, in the listed order. Values that are not
-    /// safe tokens, numbers, booleans or short arrays of those are left out.
+    /// safe tokens, numbers, booleans or short arrays of those are left out. So are whole numbers of
+    /// ten digits or more (a phone or card number), unless the key names a quantity (`amount`,
+    /// `price`, `limit`, `total`, `count`, `rials`, `micro`, ...).
+    ///
+    /// A listed key that names a secret, contact data or free text (`token`, `email`, `reason`, ...) is
+    /// left out all the same, however it is written: `access_token`, `accessToken`, `tokens`. Under a
+    /// plural a lone number is a count and stays: `prompt_tokens=812`.
     pub fn facts(meta: &Value, allow: &[&str]) -> String {
         let Some(o) = meta.as_object() else {
             return String::new();
         };
         allow
             .iter()
-            .filter(|k| !key_denied(k))
-            .filter_map(|k| Some(format!("{k}={}", render(o.get(*k)?)?)))
+            .filter_map(|k| {
+                let (words, value) = (words(k), o.get(*k)?);
+                match denied(&words) {
+                    Denied::Yes => return None,
+                    Denied::Plural if !is_count(value) => return None,
+                    Denied::Plural | Denied::No => {}
+                }
+                let quantity = words.iter().any(|w| QUANTITY_PARTS.contains(&w.as_str()));
+                let v = render(value, quantity)?;
+                Some(format!("{k}={v}"))
+            })
             .collect::<Vec<_>>()
             .join(" ")
     }
@@ -372,7 +523,7 @@ pub mod summary {
     pub fn changed_keys(before: &Value, after: &Value) -> String {
         let mut keys: Vec<String> = Vec::new();
         collect(before, after, "", 0, &mut keys);
-        keys.retain(|k| safe_token(k));
+        keys.retain(|k| k.chars().count() <= MAX_TOKEN_CHARS);
         keys.sort();
         keys.dedup();
         if keys.is_empty() {
@@ -394,7 +545,8 @@ pub mod summary {
         let names: std::collections::BTreeSet<&String> = a.keys().chain(b.keys()).collect();
         for k in names {
             let (x, y) = (a.get(k), b.get(k));
-            if x == y {
+            // Each name on its own: a nested uuid key has more digits than a plain path may.
+            if x == y || !safe_token(k) {
                 continue;
             }
             let path = if prefix.is_empty() {
@@ -436,6 +588,57 @@ pub mod summary {
             assert!(!safe_token("Ali Rezaei"));
             assert!(!safe_token(&"ab".repeat(20)));
             assert!(safe_token("0193a1d2-7a40-7c3e-9a2f-5f1d1a2b3c10"));
+            assert!(safe_token("Gold"));
+        }
+
+        #[test]
+        fn separators_do_not_hide_a_phone_or_card_number() {
+            for bad in [
+                "0912-123-4567",
+                "0912.123.4567",
+                "98-912-1234567",
+                "0912-12-34",
+                "6037-9973-1234-5678",
+                "6037_9973_1234_5678",
+                "card:6037:9973:1234:5678",
+            ] {
+                assert!(!safe_token(bad), "{bad}");
+            }
+            for ok in [
+                "v0.2.15",
+                "10.0.0.1",
+                "2026-12-22",
+                "2026-12-22T09:30:00Z",
+                "2026-12-22T09:30:00.123456Z",
+            ] {
+                assert!(safe_token(ok), "{ok}");
+            }
+        }
+
+        #[test]
+        fn long_numbers_need_a_key_that_names_a_quantity() {
+            let m = json!({"from": 9_121_234_567_i64, "to": 989_121_234_567_i64,
+                           "ref": 6_037_997_312_345_678_i64, "ids": [9_121_234_567_i64, 3],
+                           "old": 450_000_000, "version": 12, "confidence": 0.870_000_004_768,
+                           "amount": 12_500_000_000_i64, "new_limit": {"from": 0, "to": 10_000_000_000_i64}});
+            assert_eq!(
+                facts(
+                    &m,
+                    &[
+                        "from",
+                        "to",
+                        "ref",
+                        "ids",
+                        "old",
+                        "version",
+                        "confidence",
+                        "amount",
+                        "new_limit"
+                    ]
+                ),
+                "ids=3+1 old=450000000 version=12 confidence=0.870000004768 \
+                 amount=12500000000 new_limit=0>10000000000"
+            );
         }
 
         #[test]
@@ -456,10 +659,79 @@ pub mod summary {
         }
 
         #[test]
+        fn denied_words_are_found_however_the_key_is_written() {
+            for key in [
+                "token",
+                "token_id",
+                "tokenId",
+                "accessToken",
+                "access-token",
+                "APIToken",
+                "token2",
+                "tokens",
+                "accessTokens",
+                "ACCESS_TOKENS",
+                "addresses",
+                "emailTo",
+                "customerPhones",
+                "bodies",
+                "passwordHash",
+            ] {
+                assert_eq!(facts(&json!({key: "abc"}), &[key]), "", "{key}");
+                assert_eq!(facts(&json!({key: ["abc", 12]}), &[key]), "", "{key}");
+            }
+            // Words that only contain a denied one.
+            for key in [
+                "company",
+                "discarded",
+                "expand",
+                "noted_by",
+                "context",
+                "kyc_level",
+            ] {
+                assert_eq!(
+                    facts(&json!({key: "abc"}), &[key]),
+                    format!("{key}=abc"),
+                    "{key}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_number_under_a_plural_is_a_count() {
+            let m = json!({"prompt_tokens": 812, "maxTokens": {"from": 100, "to": 200},
+                           "messages": 3, "tokens": "abc", "token": 5, "phones": 9_121_234_567_i64,
+                           "cards": {"from": "abc", "to": 1}});
+            assert_eq!(
+                facts(
+                    &m,
+                    &[
+                        "prompt_tokens",
+                        "maxTokens",
+                        "messages",
+                        "tokens",
+                        "token",
+                        "phones",
+                        "cards"
+                    ]
+                ),
+                "prompt_tokens=812 maxTokens=100>200 messages=3"
+            );
+        }
+
+        #[test]
         fn changed_names_only() {
             let a = json!({"brand": {"name": "Old", "logo": "l"}, "same": 1, "phone": "0912"});
             let b = json!({"brand": {"name": "New", "logo": "l"}, "same": 1, "phone": "0913"});
             assert_eq!(changed_keys(&a, &b), "changed=brand.name,phone");
+            let id = "0193a1d2-7a40-7c3e-9a2f-5f1d1a2b3c10";
+            let one = |k: &str, v: i32| json!({"rates": {k: v}});
+            assert_eq!(
+                changed_keys(&one(id, 1), &one(id, 2)),
+                format!("changed=rates.{id}")
+            );
+            let phone = "0912-123-4567";
+            assert_eq!(changed_keys(&one(phone, 1), &one(phone, 2)), "");
         }
     }
 }

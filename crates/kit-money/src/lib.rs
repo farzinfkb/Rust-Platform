@@ -1,5 +1,6 @@
-//! Money: an integer amount of minor units plus a currency (decisions §7). On the wire it is
-//! `{"amount": "<decimal string>", "currency": "<code>"}` (decisions §6), never a float.
+//! Money: an integer amount of minor units plus a currency, so sums are exact. On the wire it is
+//! `{"amount": "<decimal string>", "currency": "<code>"}`, never a float: a JSON number would lose
+//! digits in clients that read it as one.
 //!
 //! Minor units per currency: IRR 0 (rial; the UI shows toman = rial / 10), USD 2, EUR 2,
 //! TRY 2, USDT 6.
@@ -9,6 +10,7 @@ use std::fmt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+/// A supported currency. See [`Currency::exponent`] for its minor units.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
@@ -16,13 +18,18 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub enum Currency {
     /// Iranian rial (stored and sent in rials; toman is a display unit).
     Irr,
+    /// US dollar.
     Usd,
+    /// Euro.
     Eur,
+    /// Turkish lira.
     Try,
+    /// Tether (USDT).
     Usdt,
 }
 
 impl Currency {
+    /// Every supported currency.
     pub const ALL: [Currency; 5] = [
         Currency::Irr,
         Currency::Usd,
@@ -31,6 +38,7 @@ impl Currency {
         Currency::Usdt,
     ];
 
+    /// The upper-case code used on the wire, e.g. `IRR`.
     pub fn code(self) -> &'static str {
         match self {
             Currency::Irr => "IRR",
@@ -41,6 +49,7 @@ impl Currency {
         }
     }
 
+    /// The currency with this code, ignoring ASCII case; `None` if unknown.
     pub fn from_code(code: &str) -> Option<Currency> {
         Currency::ALL
             .into_iter()
@@ -57,17 +66,25 @@ impl Currency {
     }
 }
 
+/// An exact amount in one currency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Money {
+    /// The amount in minor units of `currency` (see [`Currency::exponent`]); may be negative.
     pub minor: i64,
+    /// The currency of the amount.
     pub currency: Currency,
 }
 
+/// Why parsing or arithmetic on [`Money`] failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MoneyError {
+    /// The text is not a plain decimal number (optional `-`, digits, optional fraction).
     Format,
+    /// More non-zero decimals than the currency has; amounts are never rounded.
     TooPrecise,
+    /// The result does not fit in `i64` minor units.
     Overflow,
+    /// The two operands have different currencies.
     CurrencyMismatch,
 }
 
@@ -85,29 +102,41 @@ impl fmt::Display for MoneyError {
 impl std::error::Error for MoneyError {}
 
 impl Money {
+    /// `minor` minor units of `currency`.
     pub const fn new(minor: i64, currency: Currency) -> Self {
         Money { minor, currency }
     }
 
+    /// Zero in `currency`.
     pub const fn zero(currency: Currency) -> Self {
         Money { minor: 0, currency }
     }
 
+    /// An amount of `rials`.
     pub fn irr(rials: i64) -> Self {
         Money::new(rials, Currency::Irr)
     }
 
+    /// Whether the amount is exactly zero.
     pub fn is_zero(&self) -> bool {
         self.minor == 0
     }
 
+    /// Whether the amount is below zero.
     pub fn is_negative(&self) -> bool {
         self.minor < 0
     }
 
-    /// Parses a decimal string such as `"12.5"` or `"-1000"` in this currency.
+    /// Parses a decimal string such as `"12.5"` or `"-1000"` in this currency. The syntax is
+    /// that of the JSON Schema of [`Money`]; surrounding whitespace is [`MoneyError::Format`], so
+    /// trim text a person typed.
+    ///
+    /// # Errors
+    ///
+    /// [`MoneyError::Format`] if the text is not a plain decimal number, [`MoneyError::TooPrecise`]
+    /// if it has more non-zero decimals than the currency, and [`MoneyError::Overflow`] if the
+    /// amount does not fit in `i64` minor units.
     pub fn parse(s: &str, currency: Currency) -> Result<Money, MoneyError> {
-        let s = s.trim();
         let (neg, digits) = match s.strip_prefix('-') {
             Some(rest) => (true, rest),
             None => (false, s),
@@ -162,6 +191,12 @@ impl Money {
         )
     }
 
+    /// `self + other`.
+    ///
+    /// # Errors
+    ///
+    /// [`MoneyError::CurrencyMismatch`] if the currencies differ, [`MoneyError::Overflow`] if the
+    /// sum is out of range.
     pub fn checked_add(self, other: Money) -> Result<Money, MoneyError> {
         if self.currency != other.currency {
             return Err(MoneyError::CurrencyMismatch);
@@ -172,6 +207,12 @@ impl Money {
             .ok_or(MoneyError::Overflow)
     }
 
+    /// `self - other`.
+    ///
+    /// # Errors
+    ///
+    /// [`MoneyError::CurrencyMismatch`] if the currencies differ, [`MoneyError::Overflow`] if the
+    /// difference is out of range.
     pub fn checked_sub(self, other: Money) -> Result<Money, MoneyError> {
         if self.currency != other.currency {
             return Err(MoneyError::CurrencyMismatch);
@@ -190,6 +231,11 @@ impl Money {
             .ok_or(MoneyError::Overflow)
     }
 
+    /// The amount times `n`, e.g. a unit price times a quantity.
+    ///
+    /// # Errors
+    ///
+    /// [`MoneyError::Overflow`] if the product is out of range.
     pub fn checked_mul(self, n: i64) -> Result<Money, MoneyError> {
         self.minor
             .checked_mul(n)
@@ -327,5 +373,42 @@ mod tests {
             Money::irr(i64::MAX).checked_add(Money::irr(1)),
             Err(MoneyError::Overflow)
         );
+        assert_eq!(Money::irr(5).checked_sub(Money::irr(7)), Ok(Money::irr(-2)));
+        assert_eq!(
+            Money::irr(1).checked_sub(Money::new(1, Currency::Usd)),
+            Err(MoneyError::CurrencyMismatch)
+        );
+        assert_eq!(
+            Money::irr(i64::MIN).checked_sub(Money::irr(1)),
+            Err(MoneyError::Overflow)
+        );
+        let price = Money::new(1999, Currency::Usd);
+        assert_eq!(price.checked_mul(3), Ok(Money::new(5997, Currency::Usd)));
+        assert_eq!(price.checked_mul(-1), price.checked_neg());
+        assert_eq!(price.checked_mul(i64::MAX), Err(MoneyError::Overflow));
+    }
+
+    #[test]
+    fn whitespace_is_refused_as_in_the_schema() {
+        for s in [" 1", "1 ", "\t1", "1\n", "- 1", "+1", ""] {
+            assert_eq!(
+                Money::parse(s, Currency::Irr),
+                Err(MoneyError::Format),
+                "{s:?}"
+            );
+            let wire = serde_json::json!({"amount": s, "currency": "IRR"});
+            assert!(serde_json::from_value::<Money>(wire).is_err(), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn codes_are_found_in_any_case() {
+        for c in Currency::ALL {
+            assert_eq!(Currency::from_code(c.code()), Some(c));
+            assert_eq!(Currency::from_code(&c.code().to_lowercase()), Some(c));
+        }
+        for unknown in ["", "US", "USDT ", "GBP"] {
+            assert_eq!(Currency::from_code(unknown), None, "{unknown:?}");
+        }
     }
 }

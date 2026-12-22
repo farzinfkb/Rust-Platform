@@ -30,16 +30,20 @@ pub const NONCE_LEN: usize = 12;
 /// Bytes of the authentication tag at the end of a sealed blob.
 pub const TAG_LEN: usize = 16;
 
+/// Why a key or sealing operation failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CryptoError {
     /// The blob is too short, was changed, belongs to another key or another `aad`. Deliberately
     /// one case: the reason is never told.
     #[error("sealed data does not open")]
     Open,
+    /// The given key material is not [`KEY_LEN`] bytes long.
     #[error("key must be {KEY_LEN} bytes")]
     KeyLength,
+    /// The operating system gave no random bytes for a nonce.
     #[error("no randomness available")]
     Randomness,
+    /// The cipher rejected the plaintext as too large.
     #[error("data too large to seal")]
     Seal,
 }
@@ -49,11 +53,17 @@ pub enum CryptoError {
 pub struct Key([u8; KEY_LEN]);
 
 impl Key {
+    /// A key from raw bytes, which should be uniformly random. The caller's copy of the array is
+    /// not wiped.
     pub fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
         Key(bytes)
     }
 
     /// From a slice that must be exactly [`KEY_LEN`] bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::KeyLength`] for any other length.
     pub fn from_slice(bytes: &[u8]) -> Result<Self, CryptoError> {
         let arr: [u8; KEY_LEN] = bytes.try_into().map_err(|_| CryptoError::KeyLength)?;
         Ok(Key(arr))
@@ -61,9 +71,13 @@ impl Key {
 
     /// A sub-key for one purpose: HKDF-SHA256 with this key as input key material, no salt,
     /// `label` as info. Use a versioned, purpose-naming label (`orders.seal.v1`).
+    #[allow(
+        clippy::expect_used,
+        clippy::missing_panics_doc,
+        reason = "32 bytes is always a valid HKDF-SHA256 output length"
+    )]
     pub fn derive(&self, label: &str) -> Key {
         let mut out = [0u8; KEY_LEN];
-        #[allow(clippy::expect_used)]
         hkdf::Hkdf::<Sha256>::new(None, &self.0)
             .expand(label.as_bytes(), &mut out)
             .expect("32 bytes is a valid HKDF-SHA256 length");
@@ -89,6 +103,12 @@ impl std::fmt::Debug for Key {
 }
 
 /// Seals `plaintext` bound to `aad`: `nonce || ciphertext || tag`, with a fresh random nonce.
+///
+/// # Errors
+///
+/// [`CryptoError::Randomness`] if the operating system gives no random bytes, and
+/// [`CryptoError::Seal`] if `plaintext` or `aad` is larger than the cipher allows (256 GiB for the
+/// plaintext).
 #[cfg(feature = "rng")]
 pub fn seal(key: &Key, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
     let mut nonce = [0u8; NONCE_LEN];
@@ -97,6 +117,11 @@ pub fn seal(key: &Key, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, CryptoEr
 }
 
 /// Opens what [`seal`] made with the same key and `aad`.
+///
+/// # Errors
+///
+/// [`CryptoError::Open`] for everything that does not open: too short, changed, sealed with another
+/// key or bound to another `aad`.
 pub fn open(key: &Key, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, CryptoError> {
     if sealed.len() < NONCE_LEN + TAG_LEN {
         return Err(CryptoError::Open);
@@ -108,8 +133,12 @@ pub fn open(key: &Key, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, CryptoError
 }
 
 /// HMAC-SHA256 of `data` under `key`.
+#[allow(
+    clippy::expect_used,
+    clippy::missing_panics_doc,
+    reason = "HMAC takes a key of any length"
+)]
 pub fn mac(key: &Key, data: &[u8]) -> [u8; 32] {
-    #[allow(clippy::expect_used)]
     let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&key.0).expect("any key length");
     m.update(data);
     m.finalize().into_bytes().into()
@@ -122,7 +151,10 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Sealing with a given nonce, for known-answer tests only. A repeated nonce under one key
 /// breaks the cipher, so this is not public.
-#[cfg_attr(not(feature = "rng"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "rng"),
+    allow(dead_code, reason = "used by the feature only")
+)]
 fn seal_with_nonce(
     key: &Key,
     nonce: &[u8; NONCE_LEN],
@@ -145,7 +177,7 @@ fn seal_with_nonce(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, reason = "a failed test should panic")]
 mod tests {
     use super::*;
 

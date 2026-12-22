@@ -1,15 +1,17 @@
 //! HTTP contract primitives shared by every module.
 //!
-//! Error envelope follows svelte-dashboard `docs/contract/api-contract.md`:
-//! `{"error":{"code","message","fields"}}`.
+//! The contract with clients is `docs/contracts/http-api.md` in the repository. Its error envelope:
+//! `{"error":{"code","message","fields","details"}}`, the last two only when set.
 
 mod body;
 pub mod csv;
+mod extract;
 pub mod i18n;
 
 pub use body::JsonBody;
+pub use extract::{Path, Query};
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 use axum::{
     Json,
@@ -36,9 +38,14 @@ impl ErrorCode {
 /// Field errors hold message codes too (resolved the same way, raw text as fallback).
 #[derive(Debug, Clone)]
 pub struct ApiError {
+    /// HTTP status of the response.
     pub status: StatusCode,
+    /// Stable identifier sent as `error.code`; clients branch on it, and it is the key into the
+    /// message catalog.
     pub code: &'static str,
+    /// Text sent only when the catalog has no message for `code`.
     pub message: String,
+    /// Errors per input field, sent as `error.fields`; omitted from the body when empty.
     pub fields: BTreeMap<String, Vec<String>>,
     /// Seconds for `Retry-After` (429).
     pub retry_after: Option<u64>,
@@ -48,6 +55,8 @@ pub struct ApiError {
 }
 
 impl ApiError {
+    /// An error with no field errors, `Retry-After` or details. A message registered for `code`
+    /// takes precedence over `message`.
     pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status,
@@ -76,12 +85,14 @@ impl ApiError {
         self
     }
 
+    /// Sends a `Retry-After` header with this many seconds.
     #[must_use]
     pub fn retry_after(mut self, seconds: u64) -> Self {
         self.retry_after = Some(seconds);
         self
     }
 
+    /// 422 `validation_failed`; name the offending inputs with [`field`](Self::field).
     pub fn validation() -> Self {
         Self::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -90,6 +101,7 @@ impl ApiError {
         )
     }
 
+    /// 500 `internal_error`. It carries nothing about the cause, so log that before returning it.
     pub fn internal() -> Self {
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -98,11 +110,21 @@ impl ApiError {
         )
     }
 
+    /// 404 `not_found`.
     pub fn not_found() -> Self {
         Self::new(StatusCode::NOT_FOUND, "not_found", "Not found")
     }
 
-    /// 403 `account_deleted`: the user was erased (decisions §79.9); nothing new may start for it.
+    /// 405 `method_not_allowed`: the path exists, but not with this method.
+    pub fn method_not_allowed() -> Self {
+        Self::new(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "Method not allowed",
+        )
+    }
+
+    /// 403 `account_deleted`: the user was erased; nothing new may start for it.
     pub fn account_deleted() -> Self {
         Self::new(
             StatusCode::FORBIDDEN,
@@ -126,6 +148,21 @@ struct Body<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     details: Option<&'a serde_json::Value>,
 }
+
+/// Status, code and fallback text, for logs.
+impl fmt::Display for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} {}: {}",
+            self.status.as_u16(),
+            self.code,
+            self.message
+        )
+    }
+}
+
+impl std::error::Error for ApiError {}
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {

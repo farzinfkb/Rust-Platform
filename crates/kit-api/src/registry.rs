@@ -42,11 +42,13 @@ impl<M> KeyRegistry<M> {
         self
     }
 
+    /// Metadata of `key`; `None` when it is not registered.
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&M> {
         self.items.iter().find(|(k, _)| *k == key).map(|(_, m)| m)
     }
 
+    /// Whether `key` is registered.
     #[must_use]
     pub fn contains(&self, key: &str) -> bool {
         self.items.iter().any(|(k, _)| *k == key)
@@ -58,19 +60,23 @@ impl<M> KeyRegistry<M> {
         self.items.iter().find(|(k, _)| *k == key).map(|(k, _)| *k)
     }
 
+    /// The keys in registration order.
     pub fn keys(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.items.iter().map(|(k, _)| *k)
     }
 
+    /// Keys with their metadata, in registration order.
     pub fn iter(&self) -> impl Iterator<Item = (&'static str, &M)> + '_ {
         self.items.iter().map(|(k, m)| (*k, m))
     }
 
+    /// Number of registered keys.
     #[must_use]
     pub fn len(&self) -> usize {
         self.items.len()
     }
 
+    /// Whether no key has been registered.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()

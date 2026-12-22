@@ -4,6 +4,7 @@ use async_trait::async_trait;
 
 use crate::{PgConnection, PortError, Uuid};
 
+/// Ticket-based filtering for other modules' lists.
 #[async_trait]
 pub trait TicketSearchPort: Send + Sync {
     /// Orders that have a ticket in `status` (`open`, `answered`, `awaiting_customer` or

@@ -1,4 +1,8 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a failed test should panic"
+)]
 
 //! The default methods added to existing ports keep their promises for implementations that do
 //! not override them.
@@ -8,9 +12,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use kit_db::{sqlx, testing::TestDb};
+use kit_money::Money;
+use ports::payments::{InvoicePort, PayableInvoice, SettleError};
 use ports::stock::{OutOfStock, OutOfStockAt, StockPort};
+use ports::users::{StaffMember, UserDirectoryPort, UserSummary, is_deleted_locked};
 use ports::vouchers::{VoucherDiscount, VoucherLine, VoucherPort, VoucherRefusal};
-use ports::{PgConnection, PortError, Uuid};
+use ports::{PgConnection, PortError, Subject, Uuid};
 
 /// Reserves by writing a row, as a real implementation does.
 struct WritingVouchers;
@@ -151,4 +158,110 @@ async fn default_reserve_many_reserves_in_order_and_names_the_first_shortage() {
             .unwrap(),
         Err(OutOfStockAt { index: 1 })
     );
+}
+
+/// Implements only what the port requires; user 1 is active, user 2 erased.
+struct Directory;
+
+#[async_trait]
+impl UserDirectoryPort for Directory {
+    async fn summaries(
+        &self,
+        _: &mut PgConnection,
+        ids: &[Uuid],
+    ) -> Result<Vec<UserSummary>, PortError> {
+        let status = |id: &Uuid| match id.as_u128() {
+            1 => Some("active"),
+            2 => Some("deleted"),
+            _ => None,
+        };
+        Ok(ids
+            .iter()
+            .filter_map(|id| {
+                Some(UserSummary {
+                    id: *id,
+                    created_at: chrono::DateTime::UNIX_EPOCH,
+                    status: status(id)?.into(),
+                    verified_phone: None,
+                    display_name: None,
+                    verified_email: None,
+                })
+            })
+            .collect())
+    }
+
+    async fn staff_with_permission(
+        &self,
+        _: &mut PgConnection,
+        _: &str,
+    ) -> Result<Vec<StaffMember>, PortError> {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn default_directory_answers_never_let_an_erased_account_or_staff_through() {
+    let db = TestDb::new(&[]).await;
+    let mut conn = db.db().pool().acquire().await.unwrap();
+    let (active, erased, unknown) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+    let status = Directory.lock_status(&mut conn, active).await.unwrap();
+    assert_eq!(status.as_deref(), Some("active"));
+    assert!(
+        !is_deleted_locked(&Directory, &mut conn, active)
+            .await
+            .unwrap()
+    );
+    assert!(
+        is_deleted_locked(&Directory, &mut conn, erased)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        Directory.lock_status(&mut conn, unknown).await.unwrap(),
+        None
+    );
+    assert!(Directory.has_staff_role(&mut conn, active).await.is_err());
+}
+
+/// An invoice port that knows nothing of split payments.
+struct WholeInvoices;
+
+#[async_trait]
+impl InvoicePort for WholeInvoices {
+    async fn payable(
+        &self,
+        _: &mut PgConnection,
+        _: Uuid,
+        _: Uuid,
+    ) -> Result<Option<PayableInvoice>, PortError> {
+        Ok(None)
+    }
+
+    async fn settle(&self, _: &mut PgConnection, _: Uuid, _: Subject) -> Result<bool, SettleError> {
+        Ok(true)
+    }
+}
+
+#[tokio::test]
+async fn default_wallet_part_is_refused_not_lost() {
+    let db = TestDb::new(&[]).await;
+    let mut conn = db.db().pool().acquire().await.unwrap();
+    let part = Money::irr(1_000);
+    assert!(
+        WholeInvoices
+            .record_wallet_part(&mut conn, Uuid::nil(), part)
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn debug_of_a_staff_member_hides_the_name() {
+    let member = StaffMember {
+        id: Uuid::from_u128(7),
+        name: "ops@example.com".into(),
+    };
+    let text = format!("{member:?}");
+    assert!(text.contains(&member.id.to_string()), "{text}");
+    assert!(!text.contains("ops"), "{text}");
 }

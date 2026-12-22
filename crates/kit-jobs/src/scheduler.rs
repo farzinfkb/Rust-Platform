@@ -9,10 +9,18 @@ use uuid::Uuid;
 
 use crate::job::{Job, enqueue};
 
+/// Pause before a tick that could not be enqueued is tried again.
+const RETRY: chrono::Duration = chrono::Duration::seconds(2);
+/// Missed ticks looked at one by one before jumping ahead.
+const MAX_CATCH_UP: usize = 1_000;
+
+/// Why a task could not be registered.
 #[derive(Debug, thiserror::Error)]
 pub enum ScheduleError {
+    /// The cron expression did not parse; holds the parser's message.
     #[error("invalid cron expression: {0}")]
     Cron(String),
+    /// The interval is shorter than 1 ms.
     #[error("interval must be at least 1 millisecond")]
     Interval,
 }
@@ -49,6 +57,48 @@ impl Task {
             }
         }
     }
+
+    /// The latest tick due by `now`, starting from the due tick `at`.
+    fn latest_due(&self, at: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
+        let mut latest = at;
+        for _ in 0..MAX_CATCH_UP {
+            match self.next_after(latest) {
+                Some(next) if next <= now => latest = next,
+                _ => return latest,
+            }
+        }
+        // Ticks this dense: the next one is as good as the last.
+        self.next_after(now).unwrap_or(latest)
+    }
+}
+
+/// The tick a task waits for.
+struct Slot {
+    at: DateTime<Utc>,
+    /// When to act: `at`, or later after a failed enqueue.
+    wake: DateTime<Utc>,
+    /// An enqueue of this tick failed.
+    retry: bool,
+}
+
+impl Slot {
+    fn new(at: DateTime<Utc>) -> Self {
+        Self {
+            at,
+            wake: at,
+            retry: false,
+        }
+    }
+
+    /// The same tick again after a pause, or as soon as the next tick replaces it.
+    fn after_failure(task: &Task, at: DateTime<Utc>, now: DateTime<Utc>) -> Self {
+        let again = now + RETRY;
+        Self {
+            at,
+            wake: task.next_after(at).map_or(again, |next| next.min(again)),
+            retry: true,
+        }
+    }
 }
 
 /// Periodic task runner (replaces cron). Every instance of the server may run one; ticks are
@@ -56,13 +106,17 @@ impl Task {
 /// task of the same kind adds its position among them (`:1`, `:2`, …), so register the tasks in
 /// the same order everywhere.
 ///
-/// Missed ticks (all instances down) are not back-filled.
+/// Missed ticks (all instances down) are not back-filled. A tick whose enqueue fails (database
+/// unreachable) is tried again every 2 seconds until it succeeds or the task's next tick is due,
+/// which then takes its place.
 pub struct Scheduler {
     pool: PgPool,
     tasks: Vec<Task>,
 }
 
 impl Scheduler {
+    /// A scheduler with no tasks. Ticks are enqueued on the default queue with the default attempt
+    /// limit.
     pub fn new(pool: PgPool) -> Self {
         Self {
             pool,
@@ -72,10 +126,19 @@ impl Scheduler {
 
     /// Cron expression (5 fields, or 6 with leading seconds), evaluated in UTC. Enqueues job
     /// `kind` with an empty object payload.
+    ///
+    /// # Errors
+    ///
+    /// [`ScheduleError::Cron`] if `expr` does not parse.
     pub fn cron(self, kind: impl Into<String>, expr: &str) -> Result<Self, ScheduleError> {
         self.cron_with(kind, expr, Value::Object(serde_json::Map::new()))
     }
 
+    /// [`Scheduler::cron`] with a payload given to every tick.
+    ///
+    /// # Errors
+    ///
+    /// [`ScheduleError::Cron`] if `expr` does not parse.
     pub fn cron_with(
         mut self,
         kind: impl Into<String>,
@@ -100,10 +163,19 @@ impl Scheduler {
     }
 
     /// Fixed interval aligned to the Unix epoch (so all instances agree on tick times).
+    ///
+    /// # Errors
+    ///
+    /// [`ScheduleError::Interval`] if `interval` is shorter than 1 ms.
     pub fn every(self, kind: impl Into<String>, interval: Duration) -> Result<Self, ScheduleError> {
         self.every_with(kind, interval, Value::Object(serde_json::Map::new()))
     }
 
+    /// [`Scheduler::every`] with a payload given to every tick. Precision is whole milliseconds.
+    ///
+    /// # Errors
+    ///
+    /// [`ScheduleError::Interval`] if `interval` is shorter than 1 ms.
     pub fn every_with(
         mut self,
         kind: impl Into<String>,
@@ -162,13 +234,13 @@ impl Scheduler {
 
     /// Runs until cancelled: sleeps to each task's next tick and enqueues it.
     pub async fn run(self, cancel: CancellationToken) {
-        let mut next: Vec<Option<DateTime<Utc>>> = self
+        let mut next: Vec<Option<Slot>> = self
             .tasks
             .iter()
-            .map(|t| t.next_after(Utc::now()))
+            .map(|t| t.next_after(Utc::now()).map(Slot::new))
             .collect();
         loop {
-            let Some(due) = next.iter().flatten().min().copied() else {
+            let Some(due) = next.iter().flatten().map(|s| s.wake).min() else {
                 cancel.cancelled().await;
                 return;
             };
@@ -178,21 +250,27 @@ impl Scheduler {
                 () = tokio::time::sleep(wait) => {}
             }
             for (task, slot) in self.tasks.iter().zip(next.iter_mut()) {
-                let Some(at) = *slot else { continue };
-                if at > Utc::now() {
-                    continue;
-                }
+                let now = Utc::now();
+                let at = match slot {
+                    Some(s) if s.wake <= now && s.retry => task.latest_due(s.at, now),
+                    Some(s) if s.wake <= now => s.at,
+                    _ => continue,
+                };
                 match self.fire_task(task, at).await {
                     Ok(Some(id)) => {
                         tracing::debug!(kind = %task.kind, job = %id, "scheduled tick enqueued")
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        tracing::error!(kind = %task.kind, error = %e, "scheduled tick failed")
+                        tracing::error!(kind = %task.kind, error = %e, "scheduled tick failed; will retry");
+                        *slot = Some(Slot::after_failure(task, at, Utc::now()));
+                        continue;
                     }
                 }
                 // Skip ticks missed while we were busy/asleep instead of bursting.
-                *slot = task.next_after(at.max(Utc::now() - chrono::Duration::milliseconds(1)));
+                *slot = task
+                    .next_after(at.max(Utc::now() - chrono::Duration::milliseconds(1)))
+                    .map(Slot::new);
             }
         }
     }
@@ -202,22 +280,43 @@ impl Scheduler {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_huge_interval_has_no_next_tick_instead_of_overflowing() {
-        let task = |d| Task {
+    fn every(d: Duration) -> Task {
+        Task {
             kind: "k".into(),
             queue: "q".into(),
             payload: Value::Null,
             max_attempts: 1,
             schedule: Schedule::Every(d),
             nth: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn a_failed_tick_is_kept_until_the_next_one_is_due() {
+        let t = |s| Utc.timestamp_opt(s, 0).single().unwrap_or_default();
+        let hourly = every(Duration::from_secs(3600));
+        let s = Slot::after_failure(&hourly, t(3600), t(3610));
+        assert_eq!((s.at, s.wake, s.retry), (t(3600), t(3612), true));
+        assert_eq!(hourly.latest_due(s.at, s.wake), t(3600));
+        // The next tick comes before the pause ends, and takes over.
+        let s = Slot::after_failure(&hourly, t(3600), t(7199));
+        assert_eq!(s.wake, t(7200));
+        assert_eq!(hourly.latest_due(s.at, s.wake), t(7200));
+        // Several missed: only the latest counts.
+        assert_eq!(hourly.latest_due(t(3600), t(4 * 3600 + 5)), t(4 * 3600));
+        // Too many to walk through: ahead instead of a burst.
+        let dense = every(Duration::from_secs(1));
+        assert_eq!(dense.latest_due(t(1), t(100_000)), t(100_001));
+    }
+
+    #[test]
+    fn a_huge_interval_has_no_next_tick_instead_of_overflowing() {
         assert_eq!(
-            task(Duration::from_millis(i64::MAX as u64)).next_after(Utc::now()),
+            every(Duration::from_millis(i64::MAX as u64)).next_after(Utc::now()),
             None
         );
         assert!(
-            task(Duration::from_secs(60))
+            every(Duration::from_secs(60))
                 .next_after(Utc::now())
                 .is_some()
         );

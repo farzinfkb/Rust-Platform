@@ -8,6 +8,7 @@ pub mod idempotency;
 mod mcp;
 mod openapi;
 pub mod paging;
+mod paths;
 mod registry;
 mod route;
 

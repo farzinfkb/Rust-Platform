@@ -8,7 +8,9 @@ use crate::{PgConnection, PortError, Subject, Uuid};
 /// Customer-facing data an invoice needs before a gateway payment starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PayableInvoice {
+    /// Id of the invoice.
     pub id: Uuid,
+    /// The customer who has to pay it.
     pub user_id: Uuid,
     /// Amount still to pay, in IRR.
     pub amount: Money,
@@ -16,12 +18,14 @@ pub struct PayableInvoice {
     pub settled: bool,
 }
 
+/// Why [`InvoicePort::settle`] did not settle.
 #[derive(Debug)]
 pub enum SettleError {
     /// The target does not exist or does not belong to the payer.
     NotFound,
     /// The amount confirmed by the gateway does not equal what the target expects.
     AmountMismatch,
+    /// Infrastructure failure.
     Port(PortError),
 }
 
@@ -37,7 +41,7 @@ impl From<kit_db::sqlx::Error> for SettleError {
     }
 }
 
-/// What a payable id stands for (decisions §60): lets the gateway return page word itself.
+/// What a payable id stands for: lets the gateway return page word itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum InvoiceKind {
     /// A shop invoice (orders).
@@ -77,24 +81,29 @@ pub trait InvoicePort: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// Tells the invoice how much of it a split payment took from the wallet (decisions §60). Called
+    /// Tells the invoice how much of it a split payment took from the wallet. Called
     /// by payments right after a successful `settle`, in the same savepoint, only when the wallet
-    /// part is above 0. Default: ignored.
+    /// part is above 0. Default: an error, so the settlement rolls back instead of losing the
+    /// amount; every invoice port that takes split payments implements it.
     async fn record_wallet_part(
         &self,
         _conn: &mut PgConnection,
         _invoice: Uuid,
         _wallet_part: Money,
     ) -> Result<(), PortError> {
-        Ok(())
+        Err(PortError(
+            "this invoice port does not record a wallet part".into(),
+        ))
     }
 }
 
-/// One gateway payment attempt for an invoice, as the staff invoice screen shows it (decisions
-/// §78). No gateway token, redirect URL, card number or raw provider answer.
+/// One gateway payment attempt for an invoice, as the staff invoice screen shows it.
+/// No gateway token, redirect URL, card number or raw provider answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvoicePaymentRow {
+    /// Id of the payment.
     pub id: Uuid,
+    /// Name of the gateway used.
     pub gateway: String,
     /// What the gateway collects (the gateway part of a split payment).
     pub amount: Money,
@@ -106,7 +115,9 @@ pub struct InvoicePaymentRow {
     pub settlement: Option<String>,
     /// The bank tracking number.
     pub ref_id: Option<String>,
+    /// When the attempt was created.
     pub created_at: chrono::DateTime<chrono::Utc>,
+    /// When the payment succeeded; `None` if it has not.
     pub succeeded_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 

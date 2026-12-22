@@ -10,7 +10,9 @@ use serde::de::DeserializeOwned;
 use crate::ApiError;
 
 /// The JSON request body. A body over the router's limit (axum's default is 2 MB) is 413
-/// `payload_too_large`; every other rejection is 422 `validation_failed` on `body`.
+/// `payload_too_large`; every other rejection is 422 `validation_failed` with one of these codes on
+/// `body`: `body_content_type` (not sent as JSON), `body_malformed` (not JSON), `body_fields_invalid`
+/// (a field is missing or of the wrong type; which one is not told), else `field_invalid`.
 pub struct JsonBody<T>(pub T);
 
 impl<S, T> FromRequest<S> for JsonBody<T>
@@ -29,15 +31,13 @@ where
                 "The request body is too large",
             )),
             Err(e) => {
-                let detail = match &e {
-                    JsonRejection::MissingJsonContentType(_) => {
-                        "Content-Type must be application/json"
-                    }
-                    JsonRejection::JsonSyntaxError(_) => "Malformed JSON",
-                    JsonRejection::JsonDataError(_) => "Invalid or missing fields",
-                    _ => "Invalid request body",
+                let code = match &e {
+                    JsonRejection::MissingJsonContentType(_) => "body_content_type",
+                    JsonRejection::JsonSyntaxError(_) => "body_malformed",
+                    JsonRejection::JsonDataError(_) => "body_fields_invalid",
+                    _ => "field_invalid",
                 };
-                Err(ApiError::validation().field("body", detail))
+                Err(ApiError::validation().field("body", code))
             }
         }
     }
@@ -46,7 +46,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{Router, body::Body, extract::DefaultBodyLimit, routing::post};
+    use crate::i18n::{self, Locale};
+    use axum::{Router, body::Body, extract::DefaultBodyLimit, middleware, routing::post};
+    use http_body_util::BodyExt as _;
     use tower::ServiceExt as _;
 
     async fn status(body: &str, content_type: &str) -> StatusCode {
@@ -70,6 +72,31 @@ mod tests {
         );
         for (body, ct) in [("[1,", json), ("{}", json), ("[1]", "text/plain")] {
             assert_eq!(status(body, ct).await, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_field_text_is_in_the_callers_language() {
+        let app = Router::new()
+            .route("/", post(|_: JsonBody<Vec<u8>>| async {}))
+            .layer(middleware::from_fn(i18n::localize));
+        for (body, ct, code) in [
+            ("[1]", "text/plain", "body_content_type"),
+            ("[1,", "application/json", "body_malformed"),
+            ("{}", "application/json", "body_fields_invalid"),
+        ] {
+            for locale in [Locale::Fa, Locale::Ar, Locale::En] {
+                let req = Request::post("/")
+                    .header("content-type", ct)
+                    .header("accept-language", locale.code())
+                    .body(Body::from(body))
+                    .expect("request");
+                let resp = app.clone().oneshot(req).await.expect("response");
+                let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+                let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+                let want = i18n::lookup(code, locale).expect("registered");
+                assert_eq!(v["error"]["fields"]["body"][0], want, "{code}");
+            }
         }
     }
 }

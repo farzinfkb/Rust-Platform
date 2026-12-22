@@ -1,4 +1,4 @@
-//! Numbers for the staff dashboard (decisions §94, CRM-03). The module that owns the data
+//! Numbers for the staff dashboard. The module that owns the data
 //! computes its own KPIs from its own schema; `app-server` puts the sections together and
 //! decides, per caller, which ones may be shown.
 //!
@@ -15,6 +15,7 @@ use crate::{PgConnection, PortError, Uuid};
 /// One staff member's share of the ticket queue, a snapshot of now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct OperatorLoad {
+    /// Id of the staff member.
     pub staff_id: Uuid,
     /// Display name, else the work e-mail (the staff-directory rule). Absent when the person is
     /// not active staff with the reply permission any more but still holds tickets.
@@ -35,7 +36,7 @@ pub struct TicketKpis {
     pub open: i64,
     /// Tickets that are not closed.
     pub active: i64,
-    /// Waiting tickets past the SLA target of their priority (decisions §82).
+    /// Waiting tickets past the SLA target of their priority.
     pub overdue: i64,
     /// Waiting tickets with a quarter of the target left or less, not yet overdue.
     pub at_risk: i64,
@@ -77,12 +78,16 @@ pub struct FxKpis {
     pub paid_today: Vec<FxPaidToday>,
 }
 
+/// The ticket figures of the staff dashboard.
 #[async_trait]
 pub trait TicketKpiPort: Send + Sync {
+    /// The state of the ticket queue now.
     async fn ticket_kpis(&self, conn: &mut PgConnection) -> Result<TicketKpis, PortError>;
 }
 
+/// The foreign-currency request figures of the staff dashboard.
 #[async_trait]
 pub trait FxKpiPort: Send + Sync {
+    /// The open requests now and those paid today.
     async fn fx_kpis(&self, conn: &mut PgConnection) -> Result<FxKpis, PortError>;
 }

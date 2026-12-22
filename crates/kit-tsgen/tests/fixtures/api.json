@@ -59,6 +59,13 @@
         "responses": {"200": {"description": "Stored"}}
       }
     },
+    "/notes": {
+      "post": {
+        "operationId": "notes.create",
+        "requestBody": {"$ref": "#/components/requestBodies/Note"},
+        "responses": {"204": {"description": "Stored"}}
+      }
+    },
     "/types": {
       "get": {
         "operationId": "types.list",
@@ -108,8 +115,17 @@
           "message": {"type": "string"},
           "fields": {"type": "object", "additionalProperties": {"type": "string"}}
         }}}},
+      "PricePoint": {"type": "array", "description": "When and how much", "minItems": 2, "maxItems": 2,
+        "prefixItems": [{"type": "string", "format": "date"}, {"$ref": "#/components/schemas/Money"}]},
       "Record": {"type": "object", "properties": {"name": {"type": "string"}}},
+      "Event": {"description": "An internally tagged enum: the tag stands beside the reference", "oneOf": [
+        {"type": "object", "required": ["event"], "properties": {"event": {"type": "string", "const": "ordered"}}, "$ref": "#/components/schemas/Order"},
+        {"type": "object", "required": ["event"], "properties": {"event": {"type": "string", "const": "paid"}}, "$ref": "#/components/schemas/Wallet"}
+      ]},
       "bad name": {"type": "string"}
+    },
+    "requestBodies": {
+      "Note": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Record"}}}}
     },
     "responses": {
       "Error": {"description": "The error envelope", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorBody"}}}}

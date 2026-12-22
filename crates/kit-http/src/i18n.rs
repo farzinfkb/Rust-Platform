@@ -6,15 +6,20 @@ use std::sync::{OnceLock, RwLock};
 
 use axum::{extract::Request, http::header::ACCEPT_LANGUAGE, middleware::Next, response::Response};
 
+/// A language error messages are available in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Locale {
+    /// Persian, used when a request asks for none of the supported languages.
     #[default]
     Fa,
+    /// Arabic.
     Ar,
+    /// English.
     En,
 }
 
 impl Locale {
+    /// The two-letter language code: `fa`, `ar` or `en`.
     pub fn code(self) -> &'static str {
         match self {
             Locale::Fa => "fa",
@@ -55,13 +60,18 @@ impl Locale {
 /// One message in the three locales.
 #[derive(Debug, Clone, Copy)]
 pub struct Message {
+    /// The error code or field message code this text belongs to.
     pub code: &'static str,
+    /// Persian text.
     pub fa: &'static str,
+    /// Arabic text.
     pub ar: &'static str,
+    /// English text.
     pub en: &'static str,
 }
 
 impl Message {
+    /// The text in locale `l`.
     pub fn get(&self, l: Locale) -> &'static str {
         match l {
             Locale::Fa => self.fa,
@@ -75,7 +85,7 @@ fn catalog() -> &'static RwLock<HashMap<&'static str, Message>> {
     static C: OnceLock<RwLock<HashMap<&'static str, Message>>> = OnceLock::new();
     C.get_or_init(|| {
         let mut m = HashMap::new();
-        for msg in KIT_MESSAGES {
+        for msg in KIT_MESSAGES.iter().chain(KIT_FIELD_MESSAGES) {
             m.insert(msg.code, *msg);
         }
         RwLock::new(m)
@@ -124,7 +134,8 @@ pub async fn localize(req: Request, next: Next) -> Response {
     LOCALE.scope(locale, next.run(req)).await
 }
 
-/// Messages for the codes the kit itself emits.
+/// Messages for the error codes the kits themselves emit. Every one of them is in the `ErrorCode` of
+/// every app's OpenAPI document, so codes of single input fields are in [`KIT_FIELD_MESSAGES`].
 pub const KIT_MESSAGES: &[Message] = &[
     Message {
         code: "not_found",
@@ -133,10 +144,22 @@ pub const KIT_MESSAGES: &[Message] = &[
         en: "Not found.",
     },
     Message {
+        code: "method_not_allowed",
+        fa: "این عملیات برای این نشانی ممکن نیست.",
+        ar: "هذه العملية غير متاحة لهذا العنوان.",
+        en: "This method is not allowed here.",
+    },
+    Message {
         code: "not_authenticated",
         fa: "ابتدا وارد حساب شوید.",
         ar: "يرجى تسجيل الدخول أولاً.",
         en: "Please sign in first.",
+    },
+    Message {
+        code: "ambiguous_credentials",
+        fa: "هم کوکی نشست و هم توکن ارسال شده است؛ فقط یکی را بفرستید.",
+        ar: "تم إرسال ملف تعريف الارتباط والرمز معاً؛ أرسل أحدهما فقط.",
+        en: "A session cookie and a bearer token were both sent; send only one.",
     },
     Message {
         code: "permission_denied",
@@ -212,9 +235,63 @@ pub const KIT_MESSAGES: &[Message] = &[
     },
 ];
 
+/// Messages for the codes the kits put on single fields (`error.fields`), which are never an
+/// `error.code`. The `field_*` codes are common to all modules: one that registers them again uses
+/// these texts, or the text would depend on the order of registration.
+pub const KIT_FIELD_MESSAGES: &[Message] = &[
+    Message {
+        code: "field_required",
+        fa: "این فیلد الزامی است.",
+        ar: "هذا الحقل مطلوب.",
+        en: "This field is required.",
+    },
+    Message {
+        code: "field_invalid",
+        fa: "مقدار واردشده معتبر نیست.",
+        ar: "القيمة المدخلة غير صالحة.",
+        en: "The value is not valid.",
+    },
+    Message {
+        code: "field_too_long",
+        fa: "متن واردشده بلندتر از حد مجاز است.",
+        ar: "النص المدخل أطول من الحد المسموح.",
+        en: "The text is longer than allowed.",
+    },
+    Message {
+        code: "body_content_type",
+        fa: "نوع محتوای درخواست باید application/json باشد.",
+        ar: "يجب أن يكون نوع محتوى الطلب application/json.",
+        en: "Content-Type must be application/json",
+    },
+    Message {
+        code: "body_malformed",
+        fa: "متن درخواست JSON معتبر نیست.",
+        ar: "نص الطلب ليس JSON صالحاً.",
+        en: "Malformed JSON",
+    },
+    Message {
+        code: "body_fields_invalid",
+        fa: "بعضی از فیلدها نامعتبرند یا ارسال نشده‌اند.",
+        ar: "بعض الحقول غير صالحة أو مفقودة.",
+        en: "Invalid or missing fields",
+    },
+];
+
 #[cfg(test)]
 mod tests {
-    use super::Locale;
+    use super::{KIT_FIELD_MESSAGES, KIT_MESSAGES, Locale, lookup};
+
+    #[test]
+    fn every_kit_code_has_one_text_per_language() {
+        let mut seen = std::collections::HashSet::new();
+        for m in KIT_MESSAGES.iter().chain(KIT_FIELD_MESSAGES) {
+            assert!(seen.insert(m.code), "{} twice", m.code);
+            for l in [Locale::Fa, Locale::Ar, Locale::En] {
+                assert!(!m.get(l).is_empty(), "{} {}", m.code, l.code());
+                assert_eq!(lookup(m.code, l), Some(m.get(l)));
+            }
+        }
+    }
 
     #[test]
     fn negotiation_follows_quality_values() {

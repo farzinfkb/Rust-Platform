@@ -20,7 +20,8 @@ impl BreakerState {
     pub(crate) fn on_failure(&mut self, now: Instant, threshold: u32, cooldown: Duration) {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         if self.consecutive_failures >= threshold {
-            self.open_until = Some(now + cooldown);
+            // `EgressConfig` caps the cooldown; an instant out of range must still not panic.
+            self.open_until = now.checked_add(cooldown).or(self.open_until);
         }
     }
 }
@@ -45,5 +46,13 @@ mod tests {
         // Half-open: one more failure re-opens immediately.
         s.on_failure(later, 3, cd);
         assert!(s.is_open(later));
+    }
+
+    #[test]
+    fn a_huge_cooldown_does_not_panic() {
+        let now = Instant::now();
+        let mut s = BreakerState::default();
+        s.on_failure(now, 1, Duration::from_secs(u64::MAX));
+        assert_eq!(s.consecutive_failures, 1);
     }
 }

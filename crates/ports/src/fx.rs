@@ -1,6 +1,6 @@
 //! Foreign-currency requests as other modules need them (implemented by `mod-fx`): support
 //! tickets check that a customer owns the request they refer to, customer e-mails read the number
-//! and the failure reason (decisions §54). Nobody reads the `fx` schema.
+//! and the failure reason. Nobody reads the `fx` schema.
 
 use async_trait::async_trait;
 
@@ -9,11 +9,13 @@ use crate::{PgConnection, PortError, Uuid};
 /// An FX request a customer may refer to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FxRequestRef {
+    /// Id of the request.
     pub id: Uuid,
     /// Short human-readable number (`FX-100001`).
     pub number: String,
 }
 
+/// Read access to foreign-currency requests.
 #[async_trait]
 pub trait FxRequestPort: Send + Sync {
     /// The request `id` when it belongs to `user`. `None` when there is no such request or it

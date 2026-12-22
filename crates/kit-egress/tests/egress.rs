@@ -1,6 +1,6 @@
 //! End-to-end tests against local TCP servers acting as origins and relays.
 //! No external network access.
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, reason = "a failed test should panic")]
 
 mod common;
 
@@ -205,4 +205,41 @@ async fn http_error_status_is_returned_not_retried() {
         .unwrap();
     assert_eq!(resp.status(), 500);
     assert_eq!(b.hits(), 0);
+}
+
+#[tokio::test]
+async fn a_dead_https_destination_does_not_disable_its_relay() {
+    // The relay answers and refuses the tunnel, as it does when it cannot reach the destination.
+    let proxy = spawn(Mode::Respond("502 Bad Gateway", "")).await;
+    let cfg = format!(
+        "{}\n[default]\nroutes = [\"a\"]\n\n[breaker]\nfailure_threshold = 2\n",
+        relay("a", proxy.addr, "alice", "pw-a"),
+    );
+    let e = egress(&cfg);
+    for _ in 0..2 {
+        let r = e.get("https://dead.example/").unwrap().send().await;
+        assert_eq!(r.unwrap_err().kind(), ErrorKind::Connect);
+    }
+    let h = e.health();
+    assert_eq!(h.len(), 1, "{h:?}");
+    assert_eq!(h[0].scope, "a@dead.example");
+    assert!(h[0].open, "{h:?}");
+}
+
+#[tokio::test]
+async fn a_tunnel_that_hangs_counts_for_the_destination_and_a_dead_relay_for_all() {
+    let hang = spawn(Mode::Hang).await;
+    let dead = dead_addr().await;
+    let cfg = format!(
+        "{}{}\n[[rules]]\nhosts = [\"slow.example\"]\nroutes = [\"a\"]\nconnect_timeout_ms = 200\n\n[default]\nroutes = [\"b\"]\n",
+        relay("a", hang.addr, "alice", "pw-a"),
+        relay("b", dead, "bob", "pw-b"),
+    );
+    let e = egress(&cfg);
+    for url in ["https://slow.example/", "https://any.example/"] {
+        let r = e.get(url).unwrap().send().await;
+        assert_eq!(r.unwrap_err().kind(), ErrorKind::Connect, "{url}");
+    }
+    let scopes: Vec<String> = e.health().into_iter().map(|h| h.scope).collect();
+    assert_eq!(scopes, ["a@slow.example", "b"]);
 }

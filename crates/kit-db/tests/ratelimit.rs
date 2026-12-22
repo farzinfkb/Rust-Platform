@@ -1,5 +1,11 @@
+//! Fixed-window rate limits stored in Postgres.
+
 #![cfg(feature = "testing")]
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a failed test should panic"
+)]
 
 use std::time::Duration;
 
@@ -106,5 +112,36 @@ async fn prune_deletes_only_old_windows_and_names_are_checked() {
             .is_err()
     );
     drop(c);
+    t.cleanup().await;
+}
+
+#[tokio::test]
+async fn prune_deletes_in_batches() {
+    let t = TestDb::new(&[&RL]).await;
+    // Refuses a statement that deletes more than a batch.
+    sqlx::raw_sql(
+        "CREATE FUNCTION rl.small() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF (SELECT count(*) FROM gone) > 1000 THEN RAISE EXCEPTION 'too many at once'; END IF;
+             RETURN NULL;
+         END $$;
+         CREATE TRIGGER small AFTER DELETE ON rl.rate_limits REFERENCING OLD TABLE AS gone
+             FOR EACH STATEMENT EXECUTE FUNCTION rl.small();
+         INSERT INTO rl.rate_limits
+             SELECT 'old' || n, now() - interval '3 days', 1 FROM generate_series(1, 2500) n;
+         INSERT INTO rl.rate_limits VALUES ('new', now(), 1);",
+    )
+    .execute(t.db().pool())
+    .await
+    .unwrap();
+    let deleted = prune(t.db().pool(), TABLE, Duration::from_secs(86_400))
+        .await
+        .unwrap();
+    assert_eq!(deleted, 2500);
+    let left: Vec<String> = sqlx::query_scalar("SELECT key FROM rl.rate_limits")
+        .fetch_all(t.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(left, ["new"]);
     t.cleanup().await;
 }

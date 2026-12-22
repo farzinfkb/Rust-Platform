@@ -17,6 +17,9 @@ use std::time::Duration;
 
 use sqlx::{PgConnection, PgPool};
 
+/// Rows deleted per statement: short locks and a bounded amount of WAL each.
+const PRUNE_BATCH: i64 = 1_000;
+
 /// The answer to one hit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Decision {
@@ -67,6 +70,10 @@ pub async fn hit(
 
 /// Deletes counters whose window started more than `older_than` ago (pass at least the longest
 /// window the module uses). Returns how many. For a daily housekeeping job.
+///
+/// Works in batches of 1,000, each its own transaction: after an error the batches already deleted
+/// stay deleted. A counter that is being hit at that moment is left for the next run. An index on
+/// `window_start` spares each batch a scan of the table.
 pub async fn prune(
     pool: &PgPool,
     table: &'static str,
@@ -74,14 +81,26 @@ pub async fn prune(
 ) -> Result<u64, sqlx::Error> {
     check_table(table)?;
     let secs = window_secs(older_than)?;
-    // `table` passed check_table: lower-case identifiers only.
-    Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DELETE FROM {table} WHERE window_start < now() - $1 * interval '1 second'"
-    )))
-    .bind(secs)
-    .execute(pool)
-    .await?
-    .rows_affected())
+    // `table` passed check_table: lower-case identifiers only. An array, because a join could run the
+    // subquery more than once and pass the limit.
+    let sql = format!(
+        "DELETE FROM {table} WHERE key = ANY (ARRAY(
+             SELECT key FROM {table} WHERE window_start < now() - $1 * interval '1 second'
+              LIMIT $2 FOR UPDATE SKIP LOCKED))"
+    );
+    let mut total = 0;
+    loop {
+        let deleted = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+            .bind(secs)
+            .bind(PRUNE_BATCH)
+            .execute(pool)
+            .await?
+            .rows_affected();
+        total += deleted;
+        if deleted < PRUNE_BATCH.unsigned_abs() {
+            return Ok(total);
+        }
+    }
 }
 
 /// `schema.table`, lower-case identifiers only: the name is put into SQL text.

@@ -4,9 +4,10 @@
 //! the instant is that day's local midnight) or an RFC 3339 instant. The range is half-open,
 //! `[from, to)`. Defaults: `to` = the start of tomorrow in Tehran, `from` = 30 days before `to`.
 //! At most [`MAX_RANGE_DAYS`] days. Local midnights are computed by Postgres so historic
-//! daylight-saving rules (Iran dropped DST in 2022) stay right.
+//! daylight-saving rules (Iran dropped DST in 2022) stay right. Years outside 1 to 9999 are
+//! refused ([`supported_year`]).
 
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use sqlx::PgConnection;
 
 /// The time zone reports bucket and default in.
@@ -19,7 +20,9 @@ pub const DEFAULT_RANGE_DAYS: i64 = 30;
 /// A resolved report range: `from` inclusive, `to` exclusive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReportRange {
+    /// Start of the range, inclusive.
     pub from: DateTime<Utc>,
+    /// End of the range, exclusive.
     pub to: DateTime<Utc>,
 }
 
@@ -27,16 +30,29 @@ pub struct ReportRange {
 /// `range_too_large`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RangeError {
+    /// The query parameter at fault: `"from"` or `"to"`.
     pub field: &'static str,
+    /// Error code: `"field_invalid"` (unparsable, or `from` not before `to`) or `"range_too_large"`.
     pub code: &'static str,
 }
 
+/// Failure of [`resolve`].
 #[derive(Debug, thiserror::Error)]
 pub enum ResolveError {
+    /// The input was refused; the caller's fault.
     #[error("invalid report range: {} {}", .0.field, .0.code)]
     Range(RangeError),
+    /// A query computing local dates failed.
     #[error("database error: {0}")]
     Db(#[from] sqlx::Error),
+}
+
+/// Whether a date or instant from outside lies in the years 1 to 9999. Chrono reads far more than
+/// Postgres can store, so an unchecked value turns into a database error instead of a refusal.
+/// Also meant for the timestamps inside cursors.
+#[must_use]
+pub fn supported_year(at: &impl Datelike) -> bool {
+    (1..=9999).contains(&at.year())
 }
 
 enum Bound {
@@ -48,15 +64,21 @@ fn parse(field: &'static str, raw: Option<&str>) -> Result<Option<Bound>, RangeE
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
+    let invalid = RangeError {
+        field,
+        code: "field_invalid",
+    };
     if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        return Ok(Some(Bound::Day(d)));
+        return supported_year(&d)
+            .then_some(Some(Bound::Day(d)))
+            .ok_or(invalid);
     }
-    DateTime::parse_from_rfc3339(s)
-        .map(|t| Some(Bound::At(t.with_timezone(&Utc))))
-        .map_err(|_| RangeError {
-            field,
-            code: "field_invalid",
-        })
+    let at = DateTime::parse_from_rfc3339(s)
+        .map_err(|_| invalid)?
+        .with_timezone(&Utc);
+    supported_year(&at)
+        .then_some(Some(Bound::At(at)))
+        .ok_or(invalid)
 }
 
 async fn local_midnight(

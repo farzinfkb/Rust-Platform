@@ -1,19 +1,29 @@
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection};
 
-use crate::{Db, Error, Result};
+use crate::{Db, Error, Result, db::millis};
 
 /// Arbitrary constant identifying the migration advisory lock ("kitmigr").
 const LOCK_KEY: i64 = 0x006b_6974_6d69_6772;
+/// Pause between two attempts to take the migration lock.
+const LOCK_POLL: Duration = Duration::from_millis(100);
+/// Wait for the migration lock after which the log says so: a start that hangs should explain itself.
+const LOCK_NOTICE: Duration = Duration::from_secs(3);
 
 /// First line of a migration that must run outside a transaction, such as
 /// `CREATE INDEX CONCURRENTLY`. Such a file holds exactly one statement (Postgres runs several
 /// statements sent together as one implicit transaction) and should be safe to run again
 /// (`IF NOT EXISTS`): it is recorded only after it succeeds. It runs without statement or lock
 /// timeouts.
+///
+/// `CREATE INDEX CONCURRENTLY` that fails or is interrupted leaves an invalid index behind, and
+/// `IF NOT EXISTS` then skips it. So after such a file the runner looks for invalid indexes in the
+/// module's schema and, if there is one, fails with [`Error::InvalidIndex`] and records nothing.
+/// Drop the index with the statement in the error, fix the cause (such as duplicate rows under a
+/// unique index) and start again.
 pub const NO_TRANSACTION: &str = "-- kit:no-transaction";
 
 fn no_transaction(sql: &str) -> bool {
@@ -48,8 +58,8 @@ impl MigrateOptions {
         // `valid_schema` guarantees the identifier is safe to quote; the rest are integers.
         format!(
             "SET LOCAL search_path TO \"{schema}\"; SET LOCAL lock_timeout = {}; SET LOCAL statement_timeout = {};",
-            self.lock.as_millis(),
-            self.statement.as_millis()
+            millis(self.lock),
+            millis(self.statement)
         )
     }
 }
@@ -58,15 +68,39 @@ impl MigrateOptions {
 /// [`NO_TRANSACTION`].
 #[derive(Debug, Clone, Copy)]
 pub struct Migration {
+    /// Positive and strictly increasing within a module; identifies the migration once applied.
     pub version: i64,
+    /// Short label recorded with the version and shown in errors.
     pub name: &'static str,
+    /// The SQL text. Its SHA-256 is recorded, so it must not change once released.
     pub sql: &'static str,
 }
 
 /// All migrations of one module; they live in the module's own Postgres schema.
+///
+/// ```no_run
+/// use kit_db::{Db, Migration, ModuleMigrations, migrate};
+///
+/// static NOTES: ModuleMigrations = ModuleMigrations::new(
+///     "notes",
+///     &[Migration {
+///         version: 1,
+///         name: "init",
+///         sql: "CREATE TABLE notes (id uuid PRIMARY KEY, body text NOT NULL);",
+///     }],
+/// );
+///
+/// # async fn run(db: &Db) -> kit_db::Result<()> {
+/// migrate(db, &[&NOTES]).await?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, Copy)]
 pub struct ModuleMigrations {
+    /// Postgres schema owned by the module: at most 63 characters of `a-z`, `0-9` and `_`, starting
+    /// with a letter and not reserved.
     pub schema: &'static str,
+    /// The migrations in ascending version order.
     pub items: &'static [Migration],
     /// Optional squash of `items[..=upto]` for databases where this schema has no applied
     /// migrations yet. See [`Baseline`].
@@ -102,7 +136,10 @@ impl ModuleMigrations {
 /// differences; modules prove this with an equivalence test (see `testing::schema_dump`).
 #[derive(Debug, Clone, Copy)]
 pub struct Baseline {
+    /// The last version the squash covers; it must be one of the declared versions.
     pub upto: i64,
+    /// SQL building that state, run in one transaction with `search_path` set to the module's
+    /// schema.
     pub sql: &'static str,
 }
 
@@ -212,6 +249,8 @@ async fn apply_baseline(
 ///
 /// Uses [`MigrateOptions::default`]: a 5 s `lock_timeout` and no `statement_timeout`. A file
 /// starting with [`NO_TRANSACTION`] runs outside a transaction.
+///
+/// While another process migrates, this one waits without a limit; after 3 s it logs one warning.
 pub async fn migrate(db: &Db, modules: &[&ModuleMigrations]) -> Result<()> {
     migrate_with(db, modules, &MigrateOptions::default()).await
 }
@@ -232,10 +271,22 @@ pub async fn migrate_with(
     sqlx::query("SELECT set_config('lock_timeout', '0', false), set_config('statement_timeout', '0', false)")
         .execute(&mut *conn)
         .await?;
-    sqlx::query("SELECT pg_advisory_lock($1)")
+    // Asked again and again instead of waiting inside one statement: a waiting statement holds a
+    // snapshot, `CREATE INDEX CONCURRENTLY` in the process that has the lock waits for that
+    // snapshot, and Postgres ends the deadlock by failing the index build.
+    let waiting = Instant::now();
+    let mut told = false;
+    while !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
         .bind(LOCK_KEY)
-        .execute(&mut *conn)
-        .await?;
+        .fetch_one(&mut *conn)
+        .await?
+    {
+        if !told && waiting.elapsed() >= LOCK_NOTICE {
+            told = true;
+            tracing::warn!("another process holds the migration lock; waiting for it");
+        }
+        tokio::time::sleep(LOCK_POLL).await;
+    }
     let result = run(&mut conn, modules, opts).await;
     // Released here rather than by the disconnect, so a waiting process continues at once.
     let unlocked = sqlx::query("SELECT pg_advisory_unlock($1)")
@@ -262,12 +313,27 @@ async fn run(
              checksum   text        NOT NULL,
              applied_at timestamptz NOT NULL DEFAULT now(),
              PRIMARY KEY (schema, version)
-         );
-         ALTER TABLE kit.schema_migrations
-             ADD COLUMN IF NOT EXISTS baseline boolean NOT NULL DEFAULT false;",
+         );",
     )
     .execute(&mut *conn)
     .await?;
+    // `ADD COLUMN IF NOT EXISTS` takes an ACCESS EXCLUSIVE lock even when it has nothing to do, so
+    // every start would wait for a running `pg_dump`.
+    let has_baseline: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute
+                         WHERE attrelid = 'kit.schema_migrations'::regclass
+                           AND attname = 'baseline' AND NOT attisdropped)",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !has_baseline {
+        sqlx::raw_sql(
+            "ALTER TABLE kit.schema_migrations
+                 ADD COLUMN IF NOT EXISTS baseline boolean NOT NULL DEFAULT false",
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
 
     for m in modules {
         migrate_module(conn, m, opts).await?;
@@ -353,6 +419,14 @@ async fn migrate_module(
             run_outside_transaction(conn, schema, it.sql)
                 .await
                 .map_err(fail)?;
+            if let Some(index) = invalid_index(conn, schema).await? {
+                return Err(Error::InvalidIndex {
+                    schema: schema.to_owned(),
+                    version: it.version,
+                    name: it.name.to_owned(),
+                    index,
+                });
+            }
             record.execute(&mut *conn).await?;
         } else {
             let mut tx = conn.begin().await?;
@@ -376,34 +450,37 @@ async fn migrate_module(
     Ok(())
 }
 
-/// Runs one statement in the module's schema with no statement or lock timeout, then puts the
-/// session settings back as they were.
+/// An invalid index of the schema, quoted and schema-qualified. Indexes of partitioned tables
+/// (`relkind = 'I'`) are left out: those are invalid by design until every partition has its own.
+async fn invalid_index(conn: &mut PgConnection, schema: &str) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT format('%I.%I', n.nspname, c.relname)
+           FROM pg_index i
+           JOIN pg_class c ON c.oid = i.indexrelid
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = $1 AND c.relkind = 'i' AND NOT i.indisvalid
+          ORDER BY c.relname LIMIT 1",
+    )
+    .bind(schema)
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// Runs one statement in the module's schema with no statement or lock timeout. The settings stay:
+/// the connection is closed after the migrations, and every later step sets its own or names its
+/// schema. Putting them back could only fail and hide why the statement did.
 async fn run_outside_transaction(
     conn: &mut PgConnection,
     schema: &str,
     sql: &'static str,
 ) -> std::result::Result<(), sqlx::Error> {
-    let saved: (String, String, String) = sqlx::query_as(
-        "SELECT current_setting('search_path'), current_setting('statement_timeout'),
-                current_setting('lock_timeout')",
+    // Set again although the session starts without limits: an earlier file may have changed them.
+    sqlx::query(
+        "SELECT set_config('search_path', $1, false), set_config('statement_timeout', '0', false),
+                set_config('lock_timeout', '0', false)",
     )
-    .fetch_one(&mut *conn)
+    .bind(format!("\"{schema}\""))
+    .execute(&mut *conn)
     .await?;
-    let set =
-        "SELECT set_config('search_path', $1, false), set_config('statement_timeout', $2, false),
-                      set_config('lock_timeout', $3, false)";
-    sqlx::query(set)
-        .bind(format!("\"{schema}\""))
-        .bind("0")
-        .bind("0")
-        .execute(&mut *conn)
-        .await?;
-    let ran = sqlx::raw_sql(sql).execute(&mut *conn).await;
-    sqlx::query(set)
-        .bind(&saved.0)
-        .bind(&saved.1)
-        .bind(&saved.2)
-        .execute(&mut *conn)
-        .await?;
-    ran.map(|_| ())
+    sqlx::raw_sql(sql).execute(&mut *conn).await.map(|_| ())
 }

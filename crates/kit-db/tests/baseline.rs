@@ -1,5 +1,11 @@
+//! Module baselines: when they apply, and how they differ from the full history.
+
 #![cfg(feature = "testing")]
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a failed test should panic"
+)]
 
 use kit_db::testing::{TestDb, baseline_diff, schema_snapshot};
 use kit_db::{Error, Migration, ModuleMigrations, migrate};

@@ -2237,6 +2237,7 @@ dependencies = [
  "bytes",
  "reqwest",
  "serde",
+ "subtle",
  "thiserror 2.0.21",
  "tokio",
  "toml 0.8.23",
@@ -2284,6 +2285,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -2552,6 +2554,7 @@ dependencies = [
  "hmac 0.12.1",
  "http-body-util",
  "kit-api",
+ "kit-crypto",
  "kit-db",
  "kit-egress",
  "kit-http",
@@ -2655,6 +2658,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
+ "futures-util",
  "hmac 0.12.1",
  "http-body-util",
  "kit-api",
@@ -2670,6 +2674,7 @@ dependencies = [
  "sha2 0.10.9",
  "sqlx",
  "tokio",
+ "tokio-rustls",
  "tower",
  "tracing",
 ]

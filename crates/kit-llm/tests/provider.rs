@@ -1,5 +1,5 @@
 //! Provider request and response shapes against a fake HTTP server (no external network).
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, reason = "a failed test should panic")]
 
 use std::{
     net::SocketAddr,
@@ -8,7 +8,7 @@ use std::{
 };
 
 use kit_egress::{Egress, EgressConfig, Secret};
-use kit_llm::{HttpLlm, LlmConfig, Provider};
+use kit_llm::{HttpLlm, LlmConfig, MAX_PROMPT_CHARS, Provider};
 use ports::llm::{LlmError, LlmMessage, LlmPort, LlmRequest, LlmStopReason};
 use serde_json::{Value, json};
 use tokio::{
@@ -90,6 +90,7 @@ fn llm(provider: Provider, base: String, model: &str, timeout: Duration, cap: us
             base_url: base,
             api_key: Secret::new("sk-test-key-123"),
             model: model.to_owned(),
+            effort: (provider == Provider::Anthropic).then(|| "low".to_owned()),
             timeout,
             max_concurrent: cap,
         },
@@ -128,7 +129,7 @@ async fn anthropic_request_and_response_shape() {
     let c = llm(
         Provider::Anthropic,
         format!("http://{}", f.addr),
-        "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
         Duration::from_secs(5),
         2,
     );
@@ -145,10 +146,11 @@ async fn anthropic_request_and_response_shape() {
     assert!(head.contains("content-type: application/json"));
     assert!(!head.contains("authorization"));
     let b: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(b["model"], "claude-sonnet-5-5");
+    assert_eq!(b["model"], "claude-sonnet-5-6");
     assert_eq!(b["max_tokens"], 300);
     assert_eq!(b["system"], "You are a support agent.");
-    assert!((b["temperature"].as_f64().unwrap() - 0.2).abs() < 1e-6);
+    assert!(b["temperature"].is_null(), "the API refuses it");
+    assert_eq!(b["output_config"]["effort"], "low");
     assert_eq!(b["messages"].as_array().unwrap().len(), 3);
     assert_eq!(b["messages"][1]["role"], "assistant");
     assert_eq!(b["messages"][2]["content"], "Where is my order?");
@@ -206,6 +208,50 @@ async fn openai_compatible_request_and_response_shape() {
 }
 
 #[tokio::test]
+async fn every_way_a_provider_refuses_is_a_refusal() {
+    let anthropic = json!({
+        "content": [], "stop_reason": "refusal", "usage": {"input_tokens": 5, "output_tokens": 0}
+    });
+    let openai = |message: Value, finish: &str| {
+        json!({"choices": [{"message": message, "finish_reason": finish}],
+               "usage": {"prompt_tokens": 5, "completion_tokens": 2}})
+    };
+    let refused =
+        json!({"role": "assistant", "content": null, "refusal": "I cannot help with that."});
+    let filtered = json!({"role": "assistant", "content": ""});
+    let plain = json!({"role": "assistant", "content": "ok", "refusal": null});
+    for (provider, answer, want, text) in [
+        (Provider::Anthropic, anthropic, LlmStopReason::Refusal, ""),
+        (
+            Provider::OpenAiCompatible,
+            openai(refused, "stop"),
+            LlmStopReason::Refusal,
+            "",
+        ),
+        (
+            Provider::OpenAiCompatible,
+            openai(filtered, "content_filter"),
+            LlmStopReason::Refusal,
+            "",
+        ),
+        (
+            Provider::OpenAiCompatible,
+            openai(plain, "stop"),
+            LlmStopReason::EndTurn,
+            "ok",
+        ),
+    ] {
+        let f = fake(Reply::Json(200, answer.to_string())).await;
+        let base = format!("http://{}", f.addr);
+        let c = llm(provider, base, "m", Duration::from_secs(5), 1);
+        let out = c.complete(request()).await.unwrap();
+        assert_eq!(out.stop_reason, want, "{answer}");
+        assert_eq!(out.text, text, "{answer}");
+        assert_eq!(out.usage.input_tokens, 5);
+    }
+}
+
+#[tokio::test]
 async fn provider_errors_carry_no_body_or_key() {
     let f = fake(Reply::Json(
         429,
@@ -235,6 +281,50 @@ async fn provider_errors_carry_no_body_or_key() {
         c.complete(request()).await.unwrap_err(),
         LlmError::BadResponse
     );
+}
+
+#[tokio::test]
+async fn an_answer_over_one_mebibyte_is_refused() {
+    let answer = |padding: usize| {
+        let head = r#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","pad":""#;
+        let size = padding - head.len() - 2;
+        format!("{head}{}\"}}", "x".repeat(size))
+    };
+    for (size, want) in [
+        (1 << 20, Ok("ok".to_owned())),
+        ((1 << 20) + 1, Err(LlmError::BadResponse)),
+    ] {
+        let f = fake(Reply::Json(200, answer(size))).await;
+        let c = llm(
+            Provider::Anthropic,
+            format!("http://{}", f.addr),
+            "m",
+            Duration::from_secs(30),
+            1,
+        );
+        assert_eq!(c.complete(request()).await.map(|r| r.text), want, "{size}");
+    }
+}
+
+#[tokio::test]
+async fn a_prompt_over_the_limit_is_never_sent() {
+    let answer = json!({"content": [], "stop_reason": "end_turn"}).to_string();
+    let f = fake(Reply::Json(200, answer)).await;
+    let c = llm(
+        Provider::Anthropic,
+        format!("http://{}", f.addr),
+        "m",
+        Duration::from_secs(30),
+        1,
+    );
+    // Characters, not bytes, and the system text counts too.
+    let prompt =
+        |chars: usize| LlmRequest::new("س", vec![LlmMessage::user("س".repeat(chars - 1))], 10);
+    let e = c.complete(prompt(MAX_PROMPT_CHARS + 1)).await.unwrap_err();
+    assert_eq!(e, LlmError::InvalidRequest("prompt too large"));
+    assert!(f.seen.lock().unwrap().is_empty());
+    c.complete(prompt(MAX_PROMPT_CHARS)).await.unwrap();
+    assert_eq!(f.seen.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

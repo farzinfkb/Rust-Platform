@@ -1,4 +1,4 @@
-//! Per-staff activity counts (decisions §85, HR-07 and CRM-08). A module that owns operator
+//! Per-staff activity counts. A module that owns operator
 //! work (tickets, orders, the audit tables) answers "how much did each staff member do between
 //! `from` and `to`" from its own schema; `mod-hr` combines the answers into the operator
 //! performance report.
@@ -42,12 +42,17 @@ pub mod metric {
 /// One count for one staff member. Rows with a zero count may be left out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivityCount {
+    /// The user who did the work. Sources may also report non-staff actors (see
+    /// [`StaffActivityPort::counts`]).
     pub staff_id: Uuid,
+    /// Dotted metric name, normally one of [`metric`].
     pub metric: String,
+    /// Number of events, or the summed quantity the metric names (e.g. minutes).
     pub count: i64,
 }
 
 impl ActivityCount {
+    /// A count of `metric` for `staff_id`.
     pub fn new(staff_id: Uuid, metric: impl Into<String>, count: i64) -> Self {
         ActivityCount {
             staff_id,
@@ -57,6 +62,7 @@ impl ActivityCount {
     }
 }
 
+/// A module's per-person work counts, read from its own schema.
 #[async_trait]
 pub trait StaffActivityPort: Send + Sync {
     /// Short stable module name (`tickets`, `orders`, `audit`).
@@ -80,6 +86,9 @@ pub struct AuditActivity {
 }
 
 impl AuditActivity {
+    /// Counts over `sources`, one [`metric::AUDIT_SOURCE_PREFIX`] metric per source plus the
+    /// [`metric::AUDIT_ACTIONS`] total. Only sources that expose [`AuditSource::sql_sources`]
+    /// contribute.
     pub fn new(sources: Vec<Arc<dyn AuditSource>>) -> Self {
         AuditActivity { sources }
     }

@@ -1,98 +1,25 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! The queue against a real database: claims, retries, leases and archiving.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a failed test should panic"
+)]
+
+mod common;
 
 use std::collections::HashMap;
-use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{TimeZone, Utc};
+use common::{TestDb, count, fast_worker, wait_for};
 use kit_jobs::{
-    Backoff, CancellationToken, Job, JobError, JobStatus, Scheduler, Worker, archive_done, enqueue,
-    get_job, reap_expired,
+    Backoff, CancellationToken, Job, JobError, JobStatus, Worker, archive_done, discard_dead,
+    enqueue, enqueue_many, get_job, reap_expired, requeue_dead,
 };
 use serde_json::json;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{PgPool, Row};
 use uuid::Uuid;
-
-struct TestDb {
-    pool: PgPool,
-    admin: PgPool,
-    name: String,
-}
-
-impl TestDb {
-    async fn new() -> Self {
-        let url = std::env::var("DATABASE_URL")
-            .unwrap_or_else(|_| "postgres://app:app_dev@127.0.0.1:5432/app_dev".into());
-        let opts = PgConnectOptions::from_str(&url).unwrap();
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(opts.clone())
-            .await
-            .unwrap();
-        let name = format!("kit_jobs_test_{}", Uuid::now_v7().simple());
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-            .execute(&admin)
-            .await
-            .unwrap();
-        let pool = PgPoolOptions::new()
-            .max_connections(16)
-            .connect_with(opts.database(&name))
-            .await
-            .unwrap();
-        kit_jobs::migrate(&pool).await.unwrap();
-        // Idempotent.
-        kit_jobs::migrate(&pool).await.unwrap();
-        Self { pool, admin, name }
-    }
-
-    async fn drop_db(self) {
-        self.pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
-            self.name
-        )))
-        .execute(&self.admin)
-        .await
-        .unwrap();
-    }
-}
-
-async fn count(pool: &PgPool, filter: &str) -> i64 {
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT count(*) FROM kit_jobs.jobs WHERE {filter}"
-    )))
-    .fetch_one(pool)
-    .await
-    .unwrap()
-    .get(0)
-}
-
-async fn wait_for<F, Fut>(what: &str, mut f: F)
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    for _ in 0..200 {
-        if f().await {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("timed out waiting for: {what}");
-}
-
-fn fast_worker(pool: &PgPool) -> Worker {
-    Worker::new(pool.clone())
-        .poll_interval(Duration::from_millis(20))
-        .reap_interval(Duration::from_millis(100))
-        .backoff(Backoff {
-            base: Duration::from_millis(10),
-            max: Duration::from_millis(40),
-        })
-        .shutdown_grace(Duration::from_secs(5))
-}
 
 #[tokio::test]
 async fn outbox_rollback_leaves_no_job() {
@@ -485,85 +412,6 @@ async fn worker_ignores_unregistered_kinds() {
 }
 
 #[tokio::test]
-async fn schedulers_dedupe_across_instances() {
-    let db = TestDb::new().await;
-    let s1 = Scheduler::new(db.pool.clone())
-        .cron("report", "*/5 * * * *")
-        .unwrap();
-    let s2 = Scheduler::new(db.pool.clone())
-        .cron("report", "*/5 * * * *")
-        .unwrap();
-    let at = Utc.with_ymd_and_hms(2030, 1, 1, 12, 0, 0).unwrap();
-    let (a, b) = tokio::join!(s1.fire("report", at), s2.fire("report", at));
-    let got = [a.unwrap(), b.unwrap()].concat();
-    assert_eq!(
-        got.iter().flatten().count(),
-        1,
-        "exactly one instance enqueues the tick"
-    );
-    let next = at + chrono::Duration::minutes(5);
-    assert!(s1.fire("report", next).await.unwrap()[0].is_some());
-    assert_eq!(count(&db.pool, "kind = 'report'").await, 2);
-    let key: String =
-        sqlx::query_scalar("SELECT dedupe_key FROM kit_jobs.jobs ORDER BY run_at LIMIT 1")
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-    assert_eq!(key, format!("sched:report:{}", at.timestamp_millis()));
-    db.drop_db().await;
-}
-
-#[tokio::test]
-async fn running_schedulers_never_double_enqueue() {
-    let db = TestDb::new().await;
-    let cancel = CancellationToken::new();
-    let mut handles = Vec::new();
-    for _ in 0..2 {
-        let s = Scheduler::new(db.pool.clone())
-            .every("tick", Duration::from_millis(100))
-            .unwrap();
-        handles.push(tokio::spawn(s.run(cancel.clone())));
-    }
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    cancel.cancel();
-    for h in handles {
-        h.await.unwrap();
-    }
-    let total = count(&db.pool, "kind = 'tick'").await;
-    let distinct: i64 = sqlx::query_scalar("SELECT count(DISTINCT run_at) FROM kit_jobs.jobs")
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-    assert!(total >= 5, "expected several ticks, got {total}");
-    assert_eq!(
-        total, distinct,
-        "each scheduled instant has exactly one job"
-    );
-    db.drop_db().await;
-}
-
-#[tokio::test]
-async fn scheduler_rejects_bad_input() {
-    let db = TestDb::new().await;
-    assert!(
-        Scheduler::new(db.pool.clone())
-            .cron("x", "not a cron")
-            .is_err()
-    );
-    assert!(
-        Scheduler::new(db.pool.clone())
-            .every("x", Duration::ZERO)
-            .is_err()
-    );
-    assert!(
-        Scheduler::new(db.pool.clone())
-            .cron("x", "0 0 3 * * *")
-            .is_ok()
-    );
-    db.drop_db().await;
-}
-
-#[tokio::test]
 async fn archive_moves_old_done_jobs_only() {
     let db = TestDb::new().await;
     let old = enqueue(&db.pool, Job::new("k", json!({})).dedupe_key("old"))
@@ -680,40 +528,6 @@ async fn a_huge_error_is_cut_and_a_zero_lease_does_not_panic() {
 }
 
 #[tokio::test]
-async fn two_tasks_of_one_kind_both_get_their_tick() {
-    let db = TestDb::new().await;
-    let make = || {
-        Scheduler::new(db.pool.clone())
-            .cron_with("report", "0 * * * *", json!({"of": "sales"}))
-            .unwrap()
-            .cron_with("report", "0 * * * *", json!({"of": "stock"}))
-            .unwrap()
-    };
-    let at = Utc.with_ymd_and_hms(2030, 1, 1, 12, 0, 0).unwrap();
-    assert_eq!(
-        make()
-            .fire("report", at)
-            .await
-            .unwrap()
-            .iter()
-            .flatten()
-            .count(),
-        2
-    );
-    assert_eq!(
-        make()
-            .fire("report", at)
-            .await
-            .unwrap()
-            .iter()
-            .flatten()
-            .count(),
-        0
-    );
-    db.drop_db().await;
-}
-
-#[tokio::test]
 async fn archiving_works_through_more_than_one_batch() {
     let db = TestDb::new().await;
     sqlx::query(
@@ -729,5 +543,129 @@ async fn archiving_works_through_more_than_one_batch() {
         .unwrap();
     assert_eq!(moved, 2500);
     assert_eq!(count(&db.pool, "true").await, 0);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_nul_byte_in_an_error_keeps_the_backoff_and_the_fatal_mark() {
+    let db = TestDb::new().await;
+    let retry = enqueue(&db.pool, Job::new("retry", json!({})))
+        .await
+        .unwrap()
+        .unwrap();
+    let fatal = enqueue(&db.pool, Job::new("fatal", json!({})))
+        .await
+        .unwrap()
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let w = Worker::new(db.pool.clone())
+        .poll_interval(Duration::from_millis(20))
+        .backoff(Backoff {
+            base: Duration::from_secs(600),
+            max: Duration::from_secs(600),
+        })
+        .register("retry", |_c, _p| async { Err(JobError::retry("a\0b")) })
+        .register("fatal", |_c, _p| async { Err(JobError::fatal("a\0b")) });
+    let h = tokio::spawn(w.run(cancel.clone()));
+    let pool = db.pool.clone();
+    wait_for("both outcomes", || async {
+        get_job(&pool, retry).await.unwrap().unwrap().status == JobStatus::Failed
+            && get_job(&pool, fatal).await.unwrap().unwrap().status == JobStatus::Dead
+    })
+    .await;
+    cancel.cancel();
+    h.await.unwrap();
+    let rec = get_job(&db.pool, retry).await.unwrap().unwrap();
+    assert!(rec.last_error.unwrap().contains("a\u{fffd}b"));
+    assert!(rec.run_at > Utc::now() + chrono::Duration::seconds(60));
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_dead_job_holds_its_key_until_requeued_or_discarded() {
+    let db = TestDb::new().await;
+    let job = || {
+        Job::new("k", json!({"n": 1}))
+            .max_attempts(3)
+            .dedupe_key("x")
+    };
+    let id = enqueue(&db.pool, job()).await.unwrap().unwrap();
+    // Only dead jobs are touched.
+    assert!(!requeue_dead(&db.pool, id, 3).await.unwrap());
+    assert!(!discard_dead(&db.pool, id).await.unwrap());
+    let kill = async || {
+        sqlx::query("UPDATE kit_jobs.jobs SET status = 'dead', attempts = max_attempts")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    };
+    kill().await;
+    assert!(enqueue(&db.pool, job()).await.unwrap().is_none());
+
+    assert!(requeue_dead(&db.pool, id, 2).await.unwrap());
+    let rec = get_job(&db.pool, id).await.unwrap().unwrap();
+    assert_eq!(rec.status, JobStatus::Queued);
+    // The count goes on, so a worker that lost the lease of attempt 3 stays recognisable.
+    assert_eq!((rec.attempts, rec.max_attempts), (3, 5));
+    let cancel = CancellationToken::new();
+    let w = fast_worker(&db.pool).register("k", |_c, _p| async { Ok(()) });
+    let h = tokio::spawn(w.run(cancel.clone()));
+    let pool = db.pool.clone();
+    wait_for("requeued job done", || async {
+        get_job(&pool, id).await.unwrap().unwrap().status == JobStatus::Done
+    })
+    .await;
+    cancel.cancel();
+    h.await.unwrap();
+
+    kill().await;
+    // Works inside the caller's transaction too.
+    let mut tx = db.pool.begin().await.unwrap();
+    assert!(discard_dead(&mut *tx, id).await.unwrap());
+    assert!(enqueue(&mut *tx, job()).await.unwrap().is_some());
+    tx.commit().await.unwrap();
+    let archived: (String, Option<String>) =
+        sqlx::query_as("SELECT status, dedupe_key FROM kit_jobs.jobs_archive WHERE id = $1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(archived, ("dead".to_owned(), Some("x".to_owned())));
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn many_jobs_are_enqueued_like_single_ones() {
+    let db = TestDb::new().await;
+    assert_eq!(enqueue_many(&db.pool, &[]).await.unwrap(), 0);
+    enqueue(&db.pool, Job::new("k", json!(0)).dedupe_key("taken"))
+        .await
+        .unwrap();
+    let at = Utc.with_ymd_and_hms(2031, 1, 2, 3, 4, 5).unwrap();
+    let jobs = [
+        Job::new("plain", json!({"n": [1, 2]})),
+        Job::new("k", json!(1)).dedupe_key("taken"),
+        Job::new("k", json!(2)).dedupe_key("twice"),
+        Job::new("k", json!(3)).dedupe_key("twice"),
+        Job::new("at", json!(4)).run_at(at).max_attempts(7),
+        Job::new("later", json!(5)).delay(Duration::from_secs(3600)),
+    ];
+    // Part of the caller's transaction, like `enqueue`.
+    let mut tx = db.pool.begin().await.unwrap();
+    assert_eq!(enqueue_many(&mut *tx, &jobs).await.unwrap(), 4);
+    tx.rollback().await.unwrap();
+    assert_eq!(count(&db.pool, "true").await, 1);
+
+    assert_eq!(enqueue_many(&db.pool, &jobs).await.unwrap(), 4);
+    for filter in [
+        "kind = 'plain' AND payload = '{\"n\": [1, 2]}' AND run_at = created_at
+             AND dedupe_key IS NULL AND status = 'queued'",
+        "dedupe_key = 'taken' AND payload = '0'",
+        "dedupe_key = 'twice'",
+        "kind = 'at' AND max_attempts = 7 AND run_at = '2031-01-02 03:04:05Z'",
+        "kind = 'later' AND run_at = created_at + interval '1 hour'",
+    ] {
+        assert_eq!(count(&db.pool, filter).await, 1, "{filter}");
+    }
     db.drop_db().await;
 }

@@ -16,6 +16,7 @@ pub struct OutOfStock;
 /// into the input slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutOfStockAt {
+    /// Index of the first pair that could not be reserved.
     pub index: usize,
 }
 
@@ -43,8 +44,10 @@ impl fmt::Debug for Replacement {
     }
 }
 
+/// Result of [`StockPort::replace_delivered`].
 #[derive(Debug)]
 pub enum ReplaceOutcome {
+    /// New items were delivered in place of the old ones.
     Replaced(Replacement),
     /// No item of the variant is left; nothing was changed.
     OutOfStock,
@@ -52,6 +55,7 @@ pub enum ReplaceOutcome {
     NothingToReplace,
 }
 
+/// Reservation, availability and replacement of inventory items.
 #[async_trait]
 pub trait StockPort: Send + Sync {
     /// Reserves one item of `variant` for `order`, until `ttl` from now, inside the caller's

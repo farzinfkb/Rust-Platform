@@ -4,8 +4,9 @@
 //! (`direct` or an authenticated HTTP(S) CONNECT relay). One `reqwest::Client`
 //! (rustls) is kept per route and connect-timeout. Idempotent requests (or ones
 //! marked [`EgressRequest::retryable`]) fail over to the next route on connect
-//! errors and timeouts; a per-route circuit breaker skips routes that keep
-//! failing to connect.
+//! errors and timeouts; a circuit breaker skips routes that keep failing to
+//! connect: a relay as a whole when the relay itself is unreachable, otherwise
+//! only the route to the one destination.
 //!
 //! ```no_run
 //! # async fn demo(cfg: kit_egress::EgressConfig) -> Result<(), Box<dyn std::error::Error>> {
@@ -23,18 +24,23 @@
 //! proxy credentials. `reqwest` errors are stripped of their URL before being
 //! returned.
 
-#![cfg_attr(test, allow(clippy::unwrap_used))]
+#![cfg_attr(
+    test,
+    allow(clippy::unwrap_used, reason = "a failed test should panic")
+)]
 
 mod body;
 mod breaker;
 mod config;
 mod egress;
+mod public;
 mod rules;
 mod secret;
 
 pub use body::{BodyError, ResponseExt};
 pub use config::{
-    BreakerConfig, ConfigError, DIRECT, DefaultRule, EgressConfig, RelayConfig, RuleConfig,
+    BreakerConfig, ConfigError, DIRECT, DefaultRule, EgressConfig, MAX_COOLDOWN_SECS, RelayConfig,
+    RuleConfig,
 };
 pub use egress::{Egress, EgressError, EgressRequest, ErrorKind, RouteHealth};
 pub use reqwest::{self, Method, Response, StatusCode, Url, header};

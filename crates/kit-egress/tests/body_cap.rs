@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, reason = "a failed test should panic")]
 
 //! `ResponseExt::bytes_capped`: announced and streamed bodies over the cap are refused.
 

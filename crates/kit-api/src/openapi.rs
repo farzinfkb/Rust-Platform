@@ -4,35 +4,42 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::access::Access;
+use crate::paths::path_params;
 use crate::route::{Api, Route};
 
 /// Document-level information.
 #[derive(Debug, Clone)]
 pub struct ApiInfo {
+    /// `info.title` of the OpenAPI document.
     pub title: &'static str,
+    /// `info.version`: the version of the described API, not of the OpenAPI format.
     pub version: &'static str,
+    /// `info.description` of the OpenAPI document.
     pub description: &'static str,
 }
 
 /// One action for the MCP server / agents, generated from the route table.
 #[derive(Debug, Clone, Serialize)]
 pub struct CatalogEntry {
+    /// Unique id of the route ([`Route::operation_id`]).
     pub operation_id: &'static str,
+    /// HTTP method in lower case.
     pub method: &'static str,
+    /// Path in axum syntax, with `{param}` segments.
     pub path: &'static str,
+    /// OpenAPI tag grouping the route.
     pub tag: &'static str,
+    /// The whole doc text of the route, not the shortened OpenAPI `summary`.
     pub summary: &'static str,
+    /// The permission the route names; `None` for public and signed-in-only routes, and for a
+    /// route that accepts several ([`Access::AnyOf`]).
     pub permission: Option<&'static str>,
+    /// The action is destructive and needs explicit confirmation.
     pub dangerous: bool,
+    /// The route accepts `Idempotency-Key`.
     pub idempotent: bool,
     /// False for routes that return secrets; the MCP generator must skip them.
     pub mcp: bool,
-}
-
-fn path_params(path: &str) -> Vec<&str> {
-    path.split('/')
-        .filter_map(|s| s.strip_prefix('{')?.strip_suffix('}'))
-        .collect()
 }
 
 fn reason(status: u16) -> &'static str {
@@ -49,6 +56,7 @@ fn reason(status: u16) -> &'static str {
         404 => "Not Found",
         409 => "Conflict",
         412 => "Precondition Failed",
+        413 => "Content Too Large",
         422 => "Unprocessable Entity",
         428 => "Precondition Required",
         429 => "Too Many Requests",
@@ -59,29 +67,19 @@ fn reason(status: u16) -> &'static str {
 impl<S: Clone + Send + Sync + 'static> Api<S> {
     /// All error codes any route declares, plus the ones the kit itself emits.
     pub fn error_codes(&self) -> BTreeSet<&'static str> {
-        let mut codes: BTreeSet<&'static str> = [
-            "not_found",
-            "not_authenticated",
-            "permission_denied",
-            "session_required",
-            "payload_too_large",
-            "csrf_failed",
-            "validation_failed",
-            "rate_limited",
-            "precondition_required",
-            "precondition_failed",
-            "idempotency_conflict",
-            "idempotency_mismatch",
-            "internal_error",
-        ]
-        .into_iter()
-        .collect();
+        // The kits' own codes also come from outside the routes (the session layer, fallbacks), so
+        // they are taken from the one list of them.
+        let mut codes: BTreeSet<&'static str> = kit_http::i18n::KIT_MESSAGES
+            .iter()
+            .map(|m| m.code)
+            .collect();
         for r in &self.routes {
             codes.extend(r.errors.iter().map(|e| e.code));
         }
         codes
     }
 
+    /// Every route as a [`CatalogEntry`], in registration order, including those hidden from MCP.
     pub fn catalog(&self) -> Vec<CatalogEntry> {
         self.routes
             .iter()
@@ -121,11 +119,12 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
         let mut perms: BTreeSet<&'static str> = BTreeSet::new();
 
         for r in &self.routes {
-            if let Access::Perm(p) = r.access {
-                perms.insert(p);
-            }
+            perms.extend(r.access.permissions());
             let op = operation(r, &mut generator);
-            let item = paths.entry(r.path.to_string()).or_insert_with(|| json!({}));
+            // OpenAPI has no catch-all segment: `{*rest}` is documented as the parameter `rest`.
+            let item = paths
+                .entry(r.path.replace("{*", "{"))
+                .or_insert_with(|| json!({}));
             item[r.method.lower()] = op;
         }
 
@@ -219,6 +218,76 @@ fn replace_in_examples(v: &mut Value, texts: &[(&str, &str)], inside: bool) {
     }
 }
 
+/// The error responses: the declared ones and those the route's settings imply.
+fn add_errors<S>(r: &Route<S>, responses: &mut Map<String, Value>) {
+    let mut statuses: Vec<u16> = r.errors.iter().map(|e| e.status).collect();
+    match r.access {
+        Access::Public => {}
+        Access::Authenticated => statuses.push(401),
+        Access::Perm(_) | Access::AnyOf(_) => statuses.extend([401, 403]),
+    }
+    if r.body.is_some() {
+        statuses.push(413);
+    }
+    // A query that cannot be read is refused like a body, a malformed Idempotency-Key even where the
+    // header is optional.
+    let validates = r.body.is_some() || r.query.is_some() || r.idempotent || r.idempotency_required;
+    if validates {
+        statuses.push(422);
+    }
+    if r.needs_csrf() {
+        statuses.push(403);
+    }
+    if r.if_match {
+        statuses.extend([412, 428]);
+    } else if r.if_match_optional {
+        statuses.push(412);
+    }
+    statuses.sort_unstable();
+    statuses.dedup();
+    for st in statuses {
+        let mut codes: Vec<&str> = r
+            .errors
+            .iter()
+            .filter(|e| e.status == st)
+            .map(|e| e.code)
+            .collect();
+        match st {
+            401 if r.access != Access::Public => codes.push("not_authenticated"),
+            403 if matches!(r.access, Access::Perm(_) | Access::AnyOf(_)) => {
+                codes.push("permission_denied");
+            }
+            403 if r.access == Access::Authenticated => codes.push("session_required"),
+            _ => {}
+        }
+        if st == 403 && r.needs_csrf() {
+            codes.push("csrf_failed");
+        }
+        if st == 413 && r.body.is_some() {
+            codes.push("payload_too_large");
+        }
+        if st == 422 && validates {
+            codes.push("validation_failed");
+        }
+        if st == 412 && (r.if_match || r.if_match_optional) {
+            codes.push("precondition_failed");
+        }
+        if st == 428 && r.if_match {
+            codes.push("precondition_required");
+        }
+        let mut seen = BTreeSet::new();
+        codes.retain(|c| seen.insert(*c));
+        let mut resp = json!({
+            "description": reason(st),
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+        });
+        if !codes.is_empty() {
+            resp["x-error-codes"] = json!(codes);
+        }
+        responses.insert(st.to_string(), resp);
+    }
+}
+
 fn operation<S>(r: &Route<S>, g: &mut schemars::SchemaGenerator) -> Value {
     let mut params: Vec<Value> = path_params(r.path)
         .into_iter()
@@ -243,7 +312,7 @@ fn operation<S>(r: &Route<S>, g: &mut schemars::SchemaGenerator) -> Value {
         }
     }
     params.push(json!({"$ref": "#/components/parameters/AcceptLanguage"}));
-    if r.method.changes() {
+    if r.needs_csrf() {
         params.push(json!({"$ref": "#/components/parameters/CsrfToken"}));
     }
     if r.if_match {
@@ -298,61 +367,7 @@ fn operation<S>(r: &Route<S>, g: &mut schemars::SchemaGenerator) -> Value {
         responses.insert("304".into(), json!({"description": reason(304)}));
     }
 
-    let mut statuses: Vec<u16> = r.errors.iter().map(|e| e.status).collect();
-    match r.access {
-        Access::Public => {}
-        Access::Authenticated => statuses.push(401),
-        Access::Perm(_) => statuses.extend([401, 403]),
-    }
-    if r.body.is_some() || r.idempotency_required {
-        statuses.push(422);
-    }
-    if r.method.changes() {
-        statuses.push(403);
-    }
-    if r.if_match {
-        statuses.extend([412, 428]);
-    } else if r.if_match_optional {
-        statuses.push(412);
-    }
-    statuses.sort_unstable();
-    statuses.dedup();
-    for st in statuses {
-        let mut codes: Vec<&str> = r
-            .errors
-            .iter()
-            .filter(|e| e.status == st)
-            .map(|e| e.code)
-            .collect();
-        match st {
-            401 if r.access != Access::Public => codes.push("not_authenticated"),
-            403 if matches!(r.access, Access::Perm(_)) => codes.push("permission_denied"),
-            403 if r.access == Access::Authenticated => codes.push("session_required"),
-            _ => {}
-        }
-        if st == 403 && r.method.changes() {
-            codes.push("csrf_failed");
-        }
-        if st == 422 && (r.body.is_some() || r.idempotency_required) {
-            codes.push("validation_failed");
-        }
-        if st == 412 && (r.if_match || r.if_match_optional) {
-            codes.push("precondition_failed");
-        }
-        if st == 428 && r.if_match {
-            codes.push("precondition_required");
-        }
-        let mut seen = BTreeSet::new();
-        codes.retain(|c| seen.insert(*c));
-        let mut resp = json!({
-            "description": reason(st),
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
-        });
-        if !codes.is_empty() {
-            resp["x-error-codes"] = json!(codes);
-        }
-        responses.insert(st.to_string(), resp);
-    }
+    add_errors(r, &mut responses);
 
     let (summary, split) = split_doc(r.summary);
     let description = r.description.map(str::to_owned).or(split);
@@ -366,7 +381,7 @@ fn operation<S>(r: &Route<S>, g: &mut schemars::SchemaGenerator) -> Value {
             Access::Public => json!([]),
             // The access layer refuses API tokens here (403 `session_required`).
             Access::Authenticated => json!([{"session": []}]),
-            Access::Perm(_) => json!([{"session": []}, {"bearer": []}]),
+            Access::Perm(_) | Access::AnyOf(_) => json!([{"session": []}, {"bearer": []}]),
         },
     });
     if let Some(d) = description {
@@ -375,8 +390,11 @@ fn operation<S>(r: &Route<S>, g: &mut schemars::SchemaGenerator) -> Value {
     if let Some(b) = r.body {
         op["requestBody"] = json!({"required": !r.body_optional, "content": {"application/json": {"schema": b(g)}}});
     }
-    if let Access::Perm(p) = r.access {
-        op["x-permissions"] = json!([p]);
+    match r.access {
+        Access::Perm(p) => op["x-permissions"] = json!([p]),
+        // Its own key: a reader of `x-permissions` takes every name there as required.
+        Access::AnyOf(any) => op["x-permissions-any"] = json!(any),
+        Access::Public | Access::Authenticated => {}
     }
     if !r.mcp {
         op["x-mcp"] = json!(false);
@@ -390,13 +408,28 @@ fn operation<S>(r: &Route<S>, g: &mut schemars::SchemaGenerator) -> Value {
 /// Longest `summary`, in characters; longer clauses are cut on a word boundary with `…`.
 const SUMMARY_MAX: usize = 80;
 
+/// Whether the text before a `. ` ends in an abbreviation, so the dot does not end the sentence.
+fn ends_in_abbreviation(before: &str) -> bool {
+    let word = before
+        .rsplit(|c: char| c.is_whitespace() || c == '(')
+        .next()
+        .unwrap_or_default();
+    ["e.g", "i.e", "etc", "vs", "cf", "approx"]
+        .iter()
+        .any(|a| word.eq_ignore_ascii_case(a))
+}
+
 /// Splits a route's doc text into an OpenAPI `summary` (its first sentence or clause, short) and a
 /// `description` (the whole text, only when it says more than the summary).
 pub(crate) fn split_doc(text: &str) -> (String, Option<String>) {
     let text = text.trim();
     let cut = [". ", "; ", ": "]
         .iter()
-        .filter_map(|sep| text.find(sep))
+        .filter_map(|sep| {
+            text.match_indices(sep)
+                .map(|(i, _)| i)
+                .find(|&i| *sep != ". " || !ends_in_abbreviation(&text[..i]))
+        })
         .min()
         .unwrap_or(text.len());
     let mut summary = text[..cut].trim_end_matches('.').trim_end().to_owned();
@@ -447,6 +480,22 @@ mod split_tests {
         assert_eq!(split_doc(t).0, "Rotate the key");
         let t = "Export: a CSV of every order";
         assert_eq!(split_doc(t).0, "Export");
+    }
+
+    #[test]
+    fn an_abbreviation_does_not_end_the_summary() {
+        let t = "Filter by state, e.g. paid orders (i.e. settled). Newest first";
+        assert_eq!(
+            split_doc(t),
+            (
+                "Filter by state, e.g. paid orders (i.e. settled)".into(),
+                Some(t.into())
+            )
+        );
+        assert_eq!(
+            split_doc("Rotate every key. Old ones stop").0,
+            "Rotate every key"
+        );
     }
 
     #[test]

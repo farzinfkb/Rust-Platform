@@ -8,7 +8,10 @@ use reqwest::Response;
 pub enum BodyError {
     /// The body is (or announced it would be) larger than the cap.
     #[error("response body larger than {max} bytes")]
-    TooLarge { max: usize },
+    TooLarge {
+        /// The cap that was passed in, in bytes.
+        max: usize,
+    },
     /// The connection failed while reading the body.
     #[error("reading the response body failed")]
     Read(#[source] reqwest::Error),

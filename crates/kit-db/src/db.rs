@@ -9,6 +9,17 @@ use crate::{Error, Result};
 pub const DEFAULT_DATABASE_URL: &str = "postgres://app:app_dev@127.0.0.1:5432/app_dev";
 
 /// Thin wrapper around a Postgres connection pool.
+///
+/// ```no_run
+/// use kit_db::{Db, SessionTimeouts, database_url};
+///
+/// # async fn run() -> kit_db::Result<()> {
+/// let db = Db::connect_with(&database_url(false)?, 10, SessionTimeouts::RECOMMENDED).await?;
+/// kit_db::sqlx::query("SELECT 1").execute(db.pool()).await?;
+/// db.close().await;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone)]
 pub struct Db {
     pool: PgPool,
@@ -55,7 +66,7 @@ impl SessionTimeouts {
             ),
         ]
         .into_iter()
-        .filter_map(|(name, d)| d.map(|d| (name, d.as_millis())))
+        .filter_map(|(name, d)| d.map(|d| (name, millis(d))))
     }
 
     fn sql(&self, local: bool) -> String {
@@ -78,13 +89,21 @@ impl SessionTimeouts {
     }
 }
 
+/// Whole milliseconds, rounded up: Postgres reads 0 as "no limit", so only zero may become 0.
+pub(crate) fn millis(d: Duration) -> u128 {
+    d.as_nanos().div_ceil(1_000_000)
+}
+
 impl Db {
-    /// Connects a pool of at most `max_conns` connections, without session limits.
+    /// Connects a pool of at most `max_conns` connections (0 counts as 1), without session limits.
+    ///
+    /// Getting a connection, here and later from the pool, takes at most 10 s; then it fails with
+    /// `sqlx::Error::PoolTimedOut`. So a request that finds every connection busy waits that long.
     pub async fn connect(url: &str, max_conns: u32) -> Result<Self> {
         Self::connect_with(url, max_conns, SessionTimeouts::NONE).await
     }
 
-    /// Connects a pool whose connections all start with `timeouts` (set right after connecting).
+    /// [`Db::connect`] with `timeouts` set on every connection right after connecting.
     pub async fn connect_with(
         url: &str,
         max_conns: u32,
@@ -130,6 +149,7 @@ impl Db {
         Self { pool }
     }
 
+    /// The underlying sqlx pool.
     #[must_use]
     pub fn pool(&self) -> &PgPool {
         &self.pool

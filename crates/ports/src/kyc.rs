@@ -1,7 +1,7 @@
 //! Customer identity-verification level (implemented by `mod-kyc`).
 //!
-//! Other modules ask for the level when they gate an action (wallet top-ups, large payments,
-//! decisions §44); they never read the `kyc` schema.
+//! Other modules ask for the level when they gate an action (wallet top-ups, large
+//! payments); they never read the `kyc` schema.
 
 use async_trait::async_trait;
 
@@ -14,6 +14,7 @@ pub const LEVEL_PENDING: u8 = 1;
 /// Identity verified (automatically or by staff).
 pub const LEVEL_VERIFIED: u8 = 2;
 
+/// Read access to identity verification.
 #[async_trait]
 pub trait KycPort: Send + Sync {
     /// The user's verification level, 0 to 2. A rejected submission is level 0 again; a user who

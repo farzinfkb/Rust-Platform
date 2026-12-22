@@ -19,14 +19,21 @@ pub enum DeliveryKind {
     Service,
 }
 
+/// The type of an input field, which decides how a form renders it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum InputKind {
+    /// A single line of free text.
     Text,
+    /// An e-mail address.
     Email,
+    /// A phone number.
     Phone,
+    /// A password; the form should hide what is typed.
     Password,
+    /// Free text over several lines.
     Textarea,
+    /// One of the choices listed in the field's `options`.
     Select,
 }
 
@@ -37,7 +44,9 @@ pub struct InputField {
     pub key: String,
     /// Label in the request's language.
     pub label: String,
+    /// The type of the field.
     pub kind: InputKind,
+    /// The customer must fill in this field.
     pub required: bool,
     /// Choices for `select`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -49,21 +58,27 @@ pub struct InputField {
 /// One variant as the cart sees it, priced now.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VariantQuote {
+    /// The quoted variant.
     pub variant_id: Uuid,
+    /// The product the variant belongs to.
     pub product_id: Uuid,
+    /// The product's slug.
     pub product_slug: String,
     /// The product's category (voucher scope, reports).
     pub category_id: Option<Uuid>,
     /// Product name + variant label in Persian (snapshot on the order line).
     pub title: String,
+    /// Image to show for the line, if the product has one.
     pub image: Option<String>,
     /// What the customer pays per unit now (special price when active), IRR.
     pub unit_price: Money,
     /// Regular price before the special, IRR (equals `unit_price` when no special).
     pub list_price: Money,
+    /// How the variant is delivered after payment.
     pub delivery: DeliveryKind,
     /// Promised delivery time after payment, in hours.
     pub eta_hours: Option<i32>,
+    /// Fields the customer has to fill in for each order line.
     pub inputs: Vec<InputField>,
     /// False when the product or variant is hidden, unpriced or not orderable.
     pub orderable: bool,
@@ -81,6 +96,7 @@ pub struct VariantQuote {
     pub channel: Option<String>,
 }
 
+/// Server-side pricing of variants for carts and orders.
 #[async_trait]
 pub trait CatalogPort: Send + Sync {
     /// Quotes the given variants; unknown ids are missing from the result.
@@ -94,8 +110,11 @@ pub trait CatalogPort: Send + Sync {
 /// Display names of a variant for staff screens (Persian).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VariantName {
+    /// The named variant.
     pub variant_id: Uuid,
+    /// The product the variant belongs to.
     pub product_id: Uuid,
+    /// Name of the product.
     pub product_name: String,
     /// Empty when the product has a single unlabelled variant.
     pub variant_label: String,
@@ -116,9 +135,11 @@ pub trait VariantNamePort: Send + Sync {
 /// A product's display name and slug for lists in other modules (reviews).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProductName {
+    /// The named product.
     pub product_id: Uuid,
     /// In the request's language, falling back to Persian when that translation is empty.
     pub name: String,
+    /// The product's slug.
     pub slug: String,
 }
 
@@ -147,7 +168,7 @@ pub trait ProductNamePort: Send + Sync {
 
 // ------------------------------------------------------------------ slug history
 
-/// A storefront slug that resolved to a public item (SEO-11).
+/// A storefront slug that resolved to a public item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlugMatch {
     /// The item's slug now. Equal to the asked slug when nothing moved.
@@ -191,8 +212,12 @@ pub trait SlugResolvePort: Send + Sync {
 /// discount; `None` = fall back to retail) and what a retail customer pays now.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ResellerOffer {
+    /// The offered variant.
     pub variant_id: Uuid,
+    /// The reseller price in rials before the tier discount; absent when the retail price applies
+    /// instead.
     pub reseller_price: Option<Money>,
+    /// What a retail customer pays now, in rials.
     pub retail_price: Money,
 }
 
@@ -200,56 +225,89 @@ pub struct ResellerOffer {
 /// visible to resellers) are in `offers`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ResellerProductCard {
+    /// Product id.
     pub id: Uuid,
+    /// Product slug.
     pub slug: String,
+    /// Product name in the request's language.
     pub name: String,
+    /// Image of the product; absent when it has none.
     pub image: Option<String>,
+    /// Slug of the product's category.
     pub category_slug: String,
+    /// The variants of the product that are offered to resellers.
     pub offers: Vec<ResellerOffer>,
 }
 
+/// One choice on a variant axis of a product.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ResellerAxisValue {
+    /// Value id, as listed in a variant's `axis_value_ids`.
     pub id: Uuid,
+    /// Name of the choice.
     pub name: String,
 }
 
+/// A dimension along which the variants of a product differ, used to build a selector.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ResellerAxis {
+    /// Axis id.
     pub id: Uuid,
+    /// Name of the axis.
     pub name: String,
+    /// The choices on this axis.
     pub values: Vec<ResellerAxisValue>,
 }
 
 /// An offered variant of a product.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ResellerVariant {
+    /// Variant id.
     pub id: Uuid,
+    /// Stock keeping unit, when the variant has one.
     pub sku: Option<String>,
+    /// Display label of the variant.
     pub label: String,
     /// Axis value ids in axis priority order (cascading selector).
     pub axis_value_ids: Vec<Uuid>,
+    /// Reseller and retail prices of the variant.
     pub offer: ResellerOffer,
+    /// How the variant is delivered after payment.
     pub delivery: DeliveryKind,
+    /// Promised delivery time after payment, in hours.
     pub eta_hours: Option<i32>,
+    /// Free text about the delivery time.
     pub eta_note: String,
 }
 
+/// A product of the reseller catalog with its offered variants.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ResellerProduct {
+    /// Product id.
     pub id: Uuid,
+    /// Product slug.
     pub slug: String,
+    /// Product name.
     pub name: String,
+    /// Short description of the product.
     pub short_description: String,
+    /// Full description of the product.
     pub description: String,
+    /// Images of the product.
     pub images: Vec<String>,
+    /// Slug of the product's category.
     pub category_slug: String,
+    /// Name of the product's category.
     pub category_name: String,
+    /// Variant axes, in the order used by each variant's `axis_value_ids`.
     pub axes: Vec<ResellerAxis>,
+    /// The variants offered to resellers.
     pub variants: Vec<ResellerVariant>,
+    /// Fields to fill in for each order line of this product.
     pub input_fields: Vec<InputField>,
 }
 
+/// Filters and paging for [`ResellerCatalogPort::list`].
 #[derive(Debug, Clone, Default)]
 pub struct ResellerListQuery {
     /// Words matched against names, labels and SKUs.
@@ -260,13 +318,18 @@ pub struct ResellerListQuery {
     pub only: Option<Vec<Uuid>>,
     /// These products come first (e.g. the starred ones), then the catalog order.
     pub first: Vec<Uuid>,
+    /// Maximum number of products to return.
     pub limit: i64,
+    /// Number of matching products to skip.
     pub offset: i64,
 }
 
+/// One page of the reseller catalog list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ResellerPage {
+    /// Number of products matching the query, across all pages.
     pub total: i64,
+    /// The products on this page.
     pub items: Vec<ResellerProductCard>,
 }
 
@@ -274,6 +337,7 @@ pub struct ResellerPage {
 /// variants. Texts come in the request's language. Implemented by mod-catalog.
 #[async_trait]
 pub trait ResellerCatalogPort: Send + Sync {
+    /// The offered products that match `q`, one page at a time.
     async fn list(
         &self,
         conn: &mut PgConnection,

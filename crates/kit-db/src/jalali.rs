@@ -13,8 +13,11 @@ const BREAKS: [i64; 20] = [
 /// A Jalali calendar date.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct JalaliDate {
+    /// Jalali year, such as 1405.
     pub year: i32,
+    /// Month, 1 (Farvardin) to 12 (Esfand).
     pub month: u32,
+    /// Day of the month, starting at 1.
     pub day: u32,
 }
 
@@ -58,12 +61,14 @@ fn cal(jy: i64) -> Option<Cal> {
     Some(Cal { leap, gy, march })
 }
 
-/// Whether the Jalali year is a leap year (Esfand has 30 days).
+/// Whether the Jalali year is a leap year (Esfand has 30 days); `None` outside -61..=3177.
 pub fn is_leap(year: i32) -> Option<bool> {
     cal(year as i64).map(|c| c.leap == 0)
 }
 
-/// Days in a Jalali month: 31 for months 1..=6, 30 for 7..=11, Esfand 29 or 30.
+/// Days in a Jalali month: 31 for months 1..=6, 30 for 7..=11, Esfand 29 or 30. `None` for a month
+/// outside 1..=12 and for Esfand of a year outside -61..=3177; the other months do not depend on the
+/// year, which is then not checked.
 pub fn month_len(year: i32, month: u32) -> Option<u32> {
     match month {
         1..=6 => Some(31),
@@ -114,12 +119,13 @@ pub fn from_gregorian(g: NaiveDate) -> Option<JalaliDate> {
     })
 }
 
-/// First day (as a Gregorian date) of the Jalali month after `(year, month)`.
+/// First day (as a Gregorian date) of the Jalali month after `(year, month)`. `None` for a month
+/// outside 1..=12 and when that next month is in a year outside -61..=3177.
 pub fn next_month_start(year: i32, month: u32) -> Option<NaiveDate> {
-    let (y, m) = if month == 12 {
-        (year + 1, 1)
-    } else {
-        (year, month + 1)
+    let (y, m) = match month {
+        1..=11 => (year, month + 1),
+        12 => (year.checked_add(1)?, 1),
+        _ => return None,
     };
     to_gregorian(JalaliDate {
         year: y,
@@ -130,7 +136,11 @@ pub fn next_month_start(year: i32, month: u32) -> Option<NaiveDate> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        reason = "a failed test should panic"
+    )]
     use super::*;
 
     fn g(y: i32, m: u32, d: u32) -> NaiveDate {
@@ -192,5 +202,25 @@ mod tests {
         assert_eq!(next_month_start(1402, 12), Some(g(2024, 3, 20)));
         assert_eq!(next_month_start(1405, 6), Some(g(2026, 9, 23)));
         assert_eq!(next_month_start(1405, 7), Some(g(2026, 10, 23)));
+    }
+
+    #[test]
+    fn what_is_out_of_range_is_none() {
+        for (year, month) in [
+            (i32::MAX, 12),
+            (i32::MAX, 1),
+            (i32::MIN, 1),
+            (3177, 12),
+            (1405, 0),
+            (1405, 13),
+            (1405, u32::MAX),
+        ] {
+            assert_eq!(next_month_start(year, month), None, "{year}/{month}");
+        }
+        assert!(next_month_start(3177, 11).is_some());
+        assert!(next_month_start(-61, 1).is_some());
+        assert_eq!((is_leap(-62), is_leap(3178)), (None, None));
+        assert_eq!((month_len(3178, 12), month_len(1405, 13)), (None, None));
+        assert_eq!(month_len(3178, 1), Some(31));
     }
 }

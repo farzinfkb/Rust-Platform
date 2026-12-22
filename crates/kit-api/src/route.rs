@@ -2,18 +2,28 @@ use axum::{Router, middleware, routing::MethodRouter};
 use schemars::{JsonSchema, Schema, SchemaGenerator, generate::SchemaSettings};
 use serde_json::Value;
 
-use crate::access::{self, Access};
+use crate::{
+    access::{self, Access},
+    paths,
+};
 
+/// HTTP method of a route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Method {
+    /// `GET`: the only method treated as read-only.
     Get,
+    /// `POST`: a new [`Route`] with it answers 201 by default.
     Post,
+    /// `PUT`.
     Put,
+    /// `PATCH`.
     Patch,
+    /// `DELETE`: a new [`Route`] with it is marked dangerous by default.
     Delete,
 }
 
 impl Method {
+    /// The lower-case name, as used for OpenAPI path item keys.
     pub fn lower(self) -> &'static str {
         match self {
             Method::Get => "get",
@@ -24,6 +34,8 @@ impl Method {
         }
     }
 
+    /// Whether the method changes state (anything but `GET`); such routes document the CSRF header
+    /// and a 403 `csrf_failed`, unless [`Route::no_csrf`] says otherwise.
     pub fn changes(self) -> bool {
         self != Method::Get
     }
@@ -33,40 +45,67 @@ impl Method {
 pub type SchemaRef = fn(&mut SchemaGenerator) -> Schema;
 
 /// Shorthand to reference a type's schema: `schema::<T>`.
-pub fn schema<T: JsonSchema>(g: &mut SchemaGenerator) -> Schema {
+pub(crate) fn schema<T: JsonSchema>(g: &mut SchemaGenerator) -> Schema {
     g.subschema_for::<T>()
 }
 
 /// An error a route may return.
 #[derive(Debug, Clone, Copy)]
 pub struct ErrorSpec {
+    /// HTTP status of the error response.
     pub status: u16,
+    /// Stable machine-readable code, listed under that status and in the `ErrorCode` enum.
     pub code: &'static str,
 }
 
 /// One endpoint, declared once.
+///
+/// ```
+/// use axum::routing::get;
+/// use kit_api::{Access, Api, Method, Route};
+///
+/// let ping: Route<()> = Route::new(
+///     Method::Get,
+///     "/api/v1/ping",
+///     "ping",
+///     Access::Public,
+///     get(|| async { "pong" }),
+/// )
+/// .doc("health", "Check that the server answers")
+/// .returns::<String>(200, || serde_json::json!("pong"));
+///
+/// assert!(Api::new().module(vec![ping]).validate().is_ok());
+/// ```
 pub struct Route<S> {
+    /// HTTP method; together with `path` it must be unique.
     pub method: Method,
-    /// axum path syntax, e.g. `/api/v1/products/{id}`.
+    /// axum path syntax, e.g. `/api/v1/products/{id}`. OpenAPI shows a catch-all `{*rest}` as
+    /// `{rest}`.
     pub path: &'static str,
     /// Stable, unique, camelCase.
     pub operation_id: &'static str,
+    /// OpenAPI tag grouping the route; [`Api::validate`] rejects an empty one.
     pub tag: &'static str,
     /// The `.doc` text. OpenAPI shows its first clause as `summary` and the whole text as
     /// `description`; MCP tools show the whole text.
     pub summary: &'static str,
     /// Long description set with [`Route::describe`]; wins over the `.doc` text in OpenAPI.
     pub description: Option<&'static str>,
+    /// Who may call the route; enforced by [`Api::router`].
     pub access: Access,
+    /// Query string type; OpenAPI lists each of its properties as a separate parameter.
     pub query: Option<SchemaRef>,
+    /// JSON request body type; `None` when the route reads no body.
     pub body: Option<SchemaRef>,
     /// The body may be omitted (the handler treats no body as the defaults).
     pub body_optional: bool,
-    /// Success status (200/201/202/204) and its body schema (None for 204).
+    /// Success status (200, 201, 202, 204 or 302) and its body schema (none for 204 and 302).
     pub status: u16,
+    /// Success body type; `None` when there is no body.
     pub response: Option<SchemaRef>,
     /// Example of the success body; required for every route with a body (FrontEnd builds mocks).
     pub example: Option<fn() -> Value>,
+    /// The route's own error responses, see [`Route::errors`].
     pub errors: &'static [ErrorSpec],
     /// Accepts `Idempotency-Key`.
     pub idempotent: bool,
@@ -86,6 +125,9 @@ pub struct Route<S> {
     pub stream: bool,
     /// The success body is a `text/csv` file download; `example` is a short sample of its text.
     pub csv: bool,
+    /// False when the host's CSRF check lets the route through, see [`Route::no_csrf`].
+    pub csrf: bool,
+    /// The axum handler for `method`; [`Api::router`] wraps it in the access check.
     pub handler: MethodRouter<S>,
 }
 
@@ -122,10 +164,12 @@ impl<S> Route<S> {
             mcp: true,
             stream: false,
             csv: false,
+            csrf: true,
             handler,
         }
     }
 
+    /// Sets the OpenAPI tag and the doc text (`summary`); [`Api::validate`] requires both.
     #[must_use]
     pub fn doc(mut self, tag: &'static str, summary: &'static str) -> Self {
         self.tag = tag;
@@ -140,12 +184,15 @@ impl<S> Route<S> {
         self
     }
 
+    /// Declares the query string type `T`.
     #[must_use]
     pub fn query<T: JsonSchema>(mut self) -> Self {
         self.query = Some(schema::<T>);
         self
     }
 
+    /// Declares a required JSON request body of type `T`; 413 `payload_too_large` and 422
+    /// `validation_failed` are documented with it.
     #[must_use]
     pub fn body<T: JsonSchema>(mut self) -> Self {
         self.body = Some(schema::<T>);
@@ -160,6 +207,7 @@ impl<S> Route<S> {
         self
     }
 
+    /// Declares the success status, the JSON body type `T` and an example of that body.
     #[must_use]
     pub fn returns<T: JsonSchema>(mut self, status: u16, example: fn() -> Value) -> Self {
         self.status = status;
@@ -190,6 +238,7 @@ impl<S> Route<S> {
         self
     }
 
+    /// The success answer is `204 No Content`.
     #[must_use]
     pub fn no_content(mut self) -> Self {
         self.status = 204;
@@ -206,12 +255,17 @@ impl<S> Route<S> {
         self
     }
 
+    /// Sets the route's own error responses, replacing earlier ones. Those implied by access, body
+    /// and precondition flags are documented without being listed here.
     #[must_use]
     pub fn errors(mut self, errors: &'static [ErrorSpec]) -> Self {
         self.errors = errors;
         self
     }
 
+    /// Documents an optional `Idempotency-Key` header, with 422 `validation_failed` for a malformed
+    /// key. The handler implements the behaviour (see
+    /// [`crate::idempotency`]).
     #[must_use]
     pub fn idempotent(mut self) -> Self {
         self.idempotent = true;
@@ -235,6 +289,8 @@ impl<S> Route<S> {
         self
     }
 
+    /// Documents a required `If-Match` header with 412 and 428 answers. The handler does the
+    /// comparison.
     #[must_use]
     pub fn if_match(mut self) -> Self {
         self.if_match = true;
@@ -249,6 +305,7 @@ impl<S> Route<S> {
         self
     }
 
+    /// Overrides whether the action is destructive (by default only `DELETE` routes are).
     #[must_use]
     pub fn dangerous(mut self, yes: bool) -> Self {
         self.dangerous = yes;
@@ -262,9 +319,37 @@ impl<S> Route<S> {
         self.mcp = false;
         self
     }
+
+    /// The request proves itself with something no browser adds on its own (a signed token in the
+    /// path, a webhook signature), so it carries no CSRF header. This is documentation: the host's
+    /// CSRF middleware has to let the path through as well.
+    #[must_use]
+    pub fn no_csrf(mut self) -> Self {
+        self.csrf = false;
+        self
+    }
+
+    pub(crate) fn needs_csrf(&self) -> bool {
+        self.csrf && self.method.changes()
+    }
 }
 
 /// The whole API: all modules' routes.
+///
+/// ```
+/// use kit_api::{Api, ApiInfo};
+///
+/// let api: Api<()> = Api::new().module(Vec::new());
+/// api.validate()?;
+/// let document = api.openapi(&ApiInfo {
+///     title: "Example",
+///     version: "1.0.0",
+///     description: "",
+/// });
+/// let router = api.router();
+/// assert_eq!(document["openapi"], "3.1.0");
+/// # Ok::<(), String>(())
+/// ```
 pub struct Api<S> {
     pub(crate) routes: Vec<Route<S>>,
     /// Components replaced when the document is built (see [`Api::key_component`]).
@@ -280,6 +365,7 @@ impl<S: Clone + Send + Sync + 'static> Default for Api<S> {
 }
 
 impl<S: Clone + Send + Sync + 'static> Api<S> {
+    /// An API without routes.
     pub fn new() -> Self {
         Self {
             routes: Vec::new(),
@@ -312,7 +398,15 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
         self
     }
 
-    /// Checks invariants the contract depends on; call in a test and at startup.
+    /// Checks invariants the contract depends on; call in a test and at startup, before
+    /// [`Api::router`].
+    ///
+    /// # Errors
+    ///
+    /// A text naming the first route at fault: a repeated `operationId` or method and path, a path
+    /// the router does not take, two paths it cannot tell apart (`/a/{id}` and `/a/{slug}`), a
+    /// response without an example, a missing tag or summary, or a misplaced
+    /// [`conditional_get`](Route::conditional_get).
     pub fn validate(&self) -> Result<(), String> {
         let mut ids = std::collections::BTreeSet::new();
         let mut keys = std::collections::BTreeSet::new();
@@ -339,11 +433,16 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
                 ));
             }
         }
-        Ok(())
+        paths::check(self.routes.iter().map(|r| r.path))
     }
 
     /// The axum router with per-route access checks. The auth layer that inserts
     /// [`crate::Principal`] must wrap this router.
+    ///
+    /// # Panics
+    ///
+    /// When axum refuses a path, two paths conflict or a method and path repeat;
+    /// [`Api::validate`] reports these as errors.
     pub fn router(&self) -> Router<S> {
         let mut router = Router::new();
         for r in &self.routes {

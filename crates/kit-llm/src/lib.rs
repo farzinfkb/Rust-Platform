@@ -1,11 +1,18 @@
-//! LLM provider client behind [`ports::llm::LlmPort`] (decisions §110, INT-21).
+//! LLM provider client behind [`ports::llm::LlmPort`].
 //!
 //! Two provider kinds, chosen by `LLM_PROVIDER`:
 //!
 //! * `anthropic`: `POST {base}/v1/messages` (`x-api-key`, `anthropic-version`). Structured output
-//!   goes in `output_config.format`.
+//!   goes in `output_config.format`. The temperature is not sent: current models refuse it. Thinking counts
+//!   towards the token limit; `LLM_EFFORT` says how much of it to do.
 //! * `openai_compatible`: `POST {base}/chat/completions` (`Authorization: Bearer`), the shape
 //!   most hosted and self-hosted gateways speak. Structured output goes in `response_format`.
+//!
+//! Structured output is strict. Give [`LlmRequest::response_format`] a schema in which **every**
+//! object, nested ones included, has `additionalProperties: false` and lists all of its properties
+//! in `required` (an optional value is a required one that may be `null`). `openai_compatible` needs
+//! both, `anthropic` at least the first. The schema is not checked here: the provider refuses a bad
+//! one, usually with [`LlmError::Provider`] of status 400.
 //!
 //! Every call goes through [`kit_egress::Egress`], so the destination host follows the egress
 //! rules (a relay for filtered hosts, `APP_EGRESS_FILE`). Safety properties:
@@ -18,7 +25,10 @@
 //!   an answer or a provider error body;
 //! * no retry: a completion is not idempotent, the caller decides.
 
-#![cfg_attr(test, allow(clippy::unwrap_used))]
+#![cfg_attr(
+    test,
+    allow(clippy::unwrap_used, reason = "a failed test should panic")
+)]
 
 use std::{sync::Arc, time::Duration, time::Instant};
 
@@ -30,23 +40,35 @@ use ports::llm::{
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
-pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-5-5";
+/// Model used for the `anthropic` provider when `LLM_MODEL` is unset.
+pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-5-6";
+/// API root used for the `anthropic` provider when `LLM_BASE_URL` is unset.
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
+/// Per-request timeout, in seconds, when `LLM_TIMEOUT_SECS` is unset.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
+/// Cap on calls in flight when `LLM_MAX_CONCURRENT` is unset.
 pub const DEFAULT_MAX_CONCURRENT: usize = 4;
 /// Largest provider answer read into memory.
 const MAX_ANSWER_BYTES: usize = 1 << 20;
 /// Largest prompt accepted, in characters (a guard against a runaway caller).
 pub const MAX_PROMPT_CHARS: usize = 200_000;
 
+/// The values of `LLM_EFFORT`. Not every model takes the last two.
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// The wire protocol spoken to the model provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provider {
+    /// The Anthropic Messages API.
     Anthropic,
+    /// A chat completions API in the OpenAI format, hosted or self-hosted.
     OpenAiCompatible,
 }
 
 impl Provider {
+    /// Reads `anthropic` or `openai_compatible`, ignoring case and surrounding whitespace; `None`
+    /// for anything else.
     pub fn parse(s: &str) -> Option<Provider> {
         match s.trim().to_ascii_lowercase().as_str() {
             "anthropic" => Some(Provider::Anthropic),
@@ -56,14 +78,24 @@ impl Provider {
     }
 }
 
+/// Settings of one provider connection. [`from_lookup`](Self::from_lookup) validates them; a value
+/// built by hand is used as it is. `Debug` shows only the host of the base URL and never the key.
 #[derive(Clone)]
 pub struct LlmConfig {
+    /// Which protocol to speak.
     pub provider: Provider,
-    /// No trailing slash.
+    /// API root the endpoint path is appended to: no trailing slash, query or fragment.
     pub base_url: String,
+    /// Credential sent with every request. With an `http` base URL it travels unencrypted.
     pub api_key: Secret,
+    /// Model name, sent as is.
     pub model: String,
+    /// How much work the model puts into an answer, thinking included: one of [`EFFORTS`]; `None`
+    /// leaves the model's default. `anthropic` only.
+    pub effort: Option<String>,
+    /// Limit for one request, including reading the answer.
     pub timeout: Duration,
+    /// Calls allowed in flight at once; further ones fail with [`LlmError::Busy`].
     pub max_concurrent: usize,
 }
 
@@ -73,6 +105,7 @@ impl std::fmt::Debug for LlmConfig {
             .field("provider", &self.provider)
             .field("base_url_host", &host_of(&self.base_url))
             .field("model", &self.model)
+            .field("effort", &self.effort)
             .field("timeout", &self.timeout)
             .field("max_concurrent", &self.max_concurrent)
             .finish_non_exhaustive()
@@ -88,7 +121,7 @@ fn host_of(url: &str) -> String {
 
 impl LlmConfig {
     /// Reads `LLM_PROVIDER`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` and the optional
-    /// `LLM_TIMEOUT_SECS` / `LLM_MAX_CONCURRENT` through `get`.
+    /// `LLM_EFFORT` / `LLM_TIMEOUT_SECS` / `LLM_MAX_CONCURRENT` through `get`.
     ///
     /// `Ok(None)` when `LLM_PROVIDER` is unset or blank (the feature is off). A provider with a
     /// missing or invalid companion setting is an error naming the variable (never its value).
@@ -116,8 +149,12 @@ impl LlmConfig {
         if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
             return Err("LLM_BASE_URL must be an http(s) url with a host".into());
         }
-        if !url.username().is_empty() || url.password().is_some() || url.query().is_some() {
-            return Err("LLM_BASE_URL must not carry credentials or a query".into());
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err("LLM_BASE_URL must not carry credentials".into());
+        }
+        // The endpoint path is appended: after a `?` or `#` it would not be part of the path.
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err("LLM_BASE_URL must not have a query or a fragment".into());
         }
         let model = match (var("LLM_MODEL"), provider) {
             (Some(m), _) => m,
@@ -126,6 +163,15 @@ impl LlmConfig {
                 return Err("LLM_MODEL is required for openai_compatible".into());
             }
         };
+        let effort = var("LLM_EFFORT").map(|e| e.to_ascii_lowercase());
+        if let Some(e) = &effort {
+            if provider != Provider::Anthropic {
+                return Err("LLM_EFFORT works with LLM_PROVIDER=anthropic only".into());
+            }
+            if !EFFORTS.contains(&e.as_str()) {
+                return Err(format!("LLM_EFFORT must be one of {}", EFFORTS.join(", ")));
+            }
+        }
         let timeout = match var("LLM_TIMEOUT_SECS") {
             None => DEFAULT_TIMEOUT_SECS,
             Some(v) => v
@@ -147,6 +193,7 @@ impl LlmConfig {
             base_url,
             api_key: Secret::new(api_key),
             model,
+            effort,
             timeout: Duration::from_secs(timeout),
             max_concurrent,
         }))
@@ -166,6 +213,7 @@ pub fn build(cfg: Option<LlmConfig>, egress: Arc<Egress>) -> Arc<dyn LlmPort> {
     }
 }
 
+/// [`LlmPort`] over HTTP. The concurrency cap belongs to the instance, so share one per process.
 pub struct HttpLlm {
     cfg: LlmConfig,
     egress: Arc<Egress>,
@@ -173,6 +221,10 @@ pub struct HttpLlm {
 }
 
 impl HttpLlm {
+    /// A client for `cfg` that sends through `egress`.
+    ///
+    /// # Panics
+    /// When `cfg.max_concurrent` exceeds [`Semaphore::MAX_PERMITS`].
     pub fn new(cfg: LlmConfig, egress: Arc<Egress>) -> Self {
         let permits = Arc::new(Semaphore::new(cfg.max_concurrent));
         HttpLlm {
@@ -187,7 +239,7 @@ impl HttpLlm {
         match self.cfg.provider {
             Provider::Anthropic => (
                 format!("{}/v1/messages", self.cfg.base_url),
-                anthropic_body(&self.cfg.model, req),
+                anthropic_body(&self.cfg.model, self.cfg.effort.as_deref(), req),
             ),
             Provider::OpenAiCompatible => (
                 format!("{}/chat/completions", self.cfg.base_url),
@@ -197,7 +249,7 @@ impl HttpLlm {
     }
 }
 
-fn anthropic_body(model: &str, req: &LlmRequest) -> Value {
+fn anthropic_body(model: &str, effort: Option<&str>, req: &LlmRequest) -> Value {
     let messages: Vec<Value> = req
         .messages
         .iter()
@@ -207,11 +259,12 @@ fn anthropic_body(model: &str, req: &LlmRequest) -> Value {
     if !req.system.is_empty() {
         body["system"] = json!(req.system);
     }
-    if let Some(t) = req.temperature {
-        body["temperature"] = json!(t);
-    }
+    // `req.temperature` is left out on purpose: see the crate docs.
     if let Some(schema) = &req.response_format {
-        body["output_config"] = json!({"format": {"type": "json_schema", "schema": schema}});
+        body["output_config"]["format"] = json!({"type": "json_schema", "schema": schema});
+    }
+    if let Some(effort) = effort {
+        body["output_config"]["effort"] = json!(effort);
     }
     body
 }
@@ -271,14 +324,22 @@ fn parse_anthropic(v: &Value) -> Option<LlmResponse> {
 
 fn parse_openai(v: &Value) -> Option<LlmResponse> {
     let choice = v.get("choices")?.as_array()?.first()?;
-    let text = choice
-        .get("message")?
+    let message = choice.get("message")?;
+    // A refusal comes with `finish_reason: "stop"` and no content: only this field tells it from an
+    // empty answer. Its wording is for the user of a chat, not an answer, so it is not returned.
+    let refused = message
+        .get("refusal")
+        .and_then(Value::as_str)
+        .is_some_and(|r| !r.is_empty());
+    let text = message
         .get("content")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
     let usage = v.get("usage").cloned().unwrap_or(Value::Null);
+    // Some compatible servers leave the reason out of a complete answer.
     let stop_reason = match choice.get("finish_reason").and_then(Value::as_str) {
+        _ if refused => LlmStopReason::Refusal,
         Some("stop") | None => LlmStopReason::EndTurn,
         Some("length") => LlmStopReason::MaxTokens,
         Some("content_filter") => LlmStopReason::Refusal,
@@ -452,9 +513,10 @@ mod tests {
         ]))
         .unwrap()
         .unwrap();
-        assert_eq!(c.model, "claude-sonnet-5-5");
+        assert_eq!(c.model, "claude-sonnet-5-6");
         assert_eq!(c.base_url, "https://api.anthropic.com");
         assert_eq!(c.max_concurrent, 4);
+        assert_eq!(c.effort, None);
         assert!(!format!("{c:?}").contains("sk-secret"));
     }
 
@@ -491,6 +553,39 @@ mod tests {
             ])
             .contains("LLM_TIMEOUT_SECS")
         );
+        for (provider, effort) in [("anthropic", "huge"), ("openai_compatible", "low")] {
+            let e = e(&[
+                ("LLM_PROVIDER", provider),
+                ("LLM_API_KEY", "k"),
+                ("LLM_BASE_URL", "https://x.example/v1"),
+                ("LLM_MODEL", "m"),
+                ("LLM_EFFORT", effort),
+            ]);
+            assert!(e.contains("LLM_EFFORT") && !e.contains("huge"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_base_url_is_a_plain_root() {
+        let parse = |url: &str| {
+            LlmConfig::from_lookup(lookup(&[
+                ("LLM_PROVIDER", "anthropic"),
+                ("LLM_API_KEY", "k"),
+                ("LLM_BASE_URL", url),
+            ]))
+        };
+        let ok = parse("https://x.example/v1/").unwrap().unwrap();
+        assert_eq!(ok.base_url, "https://x.example/v1");
+        for bad in [
+            "https://x.example/v1#part",
+            "https://x.example/#",
+            "https://x.example/?a=b",
+            "https://user:pw@x.example/",
+        ] {
+            let e = parse(bad).unwrap_err();
+            assert!(e.contains("LLM_BASE_URL"), "{bad}: {e}");
+            assert!(!e.contains("x.example"), "{e}");
+        }
     }
 
     #[test]

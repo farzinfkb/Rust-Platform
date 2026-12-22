@@ -3,16 +3,19 @@
 use std::fmt;
 
 use serde::Deserialize;
+use subtle::ConstantTimeEq;
 
 /// A string that never shows up in `Debug`, `Display` or logs.
 ///
 /// Deserializable (config files, env) but intentionally **not** serializable.
-/// Use [`Secret::expose`] at the single point where the value is actually needed.
-#[derive(Clone, Deserialize, PartialEq, Eq)]
+/// Use [`Secret::expose`] at the single point where the value is actually needed. `==` takes the
+/// same time wherever two values of one length differ; only the length can be learned from it.
+#[derive(Clone, Deserialize)]
 #[serde(transparent)]
 pub struct Secret(String);
 
 impl Secret {
+    /// Wraps a credential. The value is stored as given: no trimming or validation.
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())
     }
@@ -22,6 +25,14 @@ impl Secret {
         &self.0
     }
 }
+
+impl PartialEq for Secret {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_bytes().ct_eq(other.0.as_bytes()).into()
+    }
+}
+
+impl Eq for Secret {}
 
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -46,5 +57,14 @@ mod tests {
         assert!(!format!("{s}").contains("hunter2"));
         assert!(!format!("{:#?}", Some(&s)).contains("hunter2"));
         assert_eq!(s.expose(), "hunter2");
+    }
+
+    #[test]
+    fn equality_covers_every_byte_and_the_length() {
+        let s = Secret::new("hunter2");
+        assert_eq!(s, Secret::new("hunter2"));
+        for other in ["", "Hunter2", "hunter3", "hunter", "hunter22"] {
+            assert_ne!(s, Secret::new(other), "{other}");
+        }
     }
 }

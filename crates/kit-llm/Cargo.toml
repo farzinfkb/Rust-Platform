@@ -1,10 +1,13 @@
 [package]
 name = "kit-llm"
-description = "LLM provider client behind ports::llm: Anthropic and OpenAI-compatible chat APIs through kit-egress (decisions §110)"
+description = "LLM provider client behind ports::llm: Anthropic and OpenAI-compatible chat APIs through kit-egress"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license-file.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 async-trait = "0.1"
@@ -16,6 +19,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "sync"] }
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

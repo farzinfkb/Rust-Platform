@@ -1,4 +1,4 @@
-//! Large-language-model completion (decisions §110, INT-21). One call, no tools, no streaming.
+//! Large-language-model completion. One call, no tools, no streaming.
 //!
 //! Callers describe *what* to ask; the implementation (`kit-llm`) decides *where* it goes (the
 //! provider kind, the egress route, the key). When no provider is configured the port answers
@@ -16,11 +16,14 @@ use serde_json::Value;
 /// Who said a message in the conversation. The system prompt is separate ([`LlmRequest::system`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LlmRole {
+    /// The caller's side of the conversation.
     User,
+    /// An earlier answer of the model.
     Assistant,
 }
 
 impl LlmRole {
+    /// The role name sent to providers: `user` or `assistant`.
     pub fn as_str(self) -> &'static str {
         match self {
             LlmRole::User => "user",
@@ -29,13 +32,17 @@ impl LlmRole {
     }
 }
 
+/// One turn of the conversation. It has no `Debug`, so the text cannot be logged by accident.
 #[derive(Clone, PartialEq, Eq)]
 pub struct LlmMessage {
+    /// Who said it.
     pub role: LlmRole,
+    /// The text of the turn.
     pub content: String,
 }
 
 impl LlmMessage {
+    /// A user turn.
     pub fn user(content: impl Into<String>) -> Self {
         LlmMessage {
             role: LlmRole::User,
@@ -43,6 +50,7 @@ impl LlmMessage {
         }
     }
 
+    /// An assistant turn.
     pub fn assistant(content: impl Into<String>) -> Self {
         LlmMessage {
             role: LlmRole::Assistant,
@@ -51,21 +59,25 @@ impl LlmMessage {
     }
 }
 
+/// Everything one completion call needs from the caller.
 #[derive(Clone)]
 pub struct LlmRequest {
     /// Instructions for the model (may be empty).
     pub system: String,
     /// Alternating turns, the first one from the user.
     pub messages: Vec<LlmMessage>,
-    /// Upper bound of generated tokens (required by every provider).
+    /// Upper bound of generated tokens (required by every provider). A model that thinks before it
+    /// answers spends them on that too: with a low limit the answer may be cut or empty, with
+    /// [`LlmStopReason::MaxTokens`].
     pub max_tokens: u32,
-    /// `None` leaves the provider default.
+    /// `None` leaves the provider default. A hint: adapters drop it where the provider refuses it.
     pub temperature: Option<f32>,
     /// A JSON Schema the answer must follow (the text is then a JSON document); `None` = free text.
     pub response_format: Option<Value>,
 }
 
 impl LlmRequest {
+    /// A free-text request with the provider's default temperature.
     pub fn new(system: impl Into<String>, messages: Vec<LlmMessage>, max_tokens: u32) -> Self {
         LlmRequest {
             system: system.into(),
@@ -99,12 +111,16 @@ impl fmt::Debug for LlmRequest {
     }
 }
 
+/// Tokens the provider reports for a call; 0 where it reports none.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LlmUsage {
+    /// Tokens of the prompt.
     pub input_tokens: u32,
+    /// Tokens generated.
     pub output_tokens: u32,
 }
 
+/// Why the model stopped generating.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LlmStopReason {
     /// The model finished.
@@ -117,10 +133,14 @@ pub enum LlmStopReason {
     Other(String),
 }
 
+/// A completed call. Check `stop_reason` before trusting `text`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct LlmResponse {
+    /// The generated text; may be empty.
     pub text: String,
+    /// Token counts.
     pub usage: LlmUsage,
+    /// Why generation ended.
     pub stop_reason: LlmStopReason,
 }
 
@@ -170,12 +190,19 @@ impl fmt::Display for LlmError {
 
 impl std::error::Error for LlmError {}
 
+/// Sends a completion to the configured provider.
 #[async_trait]
 pub trait LlmPort: Send + Sync {
     /// Whether a provider is set up. `false` means every [`complete`](Self::complete) fails with
     /// [`LlmError::NotConfigured`]; check it to hide a feature without making a call.
     fn is_configured(&self) -> bool;
 
+    /// Runs one completion.
+    ///
+    /// # Errors
+    ///
+    /// See [`LlmError`]. A refusal or a cut-off answer is not an error; it is reported in
+    /// [`LlmResponse::stop_reason`].
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError>;
 }
 

@@ -2,9 +2,14 @@
 //!
 //! * [`Metrics::layer`] is an axum middleware that counts every request by **route template**
 //!   (the matched pattern such as `/api/v1/orders/{id}`, never the raw path), method and status
-//!   class (`2xx`, `4xx`, ...), and records a latency histogram. Requests that matched no route
+//!   class (`2xx`, `4xx`, ...), and records a latency histogram. A request whose handler never
+//!   finished, because the client went away, has the status `cancelled`: it is in the totals, but in
+//!   no error rate built on `5xx`. A handler that panics counts as `5xx`. Requests that matched no route
 //!   share the label `unmatched`, so scanners cannot grow the series. A hard cap on distinct
 //!   series folds anything beyond it into one `other` series.
+//!   A request ends when its response **headers** are ready: an event stream or a download that is
+//!   still being sent is no longer in flight, its latency is the time to the headers, and a body that
+//!   fails midway keeps the class of its status.
 //! * [`endpoint`] is the scrape handler: `Authorization: Bearer <token>`, compared in constant
 //!   time; without a configured token it answers 503 (the endpoint is unavailable).
 //! * Gauges from other sources (job queue, DB pool) come from a [`Collector`] run at scrape time.
@@ -96,24 +101,47 @@ fn esc(v: &str) -> String {
         .replace('\n', "\\n")
 }
 
-/// Counts one running request; the drop also covers a client that disconnects mid-request and a
-/// handler that panics, so the gauge never drifts.
-struct InFlight(Metrics);
+/// One running request. It is recorded on drop, which also covers a client that disconnects
+/// mid-request and a handler that panics: no request is missed and the gauge never drifts.
+struct Running {
+    metrics: Metrics,
+    route: String,
+    method: &'static str,
+    started: Instant,
+    /// Status class of the response; `None` until there is one.
+    class: Option<&'static str>,
+}
 
-impl InFlight {
-    fn enter(m: &Metrics) -> Self {
-        m.inner.in_flight.fetch_add(1, Ordering::Relaxed);
-        Self(m.clone())
+impl Running {
+    fn enter(metrics: Metrics, route: String, method: &'static str) -> Self {
+        metrics.inner.in_flight.fetch_add(1, Ordering::Relaxed);
+        Self {
+            metrics,
+            route,
+            method,
+            started: Instant::now(),
+            class: None,
+        }
     }
 }
 
-impl Drop for InFlight {
+impl Drop for Running {
     fn drop(&mut self) {
-        self.0.inner.in_flight.fetch_sub(1, Ordering::Relaxed);
+        self.metrics.inner.in_flight.fetch_sub(1, Ordering::Relaxed);
+        let class = self.class.unwrap_or_else(|| {
+            if std::thread::panicking() {
+                class_label(500)
+            } else {
+                "cancelled"
+            }
+        });
+        let seconds = self.started.elapsed().as_secs_f64();
+        self.metrics.add(&self.route, self.method, class, seconds);
     }
 }
 
 impl Metrics {
+    /// An empty registry.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -121,7 +149,10 @@ impl Metrics {
 
     /// Records one finished request. `route` must be a template, never a raw path.
     pub fn record(&self, route: &str, method: &'static str, status: u16, seconds: f64) {
-        let class = class_label(status);
+        self.add(route, method, class_label(status), seconds);
+    }
+
+    fn add(&self, route: &str, method: &'static str, class: &'static str, seconds: f64) {
         // One NaN or negative sample would spoil the sum for the life of the process.
         let seconds = if seconds.is_finite() {
             seconds.max(0.0)
@@ -154,27 +185,23 @@ impl Metrics {
             .extensions()
             .get::<MatchedPath>()
             .map_or_else(|| "unmatched".to_owned(), |p| p.as_str().to_owned());
-        let method = method_label(req.method());
-        let in_flight = InFlight::enter(&m);
-        let started = Instant::now();
+        let mut running = Running::enter(m, route, method_label(req.method()));
         let resp = next.run(req).await;
-        drop(in_flight);
-        m.record(
-            &route,
-            method,
-            resp.status().as_u16(),
-            started.elapsed().as_secs_f64(),
-        );
+        running.class = Some(class_label(resp.status().as_u16()));
         resp
     }
 
     /// The HTTP metrics in Prometheus text format.
     #[must_use]
     pub fn render(&self) -> String {
-        let mut rows: Vec<(Key, Series)> = match self.inner.series.lock() {
-            Ok(map) => map.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-            Err(_) => Vec::new(),
-        };
+        let mut rows: Vec<(Key, Series)> = self
+            .inner
+            .series
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         let mut out = String::new();
         out.push_str(
@@ -190,7 +217,7 @@ impl Metrics {
             );
         }
         out.push_str(
-            "# HELP app_http_request_duration_seconds Request latency by route template.\n",
+            "# HELP app_http_request_duration_seconds Time to the response headers by route template.\n",
         );
         out.push_str("# TYPE app_http_request_duration_seconds histogram\n");
         for ((route, method, class), s) in &rows {
@@ -221,7 +248,9 @@ impl Metrics {
                 s.count
             );
         }
-        out.push_str("# HELP app_http_requests_in_flight Requests being served now.\n");
+        out.push_str(
+            "# HELP app_http_requests_in_flight Requests whose response has not started.\n",
+        );
         out.push_str("# TYPE app_http_requests_in_flight gauge\n");
         let _ = writeln!(
             out,
@@ -235,9 +264,11 @@ impl Metrics {
 /// Scrape endpoint state.
 #[derive(Clone)]
 pub struct Endpoint {
+    /// The registry whose HTTP metrics are served.
     pub metrics: Metrics,
     /// Bearer token; `None` or an empty one makes the endpoint answer 503.
     pub token: Option<Arc<str>>,
+    /// Extra lines appended to the HTTP metrics on each authorised scrape.
     pub collector: Option<Collector>,
 }
 

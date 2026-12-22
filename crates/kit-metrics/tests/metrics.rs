@@ -1,4 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! The metrics endpoint, its token and the request middleware.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a failed test should panic"
+)]
 
 use std::sync::Arc;
 
@@ -155,7 +161,7 @@ async fn an_empty_token_never_opens_the_endpoint() {
 }
 
 #[tokio::test]
-async fn a_cancelled_request_leaves_the_in_flight_gauge() {
+async fn a_cancelled_request_is_counted_and_leaves_the_gauge() {
     let m = Metrics::new();
     let a = Router::new()
         .route("/slow", get(std::future::pending::<()>))
@@ -169,8 +175,30 @@ async fn a_cancelled_request_leaves_the_in_flight_gauge() {
             .map(|l| l.rsplit(' ').next().unwrap_or("").to_owned())
     };
     assert_eq!(gauge(&m).as_deref(), Some("1"));
+    let counted = r#"app_http_requests_total{route="/slow",method="GET",status="cancelled"} 1"#;
+    assert!(!m.render().contains("/slow"), "not before it ends");
     drop(req);
     assert_eq!(gauge(&m).as_deref(), Some("0"));
+    assert!(m.render().contains(counted), "{}", m.render());
+}
+
+#[tokio::test]
+async fn a_panicking_handler_counts_as_a_server_error() {
+    let m = Metrics::new();
+    let boom = || async {
+        assert!(std::hint::black_box(false), "expected by this test");
+    };
+    let a = Router::new()
+        .route("/panic", get(boom))
+        .layer(middleware::from_fn_with_state(m.clone(), Metrics::layer));
+    let call = a.oneshot(Request::get("/panic").body(Body::empty()).expect("req"));
+    assert!(tokio::spawn(call).await.is_err());
+    let text = m.render();
+    assert!(
+        text.contains(r#"app_http_requests_total{route="/panic",method="GET",status="5xx"} 1"#),
+        "{text}"
+    );
+    assert!(text.contains("app_http_requests_in_flight 0"), "{text}");
 }
 
 async fn futures_poll_once<F: Future + Unpin>(f: &mut F) -> std::task::Poll<F::Output> {

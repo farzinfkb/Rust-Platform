@@ -6,11 +6,25 @@ use sqlx::{FromRow, PgExecutor};
 use uuid::Uuid;
 
 /// Default attempts before a job becomes `dead`.
-pub const DEFAULT_MAX_ATTEMPTS: i32 = 5;
+pub(crate) const DEFAULT_MAX_ATTEMPTS: i32 = 5;
 /// Default queue name.
-pub const DEFAULT_QUEUE: &str = "default";
+pub(crate) const DEFAULT_QUEUE: &str = "default";
 
 /// A job to enqueue. Build with [`Job::new`] and the chainable setters.
+///
+/// ```no_run
+/// # async fn demo(pool: sqlx::PgPool) -> Result<(), sqlx::Error> {
+/// use kit_jobs::{Job, enqueue};
+///
+/// let mut tx = pool.begin().await?;
+/// // ... write the order in `tx`, then queue the mail in the same commit.
+/// let job = Job::new("order.receipt", serde_json::json!({ "order_id": 42 }))
+///     .max_attempts(8)
+///     .dedupe_key("receipt:42");
+/// enqueue(&mut *tx, job).await?;
+/// tx.commit().await?;
+/// # Ok(()) }
+/// ```
 #[derive(Debug, Clone)]
 pub struct Job {
     pub(crate) queue: String,
@@ -23,6 +37,8 @@ pub struct Job {
 }
 
 impl Job {
+    /// A job of `kind` (the name a [`Worker`](crate::Worker) handler is registered under) on the
+    /// `default` queue, due at once, with 5 attempts and no dedupe key.
     pub fn new(kind: impl Into<String>, payload: Value) -> Self {
         Self {
             queue: DEFAULT_QUEUE.to_owned(),
@@ -35,7 +51,11 @@ impl Job {
         }
     }
 
-    /// Serializes `payload` with serde.
+    /// [`Job::new`] with a typed payload: serializes `payload` with serde.
+    ///
+    /// # Errors
+    ///
+    /// If `payload` cannot be represented as JSON.
     pub fn with_payload<T: serde::Serialize>(
         kind: impl Into<String>,
         payload: &T,
@@ -43,6 +63,8 @@ impl Job {
         Ok(Self::new(kind, serde_json::to_value(payload)?))
     }
 
+    /// Puts the job on another queue; only workers listening to it (see
+    /// [`Worker::queues`](crate::Worker::queues)) claim it.
     pub fn queue(mut self, queue: impl Into<String>) -> Self {
         self.queue = queue.into();
         self
@@ -60,13 +82,19 @@ impl Job {
         self
     }
 
+    /// Total attempts, the first included, before the job becomes `dead`; values below 1 count as
+    /// 1.
     pub fn max_attempts(mut self, n: i32) -> Self {
         self.max_attempts = n.max(1);
         self
     }
 
-    /// At most one job with this key exists at a time; a duplicate enqueue is a no-op.
-    /// (Keys are released when a finished job is moved to the archive.)
+    /// At most one job with this key exists at a time; a duplicate enqueue is a no-op, whatever
+    /// the state of the existing job. The key is held until the job leaves the table:
+    ///
+    /// * a finished job holds it until [`archive_done`](crate::archive_done) moves it;
+    /// * a **dead** job holds it until someone acts: [`requeue_dead`] runs the same job again,
+    ///   [`discard_dead`] archives it and frees the key.
     pub fn dedupe_key(mut self, key: impl Into<String>) -> Self {
         self.dedupe_key = Some(key.into());
         self
@@ -101,12 +129,104 @@ pub async fn enqueue<'e, E: PgExecutor<'e>>(
     Ok(row.map(|(id,)| id))
 }
 
+/// Inserts many jobs with one statement; otherwise like [`enqueue`]. Returns how many were new: a
+/// job whose `dedupe_key` is taken, also by an earlier one of `jobs`, is left out.
+pub async fn enqueue_many<'e, E: PgExecutor<'e>>(
+    executor: E,
+    jobs: &[Job],
+) -> Result<u64, sqlx::Error> {
+    if jobs.is_empty() {
+        return Ok(0);
+    }
+    fn column<'a, T>(jobs: &'a [Job], f: impl Fn(&'a Job) -> T) -> Vec<T> {
+        jobs.iter().map(f).collect()
+    }
+    let res = sqlx::query(
+        "INSERT INTO kit_jobs.jobs (id, queue, kind, payload, run_at, max_attempts, dedupe_key)
+         SELECT j.id, j.queue, j.kind, j.payload,
+                COALESCE(j.run_at, now() + j.delay * interval '1 second', now()),
+                j.max_attempts, j.dedupe_key
+         FROM unnest($1::uuid[], $2::text[], $3::text[], $4::jsonb[], $5::timestamptz[],
+                     $6::float8[], $7::int4[], $8::text[])
+              AS j (id, queue, kind, payload, run_at, delay, max_attempts, dedupe_key)
+         ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING",
+    )
+    .bind(column(jobs, |_| Uuid::now_v7()))
+    .bind(column(jobs, |j| j.queue.as_str()))
+    .bind(column(jobs, |j| j.kind.as_str()))
+    .bind(column(jobs, |j| &j.payload))
+    .bind(column(jobs, |j| j.run_at))
+    .bind(column(jobs, |j| j.delay.map(|d| d.as_secs_f64())))
+    .bind(column(jobs, |j| j.max_attempts))
+    .bind(column(jobs, |j| j.dedupe_key.as_deref()))
+    .execute(executor)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+/// Gives a dead job `extra_attempts` more attempts (below 1 counts as 1), the first due now.
+/// Returns `false` and changes nothing if there is no such job or it is not dead.
+///
+/// The job keeps its id, payload and dedupe key. Its attempt count goes on instead of starting
+/// over, because a worker that lost the job's lease is told apart by it; `max_attempts` grows to
+/// match, and the backoff continues where it was.
+pub async fn requeue_dead<'e, E: PgExecutor<'e>>(
+    executor: E,
+    id: Uuid,
+    extra_attempts: i32,
+) -> Result<bool, sqlx::Error> {
+    let res = sqlx::query(
+        "UPDATE kit_jobs.jobs
+         SET status = 'queued', run_at = now(), locked_until = NULL, updated_at = now(),
+             max_attempts = LEAST(attempts::bigint + $2, 2147483647)::int
+         WHERE id = $1 AND status = 'dead'",
+    )
+    .bind(id)
+    .bind(extra_attempts.max(1))
+    .execute(executor)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Gives up on a dead job: moves it to `kit_jobs.jobs_archive`, still marked `dead`, which frees
+/// its dedupe key for a new job. Returns `false` and changes nothing if there is no such job or it
+/// is not dead.
+pub async fn discard_dead<'e, E: PgExecutor<'e>>(
+    executor: E,
+    id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let res = sqlx::query(
+        "WITH moved AS (
+             DELETE FROM kit_jobs.jobs WHERE id = $1 AND status = 'dead'
+             RETURNING id, queue, kind, payload, run_at, attempts, max_attempts, last_error,
+                       status, locked_until, dedupe_key, created_at, updated_at
+         )
+         INSERT INTO kit_jobs.jobs_archive
+             (id, queue, kind, payload, run_at, attempts, max_attempts, last_error,
+              status, locked_until, dedupe_key, created_at, updated_at)
+         SELECT id, queue, kind, payload, run_at, attempts, max_attempts, last_error,
+                status, locked_until, dedupe_key, created_at, updated_at
+         FROM moved",
+    )
+    .bind(id)
+    .execute(executor)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Lifecycle state of a job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobStatus {
+    /// Waiting for its first attempt. Also what an unrecognised stored status reads as.
     Queued,
+    /// Claimed by a worker and leased to it.
     Running,
+    /// The handler succeeded.
     Done,
+    /// The last attempt failed or lost its lease; it is retried at `run_at`.
     Failed,
+    /// Attempts are exhausted or the handler returned a fatal error; never retried automatically.
+    /// See [`requeue_dead`] and [`discard_dead`].
     Dead,
 }
 
@@ -125,18 +245,32 @@ impl JobStatus {
 /// A row of `kit_jobs.jobs`.
 #[derive(Debug, Clone)]
 pub struct JobRecord {
+    /// UUIDv7 assigned by [`enqueue`].
     pub id: Uuid,
+    /// Queue the job is claimed from.
     pub queue: String,
+    /// Selects the handler.
     pub kind: String,
+    /// Passed to the handler unchanged.
     pub payload: Value,
+    /// Earliest time of the next attempt; after a failure, the end of the backoff.
     pub run_at: DateTime<Utc>,
+    /// Attempts started so far, counted when a worker claims the job.
     pub attempts: i32,
+    /// Limit on `attempts`, at least 1.
     pub max_attempts: i32,
+    /// Message of the latest failure, cut to 4,000 characters with NUL replaced by U+FFFD, or
+    /// `lease expired`; `None` if there was none or a later attempt succeeded.
     pub last_error: Option<String>,
+    /// Current state.
     pub status: JobStatus,
+    /// Lease expiry, set only while the job is running.
     pub locked_until: Option<DateTime<Utc>>,
+    /// Uniqueness key given at enqueue, if any.
     pub dedupe_key: Option<String>,
+    /// Enqueue time, by the database clock.
     pub created_at: DateTime<Utc>,
+    /// Last state change or lease renewal, by the database clock.
     pub updated_at: DateTime<Utc>,
 }
 

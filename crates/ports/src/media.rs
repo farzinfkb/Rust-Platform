@@ -10,6 +10,7 @@ use async_trait::async_trait;
 
 use crate::{PgConnection, PortError, Uuid};
 
+/// Grants read access to private media beyond the uploader and permitted staff.
 #[async_trait]
 pub trait MediaAccessPort: Send + Sync {
     /// May `viewer` read the private object `media_id` that `owner` uploaded?
@@ -30,9 +31,10 @@ pub struct PublicMedia {
     /// The checked MIME type of the upload; `None` when the implementation does not know it.
     pub content_type: Option<String>,
     /// Pixel size, only when the implementation knows it (mod-media reports it once the variant
-    /// job has decoded the image, SEO-14; before that, and for files that are not decodable
+    /// job has decoded the image; before that, and for files that are not decodable
     /// images, it is `None`).
     pub width: Option<u32>,
+    /// Height in pixels.
     pub height: Option<u32>,
     /// AVIF / WebP renditions, ordered by width then format; empty when there are none (or
     /// when the implementation does not know them). Filled by
@@ -40,14 +42,16 @@ pub struct PublicMedia {
     pub variants: Vec<PublicMediaVariant>,
 }
 
-/// One AVIF or WebP rendition of a [`PublicMedia`] image (same shape as the §83 `variants`).
+/// One AVIF or WebP rendition of a [`PublicMedia`] image (same shape as the upload view's `variants`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicMediaVariant {
     /// `avif` or `webp`.
     pub format: String,
     /// `image/avif` or `image/webp`.
     pub content_type: String,
+    /// Width in pixels.
     pub width: u32,
+    /// Height in pixels.
     pub height: u32,
     /// Bytes.
     pub size: i64,
@@ -90,7 +94,7 @@ pub trait MediaLookupPort: Send + Sync {
     /// Retires (soft-deletes) the upload `id` **only if** `owner` uploaded it for `purpose`, and
     /// queues the removal of its object, inside the caller's transaction. Returns whether a live
     /// row was retired: someone else's, another purpose, unknown and already deleted ids are left
-    /// alone and answer `false`. The caller decides *when* (decisions §87: a grace period); this
+    /// alone and answer `false`. The caller decides *when* (a grace period); this
     /// only guards *what*. The default retires nothing.
     async fn retire_owned(
         &self,

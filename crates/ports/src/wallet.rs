@@ -5,14 +5,17 @@ use kit_money::{Currency, Money};
 
 use crate::{PgConnection, PortError, Subject, Uuid};
 
+/// Why money did not move.
 #[derive(Debug)]
 pub enum WalletError {
     /// The balance does not cover the debit.
     Insufficient {
+        /// The balance at the time of the refusal.
         balance: Money,
     },
     /// Amount not positive or currency not supported.
     Invalid(&'static str),
+    /// Infrastructure failure.
     Port(PortError),
 }
 
@@ -33,6 +36,7 @@ impl From<kit_db::sqlx::Error> for WalletError {
 pub struct Movement {
     /// e.g. `invoice_payment`, `refund`, `topup`, `adjustment`, `referral_reward`.
     pub kind: &'static str,
+    /// What the movement is about.
     pub subject: Subject,
     /// Staff user for manual movements.
     pub actor: Option<Uuid>,
@@ -42,8 +46,10 @@ pub struct Movement {
     pub idempotency_key: String,
 }
 
+/// Balances and movements of user wallets, one balance per currency.
 #[async_trait]
 pub trait WalletPort: Send + Sync {
+    /// The current balance of `user` in `currency`; negative when a credit line has been used.
     async fn balance(
         &self,
         conn: &mut PgConnection,
@@ -51,7 +57,8 @@ pub trait WalletPort: Send + Sync {
         currency: Currency,
     ) -> Result<Money, PortError>;
 
-    /// Takes `amount` (> 0) from the user's wallet inside the caller's transaction; returns the ledger transaction id.
+    /// Takes `amount` (> 0) from the user's wallet inside the caller's transaction; returns the
+    /// ledger transaction id.
     async fn debit(
         &self,
         conn: &mut PgConnection,
@@ -113,20 +120,25 @@ impl CreditLine {
 /// The result of setting a limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CreditChange {
+    /// The limit before the call, in rials.
     pub before: i64,
+    /// The limit after the call, in rials.
     pub after: i64,
     /// False when the limit already had this value (nothing was written).
     pub changed: bool,
 }
 
+/// Why a credit limit was not set.
 #[derive(Debug)]
 pub enum CreditError {
     /// The new limit is below what the wallet already owes.
     BelowDebt {
+        /// What the wallet owes now, in rials.
         debt: i64,
     },
     /// Negative, too large or not IRR.
     Invalid(&'static str),
+    /// Infrastructure failure.
     Port(PortError),
 }
 
@@ -149,6 +161,7 @@ pub const MAX_CREDIT_LIMIT: i64 = 10_000_000_000_000;
 /// reseller module sets limits, so a customer wallet never has one.
 #[async_trait]
 pub trait CreditLinePort: Send + Sync {
+    /// The credit line of `user`, with the current balance.
     async fn get(&self, conn: &mut PgConnection, user: Uuid) -> Result<CreditLine, PortError>;
 
     /// Sets the limit (rials, 0..=[`MAX_CREDIT_LIMIT`]) inside the caller's transaction, under

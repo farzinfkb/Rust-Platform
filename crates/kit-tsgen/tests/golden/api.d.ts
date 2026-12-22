@@ -43,6 +43,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/notes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["notes.create"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/orders": {
         parameters: {
             query?: never;
@@ -121,6 +137,12 @@ export interface components {
             };
         };
         ErrorCode: "not_found" | "invalid_input" | "unauthorized";
+        /** @description An internally tagged enum: the tag stands beside the reference */
+        Event: components["schemas"]["Order"] & {
+            event: "ordered";
+        } | components["schemas"]["Wallet"] & {
+            event: "paid";
+        };
         Money: {
             /**
              * Format: int64
@@ -158,6 +180,8 @@ export interface components {
         };
         /** @description Where the order is */
         OrderStatus: "pending" | "paid" | "shipped";
+        /** @description When and how much */
+        PricePoint: [string, components["schemas"]["Money"]];
         Record: {
             name?: string;
         };
@@ -178,12 +202,36 @@ export interface components {
         };
     };
     parameters: never;
-    requestBodies: never;
+    requestBodies: {
+        Note: {
+            content?: {
+                "application/json": components["schemas"]["Record"];
+            };
+        };
+    };
     headers: never;
     pathItems: never;
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    "notes.create": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: components["requestBodies"]["Note"];
+        responses: {
+            /** @description Stored */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     "orders.list": {
         parameters: {
             query?: {
@@ -310,17 +358,21 @@ export type Card = components["schemas"]["Card"];
 export type ErrorBody = components["schemas"]["ErrorBody"];
 /** every `code` of the `{"error":{...}}` envelope the document names */
 export type ErrorCode = components["schemas"]["ErrorCode"];
+export type Event = components["schemas"]["Event"];
 export type Money = components["schemas"]["Money"];
 export type NewOrder = components["schemas"]["NewOrder"];
 export type Order = components["schemas"]["Order"];
 export type OrderPage = components["schemas"]["OrderPage"];
 export type OrderStatus = components["schemas"]["OrderStatus"];
+export type PricePoint = components["schemas"]["PricePoint"];
 export type Wallet = components["schemas"]["Wallet"];
+/** POST /notes */
+export type NotesCreateBody = NonNullable<NonNullable<operations["notes.create"]["requestBody"]>["content"]>["application/json"];
 /** GET /orders: List orders */
 export type OrdersListQuery = NonNullable<operations["orders.list"]["parameters"]["query"]>;
 export type OrdersListResponse = operations["orders.list"]["responses"][200]["content"]["application/json"];
 /** POST /orders: Place an order */
-export type OrdersCreateBody = NonNullable<operations["orders.create"]["requestBody"]>["content"]["application/json"];
+export type OrdersCreateBody = NonNullable<NonNullable<operations["orders.create"]["requestBody"]>["content"]>["application/json"];
 export type OrdersCreateResponse = operations["orders.create"]["responses"][201]["content"]["application/json"];
 /** GET /orders/{order_id}: Fetch one order */
 export type OrdersGetPath = operations["orders.get"]["parameters"]["path"];

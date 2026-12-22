@@ -1,5 +1,11 @@
+//! The migration runner: order, checksums, isolation, rollback and concurrency.
+
 #![cfg(feature = "testing")]
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a failed test should panic"
+)]
 
 use kit_db::testing::TestDb;
 use kit_db::{Error, Migration, ModuleMigrations, migrate};

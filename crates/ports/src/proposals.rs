@@ -1,4 +1,4 @@
-//! Proposals/approvals (decisions §107): a module that owns an object registers a
+//! Proposals/approvals: a module that owns an object registers a
 //! [`ProposalHandler`] for the proposal kinds it understands. `mod-proposals` stores the proposal
 //! and the decision; the handler validates and applies the change, so no module ever touches the
 //! proposals tables and `mod-proposals` never touches another module's schema.
@@ -22,6 +22,7 @@ pub struct ProposalRejection {
 }
 
 impl ProposalRejection {
+    /// A rejection with `code` and no field problems.
     pub fn new(code: impl Into<String>) -> Self {
         ProposalRejection {
             code: code.into(),
@@ -29,6 +30,7 @@ impl ProposalRejection {
         }
     }
 
+    /// Adds the error `code` to the payload field `name`; repeated calls accumulate.
     #[must_use]
     pub fn field(mut self, name: impl Into<String>, code: impl Into<String>) -> Self {
         self.fields
@@ -44,7 +46,9 @@ impl ProposalRejection {
 /// the caller sees a 500 and may retry).
 #[derive(Debug)]
 pub enum ProposalError {
+    /// The handler refused the change.
     Rejected(ProposalRejection),
+    /// Infrastructure failure.
     Port(PortError),
 }
 

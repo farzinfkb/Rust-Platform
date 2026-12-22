@@ -7,8 +7,8 @@
 //!   amount must stay a number), so only pass text through [`text`] and only numbers, ids and
 //!   instants without it.
 //! * The producer runs in its own task and writes through a bounded channel: a slow client slows
-//!   the query, a gone client stops it, and a failure mid-stream aborts the response (never a
-//!   truncated file that looks whole).
+//!   the query, a gone client or one that reads nothing for [`SEND_TIMEOUT`] stops it, and a
+//!   failure mid-stream aborts the response (never a truncated file that looks whole).
 
 use std::future::Future;
 
@@ -20,10 +20,15 @@ use axum::{
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
+use std::time::Duration;
 use tokio::sync::mpsc::Sender;
 
 /// Bytes buffered before a chunk is sent.
 const CHUNK: usize = 16 * 1024;
+
+/// How long a client may leave a full buffer unread before the download is given up, so a stalled
+/// connection cannot hold what the producer holds (an export slot, a cursor) forever.
+pub const SEND_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// One text cell: formula-safe and quoted when it holds a comma, quote or line break.
 pub fn text(s: &str) -> String {
@@ -48,22 +53,30 @@ pub struct Sink {
     tx: Sender<Result<Vec<u8>, std::io::Error>>,
     buf: String,
     rows: u64,
+    /// A chunk was lost: the file can no longer end as a complete one.
+    broken: bool,
 }
 
 impl Sink {
-    /// Adds one row of already-escaped cells. `false` means the client went away: stop.
+    async fn send(&mut self, item: Result<Vec<u8>, std::io::Error>) -> bool {
+        if !self.broken {
+            let sent = tokio::time::timeout(SEND_TIMEOUT, self.tx.send(item)).await;
+            self.broken = !matches!(sent, Ok(Ok(())));
+        }
+        !self.broken
+    }
+
+    /// Adds one row of already-escaped cells. `false` means the client went away or stopped
+    /// reading ([`SEND_TIMEOUT`]): stop.
     pub async fn row(&mut self, cells: &[String]) -> bool {
         self.buf.push_str(&cells.join(","));
         self.buf.push_str("\r\n");
         self.rows += 1;
         if self.buf.len() >= CHUNK {
-            return self
-                .tx
-                .send(Ok(std::mem::take(&mut self.buf).into_bytes()))
-                .await
-                .is_ok();
+            let chunk = std::mem::take(&mut self.buf).into_bytes();
+            return self.send(Ok(chunk)).await;
         }
-        true
+        !self.broken
     }
 
     /// Data rows written so far (the header is not counted).
@@ -71,27 +84,29 @@ impl Sink {
         self.rows
     }
 
-    /// Flushes the rest and ends the response cleanly.
-    pub async fn finish(self) -> u64 {
-        let rows = self.rows;
-        if self.tx.send(Ok(self.buf.into_bytes())).await.is_ok() {
+    /// Flushes the rest and ends the response cleanly. Returns [`Sink::rows`]: the rows written, not
+    /// the rows the client received. The count is the same when the client went away before the last
+    /// chunk, so do not log it as proof of a complete download.
+    pub async fn finish(mut self) -> u64 {
+        let chunk = std::mem::take(&mut self.buf).into_bytes();
+        if self.send(Ok(chunk)).await {
             self.ended.store(true, Ordering::Release);
         }
-        rows
+        self.rows
     }
 
     /// Aborts the response (a database error): the client sees a broken transfer, not a short file.
-    pub async fn abort(self) {
-        self.ended.store(true, Ordering::Release);
-        let _ = self
-            .tx
-            .send(Err(std::io::Error::other("export failed")))
-            .await;
+    pub async fn abort(mut self) {
+        // Unsent, the missing end of the file breaks the transfer just the same.
+        if self.send(Err(std::io::Error::other("export failed"))).await {
+            self.ended.store(true, Ordering::Release);
+        }
     }
 }
 
 /// A CSV download named `<prefix>-<YYYYMMDD>.csv` whose rows `produce` writes after `header`.
-/// `prefix` is a fixed ASCII name, never user text.
+/// `prefix` is meant to be a fixed ASCII name; other characters than letters, digits, `-` and `_`
+/// are left out of the file name.
 pub fn stream<F, Fut>(prefix: &str, header_line: &str, today: &str, produce: F) -> Response
 where
     F: FnOnce(Sink) -> Fut + Send + 'static,
@@ -105,6 +120,7 @@ where
         tx,
         buf: format!("\u{feff}{header_line}\r\n"),
         rows: 0,
+        broken: false,
     };
     tokio::spawn(produce(sink));
     let body = Body::from_stream(futures_util::stream::poll_fn(move |cx| {
@@ -122,8 +138,13 @@ where
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/csv; charset=utf-8"),
     );
-    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{prefix}-{today}.csv\""))
-    {
+    let safe = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .collect()
+    };
+    let name = format!("{}-{}.csv", safe(prefix), safe(today));
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
         h.insert(header::CONTENT_DISPOSITION, v);
     }
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -163,6 +184,26 @@ mod tests {
             s.row(&["1".into()]).await;
         });
         assert!(lost.into_body().collect().await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_stops_reading_ends_the_producer_and_breaks_the_file() {
+        for abort in [false, true] {
+            let (done, stopped) = tokio::sync::oneshot::channel();
+            let resp = stream("x", "a", "20260101", move |mut s| async move {
+                let started = tokio::time::Instant::now();
+                while s.row(&["x".repeat(1000)]).await {}
+                let _ = done.send(started.elapsed());
+                if abort {
+                    s.abort().await;
+                } else {
+                    s.finish().await;
+                }
+            });
+            let waited = stopped.await.expect("the producer stops by itself");
+            assert_eq!(waited.as_secs(), super::SEND_TIMEOUT.as_secs());
+            assert!(resp.into_body().collect().await.is_err(), "abort: {abort}");
+        }
     }
 
     #[test]

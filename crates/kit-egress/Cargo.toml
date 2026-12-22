@@ -5,12 +5,17 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license-file.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 bytes = "1"
 serde.workspace = true
+subtle = "2.6"
 thiserror = "2"
+tokio = { workspace = true, features = ["net", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]

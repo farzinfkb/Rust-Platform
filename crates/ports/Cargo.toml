@@ -1,10 +1,13 @@
 [package]
 name = "ports"
-description = "Contracts between domain modules (decisions §5): traits + plain data, no implementations"
+description = "Contracts between domain modules: traits + plain data, no implementations"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license-file.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 serde.workspace = true

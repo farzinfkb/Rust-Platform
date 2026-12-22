@@ -23,10 +23,12 @@ pub enum JobError {
 }
 
 impl JobError {
+    /// A [`JobError::Retry`]; `msg` is stored as the job's `last_error`.
     pub fn retry(msg: impl Into<String>) -> Self {
         Self::Retry(msg.into())
     }
 
+    /// A [`JobError::Fatal`]; `msg` is stored as the job's `last_error`.
     pub fn fatal(msg: impl Into<String>) -> Self {
         Self::Fatal(msg.into())
     }
@@ -50,12 +52,17 @@ impl<E: std::error::Error + Send + Sync + 'static> From<E> for JobError {
 /// Context handed to a handler.
 #[derive(Clone)]
 pub struct JobCtx {
+    /// The job's id, stable across retries, so usable as an idempotency key.
     pub id: Uuid,
+    /// Queue the job was claimed from.
     pub queue: String,
+    /// Kind the handler was registered under.
     pub kind: String,
     /// 1-based number of the current attempt.
     pub attempt: i32,
+    /// When `attempt` reaches it, a failure makes the job `dead`.
     pub max_attempts: i32,
+    /// The worker's own pool.
     pub pool: PgPool,
     /// Cancelled when the worker is shutting down; long handlers should observe it.
     pub shutdown: CancellationToken,
@@ -64,7 +71,9 @@ pub struct JobCtx {
 /// Exponential backoff with jitter: `min(base * 2^(attempt-1), max)` scaled by a random 0.5..1.0.
 #[derive(Debug, Clone, Copy)]
 pub struct Backoff {
+    /// Ceiling after the first failed attempt; it doubles with each further one. Default 5 s.
     pub base: Duration,
+    /// Upper limit of the ceiling. Default 1 h.
     pub max: Duration,
 }
 
@@ -86,6 +95,8 @@ impl Backoff {
             .min(self.max)
     }
 
+    /// A random wait between half of and the whole [`Backoff::ceiling`] for `attempt`, so that jobs
+    /// which failed together do not retry together.
     pub fn delay(&self, attempt: i32) -> Duration {
         let jitter = 0.5 + 0.5 * (f64::from(rand::random::<u32>()) / f64::from(u32::MAX));
         self.ceiling(attempt).mul_f64(jitter)
@@ -108,6 +119,28 @@ struct Claimed {
 }
 
 /// Background job worker. Build, register handlers, then [`Worker::run`].
+///
+/// Delivery is at least once (a job whose lease is lost runs again), so handlers must be
+/// idempotent.
+///
+/// ```no_run
+/// # async fn demo(pool: sqlx::PgPool) {
+/// use kit_jobs::{CancellationToken, JobError, Worker};
+///
+/// let shutdown = CancellationToken::new();
+/// Worker::new(pool)
+///     .register("order.receipt", |_ctx, payload| async move {
+///         let Some(order) = payload["order_id"].as_i64() else {
+///             return Err(JobError::fatal("payload has no order_id"));
+///         };
+///         // ... send the receipt for `order`.
+///         Ok(())
+///     })
+///     .concurrency(8)
+///     .run(shutdown)
+///     .await;
+/// # }
+/// ```
 pub struct Worker {
     pool: PgPool,
     handlers: HashMap<String, Handler>,
@@ -121,6 +154,8 @@ pub struct Worker {
 }
 
 impl Worker {
+    /// A worker on the default queue with no handlers: concurrency 4, polling every 1 s, 60 s
+    /// lease, reaping every 10 s, 30 s shutdown grace and [`Backoff::default`].
     pub fn new(pool: PgPool) -> Self {
         Self {
             pool,
@@ -146,6 +181,7 @@ impl Worker {
         self
     }
 
+    /// Replaces the queues to claim from (by default only `default`).
     pub fn queues<I, S>(mut self, queues: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -155,11 +191,15 @@ impl Worker {
         self
     }
 
+    /// Most jobs run at once by this worker; 0 counts as 1.
     pub fn concurrency(mut self, n: usize) -> Self {
         self.concurrency = n.max(1);
         self
     }
 
+    /// How long to wait before looking for due jobs again when nothing else wakes the worker (a
+    /// finished job does). Default 1 s. Zero never pauses: a worker with free capacity then queries the
+    /// database in a loop.
     pub fn poll_interval(mut self, d: Duration) -> Self {
         self.poll_interval = d;
         self
@@ -173,6 +213,8 @@ impl Worker {
         self
     }
 
+    /// How often this worker runs [`reap_expired`]. Default 10 s; zero loops like a zero
+    /// [`Worker::poll_interval`].
     pub fn reap_interval(mut self, d: Duration) -> Self {
         self.reap_interval = d;
         self
@@ -185,6 +227,7 @@ impl Worker {
         self
     }
 
+    /// Sets the retry delays for jobs that fail on this worker.
     pub fn backoff(mut self, b: Backoff) -> Self {
         self.backoff = b;
         self
@@ -211,11 +254,9 @@ impl Worker {
             }
 
             let free = this.concurrency.saturating_sub(set.len());
-            let mut full_batch = false;
             if free > 0 {
                 match this.claim(&kinds, free).await {
                     Ok(claimed) => {
-                        full_batch = claimed.len() == free;
                         for c in claimed {
                             let w = Arc::clone(&this);
                             let token = cancel.clone();
@@ -224,9 +265,6 @@ impl Worker {
                     }
                     Err(e) => tracing::error!(error = %e, "kit-jobs claim failed"),
                 }
-            }
-            if full_batch && set.len() < this.concurrency {
-                continue;
             }
 
             let can_poll = set.len() < this.concurrency;
@@ -260,19 +298,20 @@ impl Worker {
     }
 
     async fn claim(&self, kinds: &[String], limit: usize) -> Result<Vec<Claimed>, sqlx::Error> {
+        // An array instead of a join: a plan made without knowing the limit expects many rows and would
+        // join by reading the whole table.
         sqlx::query_as(
-            "WITH picked AS (
+            "UPDATE kit_jobs.jobs j
+             SET status = 'running', attempts = j.attempts + 1,
+                 locked_until = now() + $4::float8 * interval '1 second', updated_at = now()
+             WHERE j.id = ANY (ARRAY(
                  SELECT id FROM kit_jobs.jobs
                  WHERE status IN ('queued', 'failed') AND run_at <= now()
                    AND queue = ANY($1) AND kind = ANY($2)
                  ORDER BY run_at, id
                  LIMIT $3
                  FOR UPDATE SKIP LOCKED
-             )
-             UPDATE kit_jobs.jobs j
-             SET status = 'running', attempts = j.attempts + 1,
-                 locked_until = now() + $4::float8 * interval '1 second', updated_at = now()
-             FROM picked WHERE j.id = picked.id
+             ))
              RETURNING j.id, j.queue, j.kind, j.payload, j.attempts, j.max_attempts",
         )
         .bind(&self.queues)
@@ -297,7 +336,9 @@ impl Worker {
             shutdown,
         };
         // Handler runs in its own task so a panic is contained and reported as a failure.
-        let mut handle = AbortOnDrop(tokio::spawn(handler(ctx, job.payload)));
+        // It is called inside the task too: a closure can panic before it returns its future.
+        let payload = job.payload;
+        let mut handle = AbortOnDrop(tokio::spawn(async move { handler(ctx, payload).await }));
         let mut beat = tokio::time::interval(self.lease / 3);
         beat.tick().await;
         let outcome = loop {
@@ -388,12 +429,7 @@ impl Worker {
         .bind(id)
         .bind(attempt)
         .bind(fatal)
-        .bind(
-            err.to_string()
-                .chars()
-                .take(MAX_ERROR_CHARS)
-                .collect::<String>(),
-        )
+        .bind(storable_error(err))
         .bind(delay.as_secs_f64())
         .execute(&self.pool)
         .await?;
@@ -403,6 +439,22 @@ impl Worker {
         }
         Ok(())
     }
+}
+
+/// The error text, cut, without NUL: Postgres refuses NUL in text, and a refused update would lose
+/// the backoff and the fatal mark.
+fn storable_error(err: &JobError) -> String {
+    err.to_string()
+        .chars()
+        .take(MAX_ERROR_CHARS)
+        .map(|c| {
+            if c == '\0' {
+                char::REPLACEMENT_CHARACTER
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 struct AbortOnDrop(tokio::task::JoinHandle<Result<(), JobError>>);
@@ -431,9 +483,14 @@ pub async fn reap_expired(pool: &PgPool) -> Result<u64, sqlx::Error> {
 /// counted), for monitoring. Kinds come from code, so the result is small; capped at 500 rows.
 pub async fn queue_stats(pool: &PgPool) -> Result<Vec<(String, String, i64)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT kind, status, count(*) FROM kit_jobs.jobs
-          WHERE status IN ('queued', 'running', 'failed', 'dead')
-          GROUP BY kind, status ORDER BY kind, status LIMIT 500",
+        // One branch per partial index, so finished jobs are never read.
+        "SELECT kind, status, count(*) FROM (
+             SELECT kind, status FROM kit_jobs.jobs WHERE status IN ('queued', 'failed')
+             UNION ALL
+             SELECT kind, status FROM kit_jobs.jobs WHERE status = 'running'
+             UNION ALL
+             SELECT kind, status FROM kit_jobs.jobs WHERE status = 'dead'
+         ) j GROUP BY kind, status ORDER BY kind, status LIMIT 500",
     )
     .fetch_all(pool)
     .await
