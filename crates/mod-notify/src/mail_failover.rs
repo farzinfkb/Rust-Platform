@@ -910,6 +910,23 @@ mod tests {
         assert_eq!(send(&s).await.unwrap_err(), NotifyError::Unreachable);
     }
 
+    /// Else a campaign takes the healthy fallback for broken and stops at every such address.
+    #[tokio::test]
+    async fn an_address_the_fallback_cannot_check_is_not_hidden_by_the_primary() {
+        let (p, f) = (
+            fake(Mode::Greeting(554)).await,
+            fake(Mode::RcptLine("450 4.1.2 Domain not found")).await,
+        );
+        let s = pair(&p, &f, None);
+        for _ in 0..4 {
+            assert_eq!(
+                send(&s).await.unwrap_err(),
+                NotifyError::Provider(ADDRESS_UNCHECKED)
+            );
+        }
+        assert!(s.transport_stats().snapshot().breaker_open, "both routes");
+    }
+
     #[tokio::test]
     async fn breaker_opens_skips_the_primary_then_probes_and_closes() {
         let (p, f) = (fake(Mode::Drop).await, fake(Mode::Accept).await);

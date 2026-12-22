@@ -53,7 +53,7 @@ where
 }
 
 /// The path parameters. A value that does not fit `T` (an id that is not a UUID) names nothing that
-/// exists: 404 `not_found`. A `T` with another number of
+/// exists: 404 `not_found`; so does one with a NUL (`%00`), which Postgres refuses in text. A `T` with another number of
 /// parameters than the route, or of a type no parameter can have, is a programming error and answers 500
 /// `internal_error`. A struct whose field names differ from the route's cannot be told from a bad value:
 /// it answers 404 too, with the reason in the log at debug level.
@@ -77,6 +77,9 @@ where
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        if parts.uri.path().contains("%00") {
+            return Err(ApiError::not_found());
+        }
         axum::extract::Path::<T>::from_request_parts(parts, state)
             .await
             .map(|axum::extract::Path(v)| Self(v))
@@ -129,6 +132,10 @@ mod tests {
                 "/items/{id}",
                 get(|Path(id): Path<u32>| async move { axum::Json(serde_json::json!(id)) }),
             )
+            .route(
+                "/pages/{slug}",
+                get(|Path(slug): Path<String>| async move { axum::Json(serde_json::json!(slug)) }),
+            )
             .route("/broken/{id}", get(|_: Path<(u32, u32)>| async {}));
         let req = Request::get(path).body(Body::empty()).expect("request");
         let resp = app.oneshot(req).await.expect("response");
@@ -156,7 +163,8 @@ mod tests {
     #[tokio::test]
     async fn a_bad_path_value_is_404_and_a_wrong_type_is_500() {
         assert_eq!(call("/items/7").await, (StatusCode::OK, 7.into()));
-        for bad in ["/items/x", "/items/%FF"] {
+        assert_eq!(call("/pages/a%20b").await, (StatusCode::OK, "a b".into()));
+        for bad in ["/items/x", "/items/%FF", "/pages/a%00b"] {
             let (status, v) = call(bad).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{bad}");
             assert_eq!(v["error"]["code"], "not_found", "{bad}");

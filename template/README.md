@@ -12,7 +12,7 @@ Start a project (this needs the copyright holder's written permission, see [`LIC
    `{ git = "https://github.com/farzinfkb/Rust-Platform", tag = "vX.Y.Z" }` (same tag for all).
 3. Add modules: append their routes with `Api::module` in `app-server/src/lib.rs` and their
    migrations to `MIGRATIONS`, and call `kit_http::i18n::register(<module>::MESSAGES)` once at startup
-   for each: without it callers read error codes or English instead of text in their language.
+   for each that has `MESSAGES` (`mod-audit` and `mod-backup` have none): without it callers read error codes or English instead of text in their language.
 
 Run locally: `APP_DEV=1 cargo run -p app-server` (API on 127.0.0.1:8080, `APP_LISTEN` to override).
 `/metrics` answers 503 until `APP_METRICS_TOKEN` is set; the scraper sends it as

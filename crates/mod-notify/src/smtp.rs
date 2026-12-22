@@ -251,13 +251,18 @@ impl Smtp {
             tracing::info!("mail: probing the primary transport again");
         }
         if route == Route::FallbackFirst {
-            match self.send_fallback(fb, &message).await {
+            let fallback_err = match self.send_fallback(fb, &message).await {
                 Ok(()) => return Ok(Lane::Fallback),
                 Err(e) if final_answer(&e, copies) => return Err(e),
-                Err(_) => stats.failover(),
-            }
+                Err(e) => e,
+            };
+            stats.failover();
             return match self.send_primary(&message).await {
                 Ok(()) => Ok(Lane::Primary),
+                // What the fallback said about the address counts more than the primary's trouble.
+                Err(e) if is_about_address(&fallback_err) && !settles(&e, copies) => {
+                    Err(fallback_err)
+                }
                 Err(e) => Err(e),
             };
         }
@@ -269,8 +274,8 @@ impl Smtp {
                 tracing::warn!(error = %primary_err, "primary mail transport failed, trying the fallback");
                 match self.send_fallback(fb, &message).await {
                     Ok(()) => Ok(Lane::Fallback),
-                    // The address is bad: tell the caller that, not the provider trouble.
-                    Err(e) if final_answer(&e, copies) => Err(e),
+                    // It is about the address: tell the caller that, not the provider trouble.
+                    Err(e) if settles(&e, copies) => Err(e),
                     Err(_) => Err(primary_err),
                 }
             }
@@ -672,6 +677,11 @@ fn recipient(to_email: &str) -> Result<Mailbox, NotifyError> {
 /// Whether the other transport must not be asked after this error.
 fn final_answer(e: &NotifyError, copies: Copies) -> bool {
     is_recipient_rejection(e) || (copies == Copies::Avoid && *e == NotifyError::Uncertain)
+}
+
+/// Whether this error of the second transport tells more than the first one's trouble.
+fn settles(e: &NotifyError, copies: Copies) -> bool {
+    is_about_address(e) || final_answer(e, copies)
 }
 
 /// Subject, plain text and HTML of a login-code mail.

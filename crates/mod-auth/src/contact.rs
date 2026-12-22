@@ -210,16 +210,26 @@ async fn replace_identity(
         }
         return Err(db(e));
     }
+    end_other_sessions(conn, who).await?;
+    queue_notice(conn, user, id.kind(), old.into_iter().next()).await
+}
+
+/// Ends every session of the caller but the one they are using: after a change of the ways in, only
+/// the person who made it stays signed in.
+pub(crate) async fn end_other_sessions(
+    conn: &mut PgConnection,
+    who: &SessionInfo,
+) -> Result<(), ApiError> {
     kit_db::sqlx::query(
         "UPDATE auth.sessions SET revoked_at = now()
           WHERE user_id = $1 AND id <> $2 AND revoked_at IS NULL",
     )
-    .bind(user)
+    .bind(who.user_id)
     .bind(who.id)
-    .execute(&mut *conn)
+    .execute(conn)
     .await
-    .map_err(db)?;
-    queue_notice(conn, user, id.kind(), old.into_iter().next()).await
+    .map(|_| ())
+    .map_err(session::db_err)
 }
 
 /// Stores the notice about a change of `kind` (`phone`, `email` or `google`) and queues

@@ -1433,6 +1433,61 @@ async fn a_link_tells_the_email_on_file_and_needs_an_unlocked_account() {
 }
 
 #[tokio::test]
+async fn linking_and_unlinking_end_the_other_sessions() {
+    let e = env().await;
+    let user = customer(&e, "zoe@example.com", "active").await;
+    let mut here = Client::with_csrf(&e).await;
+    open_session(&e, &mut here, user, "customer").await;
+    let mut other = Client::with_csrf(&e).await;
+    open_session(&e, &mut other, user, "customer").await;
+    let url = link_answer(&e, &mut here, "sub-zoe").await;
+    let linked = here.get(&e, &url).await;
+    assert_eq!(linked.location(), "/panel/profile?google=linked");
+    let me = "/api/v1/me/google";
+    assert_eq!(other.get(&e, me).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(here.get(&e, me).await.status, StatusCode::OK);
+
+    // Somebody who came in with the Google account leaves with it.
+    let mut stranger = Client::default();
+    assert_signed_in(&login(&e, &mut stranger, "sub-zoe", "z@example.com").await);
+    let a = here.call(&e.app, "DELETE", "/api/v1/me/google", None).await;
+    assert_eq!(a.status, StatusCode::NO_CONTENT);
+    assert_eq!(stranger.get(&e, me).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(here.get(&e, me).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_sign_in_during_the_unlink_opens_no_session() {
+    let e = env().await;
+    let user = customer(&e, "zoe@example.com", "active").await;
+    let mut here = Client::with_csrf(&e).await;
+    open_session(&e, &mut here, user, "customer").await;
+    let url = link_answer(&e, &mut here, "sub-zoe").await;
+    let linked = here.get(&e, &url).await;
+    assert_eq!(linked.location(), "/panel/profile?google=linked");
+    // The unlink holds the user row and is not committed yet.
+    let mut tx = e.db.db().pool().begin().await.expect("tx");
+    for sql in [
+        "SELECT 1 FROM auth.users WHERE id = $1 FOR UPDATE",
+        "DELETE FROM auth.identities WHERE user_id = $1 AND kind = 'google'",
+    ] {
+        kit_db::sqlx::query(sql)
+            .bind(user)
+            .execute(&mut *tx)
+            .await
+            .expect("unlink");
+    }
+    let mut late = Client::default();
+    let commit = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        tx.commit().await.expect("commit");
+    };
+    tokio::join!(login(&e, &mut late, "sub-zoe", "zoe@example.com"), commit);
+    let me = late.get(&e, "/api/v1/me/google").await;
+    assert_eq!(me.status, StatusCode::UNAUTHORIZED, "{}", me.body);
+}
+
+#[tokio::test]
 async fn link_rules() {
     let e = env().await;
     let ana = customer(&e, "ana@example.com", "active").await;

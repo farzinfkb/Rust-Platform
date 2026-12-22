@@ -54,11 +54,10 @@ impl TestDb {
 
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(5)
-            .connect_with(admin.clone().database(&name))
-            .await
-            .expect("connect to test database");
+            .connect_lazy_with(admin.clone().database(&name));
         let db = Db::from_pool(pool);
-        // Register the guard first so a failing migration still drops the database.
+        // The guard comes before the first connection, so a failure from here on still drops the
+        // database.
         let this = Self {
             db,
             name,

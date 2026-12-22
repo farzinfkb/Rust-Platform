@@ -145,8 +145,8 @@ impl Db {
     }
 
     /// Connects using the `DATABASE_URL` environment variable.
-    /// Falls back to [`DEFAULT_DATABASE_URL`] only when it is unset and `allow_default` is true
-    /// (tests / local dev); production callers pass `false`.
+    /// Falls back to [`DEFAULT_DATABASE_URL`] only when it is unset or empty and `allow_default` is
+    /// true (tests / local dev); production callers pass `false`.
     pub async fn from_env(max_conns: u32, allow_default: bool) -> Result<Self> {
         Self::connect(&database_url(allow_default)?, max_conns).await
     }

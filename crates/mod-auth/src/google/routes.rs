@@ -363,6 +363,10 @@ async fn flow(auth: &Auth, headers: &HeaderMap, q: CallbackQuery, ctx: &mut Ctx)
 /// token of the session, opened on the same transaction.
 async fn sign_in(auth: &Auth, headers: &HeaderMap, who: &Verified) -> Result<String, &'static str> {
     let mut tx = auth.db().pool().begin().await.map_err(dbf)?;
+    // A statement of its own: the next one must see an unlink that this lock waited for.
+    crate::account::lock_owner(&mut tx, "google", &who.sub)
+        .await
+        .map_err(|_| "google_failed")?;
     let existing: Option<(Uuid, String)> = kit_db::sqlx::query_as(
         "SELECT i.user_id, u.status FROM auth.identities i JOIN auth.users u ON u.id = i.user_id
          WHERE i.kind = 'google' AND i.value = $1 FOR SHARE OF u",
@@ -438,8 +442,8 @@ async fn open_session(
 ///
 /// A linked account is a way in, like a phone or an e-mail, so the rules of the contact change
 /// apply: the session is checked again under the user row's lock (talking to Google took time, and
-/// the owner may have ended it), a customer at KYC level 2 is refused, and the e-mail on file gets
-/// a notice.
+/// the owner may have ended it), a customer at KYC level 2 is refused, the other sessions end, and
+/// the e-mail on file gets a notice.
 async fn link(auth: &Auth, by: &SessionInfo, who: &Verified) -> Result<(), &'static str> {
     let user = by.user_id;
     let mut tx = auth.db().pool().begin().await.map_err(dbf)?;
@@ -494,6 +498,9 @@ async fn link(auth: &Auth, by: &SessionInfo, who: &Verified) -> Result<(), &'sta
     if added == 0 {
         return Err("google_in_use");
     }
+    crate::contact::end_other_sessions(&mut tx, by)
+        .await
+        .map_err(|_| "google_failed")?;
     crate::contact::queue_notice(&mut tx, user, "google", None)
         .await
         .map_err(|_| "google_failed")?;
@@ -558,7 +565,8 @@ where
 }
 
 /// `DELETE /me/google`: refused (409 `last_sign_in_method`) when it is the only way left to
-/// sign in. The user row is locked so two unlinks cannot both pass the check.
+/// sign in. The user row is locked so two unlinks cannot both pass the check. The other sessions
+/// end: one of them may have been opened with the Google account.
 pub(crate) async fn unlink<S>(State(state): State<S>, req: Request) -> Result<StatusCode, ApiError>
 where
     Auth: FromRef<S>,
@@ -594,6 +602,7 @@ where
         .execute(&mut *tx)
         .await
         .map_err(session::db_err)?;
+    crate::contact::end_other_sessions(&mut tx, &who).await?;
     tx.commit().await.map_err(session::db_err)?;
     tracing::info!(user_id = %user, "google account unlinked");
     Ok(StatusCode::NO_CONTENT)

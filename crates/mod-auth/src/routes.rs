@@ -521,7 +521,7 @@ where
             .errors(GOOGLE_CALLBACK_ERRORS)
             .no_mcp(),
         Route::new(Method::Get, "/api/v1/auth/google/link", "startGoogleLink", Access::Authenticated, get(google::link_start::<S>))
-            .doc("auth", "Start linking a Google account to the signed-in customer: 302 to Google; the result returns to `next` (or the profile) with google=linked or google_error=<code>")
+            .doc("auth", "Start linking a Google account to the signed-in customer: 302 to Google; the other sessions end; the result returns to `next` (or the profile) with google=linked or google_error=<code>")
             .query::<google::StartQuery>()
             .redirect()
             .errors(GOOGLE_LINK_ERRORS)
@@ -531,7 +531,7 @@ where
             .returns::<GoogleLinkStatus>(200, google::status_example)
             .errors(GOOGLE_STATUS_ERRORS),
         Route::new(Method::Delete, "/api/v1/me/google", "unlinkMyGoogle", Access::Authenticated, delete(google::unlink::<S>))
-            .doc("auth", "Unlink the customer's Google account; 409 last_sign_in_method when it is the only way left to sign in")
+            .doc("auth", "Unlink the customer's Google account and end their other sessions; 409 last_sign_in_method when it is the only way left to sign in")
             .no_content()
             .errors(GOOGLE_UNLINK_ERRORS)
             .no_mcp(),

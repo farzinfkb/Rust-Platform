@@ -358,6 +358,8 @@ pub mod summary {
     /// The same for a JSON number: a mobile number without its leading zero has ten.
     const LONG_NUMBER_DIGITS: usize = 10;
     const MAX_TOKEN_CHARS: usize = 48;
+    /// An unbroken run of this many letters and digits can be a key.
+    const KEY_CHARS: usize = 24;
     const MAX_ITEMS: usize = 10;
 
     /// The words of a key in lower case, without trailing digits: `access_token`, `accessToken`,
@@ -433,9 +435,22 @@ pub mod summary {
         year.is_ok_and(|y| (1900..2200).contains(&y))
     }
 
+    fn is_hex(s: &str) -> bool {
+        s.chars().all(|c| c.is_ascii_hexdigit())
+    }
+
+    /// Two or more of upper case, lower case and digits.
+    fn is_mixed(s: &str) -> bool {
+        let has = |f: fn(&char) -> bool| u8::from(s.chars().any(|c| f(&c)));
+        has(char::is_ascii_uppercase) + has(char::is_ascii_lowercase) + has(char::is_ascii_digit)
+            >= 2
+    }
+
     /// Whether `s` has the shape of an identifier, a short code, a status, a field or permission
     /// name, a date or a uuid. Text with spaces or non-Latin letters, an address, a phone or card
-    /// number (with or without separators), a key and a hash do not pass.
+    /// number (with or without separators), a hexadecimal key or hash, and an unbroken run of 24 or
+    /// more letters and digits that mixes upper case, lower case or digits (a base62 key) do not
+    /// pass. A key made of short parts still can: never use it on a field that may hold a secret.
     ///
     /// A single Latin word passes even when it is a person's name (`Ali` looks like `Gold`): never
     /// use it on a field that may hold one.
@@ -458,8 +473,9 @@ pub mod summary {
         if digits >= LONG_TEXT_DIGITS && !is_date(s) {
             return false;
         }
-        // Long hex strings are keys, hashes or transaction ids.
-        !(s.len() >= 24 && s.chars().all(|c| c.is_ascii_hexdigit()))
+        // Long hex strings are keys, hashes or transaction ids; long mixed ones are keys.
+        !s.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|run| run.len() >= KEY_CHARS && (is_hex(run) || is_mixed(run)))
     }
 
     /// The number as text, unless it is long enough for a phone or card number and its key does not
@@ -611,6 +627,15 @@ pub mod summary {
             assert!(!safe_token("5f4dcc3b5aa765d61d8327deb882cf99"));
             assert!(safe_token("0193a1d2-7a40-7c3e-9a2f-5f1d1a2b3c10"));
             assert!(safe_token("Gold"));
+            for key in [
+                "AbCdEfGhIjKlMnOpQrStUvWxYzabcdef",
+                "sk_test-AbCdEfGhIjKlMnOpQrStUvWx",
+                "k3jd9fmqpwxzrtbvnhsgyLcd",
+            ] {
+                assert!(!safe_token(key), "{key}");
+            }
+            assert!(safe_token("telecommunicationsprovider"));
+            assert!(safe_token("orders.paymentConfirmationSent"));
         }
 
         #[test]
