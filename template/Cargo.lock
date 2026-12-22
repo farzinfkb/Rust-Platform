@@ -793,7 +793,7 @@ dependencies = [
 
 [[package]]
 name = "kit-api"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "axum",
  "kit-http",
@@ -804,7 +804,7 @@ dependencies = [
 
 [[package]]
 name = "kit-db"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "chrono",
  "sha2",
@@ -817,7 +817,7 @@ dependencies = [
 
 [[package]]
 name = "kit-http"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "axum",
  "futures-util",
@@ -828,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "kit-metrics"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "axum",
  "subtle",
@@ -836,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "kit-tsgen"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "serde_json",
 ]
