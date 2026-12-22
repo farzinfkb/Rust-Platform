@@ -12,10 +12,21 @@ use crate::NotifyError;
 pub const DEFAULT_TELEGRAM_BASE_URL: &str = "https://api.telegram.org";
 /// Used when Telegram answers 429 without a usable `retry_after`.
 const DEFAULT_RETRY_AFTER_SECS: u64 = 30;
-/// Telegram refuses longer texts; messages are cut here instead.
-const MAX_TEXT_CHARS: usize = 4000;
+/// Telegram refuses longer texts; messages are cut here instead. Counted in UTF-16 units, as its
+/// entity offsets are: an emoji is two.
+const MAX_TEXT_UNITS: usize = 4096;
 /// Largest answer read from the API.
 const MAX_ANSWER: usize = 64 * 1024;
+
+/// The start of `text` that fits into one message.
+fn cut(text: &str) -> &str {
+    let mut units = 0;
+    let end = text.char_indices().find(|(_, c)| {
+        units += c.len_utf16();
+        units > MAX_TEXT_UNITS
+    });
+    end.map_or(text, |(at, _)| &text[..at])
+}
 
 /// Settings of the Telegram adapter.
 #[derive(Clone)]
@@ -52,7 +63,7 @@ impl Telegram {
         if chat_id.trim().is_empty() || text.trim().is_empty() {
             return Err(NotifyError::BadRecipient);
         }
-        let text: String = text.chars().take(MAX_TEXT_CHARS).collect();
+        let text = cut(text);
         let body = serde_json::to_vec(&json!({
             "chat_id": chat_id,
             "text": text,
@@ -106,5 +117,22 @@ impl Telegram {
             },
             other => Err(NotifyError::Provider(i64::from(other))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_text_is_cut_by_utf16_units() {
+        assert_eq!(cut(&"a".repeat(4096)).len(), 4096);
+        assert_eq!(cut(&"a".repeat(4097)).len(), 4096);
+        assert_eq!(cut(&"😀".repeat(3000)).chars().count(), 2048);
+        assert_eq!(
+            cut(&format!("a{}", "😀".repeat(3000))).chars().count(),
+            2048
+        );
+        assert_eq!(cut("سلام"), "سلام");
     }
 }

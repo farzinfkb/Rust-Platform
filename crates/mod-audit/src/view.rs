@@ -200,7 +200,7 @@ where
     S: Clone + Send + Sync + 'static,
 {
     let audit = Audit::from_ref(&state);
-    let list = audit.actors().await.map_err(internal)?;
+    let (list, truncated) = audit.actors_or_cut().await.map_err(internal)?;
     Ok(Json(AuditActorList {
         results: list
             .into_iter()
@@ -209,6 +209,7 @@ where
                 name: Some(name),
             })
             .collect(),
+        truncated,
     }))
 }
 
@@ -397,10 +398,11 @@ fn parse_http(q: &HttpLogQuery) -> Result<HttpFilter, ApiError> {
     let route = match q.route.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         None => None,
         Some(r)
-            if r.len() <= 120
+            if r.len() <= 200
                 && r.starts_with('/')
                 && r.chars().all(|c| {
-                    c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.' | '{' | '}')
+                    c.is_ascii_alphanumeric()
+                        || matches!(c, '/' | '_' | '-' | '.' | '{' | '}' | '*')
                 }) =>
         {
             Some(r.to_owned())

@@ -111,6 +111,8 @@ pub struct AuditActor {
 pub struct AuditActorList {
     /// At most 500, ordered by name.
     pub results: Vec<AuditActor>,
+    /// There are more; `results` holds the oldest accounts.
+    pub truncated: bool,
 }
 
 /// What the `source` and `object` filters accept.
@@ -123,7 +125,7 @@ pub struct AuditKinds {
 }
 
 pub(crate) fn actors_example() -> Value {
-    json!({"results": [{"id": "0193a1d2-7a40-7c3e-9a2f-5f1d1a2b3c05", "name": "Sara"}]})
+    json!({"results": [{"id": "0193a1d2-7a40-7c3e-9a2f-5f1d1a2b3c05", "name": "Sara"}], "truncated": false})
 }
 
 pub(crate) fn kinds_example() -> Value {

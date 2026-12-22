@@ -336,8 +336,6 @@ pub(crate) async fn end_sessions(
     for sql in [
         "DELETE FROM auth.staff_challenges WHERE user_id = $1",
         "DELETE FROM auth.webauthn_challenges WHERE user_id = $1",
-        // One confirmed in the bot becomes a session as soon as the browser asks.
-        crate::telegram::FORGET_LOGINS,
     ] {
         kit_db::sqlx::query(sql)
             .bind(user)

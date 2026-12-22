@@ -457,6 +457,14 @@ const TOKEN_CREATE_ERRORS: &[ErrorSpec] = &[
         status: 422,
         code: "validation_failed",
     },
+    ErrorSpec {
+        status: 422,
+        code: "totp_invalid",
+    },
+    ErrorSpec {
+        status: 429,
+        code: "rate_limited",
+    },
 ];
 const TOKEN_SESSION_ERRORS: &[ErrorSpec] = &[
     ErrorSpec {
@@ -652,7 +660,7 @@ where
             .errors(PASSKEY_DELETE_ERRORS)
             .no_mcp(),
         Route::new(Method::Post, "/api/v1/me/api-tokens", "createMyApiToken", Access::Authenticated, post(api_tokens::create::<S>))
-            .doc("auth", "Create an API token limited to a subset of your permissions; the secret is in this answer only (staff session only)")
+            .doc("auth", "Create an API token limited to a subset of your permissions; needs a fresh authenticator code; the secret is in this answer only (staff session only)")
             .body::<ApiTokenCreate>()
             .returns::<ApiTokenCreated>(201, api_tokens::created_example)
             .errors(TOKEN_CREATE_ERRORS)

@@ -195,14 +195,20 @@ impl Audit {
     }
 
     /// The distinct actors across the registered sources, at most [`ACTORS_MAX`], ordered by
-    /// display name (then id); name is the display name or `#<8 hex>`, never contact data.
+    /// display name (then id); name is the display name or `#<8 hex>`, never contact data. When there
+    /// are more, those with the lowest ids (the oldest accounts) are returned.
     ///
     /// # Errors
     ///
     /// A description of the failure if no connection can be acquired, or any source or the user
     /// directory fails; no partial list is returned.
     pub async fn actors(&self) -> Result<Vec<(Uuid, String)>, String> {
-        let cap = i64::try_from(ACTORS_MAX).unwrap_or(500);
+        self.actors_or_cut().await.map(|(actors, _)| actors)
+    }
+
+    /// [`Audit::actors`], and whether there are more than it returns.
+    pub(crate) async fn actors_or_cut(&self) -> Result<(Vec<(Uuid, String)>, bool), String> {
+        let cap = i64::try_from(ACTORS_MAX + 1).unwrap_or(501);
         let mut conn = self.db.pool().acquire().await.map_err(|e| e.to_string())?;
         let mut ids: Vec<Uuid> = Vec::new();
         for s in self.sources.iter() {
@@ -215,6 +221,8 @@ impl Audit {
         ids.sort_unstable();
         ids.dedup();
         drop(conn);
+        let cut = ids.len() > ACTORS_MAX;
+        ids.truncate(ACTORS_MAX);
         let names = self.actor_names(&ids).await?;
         let mut out: Vec<(Uuid, String)> = ids
             .into_iter()
@@ -228,8 +236,7 @@ impl Audit {
                 .cmp(&b.1.to_lowercase())
                 .then(a.0.cmp(&b.0))
         });
-        out.truncate(ACTORS_MAX);
-        Ok(out)
+        Ok((out, cut))
     }
 
     /// The registered source names and every object kind they declare (sorted, distinct).
@@ -348,7 +355,7 @@ where
         )
         .doc(
             "admin-audit",
-            "The distinct users who appear as an actor in any audit source (at most 500, by display name; `#<8 hex>` when unnamed; no contact data), for the actor picker",
+            "The distinct users who appear as an actor in any audit source (by display name; `#<8 hex>` when unnamed; no contact data), for the actor picker. At most 500, the oldest accounts; `truncated` says that there are more, which the `actor` filter still finds by id",
         )
         .returns::<AuditActorList>(200, model::actors_example)
         .no_mcp(),

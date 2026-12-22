@@ -256,6 +256,10 @@ async fn schedule_waits_for_its_time() {
         .await
         .unwrap();
     assert_eq!(env.run().await.sent, 3);
+    // The same request again, long after its time: the same answer. (The body is not compared.)
+    let past = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    let r = send(&app, id, &etag, "k", Some(json!({"scheduled_at": past}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     // A time in the past or too far ahead is refused.
     let (id2, etag2) = create(&app, json!({})).await;
     for t in [

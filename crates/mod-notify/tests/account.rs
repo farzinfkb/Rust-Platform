@@ -9,6 +9,8 @@
 #[path = "support/campaigns.rs"]
 mod support;
 
+use std::sync::atomic::Ordering;
+
 use axum::http::StatusCode;
 use mod_notify::AccountDataService;
 use ports::account::AccountDataPort;
@@ -106,6 +108,34 @@ async fn a_mail_that_waits_is_not_sent_to_an_erased_account() {
     let sent = env.sent_to();
     assert!(!sent.contains("u2@example.test") && !sent.contains("u3@example.test"));
     assert_eq!(get(&app, id).await["stats"]["skipped"], 2);
+}
+
+#[tokio::test]
+async fn an_erasure_in_the_middle_of_a_batch_does_not_hold_up_the_others() {
+    let env = Env::new().await;
+    let _ = env.sending().await;
+    *env.sink.delay.lock().unwrap() = std::time::Duration::from_millis(500);
+    let n = env.notify();
+    let erased = async {
+        while env.sink.active.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // Claimed by the run, not handed over yet.
+        let next: kit_db::Uuid = sqlx::query_scalar(
+            "SELECT user_id FROM notify.campaign_recipients
+              WHERE status = 'claimed' AND handed_at IS NULL ORDER BY user_id LIMIT 1",
+        )
+        .fetch_one(env.t.db().pool())
+        .await
+        .unwrap();
+        erase(&env, next.as_u128()).await;
+    };
+    let (report, ()) = tokio::join!(n.run_campaigns(), erased);
+    let audience: i64 = sqlx::query_scalar("SELECT count(*) FROM notify.campaign_recipients")
+        .fetch_one(env.t.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(i64::from(report.unwrap().sent), audience - 1);
 }
 
 #[tokio::test]

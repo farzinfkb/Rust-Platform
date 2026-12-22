@@ -121,7 +121,8 @@ pub struct MediaView<P> {
     /// User who uploaded the file. The nil UUID where `filename` is withheld.
     pub owner_id: Uuid,
     /// Public objects: the permanent URL. Private objects: a presigned GET URL, only for people
-    /// allowed to read them. `null` until the object is `ready`.
+    /// allowed to read them. `null` until the object is `ready`, and for a private object in the
+    /// answer to `complete`: read it through `GET /media/{id}`.
     pub url: Option<String>,
     /// When a presigned `url` stops working; `null` for permanent URLs.
     pub url_expires_at: Option<DateTime<Utc>>,

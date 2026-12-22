@@ -306,7 +306,7 @@ where
         )
         .doc(
             "media",
-            "Confirm the upload (the server checks the stored object's size and type); idempotent",
+            "Confirm the upload (the server checks the stored object's size and type); idempotent. A private file has no URL in this answer: read it through GET /media/{id}",
         )
         .returns::<MediaView<P>>(200, model::media_example)
         .errors(COMPLETE_ERRORS)

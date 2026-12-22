@@ -569,14 +569,16 @@ where
         .await
     {
         Ok(()) => {}
-        Err(NotifyError::Unreachable | NotifyError::RateLimited { .. }) => {
+        Err(e @ (NotifyError::Unreachable | NotifyError::RateLimited { .. })) => {
+            tracing::warn!(campaign = %id, error = %e, "campaign test mail not sent");
             return Err(ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "mail_unavailable",
                 "The mail provider is not reachable; try again",
             ));
         }
-        Err(_) => {
+        Err(e) => {
+            tracing::warn!(campaign = %id, error = %e, "campaign test mail refused");
             return Err(ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "mail_unavailable",
@@ -609,6 +611,21 @@ fn may_send(row: &Row, key: &str, version: i32) -> Result<bool, ApiError> {
     Ok(true)
 }
 
+/// When a send wanted for `wanted` starts. A time up to a minute in the past is "now" (clock skew);
+/// further back is a mistake.
+fn send_time(wanted: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Result<DateTime<Utc>, ApiError> {
+    let Some(t) = wanted else {
+        return Ok(now);
+    };
+    if t < now - chrono::Duration::seconds(60) {
+        return Err(ApiError::validation().field("scheduled_at", "schedule_in_past"));
+    }
+    if t > now + chrono::Duration::days(MAX_SCHEDULE_DAYS) {
+        return Err(ApiError::validation().field("scheduled_at", "schedule_too_far"));
+    }
+    Ok(t.max(now))
+}
+
 /// `POST /admin/campaigns/{id}/send`: draft to scheduled (now or later). One send per campaign;
 /// the same `Idempotency-Key` again answers the same campaign and changes nothing.
 pub(crate) async fn send<S>(
@@ -635,18 +652,6 @@ where
             .map_err(|_| ApiError::validation().field("body", "body_fields_invalid"))?
             .scheduled_at
     };
-    let now = Utc::now();
-    // A time up to a minute in the past is "now" (clock skew); further back is a mistake.
-    let when = match wanted {
-        None => now,
-        Some(t) if t < now - chrono::Duration::seconds(60) => {
-            return Err(ApiError::validation().field("scheduled_at", "schedule_in_past"));
-        }
-        Some(t) if t > now + chrono::Duration::days(MAX_SCHEDULE_DAYS) => {
-            return Err(ApiError::validation().field("scheduled_at", "schedule_too_far"));
-        }
-        Some(t) => t.max(now),
-    };
     let mut conn = n.db().pool().acquire().await.map_err(db_err)?;
     let row = load(&mut conn, id, false)
         .await
@@ -657,6 +662,9 @@ where
         let view = full(&n, id).await?;
         return Ok(with_etag(StatusCode::OK, view.version, view));
     }
+    // Only now: the time of a repeated request may have passed since the first one.
+    let now = Utc::now();
+    let when = send_time(wanted, now)?;
     if n.campaign_deps().and_then(|d| d.sink.as_ref()).is_none() {
         return Err(mail_not_configured());
     }

@@ -83,10 +83,13 @@ pub(crate) fn render_markdown(src: &str) -> Body {
     }
 }
 
-/// `\r\n` to `\n`, tabs to spaces, other control characters dropped.
+/// `\r\n` to `\n`, tabs to spaces, other control characters and spaces at the end of a line dropped:
+/// a line that only looks empty is a blank line.
 fn normalize(src: &str) -> String {
-    src.replace("\r\n", "\n")
-        .replace('\r', "\n")
+    let src = src.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = src.split('\n').map(str::trim_end).collect();
+    lines
+        .join("\n")
         .chars()
         .filter_map(|c| match c {
             '\n' => Some('\n'),
@@ -344,6 +347,21 @@ mod tests {
         assert_eq!(b.html.matches("<ol start=\"2\" ").count(), 1, "{}", b.html);
         assert_eq!(b.html.matches("<ol style").count(), 1, "{}", b.html);
         assert!(b.html.contains("<ul style"), "{}", b.html);
+    }
+
+    #[test]
+    fn a_line_of_spaces_is_a_blank_line() {
+        for gap in [" ", "\t", "  \r", "\u{a0}"] {
+            let same = |src: &str| {
+                let spaced = src.replace("\n\n", &format!("\n{gap}\n"));
+                for render in [render_markdown, render_plain] {
+                    let (want, got) = (render(src), render(&spaced));
+                    assert_eq!((want.html, want.text), (got.html, got.text), "{spaced:?}");
+                }
+            };
+            same("- a\n\n- b");
+            same("# T\n\ntext");
+        }
     }
 
     #[test]

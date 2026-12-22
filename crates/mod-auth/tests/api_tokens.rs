@@ -91,14 +91,46 @@ impl Env {
         self.db.db().pool()
     }
 
-    /// One request; `session` is a raw session token (cookie), CSRF is always satisfied.
+    /// A fresh authenticator code for the owner of the session, whatever codes were used before.
+    async fn fresh_code(&self, session: &str) -> String {
+        use chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::Aead};
+        let nonce = [3u8; 12];
+        let mut sealed = nonce.to_vec();
+        sealed.extend(
+            ChaCha20Poly1305::new((&self.auth.config().server_key).into())
+                .encrypt((&nonce).into(), TOTP_SECRET.as_slice())
+                .expect("seal"),
+        );
+        kit_db::sqlx::query(
+            "UPDATE auth.staff_credentials SET totp_sealed = $1, totp_last_step = 0
+              WHERE user_id = (SELECT user_id FROM auth.sessions WHERE token_hash = $2)",
+        )
+        .bind(sealed)
+        .bind(Sha256::digest(session.as_bytes()).to_vec())
+        .execute(self.pool())
+        .await
+        .expect("secret");
+        kit_db::sqlx::query("DELETE FROM auth.rate_limits WHERE key LIKE 'staff-stepup%'")
+            .execute(self.pool())
+            .await
+            .expect("limits");
+        totp(TOTP_SECRET)
+    }
+
+    /// One request; `session` is a raw session token (cookie), CSRF is always satisfied. A request for
+    /// a new token gets a good code unless it brings its own.
     async fn call(
         &self,
         method: &str,
         path: &str,
-        body: Option<Value>,
+        mut body: Option<Value>,
         session: Option<&str>,
     ) -> (StatusCode, Value, HeaderMap) {
+        if let ("POST", TOKENS, Some(v), Some(s)) = (method, path, &mut body, session)
+            && v.get("code").is_none()
+        {
+            v["code"] = json!(self.fresh_code(s).await);
+        }
         let mut cookie = format!("csrftoken={CSRF}");
         if let Some(t) = session {
             cookie.push_str(&format!("; sessionid={t}"));
@@ -342,6 +374,42 @@ fn code(v: &Value) -> &str {
 }
 
 const TOKENS: &str = "/api/v1/me/api-tokens";
+const TOTP_SECRET: &[u8; 20] = b"12345678901234567890";
+
+/// RFC 6238, apart from the crate's own code.
+fn totp(secret: &[u8]) -> String {
+    use hmac::{Hmac, Mac};
+    let step = chrono::Utc::now().timestamp() / 30;
+    let mut mac = <Hmac<sha1::Sha1> as Mac>::new_from_slice(secret).expect("key");
+    mac.update(&step.to_be_bytes());
+    let h = mac.finalize().into_bytes();
+    let at = usize::from(h[19] & 0xf);
+    let n = u32::from_be_bytes([h[at], h[at + 1], h[at + 2], h[at + 3]]) & 0x7fff_ffff;
+    format!("{:06}", n % 1_000_000)
+}
+
+/// A token outlives its session: a stolen session alone must not get to one.
+#[tokio::test]
+async fn a_token_needs_a_fresh_authenticator_code() {
+    let e = env().await;
+    let (_, s) = e.staff_session("o@example.com", &["owner"]).await;
+    let good = e.fresh_code(&s).await;
+    let ask = async |c: &str| {
+        let body = json!({"name": "bot", "scopes": ["orders.view"], "code": c});
+        let (st, v, _) = e.call("POST", TOKENS, Some(body), Some(&s)).await;
+        (st, code(&v).to_owned())
+    };
+    let refused = (StatusCode::UNPROCESSABLE_ENTITY, "totp_invalid".to_owned());
+    let wrong = if good == "000000" { "000001" } else { "000000" };
+    assert_eq!(ask(wrong).await, refused);
+    assert_eq!(ask(&good).await.0, StatusCode::CREATED);
+    assert_eq!(ask(&good).await, refused, "a code works once");
+    for _ in 0..7 {
+        ask(wrong).await;
+    }
+    assert_eq!(ask(wrong).await.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(e.total("SELECT count(*) FROM auth.api_tokens").await, 1);
+}
 
 #[tokio::test]
 async fn create_shows_the_token_once_and_nothing_else_ever_does() {
@@ -1081,6 +1149,7 @@ fn debug_output_redacts_token_material() {
         name: "SECRETNAME".into(),
         scopes: vec!["users.view".into()],
         expires_in_days: None,
+        code: "123456".into(),
     };
     let shown = format!(
         "{created:?}{created:#?}{req:?}{:?}",

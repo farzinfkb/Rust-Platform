@@ -493,6 +493,11 @@ async fn the_job_stores_renditions_next_to_the_original_and_the_views_list_them(
         );
     }
     assert_eq!(e.state_of(&id).await.as_deref(), Some("done"));
+    // Confirming again answers what the file has by now.
+    let path = format!("/api/v1/media/{id}/complete");
+    let (st, v, _) = call(&editor, "POST", &path, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["variants"].as_array().map(Vec::len), Some(4), "{v}");
 
     // GET /media/{id}: signed-in readers see width/height and the list, smallest first.
     let (st, v, _) = call(&e.alice(), "GET", &format!("/api/v1/media/{id}"), None).await;

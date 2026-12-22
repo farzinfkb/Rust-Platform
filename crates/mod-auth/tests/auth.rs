@@ -2526,6 +2526,52 @@ async fn a_confirmed_telegram_login_that_was_not_collected_expires() {
     assert!(!c.cookies.contains_key("sessionid"));
 }
 
+/// The owner confirmed a stranger's sign-in, notices it and signs the others out before the
+/// stranger's browser asks.
+#[tokio::test]
+async fn signing_the_others_out_forgets_a_confirmed_telegram_login() {
+    let e = env().await;
+    let (mut own, token, status) = telegram_login(&e).await;
+    let button = open_link(&e, &token, 777).await;
+    webhook(&e.app, "hook-secret", press(&button, 777)).await;
+    let (st, v, _) = own.call(&e.app, "GET", &status, None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(own.cookies.contains_key("sessionid"));
+
+    let (mut stranger, token, status) = telegram_login(&e).await;
+    let button = open_link(&e, &token, 777).await;
+    webhook(&e.app, "hook-secret", press(&button, 777)).await;
+    let path = "/api/v1/me/sessions/revoke-others";
+    let (st, v, _) = own.call(&e.app, "POST", path, None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v, _) = stranger.call(&e.app, "GET", &status, None).await;
+    assert!(st.is_client_error(), "{st} {v}");
+    assert!(!stranger.cookies.contains_key("sessionid"));
+}
+
+#[tokio::test]
+async fn two_first_sign_ins_of_one_person_at_once_share_an_account() {
+    let e = env().await;
+    let (mut a, token, a_status) = telegram_login(&e).await;
+    let button = open_link(&e, &token, 777).await;
+    webhook(&e.app, "hook-secret", press(&button, 777)).await;
+    let (mut b, token, b_status) = telegram_login(&e).await;
+    let button = open_link(&e, &token, 777).await;
+    webhook(&e.app, "hook-secret", press(&button, 777)).await;
+    let ((a_st, v, _), (b_st, w, _)) = tokio::join!(
+        a.call(&e.app, "GET", &a_status, None),
+        b.call(&e.app, "GET", &b_status, None)
+    );
+    assert_eq!((a_st, b_st), (StatusCode::OK, StatusCode::OK), "{v} {w}");
+    let (users, sessions): (i64, i64) = kit_db::sqlx::query_as(
+        "SELECT (SELECT count(*) FROM auth.users), (SELECT count(*) FROM auth.sessions)",
+    )
+    .fetch_one(e.auth.db().pool())
+    .await
+    .expect("counts");
+    assert_eq!((users, sessions), (1, 2));
+}
+
 #[tokio::test]
 async fn a_telegram_name_loses_control_and_direction_characters() {
     let e = env().await;
@@ -2983,6 +3029,23 @@ async fn failed_second_factors_are_limited_per_account_over_sign_ins_and_network
         (st, code.as_deref()),
         (StatusCode::TOO_MANY_REQUESTS, Some("rate_limited"))
     );
+    // A sign-in of the owner gives nobody new tries.
+    let one_left = "UPDATE auth.rate_limits SET count = 19 WHERE key LIKE 'staff-2fa:%'";
+    kit_db::sqlx::query(one_left)
+        .execute(e.auth.db().pool())
+        .await
+        .expect("count");
+    let (st, _) = totp(&mut c, &ch["challenge"], &good).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, ch) = staff_login(&e, &mut c, "correct horse battery").await;
+    totp(&mut c, &ch["challenge"], "000000").await;
+    let (st, _) = totp(&mut c, &ch["challenge"], "000000").await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    kit_db::sqlx::query("UPDATE auth.staff_credentials SET totp_last_step = 0")
+        .execute(e.auth.db().pool())
+        .await
+        .expect("step");
+    let good = totp_now(&created.otpauth_uri);
     // The operator clears it.
     let r = mod_auth::unlock_staff(&e.auth, "boss@example.com", false)
         .await

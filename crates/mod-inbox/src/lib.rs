@@ -212,7 +212,7 @@ where
         )
         .doc(
             "notifications",
-            "Server-sent events (text/event-stream): `notifications.unread` with {count, latest_at} on connect and whenever the caller's unread count or newest time changes; `: ping` comment every 25 s; `retry: 5000`. No message bodies: refetch the list. At most 5 open streams per user (429). EventSource reconnects by itself",
+            "Server-sent events (text/event-stream): `notifications.unread` with {count, latest_at} on connect and whenever the caller's unread count or newest time changes; `: ping` comment every 25 s; `retry: 5000`. No message bodies: refetch the list. At most 5 open streams per user on one server process (429). EventSource reconnects by itself",
         )
         .event_stream::<InboxStreamEvent>(model::stream_event_example)
         .errors(STREAM_ERRORS)

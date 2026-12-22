@@ -486,7 +486,7 @@ impl Notify {
     }
 
     /// Marks one claimed recipient as being handed to the provider and counts the attempt. `None`:
-    /// the campaign was cancelled meanwhile, or the claim or the lease is no longer ours.
+    /// the campaign was cancelled or the account erased meanwhile, or the lease is no longer ours.
     async fn hand_over(
         &self,
         run: Uuid,
@@ -509,6 +509,19 @@ impl Notify {
         .bind(run)
         .bind(LEASE_SECS)
         .fetch_optional(self.db().pool())
+        .await
+        .map_err(job_db)
+    }
+
+    /// Whether the campaign still sends and this run still holds the lease.
+    async fn may_go_on(&self, run: Uuid, campaign: Uuid) -> Result<bool, JobError> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM notify.campaigns c, notify.campaign_run l
+                             WHERE c.id = $1 AND c.status = 'sending' AND l.holder = $2)",
+        )
+        .bind(campaign)
+        .bind(run)
+        .fetch_one(self.db().pool())
         .await
         .map_err(job_db)
     }
@@ -617,6 +630,10 @@ impl Notify {
             };
             let mail = render_mail_with(&body, &content, &url, false);
             let Some(attempts) = self.hand_over(run.id, id, *user).await? else {
+                if self.may_go_on(run.id, id).await? {
+                    // Only this recipient is gone: the account was erased meanwhile.
+                    continue;
+                }
                 return Ok(BatchEnd::Stalled);
             };
             let result = sink

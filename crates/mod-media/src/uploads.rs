@@ -181,7 +181,16 @@ where
         .filter(|r| r.owner_id == user)
         .ok_or_else(ApiError::not_found)?;
     if row.status()? == MediaStatus::Ready {
-        return Ok(Json(public_or_none_view(&media, &row)?));
+        let mut view = public_or_none_view(&media, &row)?;
+        if row.visibility()? == Visibility::Public {
+            let mut conn = media.db().pool().acquire().await.map_err(db_err)?;
+            view.variants = crate::variants::load(&mut conn, &storage.config, &[id])
+                .await
+                .map_err(db_err)?
+                .remove(&id)
+                .unwrap_or_default();
+        }
+        return Ok(Json(view));
     }
     let visibility = row.visibility()?;
     let head = storage

@@ -384,17 +384,16 @@ async fn lock_credentials(conn: &mut Conn, user: Uuid) -> Result<(Vec<u8>, i64),
     .map_err(session::db_err)
 }
 
-/// The step-up: a fresh TOTP code, checked against the locked credential row and marked used.
-/// Limited by [`step_up_limit`].
-async fn verify_code(
+/// The step-up: a fresh TOTP code, checked against the locked credential row and marked used. The
+/// caller has passed [`step_up_limit`] before.
+pub(crate) async fn step_up(
     auth: &Auth,
     conn: &mut Conn,
     user: Uuid,
-    sealed: &[u8],
-    last_step: i64,
     code: &str,
 ) -> Result<(), ApiError> {
-    if check_totp(auth, conn, user, sealed, last_step, code).await? {
+    let (sealed, last_step) = lock_credentials(conn, user).await?;
+    if check_totp(auth, conn, user, &sealed, last_step, code).await? {
         Ok(())
     } else {
         Err(totp_invalid())
@@ -402,9 +401,9 @@ async fn verify_code(
 }
 
 /// 10 step-ups per 15 minutes and 30 a day for one account, right or wrong: whoever took over a session
-/// must not get to a passkey by guessing. Apart from the limit of the sign-in, which such a session
+/// must not get to a passkey or an API token by guessing. Apart from the limit of the sign-in, which such a session
 /// could otherwise use up.
-async fn step_up_limit(auth: &Auth, user: Uuid) -> Result<(), ApiError> {
+pub(crate) async fn step_up_limit(auth: &Auth, user: Uuid) -> Result<(), ApiError> {
     ratelimit::hit(auth.db(), &format!("staff-stepup:{user}"), 900, 10).await?;
     ratelimit::hit(auth.db(), &format!("staff-stepup-day:{user}"), 86_400, 30).await
 }
@@ -425,8 +424,7 @@ where
     step_up_limit(&auth, who.user).await?;
     let mut tx = auth.db().pool().begin().await.map_err(session::db_err)?;
     session::lock_open(&auth, &mut tx, who.user, who.session).await?;
-    let (sealed, last_step) = lock_credentials(&mut tx, who.user).await?;
-    verify_code(&auth, &mut tx, who.user, &sealed, last_step, &body.code).await?;
+    step_up(&auth, &mut tx, who.user, &body.code).await?;
     let email: String =
         kit_db::sqlx::query_scalar("SELECT email FROM auth.staff_credentials WHERE user_id = $1")
             .bind(who.user)
@@ -633,7 +631,7 @@ where
     step_up_limit(&auth, who.user).await?;
     let mut tx = auth.db().pool().begin().await.map_err(session::db_err)?;
     session::lock_open(&auth, &mut tx, who.user, who.session).await?;
-    let (sealed, last_step) = lock_credentials(&mut tx, who.user).await?;
+    let (sealed, _) = lock_credentials(&mut tx, who.user).await?;
     let own: Option<(Uuid,)> = kit_db::sqlx::query_as(
         "SELECT id FROM auth.webauthn_credentials WHERE id = $1 AND user_id = $2",
     )
@@ -661,7 +659,7 @@ where
             "This is the last second factor of the account",
         ));
     }
-    verify_code(&auth, &mut tx, who.user, &sealed, last_step, &body.code).await?;
+    step_up(&auth, &mut tx, who.user, &body.code).await?;
     kit_db::sqlx::query("DELETE FROM auth.webauthn_credentials WHERE id = $1 AND user_id = $2")
         .bind(id)
         .bind(who.user)

@@ -71,8 +71,14 @@ echo "== brand names"
 # The words come from PLATFORM_BRANDS (an extended regular expression).
 if [[ -z "${PLATFORM_BRANDS:-}" ]]; then
   echo "skipped (PLATFORM_BRANDS is not set)"
-elif grep -rniE "$PLATFORM_BRANDS" crates template/crates --include='*.rs' --include='*.toml' --include='*.sql'; then
-  echo "brand name in code"; exit 1
+else
+  rc=0
+  grep -rniE "$PLATFORM_BRANDS" crates template/crates --include='*.rs' --include='*.toml' --include='*.sql' || rc=$?
+  case $rc in
+    0) echo "brand name in code"; exit 1 ;;
+    1) ;;
+    *) echo "PLATFORM_BRANDS is not a valid expression"; exit 1 ;;
+  esac
 fi
 
 echo "== migrations"

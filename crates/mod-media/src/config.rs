@@ -75,7 +75,8 @@ impl MediaConfig {
     /// A message naming the variable (never a value of a secret) when:
     ///
     /// * only some of the required variables are set, so a typo cannot silently turn media off;
-    /// * an endpoint or the public base URL is not an `http(s)` URL, or an endpoint has a path;
+    /// * an endpoint or the public base URL is not an `http(s)` URL, an endpoint has a path, or
+    ///   the public base URL has a query or a fragment;
     /// * `production` is set and `MEDIA_S3_ENDPOINT` or `MEDIA_PUBLIC_BASE_URL` is not `https` (a
     ///   page cannot PUT to plain http);
     /// * a bucket name is not 3 to 63 characters of `a-z`, `0-9`, `-` and `.`, or both are the same;
@@ -116,6 +117,9 @@ impl MediaConfig {
         let parsed = Url::parse(&base).map_err(|_| "MEDIA_PUBLIC_BASE_URL is not a valid URL")?;
         if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
             return Err("MEDIA_PUBLIC_BASE_URL must be an http(s) URL".into());
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err("MEDIA_PUBLIC_BASE_URL must have no query and no fragment".into());
         }
         if production && parsed.scheme() != "https" {
             return Err("MEDIA_PUBLIC_BASE_URL must be https in production and staging".into());
@@ -223,6 +227,22 @@ mod tests {
     fn partial_config_is_an_error_naming_the_missing_variable() {
         let err = MediaConfig::from_lookup(&lookup(&FULL[..5]), false).unwrap_err();
         assert!(err.contains("MEDIA_PUBLIC_BASE_URL"), "{err}");
+    }
+
+    #[test]
+    fn the_public_base_url_takes_a_path_but_no_query() {
+        let with = |url| {
+            let mut vars = FULL.to_vec();
+            vars[5] = ("MEDIA_PUBLIC_BASE_URL", url);
+            MediaConfig::from_lookup(&lookup(&vars), true)
+        };
+        let c = with("https://cdn.example.test/files/").unwrap().unwrap();
+        assert_eq!(
+            c.public_url("a.png"),
+            "https://cdn.example.test/files/a.png"
+        );
+        assert!(with("https://cdn.example.test/?v=1").is_err());
+        assert!(with("https://cdn.example.test/#x").is_err());
     }
 
     #[test]

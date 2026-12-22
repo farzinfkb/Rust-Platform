@@ -41,7 +41,8 @@ const EMAIL_LIMIT: i64 = 100;
 /// Window of the second-factor limit.
 const FACTOR_WINDOW: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 /// Failed second factors of an account in a window. A code is one of a million and three are
-/// accepted at a time, so even a year of trying stays near a 2 % chance.
+/// accepted at a time, so even a year of trying stays near a 2 % chance. A sign-in that succeeds does
+/// not clear the count: the owner's own sign-ins would hand out new tries.
 const FACTOR_LIMIT: u32 = 20;
 const CHALLENGE_SECONDS: f64 = 300.0;
 const CHALLENGE_ATTEMPTS: i32 = 5;
@@ -210,19 +211,6 @@ pub(crate) async fn refused(
     Ok(ids.into_iter().collect())
 }
 
-/// Forgets the failed second factors of `user`: after a good one, and when the factor is replaced.
-pub(crate) async fn clear_factor_failures(
-    conn: &mut PgConnection,
-    user: Uuid,
-) -> Result<(), ApiError> {
-    kit_db::sqlx::query("DELETE FROM auth.rate_limits WHERE key = $1")
-        .bind(factor_key(user))
-        .execute(conn)
-        .await
-        .map(|_| ())
-        .map_err(session::db_err)
-}
-
 /// A sign-in that passed the password step and waits for its second factor.
 pub(crate) struct PendingSignIn {
     pub user: Uuid,
@@ -317,7 +305,6 @@ impl PendingSignIn {
             .execute(&mut *conn)
             .await
             .map_err(session::db_err)?;
-        clear_factor_failures(conn, self.user).await?;
         session::create(conn, auth, self.user, "staff", headers).await
     }
 }

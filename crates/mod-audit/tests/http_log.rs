@@ -134,6 +134,25 @@ async fn the_route_needs_audit_view() {
     assert_eq!(get(&app, Some("audit.view"), path).await.0, StatusCode::OK);
 }
 
+/// The filter takes back every route the log shows: a catch-all one, as long as the column allows.
+#[tokio::test]
+async fn the_route_filter_takes_what_the_log_shows() {
+    let (db, app, log) = env().await;
+    let long = format!("/api/v1/{}/{{*path}}", "f".repeat(184));
+    assert_eq!(long.len(), 200);
+    log.record(rec(
+        new_id(),
+        "token",
+        "PUT",
+        &long,
+        200,
+        "2026-12-01T09:00:00Z",
+    ));
+    wait_rows(&db, 1).await;
+    let found = list(&app, &format!("route={long}")).await;
+    assert_eq!(found["results"][0]["route"], long.as_str());
+}
+
 #[tokio::test]
 async fn rows_filters_and_paging() {
     let (db, app, log) = env().await;

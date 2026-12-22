@@ -309,6 +309,7 @@ async fn names_never_show_contact_data() {
     assert_eq!(v["results"].as_array().unwrap().len(), 2, "{body}");
     assert!(body.contains("=Sara") && body.contains("#00000002"));
     assert!(!body.contains('@'), "{body}");
+    assert_eq!(v["truncated"], false);
     let (_, body) = text(&e.app, "/kinds").await;
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["sources"], serde_json::json!(["alpha", "beta"]));
@@ -404,6 +405,25 @@ fn app(audit: Audit) -> Router {
         .router()
         .layer(middleware::from_fn(staff))
         .with_state(audit)
+}
+
+#[tokio::test]
+async fn the_actor_list_says_when_it_was_cut() {
+    let db = TestDb::new(&[&mod_audit::MIGRATIONS]).await;
+    for (actors, cut) in [(500, false), (501, true)] {
+        let rows = (1..=actors).map(|n| entry("many", n, 0, n, "many.row"));
+        let source = Memory {
+            name: "many",
+            rows: rows.collect(),
+            broken: Arc::default(),
+            gate: Arc::default(),
+        };
+        let app = app(Audit::new(db.db().clone(), vec![Arc::new(source)]));
+        let (_, body) = text(&app, "/actors").await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["results"].as_array().unwrap().len(), 500);
+        assert_eq!(v["truncated"], cut);
+    }
 }
 
 #[tokio::test]

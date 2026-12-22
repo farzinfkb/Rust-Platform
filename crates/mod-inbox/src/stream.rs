@@ -44,7 +44,7 @@ use crate::model::{InboxStreamEvent, UnreadCount};
 const CHANNEL: &str = "inbox_changed";
 /// The `type` of the one event kind the stream carries.
 pub(crate) const UNREAD_EVENT: &str = "notifications.unread";
-/// Concurrent streams one user may hold open; the next one answers 429.
+/// Concurrent streams one user may hold open on this server process; the next one answers 429.
 pub(crate) const MAX_STREAMS_PER_USER: usize = 5;
 /// After the first relevant signal, wait this long (collecting more) before recomputing.
 const DEBOUNCE: Duration = Duration::from_millis(500);

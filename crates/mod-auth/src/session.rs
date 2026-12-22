@@ -210,13 +210,20 @@ pub(crate) fn live(auth: &Auth) -> String {
 }
 
 /// Ends the sessions of `user`, all but `except`, and returns how many of them were live: the others
-/// signed nobody in any more, so nobody is told about them.
+/// signed nobody in any more, so nobody is told about them. Telegram sign-ins on their way go too:
+/// one confirmed in the bot becomes a session as soon as the browser asks. The caller holds the user
+/// row's lock, so a sign-in at the same moment is either seen here or finds nothing to finish.
 pub(crate) async fn end(
     auth: &Auth,
     conn: &mut kit_db::sqlx::PgConnection,
     user: Uuid,
     except: Option<Uuid>,
 ) -> Result<u64, ApiError> {
+    kit_db::sqlx::query(crate::telegram::FORGET_LOGINS)
+        .bind(user)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
     let sql = format!(
         "WITH live AS (SELECT s.id FROM auth.sessions s WHERE s.user_id = $1 AND {}),
               ended AS (UPDATE auth.sessions SET revoked_at = now()

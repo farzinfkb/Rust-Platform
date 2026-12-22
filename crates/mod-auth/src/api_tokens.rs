@@ -6,6 +6,8 @@
 //!   nowhere else. [`ApiTokenCreated`] has a hand-written `Debug` that redacts it.
 //! - Creating, listing and revoking tokens needs a **staff cookie session** (password + TOTP):
 //!   [`StaffSession`] refuses Bearer requests, so a token can never mint, list or revoke tokens.
+//!   Creating one also needs a fresh authenticator code: a token outlives the session, so a stolen
+//!   session alone must not get to one.
 //! - A token authenticates as `scopes ∩ the owner's current staff permissions`, recomputed on
 //!   every request ([`authenticate`]), so a role change shrinks the token at once. Scopes are
 //!   validated at creation as a subset of the creator's own permissions (no escalation).
@@ -198,6 +200,8 @@ pub struct ApiTokenCreate {
     pub scopes: Vec<String>,
     /// 1..=365, default 90.
     pub expires_in_days: Option<i64>,
+    /// Current TOTP code; a code already used (for sign-in too) is refused, wait for the next one.
+    pub code: String,
 }
 
 impl std::fmt::Debug for ApiTokenCreate {
@@ -447,10 +451,12 @@ where
     }
     let scope_list: Vec<String> = scopes.into_iter().collect();
 
+    crate::webauthn::step_up_limit(&auth, who.user).await?;
     let mut tx = auth.db().pool().begin().await.map_err(db_err)?;
     // Serializes creations per account so the cap below cannot be raced past, and refuses a session
     // that a block or "sign out everywhere" ended meanwhile: its token would outlive both.
     crate::session::lock_open(&auth, &mut tx, who.user, who.session).await?;
+    crate::webauthn::step_up(&auth, &mut tx, who.user, &body.code).await?;
     let live: i64 = kit_db::sqlx::query_scalar(
         "SELECT count(*) FROM auth.api_tokens
           WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now()",
