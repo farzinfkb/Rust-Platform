@@ -3,6 +3,17 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
+## v0.2.11 — 2026-12-22
+
+`kit-api`, additive (no OpenAPI output change):
+
+- `kit_api::idempotency`: `key(&HeaderMap) -> Result<Option<String>, ApiError>` and
+  `require_key(&HeaderMap) -> Result<String, ApiError>`, plus the axum extractors
+  `IdempotencyKey(Option<String>)` and `RequiredIdempotencyKey(String)` (re-exported at the root).
+  The key is trimmed and must be 1..=128 bytes of visible ASCII, sent once. A bad key is 422
+  `validation_failed` with `field_invalid` on `Idempotency-Key`; a missing required key is
+  `field_required`, as `Route::idempotent_required()` documents.
+
 ## v0.2.10 — 2026-12-22
 
 `kit-api`, additive (OpenAPI output changes, so apps regenerate their generated files):

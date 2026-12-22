@@ -5,6 +5,7 @@
 
 mod access;
 pub mod cursor;
+pub mod idempotency;
 mod mcp;
 mod openapi;
 pub mod paging;
@@ -13,6 +14,7 @@ mod route;
 
 pub use access::{Access, Principal};
 pub use cursor::{Cursor, CursorPage};
+pub use idempotency::{IdempotencyKey, RequiredIdempotencyKey};
 pub use mcp::{DENIED_WORDS, McpTool, mcp_name_denied};
 pub use openapi::{ApiInfo, CatalogEntry};
 pub use paging::{Page, PageQuery};

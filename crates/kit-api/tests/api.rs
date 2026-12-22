@@ -477,3 +477,47 @@ fn a_declared_412_is_listed_once_on_optional_if_match() {
         json!(["precondition_failed"])
     );
 }
+
+#[tokio::test]
+async fn idempotency_extractors_reject_with_422() {
+    use kit_api::{IdempotencyKey, RequiredIdempotencyKey};
+    let app: axum::Router = axum::Router::new()
+        .route(
+            "/opt",
+            post(|IdempotencyKey(k): IdempotencyKey| async move { k.unwrap_or_default() }),
+        )
+        .route(
+            "/req",
+            post(|RequiredIdempotencyKey(k): RequiredIdempotencyKey| async move { k }),
+        );
+    let call = |uri: &'static str, key: Option<&'static str>| {
+        let app = app.clone();
+        async move {
+            let mut b = axum::http::Request::post(uri);
+            if let Some(k) = key {
+                b = b.header("Idempotency-Key", k);
+            }
+            let res = app
+                .oneshot(b.body(axum::body::Body::empty()).expect("ok"))
+                .await
+                .expect("ok");
+            let status = res.status();
+            let body = res.into_body().collect().await.expect("ok").to_bytes();
+            (status, String::from_utf8(body.to_vec()).expect("ok"))
+        }
+    };
+    assert_eq!(call("/opt", None).await, (StatusCode::OK, String::new()));
+    assert_eq!(
+        call("/req", Some(" k1 ")).await,
+        (StatusCode::OK, "k1".into())
+    );
+    let (st, body) = call("/req", None).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        body.contains("field_required") && body.contains("Idempotency-Key"),
+        "{body}"
+    );
+    let (st, body) = call("/opt", Some("a b")).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(body.contains("field_invalid"), "{body}");
+}
