@@ -2,7 +2,7 @@ use axum::{
     Json,
     body::Body,
     http::{Request, StatusCode},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use http_body_util::BodyExt;
 use kit_api::{Access, Api, ApiInfo, ErrorSpec, Method, Principal, Route};
@@ -318,4 +318,62 @@ fn example_text_replaces_whole_strings_in_examples_only() {
         doc["components"]["schemas"]["Purpose"]["enum"],
         json!(["avatar", "other"])
     );
+}
+
+#[test]
+fn long_doc_text_splits_into_summary_and_description() {
+    let long = "Delete a product. Its variants go too; orders keep their copy";
+    let api: Api<()> = Api::new().module(vec![
+        Route::new(
+            Method::Delete,
+            "/api/v1/products/{id}",
+            "deleteProduct",
+            Access::Perm("products.delete"),
+            delete(|| async { StatusCode::NO_CONTENT }),
+        )
+        .doc("catalog", long)
+        .no_content()
+        .if_match_optional(),
+        Route::new(
+            Method::Get,
+            "/api/v1/products/{id}",
+            "getProduct",
+            Access::Public,
+            get(|| async { Json(json!({"id": "p1", "title": "Netflix"})) }),
+        )
+        .doc("catalog", "One product")
+        .describe("One product with its variants and prices")
+        .returns::<Product>(200, || json!({"id": "p1", "title": "Netflix"})),
+    ]);
+    let doc = api.openapi(&ApiInfo {
+        title: "t",
+        version: "1",
+        description: "",
+    });
+    let del = &doc["paths"]["/api/v1/products/{id}"]["delete"];
+    assert_eq!(del["summary"], "Delete a product");
+    assert_eq!(del["description"], long);
+    assert_eq!(
+        del["responses"]["412"]["x-error-codes"][0],
+        "precondition_failed"
+    );
+    assert!(del["responses"]["428"].is_null());
+    let one = &doc["paths"]["/api/v1/products/{id}"]["get"];
+    assert_eq!(one["summary"], "One product");
+    assert_eq!(
+        one["description"],
+        "One product with its variants and prices"
+    );
+    let list = &api_doc_list();
+    assert_eq!(list["summary"], "List products");
+    assert!(list.get("description").is_none());
+}
+
+fn api_doc_list() -> serde_json::Value {
+    api().openapi(&ApiInfo {
+        title: "t",
+        version: "1",
+        description: "",
+    })["paths"]["/api/v1/products"]["get"]
+        .clone()
 }

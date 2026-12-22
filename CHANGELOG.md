@@ -3,6 +3,16 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
+## v0.2.8 — 2026-12-22
+
+`kit-api` OpenAPI output (no route API break; apps regenerate their generated files):
+
+- An operation's `summary` is the first sentence or clause of its `.doc` text (cut at the first
+  `. `, `; ` or `: `, at most 80 characters on a word boundary); the whole text becomes its
+  `description` whenever it says more. MCP tool descriptions keep the whole text.
+- `Route::describe(text)` (and the `description` field) sets an explicit long description.
+- Routes with an optional `If-Match` also list 412 `precondition_failed`.
+
 ## v0.2.7 — 2026-12-22
 
 Additive only.

@@ -52,7 +52,11 @@ pub struct Route<S> {
     /// Stable, unique, camelCase.
     pub operation_id: &'static str,
     pub tag: &'static str,
+    /// The `.doc` text. OpenAPI shows its first clause as `summary` and the whole text as
+    /// `description`; MCP tools show the whole text.
     pub summary: &'static str,
+    /// Long description set with [`Route::describe`]; wins over the `.doc` text in OpenAPI.
+    pub description: Option<&'static str>,
     pub access: Access,
     pub query: Option<SchemaRef>,
     pub body: Option<SchemaRef>,
@@ -96,6 +100,7 @@ impl<S> Route<S> {
             operation_id,
             tag: "",
             summary: "",
+            description: None,
             access,
             query: None,
             body: None,
@@ -119,6 +124,13 @@ impl<S> Route<S> {
     pub fn doc(mut self, tag: &'static str, summary: &'static str) -> Self {
         self.tag = tag;
         self.summary = summary;
+        self
+    }
+
+    /// An explicit long OpenAPI `description` (the `.doc` text then only gives the summary).
+    #[must_use]
+    pub fn describe(mut self, description: &'static str) -> Self {
+        self.description = Some(description);
         self
     }
 

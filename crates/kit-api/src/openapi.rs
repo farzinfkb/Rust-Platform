@@ -294,6 +294,8 @@ fn operation<S>(r: &Route<S>, g: &mut schemars::SchemaGenerator) -> Value {
     }
     if r.if_match {
         statuses.extend([412, 428]);
+    } else if r.if_match_optional {
+        statuses.push(412);
     }
     statuses.sort_unstable();
     statuses.dedup();
@@ -315,7 +317,7 @@ fn operation<S>(r: &Route<S>, g: &mut schemars::SchemaGenerator) -> Value {
         if st == 422 && r.body.is_some() {
             codes.push("validation_failed");
         }
-        if st == 412 && r.if_match {
+        if st == 412 && (r.if_match || r.if_match_optional) {
             codes.push("precondition_failed");
         }
         if st == 428 && r.if_match {
@@ -331,14 +333,19 @@ fn operation<S>(r: &Route<S>, g: &mut schemars::SchemaGenerator) -> Value {
         responses.insert(st.to_string(), resp);
     }
 
+    let (summary, split) = split_doc(r.summary);
+    let description = r.description.map(str::to_owned).or(split);
     let mut op = json!({
         "operationId": r.operation_id,
         "tags": [r.tag],
-        "summary": r.summary,
+        "summary": summary,
         "parameters": params,
         "responses": responses,
         "security": match r.access { Access::Public => json!([]), _ => json!([{"session": []}, {"bearer": []}]) },
     });
+    if let Some(d) = description {
+        op["description"] = json!(d);
+    }
     if let Some(b) = r.body {
         op["requestBody"] = json!({"required": !r.body_optional, "content": {"application/json": {"schema": b(g)}}});
     }
@@ -354,6 +361,34 @@ fn operation<S>(r: &Route<S>, g: &mut schemars::SchemaGenerator) -> Value {
     op
 }
 
+/// Longest `summary`, in characters; longer clauses are cut on a word boundary with `…`.
+const SUMMARY_MAX: usize = 80;
+
+/// Splits a route's doc text into an OpenAPI `summary` (its first sentence or clause, short) and a
+/// `description` (the whole text, only when it says more than the summary).
+pub(crate) fn split_doc(text: &str) -> (String, Option<String>) {
+    let text = text.trim();
+    let cut = [". ", "; ", ": "]
+        .iter()
+        .filter_map(|sep| text.find(sep))
+        .min()
+        .unwrap_or(text.len());
+    let mut summary = text[..cut].trim_end_matches('.').trim_end().to_owned();
+    if summary.chars().count() > SUMMARY_MAX {
+        let limit = summary
+            .char_indices()
+            .nth(SUMMARY_MAX - 1)
+            .map_or(summary.len(), |(i, _)| i);
+        let end = summary[..limit]
+            .rfind(' ')
+            .filter(|&i| i > 0)
+            .unwrap_or(limit);
+        summary = format!("{}…", summary[..end].trim_end_matches([',', ' ']));
+    }
+    let more = text.trim_end_matches('.') != summary;
+    (summary, more.then(|| text.to_owned()))
+}
+
 /// Follows a top-level `$ref` into the generator's definitions (for inlining query params).
 fn resolve(s: &Value, g: &schemars::SchemaGenerator) -> Value {
     if let Some(r) = s.get("$ref").and_then(Value::as_str)
@@ -363,4 +398,37 @@ fn resolve(s: &Value, g: &schemars::SchemaGenerator) -> Value {
         return def.clone();
     }
     s.clone()
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::split_doc;
+
+    #[test]
+    fn short_text_is_only_a_summary() {
+        assert_eq!(split_doc("List users."), ("List users".into(), None));
+        assert_eq!(split_doc("List users"), ("List users".into(), None));
+    }
+
+    #[test]
+    fn first_clause_becomes_the_summary() {
+        let t = "Send a notice to chosen users. Unknown ids are skipped";
+        assert_eq!(
+            split_doc(t),
+            ("Send a notice to chosen users".into(), Some(t.into()))
+        );
+        let t = "Rotate the key; old links stop working";
+        assert_eq!(split_doc(t).0, "Rotate the key");
+        let t = "Export: a CSV of every order";
+        assert_eq!(split_doc(t).0, "Export");
+    }
+
+    #[test]
+    fn long_clause_is_cut_on_a_word() {
+        let t = "word ".repeat(30);
+        let (s, d) = split_doc(&t);
+        assert!(s.chars().count() <= 80, "{s}");
+        assert!(s.ends_with("word…"));
+        assert!(d.is_some());
+    }
 }
