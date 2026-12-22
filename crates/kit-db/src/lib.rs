@@ -13,10 +13,12 @@ pub mod report_range;
 #[cfg(feature = "testing")]
 pub mod testing;
 
-pub use db::{DEFAULT_DATABASE_URL, Db, database_url};
+pub use db::{DEFAULT_DATABASE_URL, Db, SessionTimeouts, database_url};
 pub use error::{Error, Result};
 pub use id::new_id;
-pub use migrate::{Baseline, Migration, ModuleMigrations, migrate};
+pub use migrate::{
+    Baseline, MigrateOptions, Migration, ModuleMigrations, NO_TRANSACTION, migrate, migrate_with,
+};
 
 /// Re-exported so modules use exactly the sqlx version this crate was built against.
 pub use sqlx;

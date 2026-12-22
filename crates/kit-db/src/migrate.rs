@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection};
@@ -8,7 +9,53 @@ use crate::{Db, Error, Result};
 /// Arbitrary constant identifying the migration advisory lock ("kitmigr").
 const LOCK_KEY: i64 = 0x006b_6974_6d69_6772;
 
-/// One forward-only migration. `sql` may contain several statements.
+/// First line of a migration that must run outside a transaction, such as
+/// `CREATE INDEX CONCURRENTLY`. Such a file holds exactly one statement (Postgres runs several
+/// statements sent together as one implicit transaction) and should be safe to run again
+/// (`IF NOT EXISTS`): it is recorded only after it succeeds. It runs without statement or lock
+/// timeouts.
+pub const NO_TRANSACTION: &str = "-- kit:no-transaction";
+
+fn no_transaction(sql: &str) -> bool {
+    sql.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .is_some_and(|l| l == NO_TRANSACTION)
+}
+
+/// Limits for migrations, set inside each migration's transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MigrateOptions {
+    /// `lock_timeout`: a migration that waits longer for a lock fails instead of queueing every
+    /// later query on that table behind it. Zero turns it off. Default 5 s.
+    pub lock: Duration,
+    /// `statement_timeout`; zero turns it off. Default off, so a pool's own
+    /// [`crate::SessionTimeouts`] never cuts a long migration short.
+    pub statement: Duration,
+}
+
+impl Default for MigrateOptions {
+    fn default() -> Self {
+        Self {
+            lock: Duration::from_secs(5),
+            statement: Duration::ZERO,
+        }
+    }
+}
+
+impl MigrateOptions {
+    fn set_local(&self, schema: &str) -> String {
+        // `valid_schema` guarantees the identifier is safe to quote; the rest are integers.
+        format!(
+            "SET LOCAL search_path TO \"{schema}\"; SET LOCAL lock_timeout = {}; SET LOCAL statement_timeout = {};",
+            self.lock.as_millis(),
+            self.statement.as_millis()
+        )
+    }
+}
+
+/// One forward-only migration. `sql` may contain several statements, unless it starts with
+/// [`NO_TRANSACTION`].
 #[derive(Debug, Clone, Copy)]
 pub struct Migration {
     pub version: i64,
@@ -119,14 +166,17 @@ fn validate(modules: &[&ModuleMigrations]) -> Result<()> {
     Ok(())
 }
 
-async fn apply_baseline(conn: &mut PgConnection, m: &ModuleMigrations, b: Baseline) -> Result<()> {
+async fn apply_baseline(
+    conn: &mut PgConnection,
+    m: &ModuleMigrations,
+    b: Baseline,
+    opts: &MigrateOptions,
+) -> Result<()> {
     let schema = m.schema;
     let mut tx = conn.begin().await?;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "SET LOCAL search_path TO \"{schema}\""
-    )))
-    .execute(&mut *tx)
-    .await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(opts.set_local(schema)))
+        .execute(&mut *tx)
+        .await?;
     sqlx::raw_sql(b.sql)
         .execute(&mut *tx)
         .await
@@ -159,26 +209,60 @@ async fn apply_baseline(conn: &mut PgConnection, m: &ModuleMigrations, b: Baseli
 /// unchanged and still declared, then applies pending ones in ascending order, one transaction
 /// each, recording them in `kit.schema_migrations`. Migration SQL runs with
 /// `search_path = <schema>`, so unqualified names land in the module's schema.
+///
+/// Uses [`MigrateOptions::default`]: a 5 s `lock_timeout` and no `statement_timeout`. A file
+/// starting with [`NO_TRANSACTION`] runs outside a transaction.
 pub async fn migrate(db: &Db, modules: &[&ModuleMigrations]) -> Result<()> {
+    migrate_with(db, modules, &MigrateOptions::default()).await
+}
+
+/// [`migrate`] with explicit limits.
+pub async fn migrate_with(
+    db: &Db,
+    modules: &[&ModuleMigrations],
+    opts: &MigrateOptions,
+) -> Result<()> {
     validate(modules)?;
     let mut conn = db.pool().acquire().await?;
+    // A pool may set session limits (`SessionTimeouts`). Waiting for another process's migration
+    // lock and the bookkeeping must not hit them: lift them for this session, restore after.
+    let saved: (String, String) = sqlx::query_as(
+        "SELECT current_setting('lock_timeout'), current_setting('statement_timeout')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query("SELECT set_config('lock_timeout', '0', false), set_config('statement_timeout', '0', false)")
+        .execute(&mut *conn)
+        .await?;
     sqlx::query("SELECT pg_advisory_lock($1)")
         .bind(LOCK_KEY)
         .execute(&mut *conn)
         .await?;
-    let result = run(&mut conn, modules).await;
+    let result = run(&mut conn, modules, opts).await;
+    let restored = sqlx::query(
+        "SELECT set_config('lock_timeout', $1, false), set_config('statement_timeout', $2, false)",
+    )
+    .bind(&saved.0)
+    .bind(&saved.1)
+    .execute(&mut *conn)
+    .await;
     // The lock is session-scoped. If unlock fails, drop the connection so the lock dies with it.
+    // After a failure the session settings may be those of a no-transaction migration: drop it.
     let unlock = sqlx::query("SELECT pg_advisory_unlock($1)")
         .bind(LOCK_KEY)
         .execute(&mut *conn)
         .await;
-    if unlock.is_err() {
+    if unlock.is_err() || restored.is_err() || result.is_err() {
         conn.close_on_drop();
     }
     result
 }
 
-async fn run(conn: &mut PgConnection, modules: &[&ModuleMigrations]) -> Result<()> {
+async fn run(
+    conn: &mut PgConnection,
+    modules: &[&ModuleMigrations],
+    opts: &MigrateOptions,
+) -> Result<()> {
     sqlx::raw_sql(
         "CREATE SCHEMA IF NOT EXISTS kit;
          CREATE TABLE IF NOT EXISTS kit.schema_migrations (
@@ -196,12 +280,16 @@ async fn run(conn: &mut PgConnection, modules: &[&ModuleMigrations]) -> Result<(
     .await?;
 
     for m in modules {
-        migrate_module(conn, m).await?;
+        migrate_module(conn, m, opts).await?;
     }
     Ok(())
 }
 
-async fn migrate_module(conn: &mut PgConnection, m: &ModuleMigrations) -> Result<()> {
+async fn migrate_module(
+    conn: &mut PgConnection,
+    m: &ModuleMigrations,
+    opts: &MigrateOptions,
+) -> Result<()> {
     let schema = m.schema;
     // `valid_schema` guarantees the identifier is safe to quote and interpolate.
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
@@ -225,8 +313,8 @@ async fn migrate_module(conn: &mut PgConnection, m: &ModuleMigrations) -> Result
     if rows.is_empty()
         && let Some(b) = m.baseline
     {
-        apply_baseline(conn, m, b).await?;
-        return Box::pin(migrate_module(conn, m)).await;
+        apply_baseline(conn, m, b, opts).await?;
+        return Box::pin(migrate_module(conn, m, opts)).await;
     }
 
     let declared: HashMap<i64, &Migration> = m.items.iter().map(|i| (i.version, i)).collect();
@@ -264,26 +352,30 @@ async fn migrate_module(conn: &mut PgConnection, m: &ModuleMigrations) -> Result
             name: it.name.to_owned(),
             source,
         };
-        let mut tx = conn.begin().await?;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "SET LOCAL search_path TO \"{schema}\""
-        )))
-        .execute(&mut *tx)
-        .await?;
-        sqlx::raw_sql(it.sql)
-            .execute(&mut *tx)
-            .await
-            .map_err(fail)?;
-        sqlx::query(
+        let record = sqlx::query(
             "INSERT INTO kit.schema_migrations (schema, version, name, checksum) VALUES ($1, $2, $3, $4)",
         )
         .bind(schema)
         .bind(it.version)
         .bind(it.name)
-        .bind(checksum(it.sql))
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
+        .bind(checksum(it.sql));
+        if no_transaction(it.sql) {
+            run_outside_transaction(conn, schema, it.sql)
+                .await
+                .map_err(fail)?;
+            record.execute(&mut *conn).await?;
+        } else {
+            let mut tx = conn.begin().await?;
+            sqlx::raw_sql(sqlx::AssertSqlSafe(opts.set_local(schema)))
+                .execute(&mut *tx)
+                .await?;
+            sqlx::raw_sql(it.sql)
+                .execute(&mut *tx)
+                .await
+                .map_err(fail)?;
+            record.execute(&mut *tx).await?;
+            tx.commit().await?;
+        }
         tracing::info!(
             schema,
             version = it.version,
@@ -292,4 +384,36 @@ async fn migrate_module(conn: &mut PgConnection, m: &ModuleMigrations) -> Result
         );
     }
     Ok(())
+}
+
+/// Runs one statement in the module's schema with no statement or lock timeout, then puts the
+/// session settings back as they were.
+async fn run_outside_transaction(
+    conn: &mut PgConnection,
+    schema: &str,
+    sql: &'static str,
+) -> std::result::Result<(), sqlx::Error> {
+    let saved: (String, String, String) = sqlx::query_as(
+        "SELECT current_setting('search_path'), current_setting('statement_timeout'),
+                current_setting('lock_timeout')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    let set =
+        "SELECT set_config('search_path', $1, false), set_config('statement_timeout', $2, false),
+                      set_config('lock_timeout', $3, false)";
+    sqlx::query(set)
+        .bind(format!("\"{schema}\""))
+        .bind("0")
+        .bind("0")
+        .execute(&mut *conn)
+        .await?;
+    let ran = sqlx::raw_sql(sql).execute(&mut *conn).await;
+    sqlx::query(set)
+        .bind(&saved.0)
+        .bind(&saved.1)
+        .bind(&saved.2)
+        .execute(&mut *conn)
+        .await?;
+    ran.map(|_| ())
 }

@@ -3,6 +3,31 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
+## v0.2.13 — 2026-12-22
+
+`kit-db`, additive (no OpenAPI output change):
+
+- `SessionTimeouts { statement, lock, idle_in_transaction }` (each `Option<Duration>`; `NONE`,
+  `RECOMMENDED` = 30 s / 10 s / 60 s) and `Db::connect_with(url, max_conns, timeouts)` /
+  `Db::connect_options_with(options, ..)`: the limits are set on every pooled connection right
+  after it connects. `Db::connect` is unchanged (no limits). `SessionTimeouts::set_local(&mut conn)`
+  raises or lowers them for the current transaction only (`SET LOCAL`), for long jobs.
+- Migrations: a file whose first non-empty line is `-- kit:no-transaction`
+  (`kit_db::NO_TRANSACTION`) runs outside a transaction, so `CREATE INDEX CONCURRENTLY` works. Keep
+  such a file to one statement and make it re-runnable (`IF NOT EXISTS`): it is recorded only after
+  it succeeds. It runs with no statement or lock timeout.
+- `kit_db::migrate_with(db, modules, &MigrateOptions { lock, statement })`; `migrate` uses the
+  default.
+
+`kit-db`, behaviour change (not breaking for code):
+
+- Each transactional migration (and a baseline) now runs with `SET LOCAL lock_timeout = 5s` and
+  `statement_timeout = 0`. A migration that waits more than 5 s for a lock fails with
+  `MigrationFailed` instead of blocking the table; run it again when the table is quiet, or raise
+  `MigrateOptions::lock`. The migration connection also lifts the pool's own limits while it waits
+  for the migration lock, and puts them back afterwards; after a failed run that connection is
+  dropped instead of returning to the pool.
+
 ## v0.2.12 — 2026-12-22
 
 Documentation only (OpenAPI output changes, so apps regenerate their generated files):

@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{Executor, PgConnection, PgPool};
 
 use crate::{Error, Result};
 
@@ -14,14 +14,106 @@ pub struct Db {
     pool: PgPool,
 }
 
+/// Server-side limits set on every pooled connection, so a stuck statement or transaction cannot
+/// hold row locks forever. `None` leaves the server default (normally off); `Some(ZERO)` turns the
+/// limit off explicitly.
+///
+/// Work that needs more time (migrations, long jobs) raises its own limits inside its transaction
+/// with [`SessionTimeouts::set_local`]; [`crate::migrate`] does so by itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionTimeouts {
+    /// `statement_timeout`: longest single statement.
+    pub statement: Option<Duration>,
+    /// `lock_timeout`: longest wait for one lock.
+    pub lock: Option<Duration>,
+    /// `idle_in_transaction_session_timeout`: longest idle time inside an open transaction.
+    pub idle_in_transaction: Option<Duration>,
+}
+
+impl SessionTimeouts {
+    /// No limits: what [`Db::connect`] uses.
+    pub const NONE: Self = Self {
+        statement: None,
+        lock: None,
+        idle_in_transaction: None,
+    };
+
+    /// Statement 30 s, lock 10 s, idle in transaction 60 s: a start for request-serving pools.
+    pub const RECOMMENDED: Self = Self {
+        statement: Some(Duration::from_secs(30)),
+        lock: Some(Duration::from_secs(10)),
+        idle_in_transaction: Some(Duration::from_secs(60)),
+    };
+
+    fn settings(&self) -> impl Iterator<Item = (&'static str, u128)> {
+        [
+            ("statement_timeout", self.statement),
+            ("lock_timeout", self.lock),
+            (
+                "idle_in_transaction_session_timeout",
+                self.idle_in_transaction,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(name, d)| d.map(|d| (name, d.as_millis())))
+    }
+
+    fn sql(&self, local: bool) -> String {
+        let scope = if local { "SET LOCAL" } else { "SET" };
+        // Names are constants and values integers (milliseconds): safe to format.
+        self.settings()
+            .map(|(name, ms)| format!("{scope} {name} = {ms};"))
+            .collect()
+    }
+
+    /// Applies the limits for the rest of the current transaction only (`SET LOCAL`); outside a
+    /// transaction Postgres ignores it with a warning. Typical use: a long job or report
+    /// raising `statement` on a pool that has [`SessionTimeouts::RECOMMENDED`].
+    pub async fn set_local(&self, conn: &mut PgConnection) -> Result<()> {
+        let sql = self.sql(true);
+        if !sql.is_empty() {
+            conn.execute(sqlx::AssertSqlSafe(sql)).await?;
+        }
+        Ok(())
+    }
+}
+
 impl Db {
-    /// Connects a pool of at most `max_conns` connections.
+    /// Connects a pool of at most `max_conns` connections, without session limits.
     pub async fn connect(url: &str, max_conns: u32) -> Result<Self> {
-        let pool = PgPoolOptions::new()
+        Self::connect_with(url, max_conns, SessionTimeouts::NONE).await
+    }
+
+    /// Connects a pool whose connections all start with `timeouts` (set right after connecting).
+    pub async fn connect_with(
+        url: &str,
+        max_conns: u32,
+        timeouts: SessionTimeouts,
+    ) -> Result<Self> {
+        let options = url.parse::<PgConnectOptions>()?;
+        Self::connect_options_with(options, max_conns, timeouts).await
+    }
+
+    /// [`Db::connect_with`] from parsed connect options.
+    pub async fn connect_options_with(
+        options: PgConnectOptions,
+        max_conns: u32,
+        timeouts: SessionTimeouts,
+    ) -> Result<Self> {
+        let sql = timeouts.sql(false);
+        let mut opts = PgPoolOptions::new()
             .max_connections(max_conns.max(1))
-            .acquire_timeout(Duration::from_secs(10))
-            .connect(url)
-            .await?;
+            .acquire_timeout(Duration::from_secs(10));
+        if !sql.is_empty() {
+            opts = opts.after_connect(move |conn, _| {
+                let sql = sql.clone();
+                Box::pin(async move {
+                    conn.execute(sqlx::AssertSqlSafe(sql)).await?;
+                    Ok(())
+                })
+            });
+        }
+        let pool = opts.connect_with(options).await?;
         Ok(Self { pool })
     }
 

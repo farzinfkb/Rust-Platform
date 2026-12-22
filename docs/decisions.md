@@ -166,3 +166,18 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - Rate-limit counters stay in the calling module's own schema (`schema.rate_limits`); the kit holds
   the SQL. Table names reach SQL text only after `check_table` (lower-case `schema.table`).
 
+
+## 15. Database limits and request spans (2026-12-22, the web shop audit)
+
+- Pool session limits (`statement_timeout`, `lock_timeout`,
+  `idle_in_transaction_session_timeout`) are the app's choice: `Db::connect_with` with
+  `SessionTimeouts`, off by default so existing pools keep their behaviour. Long work raises them
+  for its own transaction with `SessionTimeouts::set_local`.
+- Migrations ignore the pool's limits: the migration connection lifts them while it holds the
+  migration lock and puts them back afterwards. Each transactional migration runs with
+  `SET LOCAL lock_timeout` (default 5 s) so a blocked migration fails instead of queueing every
+  query on the table behind it; `statement_timeout` stays off unless `migrate_with` sets it.
+- A file whose first line is `-- kit:no-transaction` runs outside a transaction (for
+  `CREATE INDEX CONCURRENTLY`), one statement per file, written to be re-runnable.
+- `kit-http` owns no request layer, so the request span (request id, method, matched route) stays
+  in the app's own observer layer.
