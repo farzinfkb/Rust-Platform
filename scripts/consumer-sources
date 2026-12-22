@@ -1,0 +1,32 @@
+#!/usr/bin/env perl
+# Proves that a consumer copy builds against a checkout of the platform.
+#
+#   cargo metadata --format-version 1 --all-features | scripts/consumer-sources <checkout> <repository URL>
+#
+# Fails unless the dependency graph holds platform crates, every one of them from <checkout>/crates,
+# and nothing from the platform's git repository.
+use strict;
+use warnings;
+use Cwd qw(abs_path);
+use JSON::PP qw(decode_json);
+
+my ($root, $url) = @ARGV;
+die "usage: consumer-sources <checkout> <repository URL>\n" unless defined $url;
+my $crates = abs_path($root) . '/crates';
+my %platform = map { m{([^/]+)/Cargo\.toml$} ? ($1 => 1) : () } glob "'$crates'/*/Cargo.toml";
+
+my $text = do { local $/; <STDIN> } // '';
+die "   FAIL: cargo metadata gave nothing\n" unless $text =~ /\S/;
+my ($ours, @foreign) = (0);
+for my $p (@{ decode_json($text)->{packages} }) {
+    my $manifest = abs_path($p->{manifest_path}) // $p->{manifest_path};
+    if (index($manifest, "$crates/") == 0) {
+        $ours++;
+    } elsif ($platform{ $p->{name} } || index(lc($p->{source} // ''), lc "git+$url") == 0) {
+        push @foreign, "$p->{name} from " . ($p->{source} // $p->{manifest_path});
+    }
+}
+print "   FAIL: not from this checkout: $_\n" for sort @foreign;
+print "   FAIL: no platform crate comes from this checkout\n" unless $ours;
+exit 1 if @foreign || !$ours;
+print "   $ours platform crates, all from this checkout\n";

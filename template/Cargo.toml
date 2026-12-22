@@ -1,4 +1,4 @@
-# Starter workspace. In a new project, copy this folder and replace each `path = "../../../crates/…"`
+# Starter workspace. In a new project, copy this folder and replace each `path = "../crates/…"`
 # dependency with a git dependency pinned to a platform tag, e.g.
 #   kit-api = { git = "https://github.com/farzinfkb/Rust-Platform", tag = "vX.Y.Z" }
 [workspace]
@@ -27,8 +27,17 @@ kit-tsgen = { path = "../crates/kit-tsgen" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+missing_docs = "warn"
+unreachable_pub = "warn"
 
 [workspace.lints.clippy]
 dbg_macro = "deny"
 print_stdout = "warn"
 unwrap_used = "warn"
+expect_used = "warn"
+allow_attributes_without_reason = "warn"
+missing_panics_doc = "warn"
+todo = "warn"
+unimplemented = "warn"
+await_holding_lock = "warn"
+too_many_lines = "warn"

@@ -13,8 +13,9 @@
 #   * a consumer that depends on platform crates by git gets them from this checkout (this
 #     repo's URL: rewritten to paths; an interim source, PLATFORM_PATCH_URLS: a [patch]);
 #   * a consumer that still carries its own copies of platform crates gets them replaced by ours.
-# Consumer list: PLATFORM_CONSUMERS (space-separated name=path). A consumer whose path is missing
-# or has no Cargo.toml is reported and skipped.
+# Consumer list: PLATFORM_CONSUMERS (space-separated name=path). A consumer that cannot be tested
+# (path missing, no committed Cargo.toml or crates) fails the gate; ALLOW_MISSING_CONSUMERS=1
+# skips it instead (not valid before a tag).
 #
 # Machine-local settings (consumers, interim sources, brand words) live in .dev/gate.env, a shell
 # file outside git; values already in the environment win.
@@ -45,6 +46,25 @@ read -ra PATCH_URLS <<<"$REPO_URL ${PLATFORM_PATCH_URLS:-}"
 WASM_CRATES=(kit-tsgen kit-money kit-crypto)
 
 CONSUMERS=${PLATFORM_CONSUMERS:-}
+if [[ "${SKIP_CONSUMERS:-}" != 1 && -n "$CONSUMERS" ]]; then
+  echo "== consumers"
+  # Checked before the slow steps. A consumer that is not tested must not look tested.
+  present=""
+  for entry in $CONSUMERS; do
+    name=${entry%%=*}; src=${entry#*=}
+    if git -C "$src" cat-file -e HEAD:Cargo.toml 2>/dev/null \
+      && [[ -n "$(git -C "$src" ls-tree --name-only HEAD crates/)" ]]; then
+      present="$present $entry"
+    elif [[ "${ALLOW_MISSING_CONSUMERS:-}" == 1 ]]; then
+      echo "$name SKIPPED: no committed Cargo.toml and crates at $src — not valid before a tag"
+    else
+      echo "$name cannot be tested: no committed Cargo.toml and crates at $src" >&2
+      echo "fix PLATFORM_CONSUMERS or set ALLOW_MISSING_CONSUMERS=1" >&2
+      exit 1
+    fi
+  done
+  CONSUMERS=$present
+fi
 
 echo "== brand names"
 # Technical names never contain a brand (decisions.md header).
@@ -56,24 +76,93 @@ elif grep -rniE "$PLATFORM_BRANDS" crates template/crates --include='*.rs' --inc
 fi
 
 echo "== migrations"
-# Every migration file must be registered (include_str!) in its crate, or it never runs.
+# Every migration file must be registered (include_str!) in its crate, or it never runs. Comments are
+# dropped first (string literals are matched only so that a "//" in one is not taken for a comment).
+code_without_comments() {
+  find "$1" -name '*.rs' -exec perl -0777 -pe '
+    s{(r(\#*)".*?"\2|"(?:\\.|[^"\\])*"|\x27(?:\\.|[^\x27\\])\x27)|/\*.*?\*/|//[^\n]*}{$1 // ""}gse;
+    s{include_str!\s*\(\s*}{include_str!(}g;
+  ' {} +
+}
 shopt -s nullglob
+crate=""
 for f in crates/*/migrations/*.sql; do
-  crate="${f%%/migrations/*}"
-  grep -rqF "migrations/$(basename "$f")" "$crate/src" || { echo "unregistered migration: $f"; exit 1; }
+  if [[ "$crate" != "${f%%/migrations/*}" ]]; then
+    crate="${f%%/migrations/*}"
+    code=$(code_without_comments "$crate/src")
+  fi
+  file=$(basename "$f")
+  grep -qE "include_str!\\(\"([^\"]*/)?migrations/${file//./\\.}\"" <<<"$code" \
+    || { echo "unregistered migration: $f"; exit 1; }
 done
 shopt -u nullglob
+# A released migration has run in production: later releases add files and never touch those.
+last_tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)
+if [[ -z "$last_tag" ]]; then
+  echo "released files not compared (no release tag in this clone)"
+else
+  changed=$(git diff --name-status --no-renames --diff-filter=a "$last_tag" -- 'crates/*/migrations/*.sql')
+  if [[ -n "$changed" ]]; then
+    echo "$changed"; echo "migrations released in $last_tag were changed or removed"; exit 1
+  fi
+fi
 
+echo "== file size"
+# A source file holds at most MAX_CODE_LINES lines of code (comments, blanks and its unit tests not
+# counted). Split it by responsibility instead of raising the limit (docs/quality.md).
+MAX_CODE_LINES=800
+find crates -path '*/src/*' -name '*.rs' -print0 | xargs -0 awk -v max=$MAX_CODE_LINES '
+  FNR == 1 { if (n > max) { print file ": " n; bad = 1 } n = 0; tests = 0; file = FILENAME }
+  /^mod tests? \{/ { tests = 1 }
+  !tests && !/^[[:space:]]*($|\/\/)/ { n++ }
+  END { if (n > max) { print file ": " n; bad = 1 } exit bad }
+' || { echo "source files over $MAX_CODE_LINES lines of code"; exit 1; }
+
+echo "== commit messages"
+# People sign commits; tools do not (CONTRIBUTING.md). Checked since the rule exists.
+RULE_BASE=80a62b4
+if git cat-file -e "$RULE_BASE^{commit}" 2>/dev/null; then
+  if git log --format='%h %B' "$RULE_BASE..HEAD" | grep -iE '(co-authored-by:.*(noreply@|bot)|generated (with|by) )'; then
+    echo "a commit message carries a tool signature"; exit 1
+  fi
+fi
+
+# --locked: what is tested is what Cargo.lock pins. Consumers build without it: pointing them at
+# this checkout changes their lock file.
 echo "== fmt";    cargo fmt --all --check
-echo "== clippy"; cargo clippy --workspace --all-targets --all-features -- -D warnings
-echo "== test";   cargo test --workspace --all-features
-echo "== docs";   RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
-echo "== wasm32"; for c in "${WASM_CRATES[@]}"; do cargo check -q -p "$c" --target wasm32-unknown-unknown --no-default-features; done
+echo "== clippy"; cargo clippy --locked --workspace --all-features -- -D warnings
+# Test code may panic, share helpers and tell a long story; every other lint applies to it too.
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings \
+  -A clippy::unwrap_used -A clippy::expect_used -A clippy::missing_panics_doc \
+  -A clippy::too_many_lines -A unreachable_pub
+echo "== test";   cargo test --locked --workspace --all-features
+echo "== docs";   RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
+echo "== dependencies"
+if command -v cargo-deny >/dev/null; then
+  # The template is a workspace of its own, with its own lock file.
+  for m in Cargo.toml template/Cargo.toml; do
+    cargo deny --manifest-path "$m" --log-level error check
+  done
+else
+  echo "skipped (cargo-deny is not installed; CI runs it)"
+fi
+echo "== wasm32"
+for c in "${WASM_CRATES[@]}"; do
+  cargo clippy --locked -q -p "$c" --target wasm32-unknown-unknown --no-default-features -- -D warnings
+done
+echo "== typescript"
+# The generator's reference output must be valid TypeScript, not only equal to the golden file.
+if command -v tsc >/dev/null; then
+  tsc --version
+  tsc --noEmit --strict --target es2022 --skipLibCheck false crates/kit-tsgen/tests/golden/api.d.ts
+else
+  echo "skipped (tsc is not installed; CI runs it)"
+fi
 
 echo "== template"
 (cd template && cargo fmt --all --check \
-  && cargo clippy --workspace --all-targets -- -D warnings \
-  && cargo test --workspace)
+  && cargo clippy --locked --workspace --all-targets -- -D warnings \
+  && cargo test --locked --workspace)
 
 if [[ "${SKIP_CONSUMERS:-}" == 1 ]]; then
   echo "consumers SKIPPED (SKIP_CONSUMERS=1) — not valid before a tag"
@@ -97,17 +186,11 @@ fi
 
 for entry in $CONSUMERS; do
   name=${entry%%=*}; src=${entry#*=}
-  if ! git -C "$src" cat-file -e HEAD:Cargo.toml 2>/dev/null; then
-    echo "== consumer $name: SKIPPED (no committed Cargo.toml at $src)"; continue
-  fi
   echo "== consumer $name ($src)"
   work="$ROOT/.dev/consumers/$name"
   rm -rf "$work/src"; mkdir -p "$work/src"
   git -C "$src" archive HEAD | tar -x -C "$work/src"
   cd "$work/src"
-  if ! compgen -G "crates/*/Cargo.toml" >/dev/null; then
-    echo "   SKIPPED (no crates committed yet)"; cd "$ROOT"; continue
-  fi
   # A consumer's pending switch to this release (its own patch, kept outside its repo) is
   # applied to the copy: a breaking release is gated on the consumers as they will be.
   cpatch="$ROOT/.dev/consumer-patches/$name.patch"
@@ -157,12 +240,18 @@ for entry in $CONSUMERS; do
           | while IFS= read -r src; do cargo update -q -p "$src#$c" 2>/dev/null || true; done
       done
     fi
+    # A dependency written in a way the rewrite does not know would still build the old release.
+    cargo metadata --format-version 1 --all-features | "$ROOT/scripts/consumer-sources" "$ROOT" "$REPO_URL" \
+      || { echo "   FAIL: $name does not build against this checkout"; exit 1; }
     echo "   mode: git dependencies on platform crates point at this checkout"
   else
     replaced=0
     for c in $(cd "$ROOT" && platform_crates); do
       if [[ -d "crates/$c" ]]; then rm -rf "crates/$c"; cp -R "$ROOT/crates/$c" "crates/$c"; replaced=$((replaced+1)); fi
     done
+    if [[ $replaced == 0 ]]; then
+      echo "   FAIL: $name has neither a dependency on the platform nor copies of its crates"; exit 1
+    fi
     echo "   mode: replaced $replaced own copies of platform crates"
   fi
   export CARGO_TARGET_DIR="$work/target"

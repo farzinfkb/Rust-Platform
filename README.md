@@ -64,7 +64,7 @@ This one declaration mounts the handler, enforces its access rule, documents it 
 | [`kit-crypto`](crates/kit-crypto) | Keys, sealing (ChaCha20-Poly1305), HKDF/HMAC derivation, webhook signatures |
 | [`kit-db`](crates/kit-db) | Postgres pool, per-module forward-only migrations, UUIDv7, test databases |
 | [`kit-egress`](crates/kit-egress) | Outbound HTTP through configurable relays and proxies, with circuit breakers |
-| [`kit-http`](crates/kit-http) | Error envelope, localized messages, JSON body, CSV export |
+| [`kit-http`](crates/kit-http) | Error envelope, localized messages, JSON body, query and path extractors, CSV export |
 | [`kit-jobs`](crates/kit-jobs) | Durable Postgres jobs: worker, scheduler, retention |
 | [`kit-llm`](crates/kit-llm) | LLM provider clients behind `ports::llm` |
 | [`kit-metrics`](crates/kit-metrics) | Prometheus text metrics, request layer, scrape endpoint |
@@ -78,13 +78,16 @@ This one declaration mounts the handler, enforces its access rule, documents it 
 | [`ports`](crates/ports) | Traits and DTOs that modules talk through, one file per domain |
 | [`mod-auth`](crates/mod-auth) | Accounts, OTP, TOTP and passkey sign-in, sessions, roles, API tokens, account deletion |
 | [`mod-audit`](crates/mod-audit) | One staff audit trail over pluggable sources |
-| [`mod-backup`](crates/mod-backup) | Database backups and restore checks |
+| [`mod-backup`](crates/mod-backup) | Encrypted database backups sent to a Telegram chat; restoring is a [manual procedure](crates/mod-backup/README.md) |
 | [`mod-inbox`](crates/mod-inbox) | In-app notifications and broadcasts with a live unread count |
 | [`mod-media`](crates/mod-media) | Uploads to S3-compatible storage, image renditions |
 | [`mod-notify`](crates/mod-notify) | E-mail, SMS and Telegram: templates, preferences, campaigns with one-click unsubscribe |
 | [`mod-settings`](crates/mod-settings) | Versioned settings over an app-supplied catalog, saved filters |
 
-## Quick start
+## Quick start (for the owner and licensees)
+
+Running or copying this code needs written permission from the copyright holder; everyone else may
+only read it ([`LICENSE`](LICENSE)).
 
 The [`template`](template) is a small app on the kits: health checks, OpenAPI, metrics, migrations.
 
@@ -95,7 +98,7 @@ cd template
 APP_DEV=1 cargo run -p app-server    # http://127.0.0.1:8080/api/v1/openapi.json
 ```
 
-To use the crates in a project, pin all of them to the same tag:
+A project that has permission to use the crates pins all of them to the same tag:
 
 ```toml
 [dependencies]
@@ -107,9 +110,16 @@ kit-db  = { git = "https://github.com/farzinfkb/Rust-Platform", tag = "v0.2.15" 
 
 ```bash
 SKIP_CONSUMERS=1 scripts/check    # format, lints, tests, docs, wasm32 and the template
-cargo deny check                  # advisories, licenses, sources
+cargo deny check                  # advisories, licenses, sources (the gate also checks the template)
 ```
 
 - [Architecture decisions](docs/decisions.md): what was decided, and why
 - [Changelog](CHANGELOG.md): every release, with breaking changes spelled out
+- [HTTP API contract](docs/contracts/http-api.md): errors, lists, idempotency, as clients see them
+- [Quality standard](docs/quality.md): the bar every change meets
 - [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+
+## License
+
+Copyright © 2026 Farzin Kashani. All rights reserved. The source is available for viewing only; any
+use, copying or modification needs written permission. See [`LICENSE`](LICENSE).

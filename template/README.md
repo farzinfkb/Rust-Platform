@@ -1,10 +1,11 @@
 # Starter template
 
 The golden path for a new project on the platform: an `app-server` composing the kits from one
-route table (health, readiness, OpenAPI at `/api/v1/openapi.json`, request metrics) and an
+route table (health, readiness, OpenAPI at `/api/v1/openapi.json`, Prometheus metrics at
+`/metrics`), with error messages in the caller's language and database time limits, and an
 `app-cli` (`migrate`, `gen` for `openapi.json` + `schema.ts`).
 
-Start a project:
+Start a project (this needs the copyright holder's written permission, see [`LICENSE`](../LICENSE)):
 
 1. Copy this folder to the new repo root.
 2. In `Cargo.toml`, replace each `path = "../crates/…"` platform dependency with
@@ -13,6 +14,18 @@ Start a project:
    migrations to `MIGRATIONS`.
 
 Run locally: `APP_DEV=1 cargo run -p app-server` (API on 127.0.0.1:8080, `APP_LISTEN` to override).
+`/metrics` answers 503 until `APP_METRICS_TOKEN` is set; the scraper sends it as
+`Authorization: Bearer <token>`.
 
 Sign-in, roles, audit and settings are not wired in yet: add `mod-auth`, `mod-audit` and
-`mod-settings` as in step 3 when the app needs them.
+`mod-settings` as in step 3 when the app needs them. Sign-in also needs two middlewares in
+`app-server/src/lib.rs`, right after `.router()` and in this order, so that the session is known
+before the CSRF check runs:
+
+```rust
+.layer(middleware::from_fn(mod_auth::csrf_layer))
+.layer(middleware::from_fn_with_state(auth.clone(), mod_auth::session_layer))
+```
+
+Without the first, cookie requests from other sites are not refused; without the second, every
+signed-in route answers 401.

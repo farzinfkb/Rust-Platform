@@ -1,0 +1,25 @@
+# Quality standard
+
+Every change to this repository meets the bar below. The gate (`scripts/check`) enforces what a tool
+can check; review covers the rest. A limit is never relaxed to let a change through: the change is
+fixed, or the standard is changed on its own with a reason in [`decisions.md`](decisions.md).
+
+| Area | Bar | Checked by |
+|------|-----|------------|
+| Safety | no `unsafe`; no `unwrap`/`expect` outside tests without a stated reason | gate (lints) |
+| Warnings | none, from the compiler, Clippy or rustdoc, in any target | gate |
+| Documentation | every public item says what its name does not: units, ranges, defaults, failures; no broken links | gate (`missing_docs`, rustdoc), review |
+| Size | at most 800 lines of code per source file and 160 per function | gate |
+| Visibility | nothing is `pub` that callers cannot reach | gate (`unreachable_pub`) |
+| Tests | a fix comes with a test that fails without it; every route has a success, a refusal and a permission test | review |
+| Dependencies | no known advisory, an allowed license, a known source; exceptions state why | gate / CI (`cargo deny`) |
+| Security | limits on every input that costs memory or time; secrets and personal data never in logs, errors or `Debug`; checks and writes in one transaction | review |
+| Performance | every query of a request path has an index and a `LIMIT`; no query in a loop over rows; no second pool connection inside a transaction | review |
+| Portability | `kit-tsgen`, `kit-money` and `kit-crypto` build for wasm32 without default features and without warnings; in every other crate a `core` module has no I/O, which nothing builds for wasm32 yet | gate for the three, review for the rest |
+| Generated types | the reference output of `kit-tsgen` is valid TypeScript | gate (skipped without `tsc`), CI |
+| Migrations | forward-only and registered; a file of the last release never changes | gate |
+| Consumers | every configured project builds and passes on this checkout before a tag | gate (without `SKIP_CONSUMERS` and `ALLOW_MISSING_CONSUMERS`) |
+| History | each commit has one purpose; people sign commits, tools do not | gate, review |
+
+An exception to a lint is an `#[allow(..., reason = "...")]` on the smallest item, never on a crate
+(test files aside).

@@ -35,14 +35,24 @@ jobs:
     env:
       DATABASE_URL: postgres://app:app_dev@127.0.0.1:5432/app_dev
       SKIP_CONSUMERS: "1"
+      REQUIRE_PG_TOOLS: "1" # the restore test fails instead of being skipped
       CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the gate reads commit messages
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             .
             template
+      # The restore test needs the client tools of the server's major version.
+      - run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends postgresql-client-18
+          echo /usr/lib/postgresql/18/bin >> "$GITHUB_PATH"
+      # The gate type-checks the generated TypeScript with it.
+      - run: npm install --global --ignore-scripts typescript@6.0.3
       - run: scripts/check
 
   deny:
@@ -51,3 +61,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+      # The template is a workspace of its own, with its own lock file.
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: template/Cargo.toml

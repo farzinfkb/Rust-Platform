@@ -1,5 +1,8 @@
+//! Runs the server: logging, migrations, then HTTP until a stop signal. Settings come from
+//! `DATABASE_URL`, `APP_LISTEN` (default `127.0.0.1:8080`), `APP_METRICS_TOKEN` (the scrape token of
+//! `/metrics`) and `RUST_LOG`.
+
 use app_server::{AppState, MIGRATIONS, router};
-use kit_db::Db;
 use kit_metrics::Metrics;
 use tracing_subscriber::EnvFilter;
 
@@ -12,7 +15,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Production sets DATABASE_URL; the dev default applies only with APP_DEV=1.
     let dev = std::env::var("APP_DEV").is_ok_and(|v| v == "1");
-    let db = Db::from_env(10, dev).await?;
+    let db = app_server::connect(dev).await?;
     kit_db::migrate(&db, MIGRATIONS).await?;
 
     let listen = std::env::var("APP_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
@@ -21,6 +24,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = AppState {
         db,
         metrics: Metrics::new(),
+        metrics_token: std::env::var("APP_METRICS_TOKEN").ok().map(Into::into),
     };
     axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown())

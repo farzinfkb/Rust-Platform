@@ -1,0 +1,15 @@
+# Build output
+target/
+node_modules/
+dist/
+
+# Secrets: never commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local files
+.DS_Store
+*.log

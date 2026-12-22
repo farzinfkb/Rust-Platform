@@ -191,3 +191,25 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   `cargo deny`. The consumer gate stays local and is still required before a tag.
 - An API token is refused on `Access::Authenticated` routes, so the OpenAPI document no longer
   lists `bearer` there; the kit's own codes `session_required` and `payload_too_large` are declared.
+
+## 17. Quality standard and license (owner decision 2026-12-22)
+
+- [`quality.md`](quality.md) is the bar for all code, present and future. The gate enforces the
+  measurable part; its limits only get stricter.
+- License: proprietary, all rights reserved, source available for viewing only (`LICENSE`). The
+  repository stays private until the owner opens it.
+- Commit messages, pull requests and files carry no tool signatures.
+- `kit-jobs` has a second migration constant (`MIGRATION_2_SQL`): a host that registers
+  `MIGRATION_SQL` with its own runner registers the second one after it. The first never changes.
+- Requests to URLs a user or a third party chose use `EgressRequest::public_only`.
+
+## 18. API contract and checks (2026-12-22)
+
+- The API contract §1 refers to is now [`contracts/http-api.md`](contracts/http-api.md) in this
+  repository; the web shop's document is no longer the source.
+- §5 holds for `kit-tsgen`, `kit-money` and `kit-crypto`, which the gate builds for wasm32. In the
+  other crates `core` modules are free of I/O by review only.
+- Error codes of the kits have one list, `kit_http::i18n::KIT_MESSAGES`; `ErrorCode` in every OpenAPI
+  document is made from it. Codes of single fields are in `KIT_FIELD_MESSAGES`.
+- The gate proves with `cargo metadata` that a consumer copy builds against this checkout
+  (`scripts/consumer-sources`).
