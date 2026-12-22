@@ -3,6 +3,16 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
+## v0.2.9 — 2026-12-22
+
+Additive only.
+
+- `kit_api::cursor::{Cursor, CursorPage}` (also at the crate root): opaque keyset cursors for
+  newest-first lists. `Cursor::after(at, id)`, `encode()` (base64url of version byte `1`, the
+  timestamp as big-endian `i64` microseconds, the 16-byte id) and `decode()` (422 `field_invalid`
+  on `cursor` for anything else). `CursorPage<T>` is `{results, count, next_cursor}`, schema name
+  `CursorPage{T}`. Byte-compatible with the copies apps had, so issued cursors stay valid.
+
 ## v0.2.8 — 2026-12-22
 
 `kit-api` OpenAPI output (no route API break; apps regenerate their generated files):
