@@ -225,3 +225,15 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   it only runs as a service.
 - The copyright holder's own products are not bound by it. For that to stay so, contributions come with the
   right to license them under other terms (`CONTRIBUTING.md`).
+
+## 20. Performance is measured (2026-12-23)
+
+- A review of the code alone had passed work that every request paid for nothing. What a request costs before
+  its handler is now counted in tests (allocations of the kits, statements of the sign-in check), and a change
+  made for speed states a number from before and after.
+- `Db` pools check a connection before use only after a second of idleness. The check cost every single
+  statement a second round trip before its own: `SELECT 1` through the pool takes 80 µs instead of 103 over a
+  local connection, and one network round trip less elsewhere. The price is that a restart of the database fails the statements that take a
+  connection in that second, as it fails those already running.
+- `Principal::permissions` stays a plain set that `Caller` copies. Sharing it would change a public field; it
+  waits for a release that breaks `kit-api` anyway.
