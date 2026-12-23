@@ -292,12 +292,15 @@ impl ImageTranscoder for ImageCrateTranscoder {
         if is_animated(src, format) {
             return Err(TranscodeError::Unsupported);
         }
-        render(&decode(src, format)?, widths)
+        render(decode(src, format)?, widths)
     }
 }
 
 /// Every format at every target width; a missing one would leave the formats with different widths.
-fn render(img: &DynamicImage, widths: &[u32]) -> Result<Transcoded, TranscodeError> {
+///
+/// From the widest down, each made from the one before: resizing a large source once for every width takes
+/// several times as long, and the source would stay in memory while the renditions are encoded.
+fn render(img: DynamicImage, widths: &[u32]) -> Result<Transcoded, TranscodeError> {
     let (w, h) = (img.width(), img.height());
     let mut targets: Vec<u32> = widths
         .iter()
@@ -311,7 +314,8 @@ fn render(img: &DynamicImage, widths: &[u32]) -> Result<Transcoded, TranscodeErr
     targets.sort_unstable();
     targets.dedup();
     let mut variants = Vec::new();
-    for width in targets {
+    let mut current = img;
+    for width in targets.into_iter().rev() {
         let height = if width == w {
             h
         } else {
@@ -320,22 +324,20 @@ fn render(img: &DynamicImage, widths: &[u32]) -> Result<Transcoded, TranscodeErr
                 .unwrap_or(h)
                 .max(1)
         };
-        let scaled;
-        let view = if width == w {
-            img
-        } else {
-            scaled = img.resize_exact(width, height, FilterType::Lanczos3);
-            &scaled
-        };
-        for f in [VariantFormat::Avif, VariantFormat::Webp] {
+        if width != w {
+            current = current.resize_exact(width, height, FilterType::Lanczos3);
+        }
+        for f in [VariantFormat::Webp, VariantFormat::Avif] {
             variants.push(EncodedVariant {
                 format: f,
                 width,
                 height,
-                bytes: encode(view, f)?,
+                bytes: encode(&current, f)?,
             });
         }
     }
+    // Listed from the narrowest, AVIF before WebP.
+    variants.reverse();
     Ok(Transcoded {
         width: w,
         height: h,
@@ -441,10 +443,48 @@ mod tests {
     }
 
     #[test]
+    fn a_rendition_made_from_the_next_wider_one_looks_like_one_made_from_the_source() {
+        // Waves of all lengths and hard edges.
+        let source = image::RgbImage::from_fn(400, 200, |x, y| {
+            let wave = (f64::from(x * x) / 600.0).sin() * 60.0;
+            let edge = if (x / 23 + y / 17) % 3 == 0 {
+                50.0
+            } else {
+                0.0
+            };
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "from 65 to 235"
+            )]
+            let v = (125.0 + wave + edge) as u8;
+            image::Rgb([v, v / 2, 255 - v])
+        });
+        let source = DynamicImage::ImageRgb8(source);
+        let made = render(source.clone(), &[50, 100, 200]).unwrap();
+        for v in &made.variants {
+            // The lossless one shows the pixels that both formats were made from.
+            if v.format == VariantFormat::Webp && v.width < 400 {
+                let got = image::load_from_memory(&v.bytes).unwrap().to_rgb8();
+                let direct = source
+                    .resize_exact(v.width, v.height, FilterType::Lanczos3)
+                    .to_rgb8();
+                let squares: f64 = got
+                    .iter()
+                    .zip(direct.iter())
+                    .map(|(a, b)| f64::from(a.abs_diff(*b)).powi(2))
+                    .sum();
+                let psnr = 10.0 * (255.0_f64.powi(2) * got.len() as f64 / squares).log10();
+                assert!(psnr > 40.0, "{} wide: {psnr:.1} dB", v.width);
+            }
+        }
+    }
+
+    #[test]
     fn a_failed_encode_is_an_error_not_a_missing_rendition() {
         // Higher than a WebP can be.
         let img = DynamicImage::ImageRgb8(image::RgbImage::new(1, 16_500));
-        assert_eq!(render(&img, &[]), Err(TranscodeError::Encode));
+        assert_eq!(render(img, &[]), Err(TranscodeError::Encode));
     }
 
     #[test]

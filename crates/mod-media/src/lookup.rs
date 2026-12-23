@@ -81,7 +81,7 @@ impl<P: MediaPurpose> MediaLookupPort for MediaLookup<P> {
         .bind(purpose)
         .fetch_all(&mut *conn)
         .await
-        .map_err(|e| PortError(e.to_string()))
+        .map_err(PortError::from)
     }
 
     async fn ready_of_purpose(
@@ -98,7 +98,7 @@ impl<P: MediaPurpose> MediaLookupPort for MediaLookup<P> {
         .bind(purpose)
         .fetch_one(&mut *conn)
         .await
-        .map_err(|e| PortError(e.to_string()))
+        .map_err(PortError::from)
     }
 
     async fn retire_owned(
@@ -118,13 +118,13 @@ impl<P: MediaPurpose> MediaLookupPort for MediaLookup<P> {
         .bind(purpose)
         .fetch_optional(&mut *conn)
         .await
-        .map_err(|e| PortError(e.to_string()))?;
+        .map_err(PortError::from)?;
         if mine.is_none() {
             return Ok(false);
         }
         crate::core::retire(conn, id, None)
             .await
-            .map_err(|e| PortError(e.to_string()))
+            .map_err(PortError::from)
     }
 
     async fn public_urls(
@@ -145,7 +145,7 @@ impl<P: MediaPurpose> MediaLookupPort for MediaLookup<P> {
         .bind(ids)
         .fetch_all(&mut *conn)
         .await
-        .map_err(|e| PortError(e.to_string()))?;
+        .map_err(PortError::from)?;
         Ok(rows
             .into_iter()
             .map(|(id, key)| (id, config.public_url(&key)))
@@ -170,7 +170,7 @@ impl<P: MediaPurpose> MediaLookupPort for MediaLookup<P> {
         .bind(ids)
         .fetch_all(&mut *conn)
         .await
-        .map_err(|e| PortError(e.to_string()))?;
+        .map_err(PortError::from)?;
         // The pixel size is known once the variant job decoded the image.
         Ok(rows
             .into_iter()
@@ -229,11 +229,11 @@ impl<P: MediaPurpose> MediaLookupPort for MediaLookup<P> {
         .bind(&site)
         .fetch_all(&mut *conn)
         .await
-        .map_err(|e| PortError(e.to_string()))?;
+        .map_err(PortError::from)?;
         let ids: Vec<Uuid> = rows.iter().map(|r| r.0).collect();
         let mut variants = crate::variants::load(conn, config, &ids)
             .await
-            .map_err(|e| PortError(e.to_string()))?;
+            .map_err(PortError::from)?;
         let mut out = HashMap::new();
         for (id, key, ct, w, h) in rows {
             let variants: Vec<PublicMediaVariant> = variants

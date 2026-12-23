@@ -140,6 +140,11 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             name: "owner_erased",
             sql: include_str!("../migrations/0011_owner_erased.sql"),
         },
+        Migration {
+            version: 12,
+            name: "removing_keys",
+            sql: include_str!("../migrations/0012_removing_keys.sql"),
+        },
     ],
 };
 

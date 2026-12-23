@@ -27,7 +27,7 @@ pub(crate) fn clean_filename(raw: &str) -> String {
 
 /// Database failures are logged without parameters (no file names, no PII).
 pub(crate) fn db_err(e: sqlx::Error) -> ApiError {
-    ApiError::logged("media database error", e)
+    ApiError::logged("media database error", kit_db::Redacted(&e))
 }
 
 pub(crate) fn port_err(e: impl std::fmt::Display) -> ApiError {

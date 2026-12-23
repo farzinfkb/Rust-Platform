@@ -20,7 +20,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use kit_db::Uuid;
 use kit_http::{ApiError, Path};
 use sha2::{Digest, Sha256};
@@ -125,15 +125,25 @@ async fn enqueue_later(pool: &sqlx::PgPool, id: Uuid) -> Result<bool, sqlx::Erro
         return Ok(false);
     };
     let delay = (ready_for / 4.0).clamp(BUSY_DELAY.0, BUSY_DELAY.1);
+    enqueue_again(&mut tx, id, std::time::Duration::from_secs_f64(delay)).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Queues one more job for an image, whatever jobs it has or had.
+async fn enqueue_again(
+    conn: &mut PgConnection,
+    id: Uuid,
+    delay: std::time::Duration,
+) -> Result<(), sqlx::Error> {
     kit_jobs::enqueue(
-        &mut *tx,
+        conn,
         kit_jobs::Job::new(VARIANTS_JOB, serde_json::json!({"media_id": id}))
-            .delay(std::time::Duration::from_secs_f64(delay))
+            .delay(delay)
             .dedupe_key(format!("{VARIANTS_JOB}:{id}:later:{}", kit_db::new_id())),
     )
     .await?;
-    tx.commit().await?;
-    Ok(true)
+    Ok(())
 }
 
 /// Version of the rules that decide which renditions are made. Part of the dedupe key: bump it
@@ -359,14 +369,16 @@ impl<P: MediaPurpose> Media<P> {
         }
 
         let mut tx = self.db().pool().begin().await?;
-        let row: Option<(String, Vec<String>)> = sqlx::query_as(
-            "SELECT status, COALESCE(rendition_keys, '{}') FROM media.media
-              WHERE id = $1 FOR UPDATE",
+        let row: Option<(String, Vec<String>, Vec<String>, bool)> = sqlx::query_as(
+            "SELECT status, COALESCE(rendition_keys, '{}'), COALESCE(removing_keys, '{}'),
+                    COALESCE(removing_since > now() - interval '1 hour', false)
+               FROM media.media WHERE id = $1 FOR UPDATE",
         )
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((_, recorded)) = row.filter(|(status, _)| status == "ready") else {
+        let Some((_, recorded, removing, under_way)) = row.filter(|(status, ..)| status == "ready")
+        else {
             // Deleted while we worked: the purge job may already have run, so remove our files.
             tx.commit().await?;
             let keys: Vec<String> = stored.into_iter().map(|s| s.0).collect();
@@ -393,11 +405,20 @@ impl<P: MediaPurpose> Media<P> {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        // With what an earlier removal left behind.
         let mut stale = known;
+        stale.extend(removing.iter().cloned());
         for (vkey, ..) in &stored {
             stale.remove(vkey);
         }
         let stale: Vec<String> = stale.into_iter().collect();
+        // A file of ours that another run is removing right now may go after all: it stays marked, so
+        // that the end of the removal, or the sweep when there is none, makes it again.
+        let mut leaving = stale.clone();
+        if under_way {
+            let ours = |k: &String| stored.iter().any(|s| s.0 == *k);
+            leaving.extend(removing.into_iter().filter(ours));
+        }
         let int = |n: u32| i32::try_from(n).unwrap_or(i32::MAX);
         sqlx::query(
             "INSERT INTO media.variants (media_id, format, width, height, object_key, size)
@@ -411,21 +432,24 @@ impl<P: MediaPurpose> Media<P> {
         .bind(stored.iter().map(|v| v.4).collect::<Vec<_>>())
         .execute(&mut *tx)
         .await?;
-        sqlx::query(
+        let since: Option<DateTime<Utc>> = sqlx::query_scalar(
             "UPDATE media.media
                 SET width = $2, height = $3, variants_state = 'done', variants_tries = 0,
-                    rendition_keys = NULLIF($4::text[], '{}')
-              WHERE id = $1",
+                    rendition_keys = NULL, removing_keys = NULLIF($4::text[], '{}'),
+                    removing_since = CASE WHEN $5 THEN now()
+                                          WHEN $4 <> '{}' THEN removing_since END
+              WHERE id = $1 RETURNING removing_since",
         )
         .bind(id)
         .bind(int(made.width))
         .bind(int(made.height))
-        .bind(&stale)
-        .execute(&mut *tx)
+        .bind(&leaving)
+        .bind(!stale.is_empty())
+        .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
         if !stale.is_empty() {
-            self.remove_stale(storage, id, stale).await?;
+            self.remove_stale(storage, id, &stale, since).await?;
         }
         Ok(VariantsOutcome::Done { kept: stored.len() })
     }
@@ -434,69 +458,114 @@ impl<P: MediaPurpose> Media<P> {
     /// animation was told apart).
     async fn drop_renditions(&self, storage: &Storage, id: Uuid) -> Result<(), MediaJobError> {
         let mut tx = self.db().pool().begin().await?;
-        sqlx::query("SELECT 1 FROM media.media WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        let old: Vec<String> = sqlx::query_scalar(
+        let removing: Option<Vec<String>> = sqlx::query_scalar(
+            "SELECT COALESCE(removing_keys, '{}') FROM media.media WHERE id = $1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let mut old: Vec<String> = sqlx::query_scalar(
             "DELETE FROM media.variants WHERE media_id = $1 RETURNING object_key",
         )
         .bind(id)
         .fetch_all(&mut *tx)
         .await?;
-        sqlx::query(
+        // With what an earlier removal left behind.
+        old.extend(removing.unwrap_or_default());
+        let since: Option<Option<DateTime<Utc>>> = sqlx::query_scalar(
             "UPDATE media.media
-                SET variants_state = 'skipped', variants_tries = 0,
+                SET variants_state = COALESCE(variants_state, 'skipped'), variants_tries = 0,
                     rendition_keys = NULLIF(ARRAY(
-                        SELECT unnest(rendition_keys) UNION SELECT unnest($2::text[])), '{}')
-              WHERE id = $1 AND variants_state IS NULL",
+                        SELECT unnest(rendition_keys) EXCEPT SELECT unnest($2::text[])), '{}'),
+                    removing_keys = NULLIF(ARRAY(
+                        SELECT unnest(removing_keys) UNION SELECT unnest($2::text[])), '{}'),
+                    removing_since = CASE WHEN $2 <> '{}' THEN now() END
+              WHERE id = $1 RETURNING removing_since",
         )
         .bind(id)
         .bind(&old)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;
         if !old.is_empty() {
-            self.remove_stale(storage, id, old).await?;
+            self.remove_stale(storage, id, &old, since.flatten())
+                .await?;
         }
         Ok(())
     }
 
-    /// Removes rendition files that no run needs any more. During a rolling deploy another run with
-    /// other widths may work on the same image, so the row stays locked while files go: that run
-    /// either listed its files before (they are kept) or finds them no longer recorded and starts
-    /// over. What cannot be removed stays recorded for the next run or the purge.
+    /// Removes rendition files that no run needs any more; the caller has moved them to `removing_keys`.
+    /// No lock is held while storage answers, so another run of a rolling deploy, with other widths, may
+    /// write one of these files again meanwhile. It has then recorded or listed the file, and whether it is
+    /// still there is not known: the file is taken off both lists and stays in `removing_keys`. A run that
+    /// is not finished finds its file no longer recorded and starts over; for one that is, a new job
+    /// makes the renditions again. What cannot be removed stays for the next run or the purge.
+    ///
+    /// `since` is the `removing_since` this removal has set. It is cleared at the end, unless another
+    /// removal has begun or a listed file is still in `removing_keys`, taken by an older removal or by a
+    /// call whose answer was lost. After an hour, for these and for a run that died, the sweep has the
+    /// renditions made again.
     async fn remove_stale(
         &self,
         storage: &Storage,
         id: Uuid,
-        stale: Vec<String>,
+        stale: &[String],
+        since: Option<DateTime<Utc>>,
     ) -> Result<(), sqlx::Error> {
+        let gone = delete_renditions(storage, stale).await;
         let mut tx = self.db().pool().begin().await?;
-        sqlx::query("SELECT 1 FROM media.media WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        let unlisted: Vec<String> = sqlx::query_scalar(
-            "SELECT k FROM unnest($2::text[]) k
-              WHERE NOT EXISTS (SELECT 1 FROM media.variants
-                                 WHERE media_id = $1 AND object_key = k)",
+        let row: Option<(String, Vec<String>)> = sqlx::query_as(
+            "SELECT status, COALESCE(rendition_keys, '{}') FROM media.media
+              WHERE id = $1 FOR UPDATE",
         )
         .bind(id)
-        .bind(&stale)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((status, recorded)) = row else {
+            return Ok(());
+        };
+        let listed: Vec<String> = sqlx::query_scalar(
+            "DELETE FROM media.variants WHERE media_id = $1 AND object_key = ANY($2)
+             RETURNING object_key",
+        )
+        .bind(id)
+        .bind(&gone)
         .fetch_all(&mut *tx)
         .await?;
-        let removed = delete_renditions(storage, &unlisted).await;
+        let redo = !listed.is_empty() && status == MediaStatus::Ready.as_str();
+        let unsure: Vec<&str> = gone
+            .iter()
+            .filter(|k| recorded.contains(k) || listed.contains(k))
+            .map(String::as_str)
+            .collect();
+        // One counted try, as for a rebuild: the usual dedupe key is taken.
         sqlx::query(
             "UPDATE media.media
                 SET rendition_keys = NULLIF(ARRAY(
-                    SELECT unnest(rendition_keys) EXCEPT SELECT unnest($2::text[])), '{}')
+                        SELECT unnest(rendition_keys) EXCEPT SELECT unnest($2::text[])), '{}'),
+                    removing_keys = NULLIF(ARRAY(
+                        (SELECT unnest(removing_keys) EXCEPT SELECT unnest($2::text[]))
+                        UNION SELECT unnest($3::text[])), '{}'),
+                    removing_since = CASE WHEN removing_since IS DISTINCT FROM $5
+                                            OR EXISTS (SELECT 1 FROM media.variants v
+                                                        WHERE v.media_id = $1
+                                                          AND v.object_key = ANY(removing_keys))
+                                          THEN removing_since END,
+                    variants_state = CASE WHEN $4 THEN NULL ELSE variants_state END,
+                    variants_tries = CASE WHEN $4 THEN 1 ELSE variants_tries END,
+                    variants_checked_at = CASE WHEN $4 THEN now() ELSE variants_checked_at END
               WHERE id = $1",
         )
         .bind(id)
-        .bind(&removed)
+        .bind(&gone)
+        .bind(&unsure)
+        .bind(redo)
+        .bind(since)
         .execute(&mut *tx)
         .await?;
+        if redo {
+            enqueue_again(&mut tx, id, std::time::Duration::ZERO).await?;
+        }
         tx.commit().await
     }
 
@@ -527,7 +596,8 @@ impl<P: MediaPurpose> Media<P> {
     async fn reopen_purge(&self, id: Uuid) -> Result<(), sqlx::Error> {
         sqlx::query(
             "UPDATE media.media SET purged_at = NULL, purge_due_at = now()
-              WHERE id = $1 AND status = 'deleted' AND rendition_keys IS NOT NULL",
+              WHERE id = $1 AND status = 'deleted'
+                AND (rendition_keys IS NOT NULL OR removing_keys IS NOT NULL)",
         )
         .bind(id)
         .execute(self.db().pool())
@@ -557,6 +627,21 @@ impl<P: MediaPurpose> Media<P> {
             return Ok(0);
         }
         let mut tx = self.db().pool().begin().await?;
+        // A removal whose run died: a listed file may be gone, and others may remain. As if looked at
+        // long ago, so that the query below finds them, and as tried, so that the job gets a new key.
+        sqlx::query(
+            "UPDATE media.media
+                SET variants_state = NULL, variants_tries = GREATEST(variants_tries, 1),
+                    variants_checked_at = now() - interval '61 minutes', removing_since = NULL
+              WHERE id = ANY (ARRAY(
+                    SELECT id FROM media.media
+                     WHERE removing_since < now() - interval '1 hour'
+                       AND status = 'ready' AND visibility = 'public' AND variants_state IS NOT NULL
+                     ORDER BY removing_since LIMIT $1 FOR UPDATE SKIP LOCKED))",
+        )
+        .bind(SWEEP_LOOK)
+        .execute(&mut *tx)
+        .await?;
         let rows: Vec<(Uuid, String, String, i32)> = sqlx::query_as(
             "SELECT id, purpose, content_type, variants_tries FROM media.media
               WHERE status = 'ready' AND visibility = 'public' AND variants_state IS NULL
