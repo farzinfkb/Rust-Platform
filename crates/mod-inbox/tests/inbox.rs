@@ -2352,16 +2352,16 @@ async fn a_repeated_read_is_silent() {
         );
     }
     assert_eq!(stored[0], stored[1]);
-    // Sent last, so everything announced before has arrived.
-    exec(&t, "SELECT pg_notify('inbox_changed', 'end')")
-        .await
-        .unwrap();
-    let mut heard = Vec::new();
-    while heard.last().is_none_or(|p| p != "end") {
-        heard.push(listener.recv().await.unwrap().payload().to_owned());
+    // A read is announced on a task of its own, after the answer.
+    for _ in 0..2 {
+        let heard = tokio::time::timeout(WAIT, listener.recv())
+            .await
+            .expect("a signal per new read")
+            .unwrap();
+        assert_eq!(heard.payload(), format!("u:{user}"));
     }
-    let own = format!("u:{user}");
-    assert_eq!(heard, [own.as_str(), own.as_str(), "end"]);
+    let more = tokio::time::timeout(std::time::Duration::from_millis(300), listener.recv()).await;
+    assert!(more.is_err(), "a signal for nothing");
 }
 
 /// Reads counted before the slots existed stay in the total.

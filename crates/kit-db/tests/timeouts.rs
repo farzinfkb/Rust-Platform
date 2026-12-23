@@ -519,3 +519,51 @@ async fn tls_is_compiled_in() {
     }
     t.cleanup().await;
 }
+
+/// A test may end while a task of its runtime is still signing in to the server. `DROP DATABASE` waits for
+/// such a connection, which waits for the thread that drops the database.
+#[tokio::test]
+async fn a_half_open_connection_does_not_hold_up_the_end_of_a_test() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let t = TestDb::new(&[]).await;
+    let (name, options) = (t.name().to_owned(), t.connect_options());
+    // The first message of a client; the server asks for the password and gets no answer.
+    let mut start = 196_608_u32.to_be_bytes().to_vec();
+    for part in ["user", options.get_username(), "database", &name, ""] {
+        start.extend_from_slice(part.as_bytes());
+        start.push(0);
+    }
+    let len = u32::try_from(start.len() + 4).unwrap();
+    let mut half_open = tokio::net::TcpStream::connect((options.get_host(), options.get_port()))
+        .await
+        .unwrap();
+    half_open.write_all(&len.to_be_bytes()).await.unwrap();
+    half_open.write_all(&start).await.unwrap();
+    // The server has read it once it answers.
+    half_open.readable().await.unwrap();
+
+    let begun = Instant::now();
+    drop(t);
+    assert!(
+        begun.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        begun.elapsed()
+    );
+
+    drop(half_open);
+    let admin = TestDb::new(&[]).await;
+    for _ in 0..400 {
+        let left: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)")
+                .bind(&name)
+                .fetch_one(admin.db().pool())
+                .await
+                .unwrap();
+        if !left {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the database is still there");
+}

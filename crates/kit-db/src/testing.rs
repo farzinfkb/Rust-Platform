@@ -13,7 +13,8 @@ use sqlx::postgres::{PgConnectOptions, PgConnection};
 
 use crate::{Db, ModuleMigrations, migrate, new_id};
 
-/// A freshly created, uniquely named database, dropped when this value is.
+/// A freshly created, uniquely named database, dropped when this value is (at the latest shortly after; use
+/// [`TestDb::cleanup`] to be sure that it is gone).
 pub struct TestDb {
     db: Db,
     name: String,
@@ -157,18 +158,27 @@ impl TestDb {
     pub async fn cleanup(mut self) {
         self.dropped = true;
         self.db.close().await;
-        drop_database(&self.admin, &self.name)
+        drop_database(&self.admin, &self.name, || ())
             .await
             .expect("drop test database");
     }
 }
 
+/// How long dropping a [`TestDb`] waits for the server to finish.
+const DROP_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Tried a few times: many tests at once can use up the server's connections for a moment, and a
 /// database that is not dropped then stays for good.
-async fn drop_database(admin: &PgConnectOptions, name: &str) -> Result<(), sqlx::Error> {
+///
+/// `connected` is called each time right before the statement is sent.
+async fn drop_database(
+    admin: &PgConnectOptions,
+    name: &str,
+    connected: impl Fn(),
+) -> Result<(), sqlx::Error> {
     let mut tries = 0;
     loop {
-        match try_drop_database(admin, name).await {
+        match try_drop_database(admin, name, &connected).await {
             Err(e) if tries < 10 => {
                 tracing::debug!(database = name, error = %e, "test database not dropped yet");
                 tries += 1;
@@ -179,8 +189,13 @@ async fn drop_database(admin: &PgConnectOptions, name: &str) -> Result<(), sqlx:
     }
 }
 
-async fn try_drop_database(admin: &PgConnectOptions, name: &str) -> Result<(), sqlx::Error> {
+async fn try_drop_database(
+    admin: &PgConnectOptions,
+    name: &str,
+    connected: impl Fn(),
+) -> Result<(), sqlx::Error> {
     let mut conn = PgConnection::connect_with(admin).await?;
+    connected();
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
     )))
@@ -195,22 +210,35 @@ impl Drop for TestDb {
         if self.dropped {
             return;
         }
-        // Drop may run inside a tokio runtime: do the work on a separate thread with its own
-        // runtime, and wait for it so the database is gone when drop returns.
+        // Drop may run inside a tokio runtime: do the work on a separate thread with its own runtime.
         let admin = self.admin.clone();
         let name = self.name.clone();
-        let handle = std::thread::spawn(move || {
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
             else {
                 return;
             };
-            if let Err(e) = rt.block_on(drop_database(&admin, &name)) {
+            let connected = || {
+                let _ = tell.send(());
+            };
+            if let Err(e) = rt.block_on(drop_database(&admin, &name, connected)) {
                 tracing::warn!(database = %name, error = %e, "failed to drop test database");
             }
         });
-        let _ = handle.join();
+        // Wait until the statement is on its way, then only briefly for its end (the channel closes). The
+        // server ends it without us, and it may be waiting for this very thread: `DROP DATABASE` waits for
+        // every connection that is still signing in, and one that a task of this test's runtime had begun
+        // goes on only when this thread returns.
+        if told.recv().is_ok() {
+            let end = std::time::Instant::now() + DROP_WAIT;
+            while told
+                .recv_timeout(end.saturating_duration_since(std::time::Instant::now()))
+                .is_ok()
+            {}
+        }
     }
 }
 

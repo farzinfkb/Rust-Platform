@@ -80,6 +80,8 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 - Cryptography libraries: `argon2` 0.6, `sha2` 0.11, `sha1` 0.11, `hmac` 0.13, `hkdf` 0.13,
   `chacha20poly1305` 0.11, `getrandom` 0.4. Stored password hashes, sealed values and signatures stay
   valid, and new ones have the same form.
+- `kit-db`: `TestDb` waits only briefly for its database to go when it is dropped; `cleanup` waits until it is
+  gone. The end of a test no longer stalls for a minute while a task of the test signs in to the server.
 
 **Migrations:** none reads or rewrites a large table under a lock.
 
