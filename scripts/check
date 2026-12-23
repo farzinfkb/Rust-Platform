@@ -150,7 +150,8 @@ else
     rc=0
     case $where in
       contents) git grep -niE --untracked -e "$names" || rc=$? ;;
-      paths) git ls-files --cached --others --exclude-standard | grep -iE -e "$names" || rc=$? ;;
+      # Unquoted, or letters outside ASCII are printed as escapes.
+      paths) git -c core.quotePath=false ls-files --cached --others --exclude-standard | grep -iE -e "$names" || rc=$? ;;
       messages) git log --format='%h%n%B' HEAD | grep -iE -e "$names" || rc=$? ;;
     esac
     case $rc in
