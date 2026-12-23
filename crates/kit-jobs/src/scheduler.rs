@@ -305,7 +305,7 @@ impl Scheduler {
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        tracing::error!(kind = %task.kind, error = %e, "scheduled tick failed; will retry");
+                        tracing::error!(kind = %task.kind, error = %kit_db::Redacted(&e), "scheduled tick failed; will retry");
                         *slot = Some(Slot::after_failure(task, at, Utc::now()));
                         continue;
                     }

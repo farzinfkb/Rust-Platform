@@ -542,7 +542,8 @@ pub mod summary {
         allow
             .iter()
             .filter_map(|k| {
-                let (words, value) = (words(k), o.get(*k)?);
+                let value = o.get(*k)?;
+                let words = words(k);
                 match denied(&words) {
                     Denied::Yes => return None,
                     Denied::Plural if !is_count(value) => return None,

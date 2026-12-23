@@ -445,6 +445,68 @@ async fn a_cancelled_migration_leaves_no_lock_behind() {
     t.cleanup().await;
 }
 
+/// The check before use costs a round trip, so a connection just used goes without: seen from outside
+/// because one that broke in that moment is not noticed.
+#[tokio::test]
+async fn a_connection_used_a_moment_ago_is_not_checked_again() {
+    let t = TestDb::new(&[]).await;
+    // On a busy machine an attempt may take too long to tell.
+    for _ in 0..20 {
+        let db = Db::connect_options_with(t.connect_options(), 1, SessionTimeouts::NONE)
+            .await
+            .unwrap();
+        let used = Instant::now();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        // Until the connection is back in the pool, which sends a ping of its own.
+        while db.pool().num_idle() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let ended: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1, 500)")
+            .bind(pid)
+            .fetch_one(t.db().pool())
+            .await
+            .unwrap();
+        let next = sqlx::query("SELECT 1").execute(db.pool()).await;
+        let in_time = used.elapsed() < Duration::from_secs(1);
+        db.pool().close().await;
+        if ended && in_time {
+            assert!(next.is_err(), "the connection was checked");
+            t.cleanup().await;
+            return;
+        }
+    }
+    panic!("no attempt was fast enough");
+}
+
+#[tokio::test]
+async fn a_connection_that_broke_while_idle_is_replaced() {
+    let t = TestDb::new(&[]).await;
+    let db = Db::connect_options_with(t.connect_options(), 1, SessionTimeouts::NONE)
+        .await
+        .unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_terminate_backend($1)")
+        .bind(pid)
+        .execute(t.db().pool())
+        .await
+        .unwrap();
+    // Longer than a connection is trusted without a check.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let now: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_ne!(now, pid);
+    db.pool().close().await;
+    t.cleanup().await;
+}
+
 #[tokio::test]
 async fn tls_is_compiled_in() {
     let t = TestDb::new(&[]).await;

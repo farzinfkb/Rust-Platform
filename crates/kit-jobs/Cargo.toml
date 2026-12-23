@@ -12,6 +12,7 @@ repository.workspace = true
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 croner = "5"
+kit-db = { path = "../kit-db" }
 rand = "0.10"
 serde.workspace = true
 serde_json.workspace = true

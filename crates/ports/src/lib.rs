@@ -62,8 +62,32 @@ impl fmt::Display for PortError {
 
 impl std::error::Error for PortError {}
 
+/// Log redaction: the text is that of [`kit_db::Redacted`].
 impl From<kit_db::sqlx::Error> for PortError {
     fn from(e: kit_db::sqlx::Error) -> Self {
-        PortError(e.to_string())
+        PortError(kit_db::Redacted(&e).to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kit_db::sqlx::Error;
+
+    use super::*;
+
+    #[test]
+    fn a_sql_error_becomes_its_redacted_text() {
+        let decode = Error::ColumnDecode {
+            index: "status".into(),
+            source: "unknown variant `private`".into(),
+        };
+        let text = PortError::from(decode).to_string();
+        assert!(
+            text.contains("status") && !text.contains("private"),
+            "{text}"
+        );
+        // Connection and pool errors keep their own text.
+        let kept = Error::PoolTimedOut.to_string();
+        assert_eq!(PortError::from(Error::PoolTimedOut).0, kept);
     }
 }

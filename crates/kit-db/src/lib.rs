@@ -10,6 +10,7 @@ pub mod jalali;
 pub mod like;
 mod migrate;
 pub mod ratelimit;
+mod redact;
 pub mod report_range;
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -20,6 +21,7 @@ pub use id::new_id;
 pub use migrate::{
     Baseline, MigrateOptions, Migration, ModuleMigrations, NO_TRANSACTION, migrate, migrate_with,
 };
+pub use redact::Redacted;
 
 /// Re-exported so modules use exactly the sqlx version this crate was built against.
 pub use sqlx;

@@ -297,7 +297,7 @@ pub async fn migrate_with(
         .execute(&mut *conn)
         .await;
     if let Err(e) = unlocked {
-        tracing::warn!(error = %e, "migration lock not released explicitly; closing the connection");
+        tracing::warn!(error = %crate::Redacted(&e), "migration lock not released explicitly; closing the connection");
     }
     result
 }

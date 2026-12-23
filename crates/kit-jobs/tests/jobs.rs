@@ -724,3 +724,40 @@ async fn batches_with_the_same_keys_in_another_order_do_not_deadlock() {
     assert_eq!(kind, "first");
     db.drop_db().await;
 }
+
+#[tokio::test]
+async fn many_expired_leases_are_reclaimed_and_a_locked_one_is_left() {
+    let db = TestDb::new().await;
+    sqlx::query(
+        "INSERT INTO kit_jobs.jobs (id, kind, status, attempts, locked_until)
+         SELECT gen_random_uuid(), 'k', 'running', 1, now() - interval '1 s' FROM generate_series(1, 2101)",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    // Another worker is at one of them.
+    let mut other = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM kit_jobs.jobs LIMIT 1 FOR UPDATE")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let reclaimed = tokio::time::timeout(Duration::from_secs(20), reap_expired(&db.pool));
+    assert_eq!(reclaimed.await.unwrap().unwrap(), 2100);
+    other.rollback().await.unwrap();
+    assert_eq!(reap_expired(&db.pool).await.unwrap(), 1);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn the_stored_error_of_a_failed_statement_holds_no_value() {
+    let db = TestDb::new().await;
+    let failed = sqlx::query("SELECT $1::text::int").bind("hunter2");
+    let error = JobError::from(failed.execute(&db.pool).await.unwrap_err());
+    assert_eq!(error.to_string(), "database error 22P02");
+    // Nor when an error of the caller wraps it.
+    let failed = sqlx::query("SELECT $1::text::int").bind("hunter2");
+    let wrapped = kit_db::Error::from(failed.execute(&db.pool).await.unwrap_err());
+    assert!(wrapped.to_string().contains("hunter2"));
+    assert_eq!(JobError::from(wrapped).to_string(), "database error 22P02");
+    db.drop_db().await;
+}

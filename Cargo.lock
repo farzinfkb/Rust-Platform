@@ -134,6 +134,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "allocation-counter"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "beb9e990c0a33699f1984d85a6abead615ccc72dd8130bf3e15dcabe2ca149c9"
+
+[[package]]
 name = "allocator-api2"
 version = "0.2.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2182,11 +2188,13 @@ dependencies = [
 name = "kit-api"
 version = "0.3.0"
 dependencies = [
+ "allocation-counter",
  "axum",
  "base64 0.22.1",
  "chrono",
  "http-body-util",
  "kit-http",
+ "kit-metrics",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -2236,6 +2244,7 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
@@ -2245,6 +2254,7 @@ dependencies = [
  "axum",
  "futures-util",
  "http-body-util",
+ "mime",
  "serde",
  "serde_json",
  "tokio",
@@ -2258,6 +2268,7 @@ version = "0.3.0"
 dependencies = [
  "chrono",
  "croner",
+ "kit-db",
  "rand 0.10.5",
  "serde",
  "serde_json",
@@ -2564,6 +2575,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "webauthn-authenticator-rs",
  "webauthn-rs",
 ]
