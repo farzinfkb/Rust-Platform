@@ -61,7 +61,7 @@ fn api(e: kit_http::ApiError) -> String {
 }
 
 fn db(e: kit_db::sqlx::Error) -> String {
-    e.to_string()
+    kit_db::Redacted(&e).to_string()
 }
 
 /// One audit row with actor [`CLI_ACTOR`] about a staff account. `detail` holds names and counts

@@ -692,8 +692,7 @@ where
 {
     let auth = Auth::from_ref(&state);
     let wa = engine(&auth)?;
-    let ip = ratelimit::client_tag(&auth, &headers);
-    ratelimit::hit(auth.db(), &format!("staff-wa-begin-ip:{ip}"), 3600, 60).await?;
+    ratelimit::hit_client(&auth, &headers, "staff-wa-begin", 3600, 60).await?;
     let mut tx = auth.db().pool().begin().await.map_err(session::db_err)?;
     let user = lock_sign_in(&mut tx, &body.challenge).await?.user;
     let stored: Vec<(Value,)> = kit_db::sqlx::query_as(
@@ -745,8 +744,7 @@ where
 {
     let auth = Auth::from_ref(&state);
     let wa = engine(&auth)?;
-    let ip = ratelimit::client_tag(&auth, &headers);
-    ratelimit::hit(auth.db(), &format!("staff-wa-ip:{ip}"), 3600, 60).await?;
+    ratelimit::hit_client(&auth, &headers, "staff-wa", 3600, 60).await?;
     let credential: PublicKeyCredential =
         serde_json::from_value(body.credential).map_err(|_| invalid())?;
     let mut tx = auth.db().pool().begin().await.map_err(session::db_err)?;

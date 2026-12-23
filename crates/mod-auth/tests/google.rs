@@ -1893,3 +1893,22 @@ async fn both_steps_are_limited_per_address() {
     assert_refused(&c.get(&e, &url).await, "rate_limited");
     assert_eq!(e.idp.token_calls.load(SeqCst), 0);
 }
+
+#[tokio::test]
+async fn the_callback_counts_for_the_ipv6_network_too() {
+    let e = env().await;
+    for client in ["2001:db8:1:1::1", "2001:db8:1:2::1"] {
+        let request = Request::get("/api/v1/auth/google/callback?code=x&state=y")
+            .header("x-real-ip", client)
+            .body(Body::empty())
+            .expect("request");
+        e.app.clone().oneshot(request).await.expect("response");
+    }
+    let count: Option<i64> = kit_db::sqlx::query_scalar(
+        "SELECT sum(count)::bigint FROM auth.rate_limits WHERE starts_with(key, 'google-cb-net:')",
+    )
+    .fetch_one(e.db.db().pool())
+    .await
+    .expect("counters");
+    assert_eq!(count, Some(2));
+}

@@ -1339,3 +1339,41 @@ async fn a_session_that_ends_while_its_token_is_made_gets_no_token() {
     );
     assert_eq!(e.total("SELECT count(*) FROM auth.api_tokens").await, 0);
 }
+
+thread_local! {
+    /// Statements sqlx reported on this thread. Each test has a thread of its own.
+    static STATEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct CountStatements;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CountStatements {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() == "sqlx::query" {
+            STATEMENTS.set(STATEMENTS.get() + 1);
+        }
+    }
+}
+
+/// The price of being signed in: every request pays it.
+#[tokio::test]
+async fn a_signed_in_request_asks_the_database_once_who_it_is() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let e = env().await;
+    e.role("second", &["orders.view"]).await;
+    let (_, session) = e.staff_session("o@example.com", &["owner", "second"]).await;
+    let (_, token) = e.mint(&session, &["users.view"]).await;
+    // For the whole process: with a subscriber of one thread, another test can switch the event off.
+    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(CountStatements))
+        .expect("the only subscriber");
+    let sent = || STATEMENTS.replace(0);
+    sent();
+    // No such route: what is counted is the layer alone.
+    let (code, ..) = e.call("GET", "/none", None, Some(&session)).await;
+    assert_eq!((code, sent()), (StatusCode::NOT_FOUND, 1), "session");
+    // The second time: the first use of a token also notes when that was.
+    e.bearer("GET", "/none", None, &token).await;
+    sent();
+    e.bearer("GET", "/none", None, &token).await;
+    assert_eq!(sent(), 1, "token");
+}

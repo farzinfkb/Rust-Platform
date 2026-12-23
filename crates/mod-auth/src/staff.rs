@@ -313,7 +313,7 @@ impl PendingSignIn {
             savepoint.commit().await
         };
         if let Err(e) = queued.await {
-            tracing::error!(error = %e, user_id = %self.user, "cannot queue the lock event of a staff account");
+            tracing::error!(error = %kit_db::Redacted(&e), user_id = %self.user, "cannot queue the lock event of a staff account");
         }
     }
 
@@ -522,8 +522,7 @@ where
     S: Clone + Send + Sync + 'static,
 {
     let auth = Auth::from_ref(&state);
-    let ip = ratelimit::client_tag(&auth, &headers);
-    ratelimit::hit(auth.db(), &format!("staff-totp-ip:{ip}"), 3600, 60).await?;
+    ratelimit::hit_client(&auth, &headers, "staff-totp", 3600, 60).await?;
     let mut tx = auth.db().pool().begin().await.map_err(session::db_err)?;
     let pending = lock_sign_in(&mut tx, &body.challenge).await?;
     let user_id = pending.user;
@@ -605,7 +604,7 @@ fn db_text(e: kit_db::sqlx::Error) -> CreateError {
     if kit_db::is_unique_violation(&e) {
         CreateError::EmailTaken
     } else {
-        CreateError::Db(e.to_string())
+        CreateError::Db(kit_db::Redacted(&e).to_string())
     }
 }
 
@@ -713,7 +712,12 @@ pub async fn create_staff(
         return Err(CreateError::Password.text());
     }
     let hash = hash_in_slot(password).await.map_err(|e| e.message)?;
-    let mut tx = auth.db().pool().begin().await.map_err(|e| e.to_string())?;
+    let mut tx = auth
+        .db()
+        .pool()
+        .begin()
+        .await
+        .map_err(|e| kit_db::Redacted(&e).to_string())?;
     // First, as in every admin write: the panel may be creating the same account.
     crate::admin::lock_owner_roles(&mut tx)
         .await
@@ -728,7 +732,9 @@ pub async fn create_staff(
         json!({"roles": roles}),
     )
     .await?;
-    tx.commit().await.map_err(|e| e.to_string())?;
+    tx.commit()
+        .await
+        .map_err(|e| kit_db::Redacted(&e).to_string())?;
     Ok(created)
 }
 

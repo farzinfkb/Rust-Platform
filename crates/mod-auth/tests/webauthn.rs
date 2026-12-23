@@ -1510,3 +1510,55 @@ async fn step_up_codes_are_limited_per_account() {
     }
     assert_eq!(e.begin_register(&b, &b.session).await.0, StatusCode::OK);
 }
+
+/// The counter of the whole network goes up with every client of it.
+async fn network_count(pool: &kit_db::sqlx::PgPool, name: &str) -> Option<i64> {
+    kit_db::sqlx::query_scalar(
+        "SELECT sum(count)::bigint FROM auth.rate_limits WHERE starts_with(key, $1 || '-net:')",
+    )
+    .bind(name)
+    .fetch_one(pool)
+    .await
+    .expect("counters")
+}
+
+#[tokio::test]
+async fn every_step_of_a_sign_in_counts_for_the_ipv6_network_too() {
+    let e = env().await;
+    let steps = [
+        (
+            "otp-verify",
+            "/api/v1/auth/otp/verify",
+            json!({"email": "a@example.com", "code": "123456"}),
+        ),
+        (
+            "staff-totp",
+            "/api/v1/auth/staff/totp",
+            json!({"challenge": "x", "code": "123456"}),
+        ),
+        (
+            "staff-wa-begin",
+            "/api/v1/auth/staff/webauthn/begin",
+            json!({"challenge": "x"}),
+        ),
+        (
+            "staff-wa",
+            "/api/v1/auth/staff/webauthn/finish",
+            json!({"challenge": "x", "challenge_id": "y", "credential": {}}),
+        ),
+    ];
+    for (name, path, body) in steps {
+        for client in ["2001:db8:1:1::1", "2001:db8:1:2::1"] {
+            let request = Request::post(path)
+                .header("x-real-ip", client)
+                .header(header::COOKIE, format!("csrftoken={CSRF}"))
+                .header("x-csrftoken", CSRF)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request");
+            let answer = e.app.clone().oneshot(request).await.expect("response");
+            assert!(answer.status().is_client_error(), "{name}");
+        }
+        assert_eq!(network_count(e.pool(), name).await, Some(2), "{name}");
+    }
+}
