@@ -185,8 +185,15 @@ impl Backup {
         };
         self.settle_interrupted(active).await;
         let result = self.run_active(active, &mut lock).await;
-        let closed = tokio::time::timeout(LOCK_ANSWER, kit_db::sqlx::Connection::close(lock)).await;
-        if !matches!(closed, Ok(Ok(()))) {
+        let closing = async {
+            // The server notices a closed connection only a moment later, and until then the next run is refused.
+            sqlx::query("SELECT pg_advisory_unlock($1)")
+                .bind(RUN_LOCK)
+                .execute(&mut lock)
+                .await?;
+            kit_db::sqlx::Connection::close(lock).await
+        };
+        if !matches!(tokio::time::timeout(LOCK_ANSWER, closing).await, Ok(Ok(()))) {
             tracing::warn!("backup lock connection not closed cleanly");
         }
         result.map(Some)

@@ -64,7 +64,8 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
   image of 5,000 by 8,000 pixels takes 251 MB at the peak instead of 461 (16-bit: 462 instead of 703). An ISO media file is accepted as an image only if it names an
   image brand.
 - `mod-backup`: a dump that exceeds its time limit is not repeated (`dump_timeout` is final: the job is dead at
-  once), and one that takes more than half of it logs a warning. A part is in memory once while it is sent, not twice. A run that is dropped is recorded as
+  once), and one that takes more than half of it logs a warning. The next run can start as soon as one
+  ends. A part is in memory once while it is sent, not twice. A run that is dropped is recorded as
   `interrupted` at once. An empty `BACKUP_PG_DUMP` or `BACKUP_TMP_DIR` means the default; the latter used to
   mean the working directory.
 - `mod-audit`: the CSV export reads each row of a source once; six sources of 1,000 rows take 18 reads, it was
