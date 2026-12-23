@@ -3,7 +3,7 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
-## Unreleased
+## v0.3.0 — 2026-12-23
 
 Security and reliability release.
 
