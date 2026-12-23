@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{Executor, PgConnection, PgPool};
+use sqlx::{Connection, Executor, PgConnection, PgPool};
 
 use crate::{Error, Result};
 
@@ -98,11 +98,34 @@ pub(crate) fn millis(d: Duration) -> u128 {
     d.as_nanos().div_ceil(1_000_000)
 }
 
+/// A connection used within this time is taken from the pool without asking the server first.
+const FRESH: Duration = Duration::from_secs(1);
+
+/// Pool options that check a connection only when it has been idle for a while. By default sqlx sends
+/// a ping before every use, which doubles the round trips of a single statement.
+pub(crate) fn pool_options(max_conns: u32) -> PgPoolOptions {
+    PgPoolOptions::new()
+        .max_connections(max_conns)
+        .test_before_acquire(false)
+        .before_acquire(|conn, meta| {
+            Box::pin(async move {
+                if meta.idle_for > FRESH {
+                    // An error makes the pool drop the connection and take another.
+                    conn.ping().await?;
+                }
+                Ok(true)
+            })
+        })
+}
+
 impl Db {
     /// Connects a pool of at most `max_conns` connections (0 counts as 1), without session limits.
     ///
     /// Getting a connection, here and later from the pool, takes at most 10 s; then it fails with
     /// `sqlx::Error::PoolTimedOut`. So a request that finds every connection busy waits that long.
+    ///
+    /// A connection that was idle for over a second is checked before use. One that broke within its last second
+    /// (a restart of the server under load) fails the statement it is taken for.
     ///
     /// TLS follows `sslmode` in `url`. The default, `prefer`, encrypts when the server offers it but
     /// does not check whose server it is, and falls back to plain text: for a database on another
@@ -128,9 +151,7 @@ impl Db {
         timeouts: SessionTimeouts,
     ) -> Result<Self> {
         let sql = timeouts.sql(false);
-        let mut opts = PgPoolOptions::new()
-            .max_connections(max_conns.max(1))
-            .acquire_timeout(Duration::from_secs(10));
+        let mut opts = pool_options(max_conns.max(1)).acquire_timeout(Duration::from_secs(10));
         if !sql.is_empty() {
             opts = opts.after_connect(move |conn, _| {
                 let sql = sql.clone();

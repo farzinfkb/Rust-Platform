@@ -4,6 +4,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kit_db::Redacted;
 use serde_json::Value;
 use sqlx::{FromRow, PgPool};
 use tokio::task::JoinSet;
@@ -42,9 +43,20 @@ impl std::fmt::Display for JobError {
     }
 }
 
-/// Any ordinary error (sqlx, serde, ...) is retryable, so `?` works inside handlers.
+/// Any ordinary error (sqlx, serde, ...) is retryable, so `?` works inside handlers. The text is kept as the
+/// job's `last_error`; where the cause is an error of the database server, it is
+/// that one as [`Redacted`], also when another error wraps it.
 impl<E: std::error::Error + Send + Sync + 'static> From<E> for JobError {
     fn from(e: E) -> Self {
+        let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&e);
+        while let Some(c) = cause {
+            if let Some(db) = c.downcast_ref::<sqlx::Error>()
+                && db.as_database_error().is_some()
+            {
+                return Self::Retry(Redacted(db).to_string());
+            }
+            cause = c.source();
+        }
         Self::Retry(e.to_string())
     }
 }
@@ -263,7 +275,7 @@ impl Worker {
                 tokio::select! {
                     () = cancel.cancelled() => break,
                     reaped = reap_expired(&this.pool) => if let Err(e) = reaped {
-                        tracing::error!(error = %e, "kit-jobs reap failed");
+                        tracing::error!(error = %Redacted(&e), "kit-jobs reap failed");
                     }
                 }
             }
@@ -289,7 +301,7 @@ impl Worker {
                             set.spawn(async move { w.execute(c, asked, token).await });
                         }
                     }
-                    Err(e) => tracing::error!(error = %e, "kit-jobs claim failed"),
+                    Err(e) => tracing::error!(error = %Redacted(&e), "kit-jobs claim failed"),
                 }
             }
 
@@ -404,7 +416,7 @@ impl Worker {
                             return;
                         }
                         Err(e) => {
-                            tracing::warn!(job = %job.id, error = %e, "kit-jobs lease renewal failed");
+                            tracing::warn!(job = %job.id, error = %Redacted(&e), "kit-jobs lease renewal failed");
                         }
                     }
                 }
@@ -424,7 +436,7 @@ impl Worker {
         };
         if let Err(e) = stored {
             // Lease will expire and the job will be reclaimed.
-            tracing::error!(job = %job.id, error = %e, "kit-jobs could not record job outcome");
+            tracing::error!(job = %job.id, error = %Redacted(&e), "kit-jobs could not record job outcome");
         }
     }
 
@@ -517,14 +529,33 @@ impl Drop for AbortOnDrop {
 
 /// Reclaims jobs whose lease expired (worker crashed or stalled): back to `failed` (retry now), or
 /// `dead` when attempts are exhausted. Workers call this periodically; exposed for tests/admin.
+///
+/// Works in batches of 1,000, each its own transaction, and leaves a row another worker is reclaiming at that
+/// moment to it: after an outage every worker finds the same expired jobs.
 pub async fn reap_expired(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    let mut total = 0;
+    loop {
+        let reclaimed = reap_batch(pool).await?;
+        total += reclaimed;
+        if reclaimed < REAP_BATCH.unsigned_abs() {
+            return Ok(total);
+        }
+    }
+}
+
+const REAP_BATCH: i64 = 1_000;
+
+async fn reap_batch(pool: &PgPool) -> Result<u64, sqlx::Error> {
     let reclaimed: Vec<(Uuid, String, String)> = sqlx::query_as(
         "UPDATE kit_jobs.jobs
          SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'failed' END,
              last_error = 'lease expired', locked_until = NULL, run_at = now(), updated_at = now()
-         WHERE status = 'running' AND locked_until < now()
+         WHERE id = ANY (ARRAY(
+             SELECT id FROM kit_jobs.jobs WHERE status = 'running' AND locked_until < now()
+              LIMIT $1 FOR UPDATE SKIP LOCKED))
          RETURNING id, kind, status",
     )
+    .bind(REAP_BATCH)
     .fetch_all(pool)
     .await?;
     for (job, kind, status) in &reclaimed {

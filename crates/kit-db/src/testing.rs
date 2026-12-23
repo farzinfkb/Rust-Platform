@@ -52,9 +52,7 @@ impl TestDb {
             .expect("create test database");
         let _ = conn.close().await;
 
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(5)
-            .connect_lazy_with(admin.clone().database(&name));
+        let pool = crate::db::pool_options(5).connect_lazy_with(admin.clone().database(&name));
         let db = Db::from_pool(pool);
         // The guard comes before the first connection, so a failure from here on still drops the
         // database.
