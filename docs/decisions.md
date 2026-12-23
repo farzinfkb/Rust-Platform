@@ -237,3 +237,13 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   connection in that second, as it fails those already running.
 - `Principal::permissions` stays a plain set that `Caller` copies. Sharing it would change a public field; it
   waits for a release that breaks `kit-api` anyway.
+
+## 21. What grows, and what work costs in the background (2026-12-23)
+
+- §7 stands: request logs and finished jobs are kept, also `audit.http_log` and `kit_jobs.jobs_archive`. They
+  are part of every full dump, so a busy app reaches the time limit of its backup first. `mod-backup` warns
+  at half of it and does not repeat a dump that exceeds it.
+- `NOTIFY` stays out of the transactions of requests: Postgres lets those that notify commit only one after
+  another. Jobs and staff actions still notify inside theirs, where a lost signal would touch many users.
+- Images are resized in 8 bits per channel by `fast_image_resize`. The filter of `image` needs 16 bytes for
+  each pixel of an intermediate picture as wide as the source.

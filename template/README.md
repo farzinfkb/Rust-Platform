@@ -36,3 +36,21 @@ before the CSRF check runs:
 
 Without the first, cookie requests from other sites are not refused; without the second, every
 signed-in route answers 401.
+
+## Scheduled work
+
+The modules clean up after themselves only when the app asks them to. With the first module that uses jobs,
+add `kit-jobs` (its migrations, a `Worker`, a `Scheduler`) and schedule what applies; an app that leaves these
+out keeps every expired session, code and finished job, and its queue gets slower with them.
+
+| Work | How often |
+|---|---|
+| `kit_jobs::archive_done` | daily |
+| `mod_auth::prune` | hourly |
+| `mod_media::CLEANUP_JOB` | hourly |
+| `mod_media::VARIANTS_SWEEP_JOB` | every few minutes |
+| `mod_notify::CAMPAIGNS_JOB` | every minute |
+| `mod_backup::BACKUP_JOB` | daily, with `BACKUP_ATTEMPTS` |
+
+Watch `kit_jobs::queue_stats` too: a dead job waits for a person, and a due job of a kind without a handler
+waits for ever and is passed over by every claim.

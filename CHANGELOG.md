@@ -15,6 +15,8 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
   `Query::from_uri(uri, code)` for a module that reports a bad query with a code of its own.
   `ApiError::logged(what, error)` logs a fault and answers 500.
 - `kit-api`: extractor `Caller` with the caller's `user()` as a UUID and `has(permission)`.
+- `kit-jobs`: `run_next(kind)` makes the first waiting job of a kind due now. `MIGRATION_3_SQL`: **a host that
+  registers the migrations with its own runner registers it after the second.**
 - `kit-db`: module `like` (`escape`, `contains`, `starts_with`) for search text in `LIKE` and `ILIKE`.
 
 **Changed:**
@@ -22,32 +24,47 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 - The database errors that `mod-auth`, `mod-inbox`, `mod-media`, `mod-notify` and `mod-settings` log, and the
   port errors of `mod-media`, have the target `kit_http`; the message still names the module. Check log filters that go by target.
 - Database errors in logs and in `last_error` of a job are redacted: the SQLSTATE, the constraint and the
-  table instead of the message of the server (`kit_db::Redacted`, also for hosts).
+  table instead of the message of the server (`kit_db::Redacted`, also for hosts). So are the texts of
+  `PortError::from(sqlx::Error)`, `create_staff`, the `emergency` functions, `Audit::http_rows` and the import
+  of media: do not match on them.
 - `kit-db`: the pool asks the server whether a connection still works only when it was idle for over a
   second, not before every use. A single statement then waits for one round trip instead of two. A connection
   that broke within its last second fails the statement it is taken for.
 - `mod-auth`: a signed-in request finds its session, or its API token, and the permissions with one statement
   on one connection; it was two of each. The limits on codes, second factors, passkeys and the Google
-  callback count per client and, for IPv6, per network, like the other sign-in limits.
+  callback count per client and, for IPv6, per network, like the other sign-in limits. An erased account
+  loses the passkeys it kept from a time as staff. The list of users looks up roles and contacts only for the
+  page it shows: a page after 200,000 accounts takes 30 ms instead of 1,160. Schedule `prune` every hour if the app counts more than 500,000 rate-limit keys a day.
 - `kit-http`, `kit-metrics`: `JsonBody` copies neither the headers nor the body, `localize` allocates nothing
   and `Metrics::layer` does not copy the route. Bounds in `crates/kit-api/tests/allocations.rs`.
 - `kit-jobs`: expired leases are reclaimed in batches of 1,000, and two workers do not wait for each other's.
+  The job table is vacuumed after about 1% of dead rows instead of 20%, because the claim passes over them:
+  with a million it takes 18 to 140 ms, after a vacuum 0.13. An index nobody read is dropped (migration 3).
 - `kit-egress`: `Secret` is wiped from memory when dropped. `BodyError::Read` holds no URL.
 - `mod-inbox`: reads of a broadcast are counted per connection instead of in one row, so its readers do not wait
   for each other (migration 6). SQL of your own that reads `inbox.broadcasts.read_count` adds the sum of
   `inbox.broadcast_read_counts.reads`. While the previous release still runs, it shows too few reads. Marking
   something read twice writes and announces nothing; the first time takes one statement more. The staff list adds
   up at most 1,024 counters for each broadcast of the page, 73 ms for a page of 100 with all of them in use.
+  A signal for everyone makes the open streams count in turn, with at most a quarter of the pool. What a user
+  marks as read is announced after the commit: with 32 connections on one disk 11,000 commits a second instead
+  of 600. If the process stops right between the two, other tabs show the old count until the next change.
 - `mod-notify`: account erasures do not wait while the audience of a campaign is read and stored. Messages that
-  a stopped run had handed over are settled when the next run starts, not after an hour. Preferences are
+  a stopped run had handed over are settled when the next run starts, not after an hour. `per_second` counts
+  from the start of a message to the start of the next: at 200 ms a message, 10 per second was 3.3 and is 5. A
+  `MailSink` that has not answered after 150 seconds is given up: the recipient counts as `failed`, because the
+  message may have arrived. All delivery claims past 180 days are deleted, not 1,000 a run. Preferences are
   saved with one statement. `Kavenegar::lookup` answers `Unreachable` for a 429 that is not JSON of the API.
 - `mod-media`: renditions are made from the widest down, each from the one before; the job of a large
   image took 32.0 s where it took 64.3, that of a smaller one 29.5 s instead of 36.4. No lock or connection is
   held while files are removed from storage. When a process stops in the middle of a removal, `variants_sweep`
   has the renditions made again an hour later; a file that storage refused to remove goes with the next run for
-  the image or with its purge (migration 12). An ISO media file is accepted as an image only if it names an
+  the image or with its purge (migrations 12 and 13). Images waiting for the
+  encoder follow each other without a pause. Resizing works in 8 bits per channel: an
+  image of 5,000 by 8,000 pixels takes 251 MB at the peak instead of 461 (16-bit: 462 instead of 703). An ISO media file is accepted as an image only if it names an
   image brand.
-- `mod-backup`: a part is in memory once while it is sent, not twice. A run that is dropped is recorded as
+- `mod-backup`: a dump that exceeds its time limit is not repeated (`dump_timeout` is final: the job is dead at
+  once), and one that takes more than half of it logs a warning. A part is in memory once while it is sent, not twice. A run that is dropped is recorded as
   `interrupted` at once. An empty `BACKUP_PG_DUMP` or `BACKUP_TMP_DIR` means the default; the latter used to
   mean the working directory.
 - `mod-audit`: the CSV export reads each row of a source once; six sources of 1,000 rows take 18 reads, it was
@@ -61,6 +78,17 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 - Cryptography libraries: `argon2` 0.6, `sha2` 0.11, `sha1` 0.11, `hmac` 0.13, `hkdf` 0.13,
   `chacha20poly1305` 0.11, `getrandom` 0.4. Stored password hashes, sealed values and signatures stay
   valid, and new ones have the same form.
+
+**Migrations:** none reads or rewrites a large table under a lock.
+
+| Migration | Lock |
+|---|---|
+| `kit-jobs` 3 | the job table for a moment, twice |
+| `mod-inbox` 6 | writes to `inbox.broadcasts` for a moment |
+| `mod-media` 12 | `media.media` for a moment (two columns without a default) |
+| `mod-media` 13 | none (`CREATE INDEX CONCURRENTLY`) |
+
+There is no way back: once they have run, a process of v0.3.0 does not start any more. Those already running go on.
 
 ## v0.3.0 — 2026-12-23
 
