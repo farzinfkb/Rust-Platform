@@ -6,6 +6,7 @@
 mod body;
 mod client;
 pub mod csv;
+pub mod etag;
 mod extract;
 pub mod i18n;
 
@@ -119,6 +120,24 @@ impl ApiError {
             "internal_error",
             "Internal error",
         )
+    }
+
+    /// Logs `error` under the message `what` and returns [`internal`](Self::internal): for faults the
+    /// client can do nothing about. Pass a fixed `what` that names the module, for example
+    /// `"orders database error"`, and an `error` whose text holds no personal data. (The text of an sqlx
+    /// error leaves out the detail line of Postgres, which repeats values of the row.)
+    ///
+    /// ```
+    /// use kit_http::ApiError;
+    ///
+    /// fn db_err(e: std::io::Error) -> ApiError {
+    ///     ApiError::logged("orders database error", e)
+    /// }
+    /// # assert_eq!(db_err(std::io::Error::other("x")).code, "internal_error");
+    /// ```
+    pub fn logged(what: &'static str, error: impl fmt::Display) -> Self {
+        tracing::error!(error = %error, "{what}");
+        Self::internal()
     }
 
     /// 404 `not_found`.

@@ -2,7 +2,7 @@
 
 use axum::{
     extract::{FromRequestParts, path::ErrorKind, rejection::PathRejection},
-    http::request::Parts,
+    http::{Uri, request::Parts},
 };
 use serde::de::DeserializeOwned;
 
@@ -28,6 +28,30 @@ use crate::ApiError;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Query<T>(pub T);
 
+impl<T: DeserializeOwned> Query<T> {
+    /// What the extractor does, with the field code `invalid` in place of `field_invalid`: for a module
+    /// that has a message of its own for it.
+    ///
+    /// # Errors
+    ///
+    /// 422 `validation_failed` as described for [`Query`].
+    pub fn from_uri(uri: &Uri, invalid: &'static str) -> Result<Self, ApiError> {
+        // No stored text holds a NUL and Postgres refuses it as a parameter, which would be a 500.
+        if uri.query().is_some_and(|q| q.contains("%00")) {
+            let pairs = axum::extract::Query::<Vec<(String, String)>>::try_from_uri(uri);
+            let name = pairs.ok().and_then(|p| {
+                let mut bad = p.0.into_iter().filter(|(_, v)| v.contains('\0'));
+                bad.next().map(|(name, _)| name)
+            });
+            let name = name.unwrap_or_else(|| "query".to_owned());
+            return Err(ApiError::validation().field(name, invalid));
+        }
+        axum::extract::Query::<T>::try_from_uri(uri)
+            .map(|axum::extract::Query(v)| Self(v))
+            .map_err(|_| ApiError::validation().field("query", invalid))
+    }
+}
+
 impl<S, T> FromRequestParts<S> for Query<T>
 where
     T: DeserializeOwned,
@@ -35,21 +59,8 @@ where
 {
     type Rejection = ApiError;
 
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        // No stored text holds a NUL and Postgres refuses it as a parameter, which would be a 500.
-        if parts.uri.query().is_some_and(|q| q.contains("%00")) {
-            let pairs = axum::extract::Query::<Vec<(String, String)>>::try_from_uri(&parts.uri);
-            let name = pairs.ok().and_then(|p| {
-                let mut bad = p.0.into_iter().filter(|(_, v)| v.contains('\0'));
-                bad.next().map(|(name, _)| name)
-            });
-            let name = name.unwrap_or_else(|| "query".to_owned());
-            return Err(ApiError::validation().field(name, "field_invalid"));
-        }
-        axum::extract::Query::<T>::from_request_parts(parts, state)
-            .await
-            .map(|axum::extract::Query(v)| Self(v))
-            .map_err(|_| ApiError::validation().field("query", "field_invalid"))
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        Self::from_uri(&parts.uri, "field_invalid")
     }
 }
 
@@ -116,7 +127,7 @@ mod tests {
     use http_body_util::BodyExt as _;
     use tower::ServiceExt as _;
 
-    #[derive(serde::Deserialize)]
+    #[derive(Debug, serde::Deserialize)]
     struct Filter {
         page: Option<u32>,
     }
@@ -159,6 +170,17 @@ mod tests {
         let (status, v) = call("/list?other=a%00b").await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(v["error"]["fields"]["other"][0], text);
+    }
+
+    #[test]
+    fn a_module_may_name_its_own_field_code() {
+        let parse =
+            |q: &'static str| Query::<Filter>::from_uri(&Uri::from_static(q), "shop_invalid");
+        assert_eq!(parse("/list?page=3").expect("valid").0.page, Some(3));
+        for (uri, field) in [("/list?page=x", "query"), ("/list?other=%00", "other")] {
+            let e = parse(uri).expect_err("refused");
+            assert_eq!(e.fields[field], ["shop_invalid"], "{uri}");
+        }
     }
 
     #[tokio::test]

@@ -3051,6 +3051,15 @@ async fn failed_second_factors_are_limited_per_account_over_sign_ins_and_network
             assert_eq!(code.as_deref(), Some("totp_invalid"));
         }
     }
+    let events = async || -> Vec<Value> {
+        kit_db::sqlx::query_scalar("SELECT payload FROM kit_jobs.jobs WHERE kind = $1")
+            .bind(mod_auth::SECOND_FACTOR_LOCKED)
+            .fetch_all(e.auth.db().pool())
+            .await
+            .expect("events")
+    };
+    let locked = events().await;
+    assert_eq!(locked, [json!({"user_id": created.user_id})]);
     c.ip = Some("198.51.100.1".into());
     let (_, ch) = staff_login(&e, &mut c, "correct horse battery").await;
     let good = totp_now(&created.otpauth_uri);
@@ -3059,6 +3068,7 @@ async fn failed_second_factors_are_limited_per_account_over_sign_ins_and_network
         (st, code.as_deref()),
         (StatusCode::TOO_MANY_REQUESTS, Some("rate_limited"))
     );
+    assert_eq!(events().await.len(), 1, "a refused try is no new lock");
     // A sign-in of the owner gives nobody new tries.
     let one_left = "UPDATE auth.rate_limits SET count = 19 WHERE key LIKE 'staff-2fa:%'";
     kit_db::sqlx::query(one_left)

@@ -1,14 +1,11 @@
 //! Customer endpoints, always scoped to the caller's own user id.
 
-use std::collections::BTreeSet;
-
 use axum::{
     Json,
-    extract::{FromRef, FromRequestParts, State},
-    http::{StatusCode, request::Parts},
+    extract::{FromRef, State},
 };
 use chrono::{DateTime, Utc};
-use kit_api::{Page, PageQuery, Principal};
+use kit_api::{Caller, Page, PageQuery};
 use kit_db::Uuid;
 use kit_http::{ApiError, Path, Query, i18n};
 use serde_json::Value;
@@ -20,39 +17,7 @@ use crate::model::{ListQuery, Notification, NotificationSource, ReadAllResult, U
 use crate::stream::{self, Signal};
 
 pub(crate) fn db_err(e: sqlx::Error) -> ApiError {
-    tracing::error!(error = %e, "inbox database error");
-    ApiError::internal()
-}
-
-/// The caller as the auth layer resolved it.
-pub(crate) struct Caller {
-    user: Option<Uuid>,
-    perms: BTreeSet<String>,
-}
-
-impl Caller {
-    pub(crate) fn user(&self) -> Result<Uuid, ApiError> {
-        self.user.ok_or_else(|| {
-            ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "not_authenticated",
-                "Sign in required",
-            )
-        })
-    }
-}
-
-impl<S: Send + Sync> FromRequestParts<S> for Caller {
-    type Rejection = std::convert::Infallible;
-
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
-        let p = parts.extensions.get::<Principal>();
-        let user = p
-            .and_then(|p| p.user_id.as_deref())
-            .and_then(|s| Uuid::parse_str(s).ok());
-        let perms = p.map(|p| p.permissions.clone()).unwrap_or_default();
-        Ok(Caller { user, perms })
-    }
+    ApiError::logged("inbox database error", e)
 }
 
 /// What decides which broadcasts a user may see.
@@ -86,7 +51,7 @@ impl Viewer {
                 .map(|u| u.created_at),
             audiences: C::audiences()
                 .iter()
-                .filter(|a| C::audience_filter(**a).matches(&caller.perms))
+                .filter(|a| C::audience_filter(**a).matches(caller.permissions()))
                 .map(|a| C::audience_key(*a))
                 .collect(),
             kinds: C::kinds().iter().map(|k| C::kind_key(*k)).collect(),

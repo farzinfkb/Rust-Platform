@@ -5,13 +5,13 @@
 
 use chrono::{DateTime, Utc};
 use kit_db::Uuid;
-use kit_http::ApiError;
+use kit_http::{ApiError, etag};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 
 use crate::catalog::{GroupDoc, GroupDocs};
-use crate::util::{db_err, precondition_failed};
+use crate::util::db_err;
 
 #[derive(sqlx::FromRow)]
 struct Row {
@@ -150,7 +150,7 @@ pub(crate) async fn replace_group(
     .await
     .map_err(db_err)?;
     if current.version != expected_version {
-        return Err(precondition_failed());
+        return Err(etag::stale());
     }
     // A stored document that no longer fits must stay replaceable: this save is how staff repair
     // it. The history then shows it as it was stored.

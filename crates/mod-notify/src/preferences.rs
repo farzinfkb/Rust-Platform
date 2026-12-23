@@ -13,6 +13,7 @@ use axum::{
     extract::{FromRef, State},
     http::StatusCode,
 };
+use kit_api::Caller;
 use kit_db::Uuid;
 use kit_http::{ApiError, JsonBody};
 use schemars::JsonSchema;
@@ -22,7 +23,7 @@ use sqlx::PgPool;
 
 use crate::Notify;
 use crate::catalog::{NotifyCatalog, Text};
-use crate::util::{Caller, db_err};
+use crate::util::db_err;
 
 /// Where a message can be delivered to a customer.
 #[derive(

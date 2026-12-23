@@ -17,7 +17,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
-use kit_db::{Uuid, sqlx::PgConnection};
+use kit_db::{
+    Uuid,
+    sqlx::{Connection, PgConnection},
+};
 use kit_http::{ApiError, JsonBody};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -41,6 +44,12 @@ const FACTOR_WINDOW: std::time::Duration = std::time::Duration::from_secs(24 * 3
 /// accepted at a time, so even a year of trying stays near a 2 % chance. A sign-in that succeeds does
 /// not clear the count: the owner's own sign-ins would hand out new tries.
 const FACTOR_LIMIT: u32 = 20;
+/// Outbox event kind enqueued when a staff account reaches its limit of failed second factors: its
+/// sign-ins answer 429 for up to a day, and somebody may know the password. Payload `{user_id}`. Once per
+/// lock, in the transaction that counts the failure; when the queue fails, the lock holds and only the
+/// log tells of it. The host tells the owner of the account or the
+/// administrators; `emergency::unlock_staff` or "Enable" in the panel lifts the lock.
+pub const SECOND_FACTOR_LOCKED: &str = "auth.second_factor_locked";
 const CHALLENGE_SECONDS: f64 = 300.0;
 const CHALLENGE_ATTEMPTS: i32 = 5;
 
@@ -277,7 +286,7 @@ impl PendingSignIn {
         .execute(&mut *conn)
         .await
         .map_err(session::db_err)?;
-        kit_db::ratelimit::hit(
+        let hit = kit_db::ratelimit::hit(
             conn,
             ratelimit::TABLE,
             &factor_key(self.user),
@@ -285,8 +294,27 @@ impl PendingSignIn {
             FACTOR_LIMIT,
         )
         .await
-        .map(|_| ())
-        .map_err(session::db_err)
+        .map_err(session::db_err)?;
+        // `lock_sign_in` lets nobody past the limit, so exactly one failure reaches it.
+        if hit.count == FACTOR_LIMIT {
+            self.queue_locked(conn).await;
+        }
+        Ok(())
+    }
+
+    /// Queues [`SECOND_FACTOR_LOCKED`]. In a savepoint: a queue that fails must not take the counted
+    /// failure back with it, or the limit would never be reached.
+    async fn queue_locked(&self, conn: &mut PgConnection) {
+        let queued = async {
+            let mut savepoint = conn.begin().await?;
+            let payload = json!({"user_id": self.user});
+            let job = kit_jobs::Job::new(SECOND_FACTOR_LOCKED, payload);
+            kit_jobs::enqueue(&mut *savepoint, job).await?;
+            savepoint.commit().await
+        };
+        if let Err(e) = queued.await {
+            tracing::error!(error = %e, user_id = %self.user, "cannot queue the lock event of a staff account");
+        }
     }
 
     /// Spends the sign-in and opens the staff session on the same transaction; returns the raw

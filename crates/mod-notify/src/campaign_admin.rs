@@ -6,13 +6,13 @@ use std::collections::HashMap;
 use axum::{
     Json,
     extract::{FromRef, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::{IntoResponse, Response},
+    http::{HeaderMap, StatusCode},
+    response::Response,
 };
 use chrono::{DateTime, Utc};
-use kit_api::{Page, PageQuery};
+use kit_api::{Caller, Page, PageQuery};
 use kit_db::Uuid;
-use kit_http::{ApiError, JsonBody, Path, Query};
+use kit_http::{ApiError, JsonBody, Path, Query, etag};
 use serde_json::{Value, json};
 
 use crate::Notify;
@@ -24,7 +24,7 @@ use crate::campaign::{
 };
 use crate::campaign_audience::{AudienceError, Evaluated, evaluate};
 use crate::campaign_run::unsubscribe_url;
-use crate::util::{Caller, db_err, etag, if_match, precondition_failed};
+use crate::util::db_err;
 use crate::{CAMPAIGNS_JOB, NotifyError};
 
 /// Test mails one staff member may send per hour.
@@ -163,14 +163,6 @@ pub(crate) async fn stats_of(
         .collect())
 }
 
-fn with_etag(status: StatusCode, version: i32, v: impl serde::Serialize) -> Response {
-    let mut resp = (status, Json(v)).into_response();
-    if let Ok(h) = HeaderValue::from_str(&etag(version)) {
-        resp.headers_mut().insert(header::ETAG, h);
-    }
-    resp
-}
-
 fn conflict(code: &'static str, msg: &'static str) -> ApiError {
     ApiError::new(StatusCode::CONFLICT, code, msg)
 }
@@ -294,7 +286,7 @@ where
 {
     let n = Notify::from_ref(&s);
     let c = full(&n, id).await?;
-    Ok(with_etag(StatusCode::OK, c.version, c))
+    Ok(etag::with_etag(StatusCode::OK, c.version, c))
 }
 
 pub(crate) async fn create<S>(
@@ -338,7 +330,7 @@ where
     .map_err(db_err)?;
     tx.commit().await.map_err(db_err)?;
     let view = full(&n, id).await?;
-    Ok(with_etag(StatusCode::CREATED, view.version, view))
+    Ok(etag::with_etag(StatusCode::CREATED, view.version, view))
 }
 
 pub(crate) async fn update<S>(
@@ -354,7 +346,7 @@ where
 {
     let n = Notify::from_ref(&s);
     let actor = caller.user()?;
-    let version = if_match(&headers)?;
+    let version = etag::require_if_match(&headers)?;
     let c = validate(&body)?;
     let mut tx = n.db().pool().begin().await.map_err(db_err)?;
     let row = load(&mut tx, id, true)
@@ -365,7 +357,7 @@ where
         return Err(conflict("campaign_not_draft", "Only a draft can be edited"));
     }
     if row.version != version {
-        return Err(precondition_failed());
+        return Err(etag::stale());
     }
     let mut changed: Vec<&str> = Vec::new();
     if row.subject != c.subject {
@@ -404,7 +396,7 @@ where
         .map_err(db_err)?;
     tx.commit().await.map_err(db_err)?;
     let view = full(&n, id).await?;
-    Ok(with_etag(StatusCode::OK, view.version, view))
+    Ok(etag::with_etag(StatusCode::OK, view.version, view))
 }
 
 /// Counts running at once in this process: each reads the whole consenting audience.
@@ -606,7 +598,7 @@ fn may_send(row: &Row, key: &str, version: i32) -> Result<bool, ApiError> {
         return Err(conflict("campaign_not_draft", "Only a draft can be sent"));
     }
     if row.version != version {
-        return Err(precondition_failed());
+        return Err(etag::stale());
     }
     Ok(true)
 }
@@ -642,7 +634,7 @@ where
     let n = Notify::from_ref(&s);
     let actor = caller.user()?;
     let key = kit_api::idempotency::require_key(&headers)?;
-    let version = if_match(&headers)?;
+    let version = etag::require_if_match(&headers)?;
     // The body is optional: none (or an empty one) means "now".
     let body = body?;
     let wanted = if body.iter().all(u8::is_ascii_whitespace) {
@@ -660,7 +652,7 @@ where
     drop(conn);
     if !may_send(&row, &key, version)? {
         let view = full(&n, id).await?;
-        return Ok(with_etag(StatusCode::OK, view.version, view));
+        return Ok(etag::with_etag(StatusCode::OK, view.version, view));
     }
     // Only now: the time of a repeated request may have passed since the first one.
     let now = Utc::now();
@@ -680,7 +672,7 @@ where
     if !may_send(&row, &key, version)? {
         drop(tx);
         let view = full(&n, id).await?;
-        return Ok(with_etag(StatusCode::OK, view.version, view));
+        return Ok(etag::with_etag(StatusCode::OK, view.version, view));
     }
     let immediate = when <= now + chrono::Duration::seconds(1);
     sqlx::query(
@@ -720,7 +712,7 @@ where
     tx.commit().await.map_err(db_err)?;
     tracing::info!(campaign = %id, immediate, "campaign send accepted");
     let view = full(&n, id).await?;
-    Ok(with_etag(StatusCode::OK, view.version, view))
+    Ok(etag::with_etag(StatusCode::OK, view.version, view))
 }
 
 /// `POST /admin/campaigns/{id}/cancel`: draft, scheduled or sending to canceled. Messages not yet
@@ -745,7 +737,7 @@ where
         MarketingStatus::Canceled => {
             drop(tx);
             let view = full(&n, id).await?;
-            return Ok(with_etag(StatusCode::OK, view.version, view));
+            return Ok(etag::with_etag(StatusCode::OK, view.version, view));
         }
         MarketingStatus::Sent => {
             return Err(conflict(
@@ -776,5 +768,5 @@ where
     tx.commit().await.map_err(db_err)?;
     tracing::info!(campaign = %id, "campaign cancelled");
     let view = full(&n, id).await?;
-    Ok(with_etag(StatusCode::OK, view.version, view))
+    Ok(etag::with_etag(StatusCode::OK, view.version, view))
 }

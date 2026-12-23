@@ -1,7 +1,13 @@
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, convert::Infallible};
 
-use axum::{extract::Request, http::StatusCode, middleware::Next, response::Response};
+use axum::{
+    extract::{FromRequestParts, Request},
+    http::{StatusCode, request::Parts},
+    middleware::Next,
+    response::Response,
+};
 use kit_http::ApiError;
+use uuid::Uuid;
 
 /// Who may call a route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +64,69 @@ impl Principal {
     }
 }
 
+/// The caller of a request, as an extractor: who it is and what they may do, without the text id of
+/// [`Principal`]. It never refuses a request by itself; the route's [`Access`] did that before.
+///
+/// ```
+/// use kit_api::Caller;
+/// use kit_http::ApiError;
+///
+/// async fn mine(caller: Caller) -> Result<String, ApiError> {
+///     Ok(format!("{} edits: {}", caller.user()?, caller.has("orders.edit")))
+/// }
+/// # let _: axum::Router = axum::Router::new().route("/", axum::routing::get(mine));
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct Caller {
+    user: Option<Uuid>,
+    permissions: BTreeSet<String>,
+}
+
+impl Caller {
+    /// The user's id.
+    ///
+    /// # Errors
+    ///
+    /// 401 `not_authenticated` for an anonymous caller, which only [`Access::Public`] routes let in.
+    pub fn user(&self) -> Result<Uuid, ApiError> {
+        self.user.ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "not_authenticated",
+                "Sign in required",
+            )
+        })
+    }
+
+    /// Whether the caller holds exactly `perm`.
+    pub fn has(&self, perm: &str) -> bool {
+        self.permissions.contains(perm)
+    }
+
+    /// Every permission the caller holds.
+    pub fn permissions(&self) -> &BTreeSet<String> {
+        &self.permissions
+    }
+}
+
+impl From<&Principal> for Caller {
+    fn from(p: &Principal) -> Self {
+        Self {
+            user: p.user_id.as_deref().and_then(|id| id.parse().ok()),
+            permissions: p.permissions.clone(),
+        }
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for Caller {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        let principal = parts.extensions.get::<Principal>();
+        Ok(principal.map(Self::from).unwrap_or_default())
+    }
+}
+
 pub(crate) async fn check(
     access: Access,
     mut req: Request,
@@ -101,4 +170,45 @@ pub(crate) async fn check(
         ));
     }
     Ok(next.run(req).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn caller(principal: Option<Principal>) -> Caller {
+        let (mut parts, ()) = Request::new(()).into_parts();
+        parts.extensions.extend(
+            principal
+                .map(|p| {
+                    let mut e = axum::http::Extensions::new();
+                    e.insert(p);
+                    e
+                })
+                .unwrap_or_default(),
+        );
+        let Ok(caller) = Caller::from_request_parts(&mut parts, &()).await;
+        caller
+    }
+
+    #[tokio::test]
+    async fn the_caller_is_the_principal_or_nobody() {
+        let id = Uuid::from_u128(7);
+        let signed_in = caller(Some(Principal {
+            user_id: Some(id.to_string()),
+            permissions: BTreeSet::from(["orders.edit".to_owned()]),
+            via_token: false,
+        }))
+        .await;
+        assert_eq!(signed_in.user().expect("signed in"), id);
+        assert!(signed_in.has("orders.edit") && !signed_in.has("orders"));
+        assert_eq!(signed_in.permissions().len(), 1);
+        for nobody in [None, Some(Principal::default())] {
+            let e = caller(nobody).await.user().expect_err("anonymous");
+            assert_eq!(
+                (e.status, e.code),
+                (StatusCode::UNAUTHORIZED, "not_authenticated")
+            );
+        }
+    }
 }

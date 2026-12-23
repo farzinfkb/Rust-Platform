@@ -5,13 +5,13 @@ use std::borrow::Cow;
 use axum::{
     Json,
     extract::{FromRef, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::{IntoResponse, Response},
+    http::{HeaderMap, StatusCode},
+    response::Response,
 };
 use chrono::{DateTime, Utc};
-use kit_api::{Page, PageQuery};
+use kit_api::{Caller, Page, PageQuery};
 use kit_db::Uuid;
-use kit_http::{ApiError, JsonBody, Path, Query};
+use kit_http::{ApiError, JsonBody, Path, Query, etag};
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -20,7 +20,7 @@ use sqlx::PgConnection;
 use crate::catalog::GroupDocs;
 use crate::core::{load_all, replace_group};
 use crate::model::{SiteAuditEntry, SiteAuditQuery};
-use crate::util::{Caller, db_err, etag, if_match, staff_names};
+use crate::util::{db_err, staff_names};
 use crate::{Settings, SettingsCatalog};
 
 /// The catalog's staff view, plus `broken_groups` when a stored document no longer fits its type.
@@ -139,7 +139,7 @@ where
     let actor = caller.user()?;
     let group = C::parse(&group).ok_or_else(ApiError::not_found)?;
     let key = C::key(group);
-    let expected = if_match(&headers)?;
+    let expected = etag::require_if_match(&headers)?;
 
     let mut tx = s.db().pool().begin().await.map_err(db_err)?;
     // Validate before taking the row lock; the version check happens under the lock.
@@ -153,11 +153,7 @@ where
     if replaced.changed {
         tracing::info!(actor = %actor, group = key, version = replaced.version, "settings changed");
     }
-    let mut resp = (StatusCode::OK, Json(view)).into_response();
-    if let Ok(v) = HeaderValue::from_str(&etag(replaced.version)) {
-        resp.headers_mut().insert(header::ETAG, v);
-    }
-    Ok(resp)
+    Ok(etag::with_etag(StatusCode::OK, replaced.version, view))
 }
 
 #[derive(sqlx::FromRow)]

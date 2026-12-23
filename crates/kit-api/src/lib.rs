@@ -13,7 +13,7 @@ mod paths;
 mod registry;
 mod route;
 
-pub use access::{Access, Principal};
+pub use access::{Access, Caller, Principal};
 pub use cursor::{Cursor, CursorPage};
 pub use idempotency::{IdempotencyKey, RequiredIdempotencyKey};
 pub use mcp::{DENIED_WORDS, McpTool, mcp_name_denied};

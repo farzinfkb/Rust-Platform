@@ -3,6 +3,28 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
+## Unreleased
+
+**New:**
+
+- `mod-auth`: outbox event `auth.second_factor_locked` (`SECOND_FACTOR_LOCKED`, payload `{user_id}`), once
+  each time a staff account reaches its limit of failed second factors. **Register a handler for it**; as
+  with every event, a job of a kind nobody handles stays in the queue.
+- `kit-http`: module `etag` for optimistic locking (`require_if_match`, `optional_if_match`, `check`,
+  `stale`, `with_etag`, `tag`). The required form refuses `*`, the optional one takes it for any version.
+  `Query::from_uri(uri, code)` for a module that reports a bad query with a code of its own.
+  `ApiError::logged(what, error)` logs a fault and answers 500.
+- `kit-api`: extractor `Caller` with the caller's `user()` as a UUID and `has(permission)`.
+- `kit-db`: module `like` (`escape`, `contains`, `starts_with`) for search text in `LIKE` and `ILIKE`.
+
+**Changed:**
+
+- The database errors that `mod-auth`, `mod-inbox`, `mod-media`, `mod-notify` and `mod-settings` log have the
+  target `kit_http`; the message still names the module. Check log filters that go by target.
+- Cryptography libraries: `argon2` 0.6, `sha2` 0.11, `sha1` 0.11, `hmac` 0.13, `hkdf` 0.13,
+  `chacha20poly1305` 0.11, `getrandom` 0.4. Stored password hashes, sealed values and signatures stay
+  valid, and new ones have the same form.
+
 ## v0.3.0 — 2026-12-23
 
 Security and reliability release.

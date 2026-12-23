@@ -19,12 +19,13 @@ use sha2::{Digest, Sha256};
 
 use crate::Inbox;
 use crate::admin::Problems;
-use crate::api::{Caller, db_err};
+use crate::api::db_err;
 use crate::catalog::InboxCatalog;
 use crate::erased::erased_among;
 use crate::model::{
     MAX_BODY, MAX_REASON, MAX_RECIPIENTS, MAX_TITLE, MIN_REASON, SendNotification, SendResult,
 };
+use kit_api::Caller;
 
 const MAX_KEY: usize = 128;
 

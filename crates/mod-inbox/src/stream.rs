@@ -36,9 +36,10 @@ use sqlx::{PgConnection, postgres::PgListener};
 use tokio::sync::watch;
 
 use crate::Inbox;
-use crate::api::{Caller, Viewer};
+use crate::api::Viewer;
 use crate::catalog::InboxCatalog;
 use crate::model::{InboxStreamEvent, UnreadCount};
+use kit_api::Caller;
 
 /// The Postgres channel the inbox writes announce on.
 const CHANNEL: &str = "inbox_changed";

@@ -1,88 +1,15 @@
-//! Extractors and small helpers shared by the handlers.
+//! Small helpers shared by the handlers.
 
 use std::collections::{HashMap, HashSet};
 
-use axum::{
-    extract::FromRequestParts,
-    http::{HeaderMap, StatusCode, header, request::Parts},
-};
-use kit_api::Principal;
+use axum::http::{HeaderMap, header};
 use kit_db::Uuid;
 use kit_http::ApiError;
 use sqlx::{Connection, PgConnection};
 
-/// The signed-in staff member as the auth layer resolved it.
-pub(crate) struct Caller {
-    user: Option<Uuid>,
-    perms: std::collections::BTreeSet<String>,
-}
-
-impl Caller {
-    /// Whether the principal holds `perm`.
-    pub(crate) fn has(&self, perm: &str) -> bool {
-        self.perms.contains(perm)
-    }
-
-    /// The user id (401 otherwise; the routes already enforce a permission).
-    pub(crate) fn user(&self) -> Result<Uuid, ApiError> {
-        self.user.ok_or_else(|| {
-            ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "not_authenticated",
-                "Sign in required",
-            )
-        })
-    }
-}
-
-impl<S: Send + Sync> FromRequestParts<S> for Caller {
-    type Rejection = std::convert::Infallible;
-
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
-        let principal = parts.extensions.get::<Principal>();
-        let user = principal
-            .and_then(|p| p.user_id.as_deref())
-            .and_then(|s| Uuid::parse_str(s).ok());
-        let perms = principal.map(|p| p.permissions.clone()).unwrap_or_default();
-        Ok(Caller { user, perms })
-    }
-}
-
 /// Database failures are logged without parameters (setting values are not logged).
 pub(crate) fn db_err(e: sqlx::Error) -> ApiError {
-    tracing::error!(error = %e, "settings database error");
-    ApiError::internal()
-}
-
-pub(crate) fn precondition_failed() -> ApiError {
-    ApiError::new(
-        StatusCode::PRECONDITION_FAILED,
-        "precondition_failed",
-        "The settings changed meanwhile; reload them.",
-    )
-}
-
-/// The group version in `If-Match`: absent is 428, anything that is not one of our ETags
-/// (including `*`) is 412. Settings are replaced whole, so a blind overwrite is not allowed.
-pub(crate) fn if_match(headers: &HeaderMap) -> Result<i32, ApiError> {
-    let raw = headers.get(header::IF_MATCH).ok_or_else(|| {
-        ApiError::new(
-            StatusCode::PRECONDITION_REQUIRED,
-            "precondition_required",
-            "If-Match header is required.",
-        )
-    })?;
-    raw.to_str()
-        .ok()
-        .map(|s| s.trim().trim_start_matches("W/").trim_matches('"'))
-        .and_then(|s| s.parse::<i32>().ok())
-        .filter(|v| *v >= 1)
-        .ok_or_else(precondition_failed)
-}
-
-/// `ETag` text of a group version.
-pub(crate) fn etag(version: i32) -> String {
-    format!("\"{version}\"")
+    ApiError::logged("settings database error", e)
 }
 
 /// Does `If-None-Match` name `tag` (or `*`)? Weak validators compare equal here.

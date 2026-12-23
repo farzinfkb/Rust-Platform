@@ -16,13 +16,14 @@ use serde_json::{Value, json};
 use sqlx::{FromRow, PgConnection};
 
 use crate::Inbox;
-use crate::api::{Caller, db_err};
+use crate::api::db_err;
 use crate::catalog::{InboxCatalog, valid_link};
 use crate::model::{
     Broadcast, BroadcastListQuery, BroadcastPage, CreateBroadcast, MAX_BODY, MAX_LINK, MAX_TITLE,
     UpdateBroadcast,
 };
 use crate::stream::{self, Signal};
+use kit_api::Caller;
 
 const COLS: &str = "b.id, b.audience, b.title, b.body, b.link, b.active, b.starts_at, b.ends_at,
     b.created_by, b.created_at, b.updated_at, b.read_count";

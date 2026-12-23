@@ -80,7 +80,7 @@ pub use roles::{DefaultRole, RoleService, apply_default_roles};
 pub use routes::routes;
 pub use sender::{MemorySender, OtpSender};
 pub use session::{CSRF_COOKIE, SESSION_COOKIE, SessionInfo, csrf_layer, session_layer};
-pub use staff::{StaffCreated, create_staff};
+pub use staff::{SECOND_FACTOR_LOCKED, StaffCreated, create_staff};
 pub use telegram::{TelegramConfig, TelegramStarted, TelegramStatus};
 pub use webauthn::WebauthnConfig;
 

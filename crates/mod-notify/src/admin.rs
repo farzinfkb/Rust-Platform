@@ -4,13 +4,13 @@
 use axum::{
     Json,
     extract::{FromRef, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::{IntoResponse, Response},
+    http::{HeaderMap, StatusCode},
+    response::Response,
 };
 use chrono::{DateTime, Utc};
-use kit_api::{Page, PageQuery};
+use kit_api::{Caller, Page, PageQuery};
 use kit_db::Uuid;
-use kit_http::{ApiError, JsonBody, Path, Query};
+use kit_http::{ApiError, JsonBody, Path, Query, etag};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 
@@ -20,7 +20,7 @@ use crate::model::{
     AuditAction, PreviewBody, PutTemplateBody, TemplateAuditEntry, TemplateAuditQuery,
     TemplateOverride, TemplatePreview, TemplateText, TemplateView, variables_of,
 };
-use crate::util::{Caller, db_err, etag, if_match, precondition_failed, staff_names};
+use crate::util::{db_err, staff_names};
 
 #[derive(sqlx::FromRow)]
 struct Row {
@@ -141,14 +141,6 @@ async fn load_row(
         .await
 }
 
-fn with_etag(version: i32, v: TemplateView) -> Response {
-    let mut resp = (StatusCode::OK, Json(v)).into_response();
-    if let Ok(h) = HeaderValue::from_str(&etag(version)) {
-        resp.headers_mut().insert(header::ETAG, h);
-    }
-    resp
-}
-
 pub(crate) async fn list<S>(State(state): State<S>) -> Result<Json<Page<TemplateView>>, ApiError>
 where
     Notify: FromRef<S>,
@@ -194,7 +186,7 @@ where
     let mut conn = n.db().pool().acquire().await.map_err(db_err)?;
     let row = load_row(&mut conn, entry, false).await.map_err(db_err)?;
     let v = view(entry, row);
-    Ok(with_etag(v.version, v))
+    Ok(etag::with_etag(StatusCode::OK, v.version, v))
 }
 
 fn doc(subject: Option<&str>, body: &str, enabled: bool) -> Value {
@@ -260,7 +252,7 @@ where
     let n = Notify::from_ref(&state);
     let actor = caller.user()?;
     let entry = entry_of(&n, &event, &channel, &locale)?;
-    let expected = if_match(&headers)?;
+    let expected = etag::require_if_match(&headers)?;
     let checked =
         catalog::validate(entry, body.subject.as_deref(), &body.body).map_err(issues_to_error)?;
     let enabled = body.enabled.unwrap_or(true);
@@ -298,7 +290,7 @@ where
             .await
             .map_err(db_err)?;
             // Someone created it meanwhile.
-            let version = inserted.ok_or_else(precondition_failed)?;
+            let version = inserted.ok_or_else(etag::stale)?;
             write_audit(
                 &mut tx,
                 entry,
@@ -311,8 +303,8 @@ where
             .await?;
             version
         }
-        None => return Err(precondition_failed()),
-        Some(r) if r.version != expected => return Err(precondition_failed()),
+        None => return Err(etag::stale()),
+        Some(r) if r.version != expected => return Err(etag::stale()),
         Some(r) => {
             let unchanged =
                 r.subject == checked.subject && r.body == checked.body && r.enabled == enabled;
@@ -353,7 +345,7 @@ where
     let row = load_row(&mut tx, entry, false).await.map_err(db_err)?;
     tx.commit().await.map_err(db_err)?;
     tracing::info!(actor = %actor, event = entry.event, channel = entry.channel.key(), locale = entry.locale, version, "notification template saved");
-    Ok(with_etag(version, view(entry, row)))
+    Ok(etag::with_etag(StatusCode::OK, version, view(entry, row)))
 }
 
 pub(crate) async fn delete_one<S>(
@@ -369,13 +361,13 @@ where
     let n = Notify::from_ref(&state);
     let actor = caller.user()?;
     let entry = entry_of(&n, &event, &channel, &locale)?;
-    let expected = if_match(&headers)?;
+    let expected = etag::require_if_match(&headers)?;
     let mut tx = n.db().pool().begin().await.map_err(db_err)?;
     match load_row(&mut tx, entry, true).await.map_err(db_err)? {
         // Nothing to delete and the caller knows it: already the default, nothing to audit.
         None if expected == 0 => {}
-        None => return Err(precondition_failed()),
-        Some(r) if r.version != expected => return Err(precondition_failed()),
+        None => return Err(etag::stale()),
+        Some(r) if r.version != expected => return Err(etag::stale()),
         Some(r) => {
             sqlx::query(
                 "DELETE FROM notify.templates WHERE event = $1 AND channel = $2 AND locale = $3",
@@ -400,7 +392,7 @@ where
         }
     }
     tx.commit().await.map_err(db_err)?;
-    Ok(with_etag(0, view(entry, None)))
+    Ok(etag::with_etag(StatusCode::OK, 0, view(entry, None)))
 }
 
 pub(crate) async fn preview<S>(

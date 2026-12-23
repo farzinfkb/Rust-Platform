@@ -869,7 +869,8 @@ async fn failed_passkeys_count_against_the_account_over_sign_ins() {
             .await
             .expect("limits");
     }
-    // The right passkey and the right code are refused alike now.
+    // The right passkey and the right code are refused alike now, although this database has no job queue
+    // to take the event about it.
     let challenge = e.password_step(&s).await["challenge"]
         .as_str()
         .expect("c")

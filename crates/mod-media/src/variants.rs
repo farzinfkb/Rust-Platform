@@ -33,8 +33,9 @@ use crate::purpose::{MediaPurpose, Visibility};
 use crate::transcode::{
     EncodedVariant, ImageTranscoder, TranscodeError, Transcoded, VariantFormat, can_decode,
 };
-use crate::util::{Caller, db_err};
+use crate::util::db_err;
 use crate::{Media, Storage};
+use kit_api::Caller;
 
 /// Job kind: make the renditions of one upload. Payload `{media_id}`.
 pub const VARIANTS_JOB: &str = "media.variants";

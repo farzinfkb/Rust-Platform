@@ -7,6 +7,7 @@ mod db;
 mod error;
 mod id;
 pub mod jalali;
+pub mod like;
 mod migrate;
 pub mod ratelimit;
 pub mod report_range;

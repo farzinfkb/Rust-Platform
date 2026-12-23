@@ -15,6 +15,7 @@ use axum::{
     http::StatusCode,
 };
 use chrono::{DateTime, Utc};
+use kit_api::Caller;
 use kit_db::Uuid;
 use kit_http::{ApiError, JsonBody, Path, Query};
 use schemars::JsonSchema;
@@ -23,7 +24,7 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 
 use crate::Settings;
-use crate::util::{Caller, db_err, staff_names};
+use crate::util::{db_err, staff_names};
 
 /// Filters one person may keep per list.
 pub(crate) const MAX_PER_LIST: i64 = 50;

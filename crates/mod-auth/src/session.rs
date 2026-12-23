@@ -39,8 +39,7 @@ pub struct SessionInfo {
 }
 
 pub(crate) fn db_err(e: kit_db::sqlx::Error) -> ApiError {
-    tracing::error!(error = %e, "auth database error");
-    ApiError::internal()
+    ApiError::logged("auth database error", e)
 }
 
 pub(crate) fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
