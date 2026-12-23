@@ -1244,10 +1244,12 @@ async fn an_aborted_job_keeps_the_encode_slot_until_its_encode_ends() {
     assert_eq!(*e.store.gets.lock().unwrap(), [first_key]);
     go.send(()).unwrap();
     go.send(()).unwrap();
-    // The slot is free once the aborted encode has ended.
+    // The slot is free once the aborted encode has ended. A run before that queues one more job.
+    let mut waiting = 1;
     let last = loop {
         match run(&ids[1]).await.unwrap().unwrap() {
             VariantsOutcome::Deferred => {
+                waiting += 1;
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             done => break done,
@@ -1255,7 +1257,11 @@ async fn an_aborted_job_keeps_the_encode_slot_until_its_encode_ends() {
     };
     assert_eq!(last, VariantsOutcome::Failed);
     assert_eq!(started(), 2);
-    assert_eq!(e.count(later).await, 0, "the next one is due when one ends");
+    assert_eq!(
+        e.count(later).await,
+        waiting - 1,
+        "the next one is due when one ends"
+    );
 }
 
 #[tokio::test]
