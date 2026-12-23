@@ -225,7 +225,9 @@ for entry in $CONSUMERS; do
   echo "== consumer $name ($src)"
   work="$ROOT/.dev/consumers/$name"
   rm -rf "$work/src"; mkdir -p "$work/src"
-  git -C "$src" archive HEAD | tar -x -C "$work/src"
+  # -m: files dated by their commit would look older than a kept target of another revision, and cargo
+  # would test what it built then.
+  git -C "$src" archive HEAD | tar -xm -C "$work/src"
   cd "$work/src"
   # A consumer's pending switch to this release (its own patch, kept outside its repo) is
   # applied to the copy: a breaking release is gated on the consumers as they will be.
