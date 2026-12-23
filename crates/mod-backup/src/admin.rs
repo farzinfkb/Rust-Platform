@@ -19,7 +19,7 @@ where
 {
     let backup = Backup::from_ref(&state);
     let items = backup.list_runs(LIST_LIMIT).await.map_err(|e| {
-        tracing::error!(error = %e, "backup runs could not be read");
+        tracing::error!(error = %kit_db::Redacted(&e), "backup runs could not be read");
         ApiError::internal()
     })?;
     Ok(Json(BackupList {

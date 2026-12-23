@@ -455,6 +455,25 @@ async fn an_outage_does_not_hold_up_the_shutdown() {
 }
 
 #[tokio::test]
+async fn records_a_shutdown_leaves_behind_are_counted() {
+    let (db, _app, log) = env().await;
+    let mut blocker = db.db().pool().begin().await.unwrap();
+    sqlx::query("LOCK TABLE audit.http_log IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    // More than a batch: one insert waits for the lock, the rest is still queued.
+    for _ in 0..450 {
+        log.record(plain());
+    }
+    db.wait_for_locks(1).await;
+    log.shutdown(Duration::from_millis(100)).await;
+    assert_eq!((log.failed(), log.dropped()), (450, 0));
+    log.record(plain());
+    assert_eq!((log.failed(), log.dropped()), (450, 1));
+}
+
+#[tokio::test]
 async fn a_failure_that_will_not_pass_is_not_retried() {
     let (db, _app, log) = env().await;
     // 42501: insufficient privilege.

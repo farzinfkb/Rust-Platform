@@ -19,7 +19,8 @@ pub struct Document {
     pub file_name: String,
     /// Message text shown with the file.
     pub caption: String,
-    /// Shared, so a retry does not copy a 20 MB part again.
+    /// The part. Each attempt gets one read anew from the temp file and nobody else holds it, so a sink
+    /// can take it out of the `Arc` without a copy.
     pub bytes: Arc<Vec<u8>>,
 }
 
@@ -75,33 +76,39 @@ impl TelegramBackup {
     }
 }
 
-/// A `multipart/form-data` body with text fields and one file.
+/// Room a part is read with, so that the text around it in the request fits without a new allocation.
+pub(crate) const MULTIPART_ROOM: usize = 2048;
+
+/// A `multipart/form-data` body with text fields and one file. Built around `bytes` where they are: a
+/// second copy of a part would double the memory of a backup.
 pub(crate) fn multipart(
     boundary: &str,
     fields: &[(&str, &str)],
     file_field: &str,
     file_name: &str,
-    bytes: &[u8],
+    mut bytes: Vec<u8>,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len() + 1024);
+    let mut head = Vec::new();
     for (name, value) in fields {
-        out.extend_from_slice(
+        head.extend_from_slice(
             format!(
                 "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
             )
             .as_bytes(),
         );
     }
-    out.extend_from_slice(
+    head.extend_from_slice(
         format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; \
              filename=\"{file_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
         )
         .as_bytes(),
     );
-    out.extend_from_slice(bytes);
-    out.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    out
+    let tail = format!("\r\n--{boundary}--\r\n");
+    bytes.reserve_exact(head.len() + tail.len());
+    bytes.splice(0..0, head);
+    bytes.extend_from_slice(tail.as_bytes());
+    bytes
 }
 
 /// Delivered only when the body says `"ok": true`. 429 and 5xx are retryable (with Telegram's
@@ -146,7 +153,7 @@ impl DocumentSink for TelegramBackup {
             ],
             "document",
             &doc.file_name,
-            &doc.bytes,
+            Arc::unwrap_or_clone(doc.bytes),
         );
         // The token only appears in the request path, never in a log or an error.
         let url = format!("{}/bot{}/sendDocument", self.base_url, self.token.expose());
@@ -187,13 +194,39 @@ mod tests {
             &[("chat_id", "-1"), ("caption", "c")],
             "document",
             "f.age",
-            &bytes,
+            bytes.to_vec(),
         );
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains("name=\"chat_id\"\r\n\r\n-1\r\n"));
         assert!(text.contains("name=\"document\"; filename=\"f.age\""));
         assert!(body.windows(bytes.len()).any(|w| w == bytes));
         assert!(body.ends_with(b"\r\n--B--\r\n"));
+    }
+
+    #[test]
+    fn the_request_is_built_around_the_part_without_a_copy() {
+        let mut part = Vec::with_capacity(1_000_000 + MULTIPART_ROOM);
+        part.resize(1_000_000, 7);
+        let at = part.as_ptr();
+        // The longest caption and file name a run makes: a label has at most 20 characters.
+        let caption = format!(
+            "db backup {} 2026-12-23\npart 999/999\nsha256 {}",
+            "x".repeat(20),
+            "f".repeat(64)
+        );
+        let body = multipart(
+            &format!("----bk{}", kit_db::new_id().simple()),
+            &[
+                ("chat_id", &"9".repeat(65)),
+                ("caption", &caption),
+                ("disable_content_type_detection", "true"),
+            ],
+            "document",
+            &"n".repeat(80),
+            part,
+        );
+        assert_eq!(body.as_ptr(), at);
+        assert_eq!(body.iter().filter(|b| **b == 7).count(), 1_000_000);
     }
 
     #[test]

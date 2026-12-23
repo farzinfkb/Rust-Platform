@@ -448,6 +448,64 @@ async fn a_large_limit_never_hides_the_remaining_rows() {
     }
 }
 
+/// Counts the reads of the source behind it.
+struct Counted(Memory, Arc<AtomicUsize>);
+
+#[async_trait]
+impl AuditSource for Counted {
+    fn source(&self) -> &'static str {
+        self.0.source()
+    }
+
+    async fn entries(
+        &self,
+        conn: &mut PgConnection,
+        f: &AuditFilter,
+        after: Option<&AuditCursor>,
+        limit: i64,
+    ) -> Result<Vec<AuditEntry>, PortError> {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        self.0.entries(conn, f, after, limit).await
+    }
+}
+
+#[tokio::test]
+async fn an_export_reads_each_row_of_a_source_once() {
+    const NAMES: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+    const EACH: u128 = 1_000;
+    let db = TestDb::new(&[&mod_audit::MIGRATIONS]).await;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let sources = NAMES.iter().zip(1..).map(|(name, first)| {
+        // The rows of the sources alternate, and seven share each instant.
+        let rows = (0..EACH).map(|n| {
+            let id = first + n * NAMES.len() as u128;
+            AuditEntry {
+                at: at(0) + chrono::Duration::milliseconds(i64::try_from(id / 7).unwrap()),
+                ..entry(name, id, 0, 2, "row.add")
+            }
+        });
+        let memory = Memory {
+            name,
+            rows: rows.collect(),
+            broken: Arc::default(),
+            gate: Arc::default(),
+        };
+        Arc::new(Counted(memory, reads.clone())) as Arc<dyn AuditSource>
+    });
+    let app = app(Audit::new(db.db().clone(), sources.collect()));
+    let (status, csv) = text(&app, "/export").await;
+    assert_eq!(status, StatusCode::OK);
+    let ids: Vec<u128> = csv
+        .lines()
+        .skip(1)
+        .map(|l| l[..36].parse::<Uuid>().unwrap().as_u128())
+        .collect();
+    let all: Vec<u128> = (1..=EACH * NAMES.len() as u128).rev().collect();
+    assert_eq!(ids, all);
+    // Per source two full batches of 500 and the empty one that ends it.
+    assert_eq!(reads.load(Ordering::Relaxed), 3 * NAMES.len());
+}
+
 #[tokio::test]
 async fn an_export_says_when_it_was_cut() {
     let db = TestDb::new(&[&mod_audit::MIGRATIONS]).await;

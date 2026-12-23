@@ -19,8 +19,8 @@
 //!   key stays with the owner, offline.
 //! * **Records**: `backup.runs` (when, size, parts, sha256, status, error code) and the staff
 //!   read endpoint `GET /api/v1/admin/backups` (`settings.manage`, not an MCP tool).
-//! * **Interrupted runs**: when the job is stopped, `pg_dump` is killed. After a crash the next run
-//!   marks the unfinished record `failed` (`interrupted`) and deletes the temp file it left.
+//! * **Interrupted runs**: when the job is stopped, `pg_dump` is killed and the record becomes `failed`
+//!   (`interrupted`). After a crash the next run does that and deletes the temp file it left.
 //! * **Restore**: see the crate's `README.md`.
 //! * Captions carry the date, the part number and the sha256 of the whole encrypted file; logs
 //!   carry sizes and codes. No token, chat id, dump content or tool output is ever logged.
@@ -76,9 +76,15 @@ pub const BACKUP_JOB: &str = "backup.run";
 /// Attempts to give the scheduled job: with the default backoff of `kit-jobs` a run then outlasts an
 /// outage of Telegram or the network of at least 20 minutes, 40 at best. The default of 5 gives up after about 3, and
 /// the day has no backup.
+///
+/// Each attempt makes a new dump and sends all its parts, so parts of a failed attempt stay in the chat.
+/// Within an attempt a part is sent up to 4 times, and one send tries every egress route of the host in
+/// turn when a route does not connect or times out (5 minutes). With `r` routes that is at most `40 * r`
+/// requests for a part before the job is dead; a refusal by Telegram ends it at the first.
 pub const BACKUP_ATTEMPTS: i32 = 10;
 
-/// Sends per part before the run fails (the job itself is retried by kit-jobs on top).
+/// Sends per part before the run fails (the job itself is retried by kit-jobs on top, see
+/// [`BACKUP_ATTEMPTS`]).
 const SEND_ATTEMPTS: u32 = 4;
 const SEND_RETRY_BASE: Duration = Duration::from_secs(3);
 

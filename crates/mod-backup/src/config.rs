@@ -10,7 +10,7 @@ pub const DEFAULT_HOUR_UTC: u8 = 1;
 /// Limit on one `pg_dump` run, in seconds, when `BACKUP_TIMEOUT_SECS` is unset.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 1800;
 /// Default part size in megabytes: small enough to keep the service well inside its memory limit
-/// (a part is in memory twice while it is sent), far below Telegram's 50 MB.
+/// (the part being sent is in memory), far below Telegram's 50 MB.
 pub const DEFAULT_PART_MB: u64 = 20;
 
 /// The backup is on when the bot token, the chat and the recipient key are all set.
@@ -53,7 +53,8 @@ pub(crate) fn instance_label(raw: Option<String>) -> String {
 impl BackupSettings {
     /// `Ok(None)` when none of the three required variables is set (feature off). Any one or
     /// two of them, or a bad value, is a startup error, so a typo never silently turns the
-    /// backup off. `BACKUP_HOUR_UTC` alone is ignored (off stays off).
+    /// backup off. `BACKUP_HOUR_UTC` alone is ignored (off stays off). An empty `BACKUP_PG_DUMP` or
+    /// `BACKUP_TMP_DIR`, as a compose file passes on for an unset variable, means the default.
     pub fn from_vars(var: &dyn Fn(&str) -> Option<String>) -> Result<Option<Self>, String> {
         let token = var("BACKUP_TELEGRAM_BOT_TOKEN");
         let chat = var("BACKUP_TELEGRAM_CHAT_ID");
@@ -117,6 +118,7 @@ impl BackupSettings {
                     .ok_or_else(|| format!("{name} must be a number from {lo} to {hi}")),
             }
         };
+        let text = |name: &str| var(name).filter(|v| !v.trim().is_empty());
         let hour_utc = u8::try_from(number(
             "BACKUP_HOUR_UTC",
             u64::from(DEFAULT_HOUR_UTC),
@@ -131,8 +133,8 @@ impl BackupSettings {
             hour_utc,
             timeout_secs: number("BACKUP_TIMEOUT_SECS", DEFAULT_TIMEOUT_SECS, 60, 14_400)?,
             part_bytes: number("BACKUP_PART_MB", DEFAULT_PART_MB, 1, 45)? * 1_000_000,
-            pg_dump: var("BACKUP_PG_DUMP").unwrap_or_else(|| "pg_dump".to_owned()),
-            tmp_dir: var("BACKUP_TMP_DIR"),
+            pg_dump: text("BACKUP_PG_DUMP").unwrap_or_else(|| "pg_dump".to_owned()),
+            tmp_dir: text("BACKUP_TMP_DIR"),
             instance: instance_label(var("APP_ENV")),
         }))
     }
@@ -201,6 +203,24 @@ mod tests {
         assert_eq!(s.pg_dump, "pg_dump");
         assert_eq!(s.part_bytes, 20_000_000);
         assert_eq!(s.instance, "staging");
+    }
+
+    #[test]
+    fn an_empty_program_or_directory_is_the_default() {
+        let r = key();
+        for blank in ["", "  "] {
+            let s = BackupSettings::from_vars(&vars(&[
+                ("BACKUP_TELEGRAM_BOT_TOKEN", "123:abc"),
+                ("BACKUP_TELEGRAM_CHAT_ID", "-1001234"),
+                ("BACKUP_AGE_RECIPIENT", &r),
+                ("BACKUP_PG_DUMP", blank),
+                ("BACKUP_TMP_DIR", blank),
+            ]))
+            .unwrap()
+            .unwrap();
+            assert_eq!(s.pg_dump, "pg_dump");
+            assert_eq!(s.tmp_dir, None, "not the working directory");
+        }
     }
 
     #[test]

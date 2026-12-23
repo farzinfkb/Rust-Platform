@@ -468,7 +468,7 @@ async fn a_run_that_loses_its_lock_stops() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn an_aborted_job_kills_the_dump_and_the_next_run_settles_it() {
+async fn an_aborted_job_kills_the_dump_and_is_recorded_as_interrupted() {
     let bin_dir = tmp_dir();
     let (dump, pid_file) = silent_dump(&bin_dir);
     let env = Env::new(Arc::new(dump), 10_000).await;
@@ -487,7 +487,19 @@ async fn an_aborted_job_kills_the_dump_and_the_next_run_settles_it() {
     assert!(job.await.unwrap_err().is_cancelled());
     wait_for("the dump to be killed", || !alive(&pid)).await;
     assert_eq!(env.leftovers(), 0);
-    assert_eq!(env.rows().await[0].0, "running");
+    // Without waiting for the next run, which may be a day away.
+    let mut row = env.rows().await.remove(0);
+    for _ in 0..100 {
+        if row.0 != "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        row = env.rows().await.remove(0);
+    }
+    assert_eq!(
+        (row.0.as_str(), row.3.as_deref()),
+        ("failed", Some("interrupted"))
+    );
 
     let again = Backup::new(env.t.db().clone()).with_parts(
         Arc::new(FakeDump(b"dump".to_vec())),
