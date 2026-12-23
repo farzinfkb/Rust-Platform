@@ -55,7 +55,11 @@ async fn running_schedulers_never_double_enqueue() {
             .unwrap();
         handles.push(tokio::spawn(s.run(cancel.clone())));
     }
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // Until enough ticks are there, not for a fixed time: a busy machine is slow.
+    wait_for("several ticks", || async {
+        count(&db.pool, "kind = 'tick'").await >= 5
+    })
+    .await;
     cancel.cancel();
     for h in handles {
         h.await.unwrap();
@@ -65,7 +69,6 @@ async fn running_schedulers_never_double_enqueue() {
         .fetch_one(&db.pool)
         .await
         .unwrap();
-    assert!(total >= 5, "expected several ticks, got {total}");
     assert_eq!(
         total, distinct,
         "each scheduled instant has exactly one job"
