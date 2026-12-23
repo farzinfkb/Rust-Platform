@@ -464,21 +464,25 @@ where
                 return Err(ApiError::account_deleted());
             }
         }
-        for ((cat, ch), enabled) in changes {
-            sqlx::query(
-                "INSERT INTO notify.notification_preferences (user_id, category, channel, enabled)
-                 VALUES ($1, $2, $3, $4)
-                 ON CONFLICT (user_id, category, channel)
-                 DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now()",
-            )
-            .bind(user)
-            .bind(cat)
-            .bind(ch.key())
-            .bind(enabled)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+        let (mut categories, mut channels, mut enabled) = (Vec::new(), Vec::new(), Vec::new());
+        for ((category, channel), on) in changes {
+            categories.push(category);
+            channels.push(channel.key());
+            enabled.push(on);
         }
+        sqlx::query(
+            "INSERT INTO notify.notification_preferences (user_id, category, channel, enabled)
+             SELECT $1, * FROM unnest($2::text[], $3::text[], $4::bool[])
+             ON CONFLICT (user_id, category, channel)
+             DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now()",
+        )
+        .bind(user)
+        .bind(categories)
+        .bind(channels)
+        .bind(enabled)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
     }
     Ok(Json(build_matrix(&n, user).await?))

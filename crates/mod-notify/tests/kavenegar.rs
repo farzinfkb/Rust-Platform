@@ -71,19 +71,18 @@ async fn provider_errors_are_safe() {
 
 #[tokio::test]
 async fn a_gateway_error_page_can_be_retried() {
-    let app = Router::new().fallback(|| async {
-        (
-            axum::http::StatusCode::BAD_GATEWAY,
-            "<html>bad gateway</html>",
-        )
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    let base = format!("http://{}", listener.local_addr().expect("addr"));
-    tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
-    assert_eq!(
-        client(base).send_otp("+989121234567", "48213").await,
-        Err(NotifyError::Unreachable)
-    );
+    for status in [502, 429] {
+        let status = axum::http::StatusCode::from_u16(status).expect("status");
+        let app = Router::new().fallback(move || async move { (status, "<html>not now</html>") });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+        assert_eq!(
+            client(base).send_otp("+989121234567", "48213").await,
+            Err(NotifyError::Unreachable),
+            "{status}"
+        );
+    }
 }

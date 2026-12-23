@@ -75,7 +75,7 @@ impl Overrides {
                     .collect(),
             ),
             Err(e) => {
-                tracing::error!(error = %e, event, "template override lookup failed; using defaults");
+                tracing::error!(error = %kit_db::Redacted(&e), event, "template override lookup failed; using defaults");
                 Overrides::none()
             }
         }

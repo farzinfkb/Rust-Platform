@@ -32,6 +32,9 @@ pub trait MailSink: Send + Sync {
     /// (`List-Unsubscribe: <unsubscribe_url>` and `List-Unsubscribe-Post: List-Unsubscribe=One-Click`).
     /// The default refuses, so a sink that cannot add the headers never sends marketing mail.
     ///
+    /// A campaign waits 150 seconds for it; then the call is dropped and the mail counts as
+    /// [`NotifyError::Uncertain`].
+    ///
     /// # Errors
     ///
     /// [`NotifyError::Uncertain`] when the mail may have arrived: do not send it again. After any

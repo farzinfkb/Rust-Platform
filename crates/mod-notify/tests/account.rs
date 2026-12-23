@@ -9,13 +9,18 @@
 #[path = "support/campaigns.rs"]
 mod support;
 
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, atomic::Ordering};
 
 use axum::http::StatusCode;
+use kit_db::Uuid;
 use mod_notify::AccountDataService;
-use ports::account::AccountDataPort;
+use ports::{
+    PgConnection, PortError,
+    account::AccountDataPort,
+    users::{StaffMember, UserDirectoryPort, UserSummary},
+};
 use serde_json::{Value, json};
-use support::{BASE, Env, call, get, uid};
+use support::{BASE, Dir, Env, call, get, uid};
 
 async fn erase(env: &Env, user: u128) {
     let mut tx = env.t.db().pool().begin().await.unwrap();
@@ -121,7 +126,7 @@ async fn an_erasure_in_the_middle_of_a_batch_does_not_hold_up_the_others() {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         // Claimed by the run, not handed over yet.
-        let next: kit_db::Uuid = sqlx::query_scalar(
+        let next: Uuid = sqlx::query_scalar(
             "SELECT user_id FROM notify.campaign_recipients
               WHERE status = 'claimed' AND handed_at IS NULL ORDER BY user_id LIMIT 1",
         )
@@ -153,4 +158,55 @@ async fn an_audience_frozen_during_the_erasure_leaves_the_account_out() {
     assert_eq!(rows_of(&env, 2).await, 0);
     let sent = env.sent_to();
     assert!(sent.contains("u1@example.test") && !sent.contains("u2@example.test"));
+}
+
+/// A directory during whose answer another account is erased, start to commit.
+struct ErasesMeanwhile(sqlx::PgPool);
+
+#[async_trait::async_trait]
+impl UserDirectoryPort for ErasesMeanwhile {
+    async fn summaries(
+        &self,
+        c: &mut PgConnection,
+        ids: &[Uuid],
+    ) -> Result<Vec<UserSummary>, PortError> {
+        let found = Dir.summaries(c, ids).await;
+        let mut tx = self.0.begin().await.unwrap();
+        sqlx::query("SET LOCAL lock_timeout = '5s'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        AccountDataService
+            .anonymise(&mut tx, uid(2))
+            .await
+            .expect("an erasure does not wait while the audience is read");
+        tx.commit().await.unwrap();
+        found
+    }
+
+    async fn staff_with_permission(
+        &self,
+        c: &mut PgConnection,
+        permission: &str,
+    ) -> Result<Vec<StaffMember>, PortError> {
+        Dir.staff_with_permission(c, permission).await
+    }
+}
+
+#[tokio::test]
+async fn an_erasure_does_not_wait_for_the_audience_and_is_left_out_of_it() {
+    let env = Env::new().await;
+    let (app, id) = env.sending().await;
+    let dir = ErasesMeanwhile(env.t.db().pool().clone());
+    let n = env.notify().with_user_directory(Arc::new(dir));
+    assert_eq!(n.run_campaigns().await.unwrap().sent, 5);
+    assert_eq!(rows_of(&env, 2).await, 0);
+    assert!(!env.sent_to().contains("u2@example.test"));
+    assert_eq!(get(&app, id).await["stats"]["total"], 5);
+    let recorded: Value =
+        sqlx::query_scalar("SELECT meta FROM notify.campaign_audit WHERE action = 'start'")
+            .fetch_one(env.t.db().pool())
+            .await
+            .unwrap();
+    assert_eq!(recorded, json!({"recipients": 5}));
 }
