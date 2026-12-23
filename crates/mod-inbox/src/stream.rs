@@ -1,9 +1,11 @@
 //! Realtime badge: `GET /notifications/stream` (SSE) and the Postgres `LISTEN/NOTIFY` fan-in
 //! behind it.
 //!
-//! * Every inbox write runs `pg_notify('inbox_changed', payload)` in its own transaction
-//!   ([`notify`]): `u:<user uuid>` for one user's personal notifications, `b` for a broadcast
-//!   change (it may touch everyone's count). Postgres delivers it only after the commit.
+//! * Every inbox write announces itself with `pg_notify('inbox_changed', payload)`: `u:<user uuid>` for one
+//!   user's personal notifications, `b` for a broadcast change (it may touch everyone's count).
+//! * Jobs and staff announce inside their transaction ([`notify`], [`notify_users`]), so nothing is lost. What
+//!   a user marks as read is announced after the commit ([`announce`]): Postgres lets the transactions
+//!   that notify commit only one after another, each waiting for the disk.
 //! * One listener task per process ([`Inbox::start_listener`]) turns notifications into
 //!   [`Signal`]s and wakes the streams they concern: one user's, or all. Each SSE connection
 //!   debounces, recomputes its count with the same query as `unread-count` and sends an event
@@ -33,7 +35,7 @@ use futures_util::stream::{self, Stream};
 use kit_db::Uuid;
 use kit_http::ApiError;
 use sqlx::{PgConnection, postgres::PgListener};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use crate::Inbox;
 use crate::api::Viewer;
@@ -109,6 +111,15 @@ pub(crate) async fn notify(conn: &mut PgConnection, signal: Signal) -> Result<()
     Ok(())
 }
 
+/// Announces a change that is committed. When this fails, or the process ends before it, the other tabs of the
+/// user show the old count until the next change or their reconnect.
+pub(crate) async fn announce(pool: &sqlx::PgPool, signal: Signal) {
+    let sent = async { notify(&mut *pool.acquire().await?, signal).await };
+    if let Err(e) = sent.await {
+        tracing::warn!(error = %kit_db::Redacted(&e), "inbox change not announced");
+    }
+}
+
 /// One [`Signal::User`] per listed user, in one statement.
 pub(crate) async fn notify_users(
     conn: &mut PgConnection,
@@ -139,16 +150,21 @@ pub(crate) struct Hub {
     all: watch::Sender<()>,
     /// `true` once the process is shutting down: every stream ends so graceful shutdown completes.
     closed: watch::Sender<bool>,
+    /// Recounts at once. A signal for everyone would otherwise take every connection of the pool from the
+    /// requests for as long as the recounts of all streams last.
+    recounts: Semaphore,
     /// [`MAX_STREAM_AGE`], except in tests.
     max_age: Duration,
 }
 
 impl Hub {
-    pub(crate) fn new() -> Hub {
+    /// `connections`: the size of the pool the streams count with. They use a quarter of it.
+    pub(crate) fn new(connections: u32) -> Hub {
         Hub {
             users: Mutex::new(HashMap::new()),
             all: watch::channel(()).0,
             closed: watch::channel(false).0,
+            recounts: Semaphore::new(usize::try_from(connections / 4).unwrap_or(1).max(1)),
             max_age: MAX_STREAM_AGE,
         }
     }
@@ -409,9 +425,18 @@ impl Conn {
             } else if self.last.is_some() {
                 self.wait_for_change().await?;
             }
+            let recount = async {
+                // Never closed, so this always waits for its turn.
+                let _turn = self.slot.hub.recounts.acquire().await;
+                // Everything announced so far is covered by this count; anything announced after this point
+                // triggers the next round.
+                self.slot.wake.mark_unchanged();
+                self.all.mark_unchanged();
+                self.viewer.unread(&self.pool).await
+            };
             // A database that does not answer must not hold the shutdown up.
             let counted = tokio::select! {
-                counted = self.viewer.unread(&self.pool) => counted,
+                counted = recount => counted,
                 _ = self.closed.wait_for(|c| *c) => return None,
                 () = tokio::time::sleep_until(self.ends) => return None,
             };
@@ -458,12 +483,7 @@ impl Conn {
         } else {
             DEBOUNCE
         };
-        self.pause(pause).await?;
-        // Everything announced so far is covered by the recompute that follows; anything
-        // announced after this point triggers the next round.
-        self.slot.wake.mark_unchanged();
-        self.all.mark_unchanged();
-        Some(())
+        self.pause(pause).await
     }
 }
 
@@ -539,7 +559,7 @@ mod tests {
 
     #[test]
     fn a_burst_for_other_users_wakes_nobody_else() {
-        let hub = Arc::new(Hub::new());
+        let hub = Arc::new(Hub::new(4));
         let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
         let slot = hub.acquire(a).expect("slot");
         let all = hub.all.subscribe();
@@ -564,7 +584,7 @@ mod tests {
 
     #[test]
     fn slots_are_capped_and_released() {
-        let hub = Arc::new(Hub::new());
+        let hub = Arc::new(Hub::new(4));
         let u = Uuid::from_u128(1);
         let slots: Vec<_> = (0..MAX_STREAMS_PER_USER)
             .map(|_| hub.acquire(u).expect("slot"))
@@ -574,6 +594,27 @@ mod tests {
         drop(slots);
         assert_eq!(hub.open_for(u), 0);
         assert!(hub.acquire(u).is_some());
+    }
+
+    /// The first count of a stream waits like the others, so a wave of reconnects is held back too.
+    #[tokio::test]
+    async fn streams_count_only_as_many_at_once_as_they_may() {
+        use http_body_util::BodyExt;
+
+        let t = kit_db::testing::TestDb::new(&[&crate::MIGRATIONS]).await;
+        let inbox = crate::toy::inbox(t.db().clone());
+        let size = usize::try_from(t.db().pool().options().get_max_connections()).expect("size");
+        assert_eq!(inbox.hub.recounts.available_permits(), (size / 4).max(1));
+        let all = u32::try_from(inbox.hub.recounts.available_permits()).expect("permits");
+        let busy = inbox.hub.recounts.acquire_many(all).await.expect("open");
+        let mut body = open(&inbox, &[]).await;
+        let early = tokio::time::timeout(Duration::from_millis(300), body.frame()).await;
+        assert!(early.is_err(), "counted without its turn");
+        drop(busy);
+        let frame = tokio::time::timeout(Duration::from_secs(20), body.frame()).await;
+        assert!(frame.expect("its turn").expect("event").is_ok());
+        drop(body);
+        t.cleanup().await;
     }
 
     async fn open(inbox: &Inbox<crate::toy::Toy>, permissions: &[&str]) -> axum::body::Body {
@@ -617,7 +658,7 @@ mod tests {
         let mut inbox = crate::toy::inbox(t.db().clone());
         inbox.hub = Arc::new(Hub {
             max_age: age,
-            ..Hub::new()
+            ..Hub::new(4)
         });
         for (permissions, count) in [(&["vip"][..], 1), (&[], 0)] {
             let opened = tokio::time::Instant::now();
@@ -684,7 +725,7 @@ mod tests {
             .connect_with(direct.host("127.0.0.1").port(port))
             .await
             .unwrap();
-        let hub = Arc::new(Hub::new());
+        let hub = Arc::new(Hub::new(4));
         let mut all = hub.all.subscribe();
         let task = {
             let (pool, hub) = (pool.clone(), Arc::clone(&hub));
@@ -731,7 +772,7 @@ mod tests {
         let (port, net) = proxy(direct.get_host().to_owned(), direct.get_port()).await;
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy_with(direct.host("127.0.0.1").port(port));
-        let hub = Arc::new(Hub::new());
+        let hub = Arc::new(Hub::new(4));
         let mut all = hub.all.subscribe();
         let first = connect(&pool).await.unwrap();
         let task = {

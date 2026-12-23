@@ -291,11 +291,7 @@ where
     .execute(&mut *tx)
     .await
     .map_err(db_err)?;
-    if marked.rows_affected() > 0 {
-        stream::notify(&mut tx, Signal::User(v.user))
-            .await
-            .map_err(db_err)?;
-    }
+    let mut changed = marked.rows_affected() > 0;
     let row: Option<Row> = sqlx::query_as(
         "SELECT id, 'personal'::text AS source, kind, params, link, NULL::text AS title,
                 NULL::text AS body, created_at, read_at
@@ -309,6 +305,9 @@ where
     .map_err(db_err)?;
     if let Some(row) = row {
         tx.commit().await.map_err(db_err)?;
+        if changed {
+            stream::announce(w.db().pool(), Signal::User(v.user)).await;
+        }
         return row
             .into_notification::<C>()
             .map(Json)
@@ -340,9 +339,7 @@ where
     .map_err(db_err)?;
     b.read_at = match first {
         Some(at) => {
-            stream::notify(&mut tx, Signal::User(v.user))
-                .await
-                .map_err(db_err)?;
+            changed = true;
             Some(at)
         }
         None => sqlx::query_scalar(
@@ -355,6 +352,9 @@ where
         .map_err(db_err)?,
     };
     tx.commit().await.map_err(db_err)?;
+    if changed {
+        stream::announce(w.db().pool(), Signal::User(v.user)).await;
+    }
     b.into_notification::<C>()
         .map(Json)
         .ok_or_else(ApiError::not_found)
@@ -398,12 +398,10 @@ where
     let personal = i64::try_from(personal.rows_affected()).unwrap_or(i64::MAX);
     let broadcasts = i64::try_from(broadcasts.len()).unwrap_or(i64::MAX);
     let updated = personal.saturating_add(broadcasts);
-    if updated > 0 {
-        stream::notify(&mut tx, Signal::User(v.user))
-            .await
-            .map_err(db_err)?;
-    }
     tx.commit().await.map_err(db_err)?;
+    if updated > 0 {
+        stream::announce(w.db().pool(), Signal::User(v.user)).await;
+    }
     Ok(Json(ReadAllResult { updated }))
 }
 

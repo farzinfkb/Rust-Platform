@@ -138,10 +138,11 @@ impl<C: InboxCatalog> Inbox<C> {
     ///
     /// Streams receive live updates only after [`Inbox::start_listener`].
     pub fn new(db: Db, users: Arc<dyn UserDirectoryPort>) -> Self {
+        let connections = db.pool().options().get_max_connections();
         Inbox {
             db,
             users,
-            hub: Arc::new(stream::Hub::new()),
+            hub: Arc::new(stream::Hub::new(connections)),
             catalog: PhantomData,
         }
     }
