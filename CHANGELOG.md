@@ -39,7 +39,8 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
   and `Metrics::layer` does not copy the route. Bounds in `crates/kit-api/tests/allocations.rs`.
 - `kit-jobs`: expired leases are reclaimed in batches of 1,000, and two workers do not wait for each other's.
   The job table is vacuumed after about 1% of dead rows instead of 20%, because the claim passes over them:
-  with a million it takes 18 to 140 ms, after a vacuum 0.13. An index nobody read is dropped (migration 3).
+  with a million it takes 18 to 140 ms, after a vacuum 0.13. An index nobody read is dropped (migration 3). `migrate`
+  applies only what is missing: called at every start, it takes no lock on the table any more.
 - `kit-egress`: `Secret` is wiped from memory when dropped. `BodyError::Read` holds no URL.
 - `mod-inbox`: reads of a broadcast are counted per connection instead of in one row, so its readers do not wait
   for each other (migration 6). SQL of your own that reads `inbox.broadcasts.read_count` adds the sum of
@@ -53,14 +54,14 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
   a stopped run had handed over are settled when the next run starts, not after an hour. `per_second` counts
   from the start of a message to the start of the next: at 200 ms a message, 10 per second was 3.3 and is 5. A
   `MailSink` that has not answered after 150 seconds is given up: the recipient counts as `failed`, because the
-  message may have arrived. All delivery claims past 180 days are deleted, not 1,000 a run. Preferences are
+  message may have arrived. Delivery claims past 180 days are deleted for up to five seconds a run, not 1,000 of them. Preferences are
   saved with one statement. `Kavenegar::lookup` answers `Unreachable` for a 429 that is not JSON of the API.
 - `mod-media`: renditions are made from the widest down, each from the one before; the job of a large
   image took 32.0 s where it took 64.3, that of a smaller one 29.5 s instead of 36.4. No lock or connection is
   held while files are removed from storage. When a process stops in the middle of a removal, `variants_sweep`
   has the renditions made again an hour later; a file that storage refused to remove goes with the next run for
   the image or with its purge (migrations 12 and 13). Images waiting for the
-  encoder follow each other without a pause. Resizing works in 8 bits per channel: an
+  encoder of a process follow each other without a pause. Resizing works in 8 bits per channel: an
   image of 5,000 by 8,000 pixels takes 251 MB at the peak instead of 461 (16-bit: 462 instead of 703). An ISO media file is accepted as an image only if it names an
   image brand.
 - `mod-backup`: a dump that exceeds its time limit is not repeated (`dump_timeout` is final: the job is dead at
@@ -87,7 +88,7 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 | `kit-jobs` 3 | the job table for a moment, twice |
 | `mod-inbox` 6 | writes to `inbox.broadcasts` for a moment |
 | `mod-media` 12 | `media.media` for a moment (two columns without a default) |
-| `mod-media` 13 | none (`CREATE INDEX CONCURRENTLY`) |
+| `mod-media` 13 | stops no reads or writes (`CREATE INDEX CONCURRENTLY`), but waits for the transactions that are open |
 
 There is no way back: once they have run, a process of v0.3.0 does not start any more. Those already running go on.
 
