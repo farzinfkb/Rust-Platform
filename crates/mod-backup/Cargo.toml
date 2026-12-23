@@ -22,7 +22,7 @@ percent-encoding = "2"
 schemars = { version = "1.2", features = ["uuid1", "chrono04"] }
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.10"
+sha2 = "0.11"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "derive"] }
 tokio.workspace = true
 tracing.workspace = true
