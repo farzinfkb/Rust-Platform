@@ -185,6 +185,7 @@ impl Dumper for PgDump {
                 &self.target,
                 PgConnectOptions::new_without_pgpass().get_host(),
             ));
+        let spawned = Instant::now();
         let mut child = cmd.spawn().map_err(|_| DumpError::Spawn)?;
         let Some(mut stdout) = child.stdout.take() else {
             let _ = child.kill();
@@ -269,6 +270,14 @@ impl Dumper for PgDump {
             return Err(DumpError::Write);
         }
         if status.success() && !read_failed && head == MAGIC {
+            let took = spawned.elapsed();
+            if took > self.timeout / 2 {
+                tracing::warn!(
+                    seconds = took.as_secs(),
+                    limit = self.timeout.as_secs(),
+                    "database dump took more than half of its time limit; raise it before a run fails"
+                );
+            }
             Ok(())
         } else {
             Err(DumpError::Failed(status.code()))

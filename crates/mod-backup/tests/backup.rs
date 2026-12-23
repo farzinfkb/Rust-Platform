@@ -348,7 +348,7 @@ async fn a_failed_dump_sends_nothing_and_leaves_no_file() {
     let env = Env::new(Arc::new(BrokenDump(DumpError::Timeout)), 1_000).await;
     assert!(matches!(
         env.backup.run_job().await.unwrap_err(),
-        JobError::Retry(ref m) if m == "dump_timeout"
+        JobError::Fatal(ref m) if m == "dump_timeout"
     ));
 }
 

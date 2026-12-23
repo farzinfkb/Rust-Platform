@@ -58,12 +58,12 @@ impl BackupError {
         }
     }
 
-    /// A configuration or tooling problem a retry cannot fix: the job dies visibly (dead-job
-    /// alert) instead of repeating the dump.
+    /// A configuration or tooling problem a retry cannot fix, or a database that has outgrown the time
+    /// limit: the job dies visibly (dead-job alert) instead of repeating the dump.
     pub fn fatal(self) -> bool {
         matches!(
             self,
-            Self::DumpUnavailable | Self::Encrypt | Self::TelegramRejected
+            Self::DumpUnavailable | Self::DumpTimeout | Self::Encrypt | Self::TelegramRejected
         )
     }
 }
