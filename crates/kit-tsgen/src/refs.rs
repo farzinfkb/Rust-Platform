@@ -72,7 +72,9 @@ fn find<'a>(doc: &Value, v: &'a Value, names: bool) -> Option<BadRef<'a>> {
 }
 
 fn check<'a>(doc: &Value, r: &'a str) -> Option<BadRef<'a>> {
-    let Some((section, name)) = r
+    // Decoded before it is split, as RFC 6901 says: `%2F` separates, only `~1` is a slash in a name.
+    let pointer = percent_decoded(r);
+    let Some((section, name)) = pointer
         .strip_prefix("#/components/")
         .and_then(|p| p.split_once('/'))
     else {
@@ -92,16 +94,15 @@ fn check<'a>(doc: &Value, r: &'a str) -> Option<BadRef<'a>> {
     known.is_none().then_some(BadRef::Unknown(r))
 }
 
-/// One segment of a reference: a JSON pointer inside a URI fragment.
+/// One segment of a JSON pointer.
 fn pointer_decoded(segment: &str) -> String {
-    percent_decoded(segment)
-        .replace("~1", "/")
-        .replace("~0", "~")
+    segment.replace("~1", "/").replace("~0", "~")
 }
 
 /// `#/components/schemas/User` -> `components["schemas"]["User"]`
 pub(crate) fn ref_type(r: &str) -> String {
-    let Some(p) = r.strip_prefix("#/") else {
+    let pointer = percent_decoded(r);
+    let Some(p) = pointer.strip_prefix("#/") else {
         return "unknown".into();
     };
     let mut parts = p.split('/').map(pointer_decoded);
@@ -142,7 +143,10 @@ mod tests {
         assert!(generate(&doc("#/components/schemas/A")).is_ok());
         assert!(generate(&doc("#/components/schemas/x~1%7By%7D")).is_ok());
         let inner = "#/components/schemas/A/properties/b";
-        assert_eq!(generate(&doc(inner)), Err(Error::InnerRef(inner.into())));
+        // An escaped separator is still one: this names a part of `x`, not the schema `x/{y}`.
+        for r in [inner, "#/components/schemas/x%2F%7By%7D"] {
+            assert_eq!(generate(&doc(r)), Err(Error::InnerRef(r.into())));
+        }
         let shown = json!({"openapi": "3.1.0", "example": {"$ref": inner}});
         assert!(generate(&shown).is_ok(), "an example is data");
     }

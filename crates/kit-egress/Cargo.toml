@@ -17,6 +17,7 @@ subtle = "2.6"
 thiserror = "2"
 tokio = { workspace = true, features = ["net", "rt", "time"] }
 tracing.workspace = true
+zeroize = "1"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "net", "time", "macros", "rt-multi-thread", "sync"] }

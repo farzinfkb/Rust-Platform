@@ -176,19 +176,7 @@ impl Money {
 
     /// The decimal string of the amount (no currency), e.g. `"12.50"`.
     pub fn amount_string(&self) -> String {
-        let exp = self.currency.exponent();
-        let sign = if self.minor < 0 { "-" } else { "" };
-        let abs = self.minor.unsigned_abs();
-        if exp == 0 {
-            return format!("{sign}{abs}");
-        }
-        let scale = 10u64.pow(exp);
-        format!(
-            "{sign}{}.{:0width$}",
-            abs / scale,
-            abs % scale,
-            width = exp as usize
-        )
+        Amount(*self).to_string()
     }
 
     /// `self + other`.
@@ -258,22 +246,53 @@ impl std::ops::Neg for Money {
     }
 }
 
-impl fmt::Display for Money {
+/// The decimal text of an amount, written straight to where it goes.
+struct Amount(Money);
+
+impl fmt::Display for Amount {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {}", self.amount_string(), self.currency.code())
+        let exp = self.0.currency.exponent();
+        let sign = if self.0.minor < 0 { "-" } else { "" };
+        let abs = self.0.minor.unsigned_abs();
+        if exp == 0 {
+            return write!(f, "{sign}{abs}");
+        }
+        let scale = 10u64.pow(exp);
+        let (whole, rest) = (abs / scale, abs % scale);
+        write!(f, "{sign}{whole}.{rest:0width$}", width = exp as usize)
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct Wire {
-    amount: String,
+impl Serialize for Amount {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl fmt::Display for Money {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", Amount(*self), self.currency.code())
+    }
+}
+
+#[derive(Serialize)]
+struct Out {
+    amount: Amount,
+    currency: Currency,
+}
+
+#[derive(Deserialize)]
+struct In<'a> {
+    /// Borrowed from the input where that is possible.
+    #[serde(borrow)]
+    amount: std::borrow::Cow<'a, str>,
     currency: Currency,
 }
 
 impl Serialize for Money {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        Wire {
-            amount: self.amount_string(),
+        Out {
+            amount: Amount(*self),
             currency: self.currency,
         }
         .serialize(s)
@@ -282,7 +301,7 @@ impl Serialize for Money {
 
 impl<'de> Deserialize<'de> for Money {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let w = Wire::deserialize(d)?;
+        let w = In::deserialize(d)?;
         Money::parse(&w.amount, w.currency).map_err(serde::de::Error::custom)
     }
 }

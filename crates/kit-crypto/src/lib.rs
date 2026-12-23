@@ -15,7 +15,7 @@
 
 use chacha20poly1305::{
     ChaCha20Poly1305,
-    aead::{Aead, KeyInit, Payload},
+    aead::{Aead, AeadInOut, KeyInit, Payload},
 };
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -160,18 +160,15 @@ fn seal_with_nonce(
     aad: &[u8],
     plaintext: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
-    let body = ChaCha20Poly1305::new((&key.0).into())
-        .encrypt(
-            nonce.into(),
-            Payload {
-                msg: plaintext,
-                aad,
-            },
-        )
-        .map_err(|_| CryptoError::Seal)?;
-    let mut out = Vec::with_capacity(NONCE_LEN + body.len());
+    // Sealed where it stays, so the text is copied once.
+    let mut out = Vec::with_capacity(NONCE_LEN + plaintext.len() + TAG_LEN);
     out.extend_from_slice(nonce);
-    out.extend(body);
+    out.extend_from_slice(plaintext);
+    let (_, body) = out.split_at_mut(NONCE_LEN);
+    let tag = ChaCha20Poly1305::new((&key.0).into())
+        .encrypt_inout_detached(nonce.into(), aad, body.into())
+        .map_err(|_| CryptoError::Seal)?;
+    out.extend_from_slice(&tag);
     Ok(out)
 }
 

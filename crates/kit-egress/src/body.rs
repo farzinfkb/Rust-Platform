@@ -17,6 +17,9 @@ pub enum BodyError {
     Read(#[source] reqwest::Error),
 }
 
+/// Most that is reserved on the word of a `Content-Length` header.
+const FIRST_BUFFER: usize = 1 << 20;
+
 /// Reads at most `max` bytes of a response body.
 pub trait ResponseExt {
     /// The whole body if it is at most `max` bytes. A `Content-Length` above `max` is refused
@@ -36,8 +39,12 @@ impl ResponseExt for Response {
         {
             return Err(BodyError::TooLarge { max });
         }
-        let mut buf = bytes::BytesMut::new();
-        while let Some(chunk) = self.chunk().await.map_err(BodyError::Read)? {
+        // What the header announces is at most `max` here; without one the buffer grows.
+        let announced = self.content_length().and_then(|n| usize::try_from(n).ok());
+        let mut buf = bytes::BytesMut::with_capacity(announced.unwrap_or(0).min(FIRST_BUFFER));
+        // The URL may hold a token.
+        let failed = |e: reqwest::Error| BodyError::Read(e.without_url());
+        while let Some(chunk) = self.chunk().await.map_err(failed)? {
             if buf.len() + chunk.len() > max {
                 return Err(BodyError::TooLarge { max });
             }

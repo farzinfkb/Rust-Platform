@@ -276,6 +276,11 @@ impl HttpLlm {
 
     /// The URL and JSON body for `req` (exposed for tests; contains the prompt, never log it).
     pub fn build_call(&self, req: &LlmRequest) -> (String, Value) {
+        self.call(req.clone())
+    }
+
+    /// Takes the request so that the prompt moves into the body instead of being copied.
+    fn call(&self, req: LlmRequest) -> (String, Value) {
         match self.cfg.provider {
             Provider::Anthropic => (
                 format!("{}/v1/messages", self.cfg.base_url),
@@ -289,18 +294,22 @@ impl HttpLlm {
     }
 }
 
-fn anthropic_body(model: &str, effort: Option<&str>, req: &LlmRequest) -> Value {
-    let messages: Vec<Value> = req
-        .messages
-        .iter()
-        .map(|m| json!({"role": m.role.as_str(), "content": m.content}))
-        .collect();
-    let mut body = json!({"model": model, "max_tokens": req.max_tokens, "messages": messages});
+/// One turn. `json!` copies the values it is given, so the text is put in afterwards.
+fn turn(role: &str, content: String) -> Value {
+    let mut turn = json!({"role": role});
+    turn["content"] = Value::String(content);
+    turn
+}
+
+fn anthropic_body(model: &str, effort: Option<&str>, req: LlmRequest) -> Value {
+    let messages = req.messages.into_iter();
+    let mut body = json!({"model": model, "max_tokens": req.max_tokens});
+    body["messages"] = messages.map(|m| turn(m.role.as_str(), m.content)).collect();
     if !req.system.is_empty() {
-        body["system"] = json!(req.system);
+        body["system"] = Value::String(req.system);
     }
     // `req.temperature` is left out on purpose: see the crate docs.
-    if let Some(schema) = &req.response_format {
+    if let Some(schema) = req.response_format {
         body["output_config"]["format"] = json!({"type": "json_schema", "schema": schema});
     }
     if let Some(effort) = effort {
@@ -309,15 +318,16 @@ fn anthropic_body(model: &str, effort: Option<&str>, req: &LlmRequest) -> Value 
     body
 }
 
-fn openai_body(model: &str, token_field: TokenField, req: &LlmRequest) -> Value {
+fn openai_body(model: &str, token_field: TokenField, req: LlmRequest) -> Value {
     let mut messages = Vec::with_capacity(req.messages.len() + 1);
     if !req.system.is_empty() {
-        messages.push(json!({"role": "system", "content": req.system}));
+        messages.push(turn("system", req.system));
     }
-    for m in &req.messages {
-        messages.push(json!({"role": m.role.as_str(), "content": m.content}));
+    for m in req.messages {
+        messages.push(turn(m.role.as_str(), m.content));
     }
-    let mut body = json!({"model": model, "messages": messages});
+    let mut body = json!({"model": model});
+    body["messages"] = Value::Array(messages);
     body[token_field.as_str()] = json!(req.max_tokens);
     // The models that want `max_completion_tokens` refuse a temperature.
     if let Some(t) = req.temperature
@@ -325,7 +335,7 @@ fn openai_body(model: &str, token_field: TokenField, req: &LlmRequest) -> Value 
     {
         body["temperature"] = json!(t);
     }
-    if let Some(schema) = &req.response_format {
+    if let Some(schema) = req.response_format {
         body["response_format"] = json!({
             "type": "json_schema",
             "json_schema": {"name": "response", "schema": schema, "strict": true}
@@ -340,15 +350,28 @@ fn u32_at(v: &Value, key: &str) -> u32 {
         .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX))
 }
 
-fn parse_anthropic(v: &Value) -> Option<LlmResponse> {
-    let text: String = v
-        .get("content")?
-        .as_array()?
-        .iter()
-        .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
-        .filter_map(|b| b.get("text").and_then(Value::as_str))
-        .collect();
-    let usage = v.get("usage").cloned().unwrap_or(Value::Null);
+/// The text parts of an answer joined; the only one, as a rule, is moved and not copied.
+fn joined(parts: Vec<Value>) -> String {
+    let mut text = String::new();
+    for mut part in parts {
+        if part.get("type").and_then(Value::as_str) != Some("text") {
+            continue;
+        }
+        match part.get_mut("text").map(Value::take) {
+            Some(Value::String(s)) if text.is_empty() => text = s,
+            Some(Value::String(s)) => text.push_str(&s),
+            _ => {}
+        }
+    }
+    text
+}
+
+fn parse_anthropic(mut v: Value) -> Option<LlmResponse> {
+    let Value::Array(parts) = v.get_mut("content")?.take() else {
+        return None;
+    };
+    let text = joined(parts);
+    let usage = &v["usage"];
     let stop_reason = match v.get("stop_reason").and_then(Value::as_str) {
         Some("end_turn" | "stop_sequence") => LlmStopReason::EndTurn,
         Some("max_tokens") => LlmStopReason::MaxTokens,
@@ -359,34 +382,31 @@ fn parse_anthropic(v: &Value) -> Option<LlmResponse> {
     Some(LlmResponse {
         text,
         usage: LlmUsage {
-            input_tokens: u32_at(&usage, "input_tokens"),
-            output_tokens: u32_at(&usage, "output_tokens"),
+            input_tokens: u32_at(usage, "input_tokens"),
+            output_tokens: u32_at(usage, "output_tokens"),
         },
         stop_reason,
     })
 }
 
-fn parse_openai(v: &Value) -> Option<LlmResponse> {
-    let choice = v.get("choices")?.as_array()?.first()?;
-    let message = choice.get("message")?;
+fn parse_openai(mut v: Value) -> Option<LlmResponse> {
+    let choices = v.get_mut("choices")?.as_array_mut()?;
+    let mut choice = choices.first_mut()?.take();
+    let message = choice.get_mut("message")?;
     // A refusal comes with `finish_reason: "stop"` and no content: only this field tells it from an
     // empty answer. Its wording is for the user of a chat, not an answer, so it is not returned.
     let refused = message
         .get("refusal")
         .and_then(Value::as_str)
         .is_some_and(|r| !r.is_empty());
-    let text = match message.get("content") {
+    let text = match message.get_mut("content").map(Value::take) {
         None | Some(Value::Null) => String::new(),
-        Some(Value::String(s)) => s.clone(),
+        Some(Value::String(s)) => s,
         // Some gateways answer in parts, as requests may be written.
-        Some(Value::Array(parts)) => parts
-            .iter()
-            .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
-            .filter_map(|p| p.get("text").and_then(Value::as_str))
-            .collect(),
+        Some(Value::Array(parts)) => joined(parts),
         Some(_) => return None,
     };
-    let usage = v.get("usage").cloned().unwrap_or(Value::Null);
+    let usage = &v["usage"];
     // Some compatible servers leave the reason out of a complete answer.
     let stop_reason = match choice.get("finish_reason").and_then(Value::as_str) {
         _ if refused => LlmStopReason::Refusal,
@@ -398,8 +418,8 @@ fn parse_openai(v: &Value) -> Option<LlmResponse> {
     Some(LlmResponse {
         text,
         usage: LlmUsage {
-            input_tokens: u32_at(&usage, "prompt_tokens"),
-            output_tokens: u32_at(&usage, "completion_tokens"),
+            input_tokens: u32_at(usage, "prompt_tokens"),
+            output_tokens: u32_at(usage, "completion_tokens"),
         },
         stop_reason,
     })
@@ -444,7 +464,8 @@ impl LlmPort for HttpLlm {
                 "last message must be from the user",
             ));
         }
-        if request.prompt_chars() > MAX_PROMPT_CHARS {
+        let prompt_chars = request.prompt_chars();
+        if prompt_chars > MAX_PROMPT_CHARS {
             return Err(LlmError::InvalidRequest("prompt too large"));
         }
         let Ok(_permit) = self.permits.clone().try_acquire_owned() else {
@@ -452,8 +473,10 @@ impl LlmPort for HttpLlm {
             return Err(LlmError::Busy);
         };
 
-        let (url, body) = self.build_call(&request);
+        let (url, body) = self.call(request);
         let bytes = serde_json::to_vec(&body).map_err(|_| LlmError::InvalidRequest("encode"))?;
+        // A call can last minutes: only the encoded prompt stays in memory meanwhile.
+        drop(body);
         let key = self.cfg.api_key.expose();
         let mut call = self
             .egress
@@ -517,8 +540,8 @@ impl LlmPort for HttpLlm {
         let parsed = body
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .and_then(|v| match self.cfg.provider {
-                Provider::Anthropic => parse_anthropic(&v),
-                Provider::OpenAiCompatible => parse_openai(&v),
+                Provider::Anthropic => parse_anthropic(v),
+                Provider::OpenAiCompatible => parse_openai(v),
             });
         let Some(out) = parsed else {
             tracing::warn!(provider, status, latency_ms, "llm answer unreadable");
@@ -527,7 +550,7 @@ impl LlmPort for HttpLlm {
         tracing::info!(
             provider,
             latency_ms,
-            prompt_chars = request.prompt_chars(),
+            prompt_chars,
             input_tokens = out.usage.input_tokens,
             output_tokens = out.usage.output_tokens,
             "llm completion"
@@ -657,6 +680,52 @@ mod tests {
     }
 
     #[test]
+    fn the_whole_body_of_each_provider() {
+        let schema = json!({"type": "object"});
+        let mut r = LlmRequest::new(
+            "Be brief.",
+            vec![
+                LlmMessage::user("Hi \"there\"\n"),
+                LlmMessage::assistant("Yes?"),
+                LlmMessage::user("\u{633}\u{644}\u{627}\u{645}"),
+            ],
+            300,
+        );
+        r.temperature = Some(0.5);
+        r.response_format = Some(schema.clone());
+        let turns = [
+            json!({"role": "user", "content": "Hi \"there\"\n"}),
+            json!({"role": "assistant", "content": "Yes?"}),
+            json!({"role": "user", "content": "\u{633}\u{644}\u{627}\u{645}"}),
+        ];
+        assert_eq!(
+            anthropic_body("m", Some("low"), r.clone()),
+            json!({
+                "model": "m", "max_tokens": 300, "system": "Be brief.", "messages": turns,
+                "output_config": {
+                    "effort": "low", "format": {"type": "json_schema", "schema": schema}
+                }
+            })
+        );
+        let mut all = vec![json!({"role": "system", "content": "Be brief."})];
+        all.extend(turns);
+        assert_eq!(
+            openai_body("m", TokenField::MaxTokens, r),
+            json!({
+                "model": "m", "max_tokens": 300, "temperature": 0.5, "messages": all,
+                "response_format": {"type": "json_schema", "json_schema": {
+                    "name": "response", "schema": schema, "strict": true
+                }}
+            })
+        );
+        let bare = LlmRequest::new("", vec![LlmMessage::user("x")], 1);
+        assert_eq!(
+            anthropic_body("m", None, bare),
+            json!({"model": "m", "max_tokens": 1, "messages": [{"role": "user", "content": "x"}]})
+        );
+    }
+
+    #[test]
     fn the_token_field_is_a_setting_of_openai_compatible_servers() {
         let with = |provider, field| {
             LlmConfig::from_lookup(lookup(&[
@@ -679,7 +748,7 @@ mod tests {
             ),
         ] {
             let c = with("openai_compatible", field).unwrap().unwrap();
-            let body = openai_body(&c.model, c.token_field, &request);
+            let body = openai_body(&c.model, c.token_field, request.clone());
             assert_eq!(body[sent], 300, "{field}");
             assert!(body.get(absent).is_none(), "{field}");
             let warm = body.get("temperature").is_some();
