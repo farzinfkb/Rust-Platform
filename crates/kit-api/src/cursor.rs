@@ -15,6 +15,8 @@ use uuid::Uuid;
 
 const VERSION: u8 = 1;
 const LEN: usize = 1 + 8 + 16;
+/// Length of the text: base64 without padding.
+const TEXT_LEN: usize = (LEN * 4).div_ceil(3);
 
 /// Whether `at` lies in the years 1 to 9999. RFC 3339 text and a forged cursor can carry instants
 /// far outside, which Postgres refuses with an error: check every caller-supplied time with this
@@ -64,6 +66,9 @@ impl Cursor {
     /// 422 `field_invalid` on `cursor` for anything that is not a cursor this API issued.
     pub fn decode(s: &str) -> Result<Cursor, ApiError> {
         let bad = || ApiError::validation().field("cursor", "field_invalid");
+        if s.len() != TEXT_LEN {
+            return Err(bad());
+        }
         let b = URL_SAFE_NO_PAD.decode(s).map_err(|_| bad())?;
         let b: [u8; LEN] = b.try_into().map_err(|_| bad())?;
         if b[0] != VERSION {

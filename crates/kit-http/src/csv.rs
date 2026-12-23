@@ -84,11 +84,18 @@ impl Sink {
     /// Adds one row of already-escaped cells. `false` means the client went away or stopped
     /// reading ([`SEND_TIMEOUT`]): stop.
     pub async fn row(&mut self, cells: &[String]) -> bool {
-        self.buf.push_str(&cells.join(","));
+        for (i, cell) in cells.iter().enumerate() {
+            if i > 0 {
+                self.buf.push(',');
+            }
+            self.buf.push_str(cell);
+        }
         self.buf.push_str("\r\n");
         self.rows += 1;
         if self.buf.len() >= CHUNK {
-            let chunk = std::mem::take(&mut self.buf).into_bytes();
+            // The next chunk grows to about this size: ask for it once.
+            let next = String::with_capacity(self.buf.len());
+            let chunk = std::mem::replace(&mut self.buf, next).into_bytes();
             return self.send(Ok(chunk)).await;
         }
         !self.broken

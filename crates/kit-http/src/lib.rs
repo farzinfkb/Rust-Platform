@@ -124,8 +124,8 @@ impl ApiError {
 
     /// Logs `error` under the message `what` and returns [`internal`](Self::internal): for faults the
     /// client can do nothing about. Pass a fixed `what` that names the module, for example
-    /// `"orders database error"`, and an `error` whose text holds no personal data. (The text of an sqlx
-    /// error leaves out the detail line of Postgres, which repeats values of the row.)
+    /// `"orders database error"`, and an `error` whose text holds no personal data; an sqlx error goes in
+    /// as `kit_db::Redacted(&e)`.
     ///
     /// ```
     /// use kit_http::ApiError;
@@ -197,17 +197,12 @@ impl std::error::Error for ApiError {}
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let locale = i18n::current();
-        let message = i18n::lookup(self.code, locale).map_or(self.message.clone(), str::to_owned);
+        let translate = |text: String| i18n::lookup(&text, locale).map_or(text, str::to_owned);
+        let message = i18n::lookup(self.code, locale).map_or(self.message, str::to_owned);
         let fields: BTreeMap<String, Vec<String>> = self
             .fields
-            .iter()
-            .map(|(k, v)| {
-                let v = v
-                    .iter()
-                    .map(|m| i18n::lookup(m, locale).map_or(m.clone(), str::to_owned))
-                    .collect();
-                (k.clone(), v)
-            })
+            .into_iter()
+            .map(|(k, v)| (k, v.into_iter().map(translate).collect()))
             .collect();
         let body = Envelope {
             error: Body {

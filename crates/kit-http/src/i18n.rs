@@ -38,30 +38,29 @@ impl Locale {
 
     /// Picks the first supported language from an `Accept-Language` header value.
     pub fn negotiate(header: &str) -> Self {
-        let mut langs: Vec<(f32, &str)> = header
-            .split(',')
-            .filter_map(|part| {
-                let mut it = part.trim().split(';');
-                let tag = it.next()?.trim();
-                let q: f32 = match it.find_map(|p| p.trim().strip_prefix("q=")) {
-                    Some(q) => q.parse().ok()?,
-                    None => 1.0,
-                };
-                // RFC 9110: `q=0` means "not acceptable"; NaN and values above 1 are malformed.
-                (q > 0.0 && q <= 1.0).then_some((q, tag))
-            })
-            .collect();
-        langs.sort_by(|a, b| b.0.total_cmp(&a.0));
-        for (_, tag) in langs {
-            let primary = tag.split('-').next().unwrap_or("").to_ascii_lowercase();
-            match primary.as_str() {
-                "fa" => return Locale::Fa,
-                "ar" => return Locale::Ar,
-                "en" => return Locale::En,
-                _ => {}
+        let mut best = (0.0, Locale::Fa);
+        for part in header.split(',') {
+            let mut params = part.split(';').map(str::trim);
+            let Some(locale) = params.next().and_then(Self::of_tag) else {
+                continue;
+            };
+            let q = params.find_map(|p| p.strip_prefix("q=").or_else(|| p.strip_prefix("Q=")));
+            // RFC 9110: `q=0` means "not acceptable"; NaN and values above 1 are malformed.
+            let q: f32 = q.map_or(Ok(1.0), str::parse).unwrap_or(0.0);
+            // Of equals the first one counts.
+            if q <= 1.0 && q > best.0 {
+                best = (q, locale);
             }
         }
-        Locale::Fa
+        best.1
+    }
+
+    /// The locale of a language tag such as `en-US`, if it is one of the three.
+    fn of_tag(tag: &str) -> Option<Self> {
+        let primary = tag.split('-').next()?;
+        [Locale::Fa, Locale::Ar, Locale::En]
+            .into_iter()
+            .find(|l| primary.eq_ignore_ascii_case(l.code()))
     }
 }
 
@@ -313,6 +312,10 @@ mod tests {
         assert_eq!(Locale::negotiate("ar;q=0, en;q=0.1"), Locale::En);
         assert_eq!(Locale::negotiate("ar;q=NaN, en;q=0.1"), Locale::En);
         assert_eq!(Locale::negotiate("ar;q=7, en;q=0.1"), Locale::En);
+        assert_eq!(Locale::negotiate("ar;Q=0.2, en;Q=0.3"), Locale::En);
+        // Of equals the first one counts, and a tag that only starts like one of the three is another language.
+        assert_eq!(Locale::negotiate("en, ar"), Locale::En);
+        assert_eq!(Locale::negotiate("enm, ar"), Locale::Ar);
         assert_eq!(Locale::negotiate(""), Locale::Fa);
     }
 }
