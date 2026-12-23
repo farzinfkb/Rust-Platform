@@ -143,9 +143,22 @@ echo "== private names"
 # appears in no file and no commit message.
 if [[ -z "${PLATFORM_PRIVATE_NAMES:-}" ]]; then
   echo "skipped (PLATFORM_PRIVATE_NAMES is not set)"
-elif git grep -niE --untracked -e "$PLATFORM_PRIVATE_NAMES" \
-    || git log --format='%h%n%B' HEAD | grep -iE "$PLATFORM_PRIVATE_NAMES"; then
-  echo "a private name in a file or commit message"; exit 1
+else
+  # File contents, file paths, commit messages. 0 is a match, 1 none, anything else a bad expression.
+  names=$PLATFORM_PRIVATE_NAMES
+  for where in contents paths messages; do
+    rc=0
+    case $where in
+      contents) git grep -niE --untracked -e "$names" || rc=$? ;;
+      paths) git ls-files --cached --others --exclude-standard | grep -iE -e "$names" || rc=$? ;;
+      messages) git log --format='%h%n%B' HEAD | grep -iE -e "$names" || rc=$? ;;
+    esac
+    case $rc in
+      0) echo "a private name in the $where"; exit 1 ;;
+      1) ;;
+      *) echo "PLATFORM_PRIVATE_NAMES is not a valid expression"; exit 1 ;;
+    esac
+  done
 fi
 
 # --locked: what is tested is what Cargo.lock pins. Consumers build without it: pointing them at
