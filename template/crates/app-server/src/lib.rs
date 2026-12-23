@@ -94,7 +94,7 @@ async fn readyz(State(s): State<AppState>) -> Result<Json<Health>, ApiError> {
     let check = kit_db::sqlx::query("SELECT 1").execute(s.db.pool());
     match tokio::time::timeout(READY_WITHIN, check).await {
         Ok(Ok(_)) => return Ok(Json(Health { status: "ok" })),
-        Ok(Err(e)) => tracing::error!(error = %e, "readiness check failed"),
+        Ok(Err(e)) => tracing::error!(error = %kit_db::Redacted(&e), "readiness check failed"),
         Err(_) => tracing::error!("readiness check timed out"),
     }
     Err(ApiError::internal())

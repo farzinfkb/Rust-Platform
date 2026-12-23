@@ -21,6 +21,43 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 
 - The database errors that `mod-auth`, `mod-inbox`, `mod-media`, `mod-notify` and `mod-settings` log, and the
   port errors of `mod-media`, have the target `kit_http`; the message still names the module. Check log filters that go by target.
+- Database errors in logs and in `last_error` of a job are redacted: the SQLSTATE, the constraint and the
+  table instead of the message of the server (`kit_db::Redacted`, also for hosts).
+- `kit-db`: the pool asks the server whether a connection still works only when it was idle for over a
+  second, not before every use. A single statement then waits for one round trip instead of two. A connection
+  that broke within its last second fails the statement it is taken for.
+- `mod-auth`: a signed-in request finds its session, or its API token, and the permissions with one statement
+  on one connection; it was two of each. The limits on codes, second factors, passkeys and the Google
+  callback count per client and, for IPv6, per network, like the other sign-in limits.
+- `kit-http`, `kit-metrics`: `JsonBody` copies neither the headers nor the body, `localize` allocates nothing
+  and `Metrics::layer` does not copy the route. Bounds in `crates/kit-api/tests/allocations.rs`.
+- `kit-jobs`: expired leases are reclaimed in batches of 1,000, and two workers do not wait for each other's.
+- `kit-egress`: `Secret` is wiped from memory when dropped. `BodyError::Read` holds no URL.
+- `mod-inbox`: reads of a broadcast are counted per connection instead of in one row, so its readers do not wait
+  for each other (migration 6). SQL of your own that reads `inbox.broadcasts.read_count` adds the sum of
+  `inbox.broadcast_read_counts.reads`. While the previous release still runs, it shows too few reads. Marking
+  something read twice writes and announces nothing; the first time takes one statement more. The staff list adds
+  up at most 1,024 counters for each broadcast of the page, 73 ms for a page of 100 with all of them in use.
+- `mod-notify`: account erasures do not wait while the audience of a campaign is read and stored. Messages that
+  a stopped run had handed over are settled when the next run starts, not after an hour. Preferences are
+  saved with one statement. `Kavenegar::lookup` answers `Unreachable` for a 429 that is not JSON of the API.
+- `mod-media`: renditions are made from the widest down, each from the one before; the job of a large
+  image took 32.0 s where it took 64.3, that of a smaller one 29.5 s instead of 36.4. No lock or connection is
+  held while files are removed from storage. When a process stops in the middle of a removal, `variants_sweep`
+  has the renditions made again an hour later; a file that storage refused to remove goes with the next run for
+  the image or with its purge (migration 12). An ISO media file is accepted as an image only if it names an
+  image brand.
+- `mod-backup`: a part is in memory once while it is sent, not twice. A run that is dropped is recorded as
+  `interrupted` at once. An empty `BACKUP_PG_DUMP` or `BACKUP_TMP_DIR` means the default; the latter used to
+  mean the working directory.
+- `mod-audit`: the CSV export reads each row of a source once; six sources of 1,000 rows take 18 reads, it was
+  72. Records that `HttpLog::shutdown` could not write in time count in `HttpLog::failed`. The `status`
+  filter takes a class in capitals too (`5XX`).
+- `mod-settings`: `GET /settings/public` reads every `If-None-Match` line, and a weak tag matches on either
+  side. On read routes a `UserDirectoryPort` is called outside a transaction.
+- `kit-tsgen`: a `$ref` is percent-decoded before it is split (RFC 6901): `%2F` separates, and a slash in the
+  name of a component is written `~1`.
+- `kit-llm`: the prompt and the answer are moved, not copied.
 - Cryptography libraries: `argon2` 0.6, `sha2` 0.11, `sha1` 0.11, `hmac` 0.13, `hkdf` 0.13,
   `chacha20poly1305` 0.11, `getrandom` 0.4. Stored password hashes, sealed values and signatures stay
   valid, and new ones have the same form.
