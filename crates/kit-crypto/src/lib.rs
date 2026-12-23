@@ -187,6 +187,14 @@ mod tests {
             .collect()
     }
 
+    /// Does not compile without the `zeroize` feature of the cipher, which is not on by default.
+    #[test]
+    fn the_cipher_wipes_its_copy_of_the_key() {
+        fn wiped<T: ZeroizeOnDrop>() {}
+        wiped::<ChaCha20Poly1305>();
+        wiped::<Key>();
+    }
+
     /// RFC 8439 §2.8.2.
     #[test]
     fn rfc8439_aead_vector() {

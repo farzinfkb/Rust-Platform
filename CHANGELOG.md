@@ -19,8 +19,8 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 
 **Changed:**
 
-- The database errors that `mod-auth`, `mod-inbox`, `mod-media`, `mod-notify` and `mod-settings` log have the
-  target `kit_http`; the message still names the module. Check log filters that go by target.
+- The database errors that `mod-auth`, `mod-inbox`, `mod-media`, `mod-notify` and `mod-settings` log, and the
+  port errors of `mod-media`, have the target `kit_http`; the message still names the module. Check log filters that go by target.
 - Cryptography libraries: `argon2` 0.6, `sha2` 0.11, `sha1` 0.11, `hmac` 0.13, `hkdf` 0.13,
   `chacha20poly1305` 0.11, `getrandom` 0.4. Stored password hashes, sealed values and signatures stay
   valid, and new ones have the same form.

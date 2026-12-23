@@ -87,7 +87,8 @@ impl Caller {
     ///
     /// # Errors
     ///
-    /// 401 `not_authenticated` for an anonymous caller, which only [`Access::Public`] routes let in.
+    /// 401 `not_authenticated` for an anonymous caller, which only [`Access::Public`] routes let in, and when
+    /// the auth layer set a [`Principal::user_id`] that is no UUID.
     pub fn user(&self) -> Result<Uuid, ApiError> {
         self.user.ok_or_else(|| {
             ApiError::new(
@@ -203,7 +204,11 @@ mod tests {
         assert_eq!(signed_in.user().expect("signed in"), id);
         assert!(signed_in.has("orders.edit") && !signed_in.has("orders"));
         assert_eq!(signed_in.permissions().len(), 1);
-        for nobody in [None, Some(Principal::default())] {
+        let no_uuid = Principal {
+            user_id: Some("7".to_owned()),
+            ..Principal::default()
+        };
+        for nobody in [None, Some(Principal::default()), Some(no_uuid)] {
             let e = caller(nobody).await.user().expect_err("anonymous");
             assert_eq!(
                 (e.status, e.code),
