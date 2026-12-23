@@ -10,7 +10,8 @@
 //! * [`archive_done`] is the retention hook (data is never deleted, only moved).
 //!
 //! The SQL lives in `migrations/` ([`MIGRATION_SQL`], [`MIGRATION_2_SQL`], [`MIGRATION_3_SQL`], in
-//! this order); it is idempotent and creates schema `kit_jobs`.
+//! this order), creates schema `kit_jobs` and is idempotent. A runner of your own still applies each file
+//! once: the third drops an index of the first, which a repeat of all three would build again.
 
 mod job;
 mod retention;
@@ -42,11 +43,25 @@ pub const MIGRATION_2_SQL: &str = include_str!("../migrations/0002_indexes.sql")
 /// index that nothing reads any more. It locks the table for a moment, without reading it.
 pub const MIGRATION_3_SQL: &str = include_str!("../migrations/0003_claim_upkeep.sql");
 
-/// Applies all migrations in order. Convenience for tests and standalone use; a
-/// host app will normally register the SQL with its own migration runner instead.
+/// Applies the migrations that are missing, in order; with none missing it locks nothing, so an app can
+/// call it at every start.
 pub async fn migrate(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
-    sqlx::raw_sql(MIGRATION_SQL).execute(pool).await?;
-    sqlx::raw_sql(MIGRATION_2_SQL).execute(pool).await?;
-    sqlx::raw_sql(MIGRATION_3_SQL).execute(pool).await?;
+    // The catalog tells: these migrations have no record of their own.
+    let (second, third): (bool, bool) = sqlx::query_as(
+        "SELECT to_regclass('kit_jobs.jobs_due_idx') IS NOT NULL,
+                to_regclass('kit_jobs.jobs_claim_idx') IS NULL
+                AND EXISTS (SELECT 1 FROM pg_class
+                             WHERE oid = to_regclass('kit_jobs.jobs')
+                               AND 'autovacuum_vacuum_threshold=1000' = ANY (reloptions))",
+    )
+    .fetch_one(pool)
+    .await?;
+    if !second {
+        sqlx::raw_sql(MIGRATION_SQL).execute(pool).await?;
+        sqlx::raw_sql(MIGRATION_2_SQL).execute(pool).await?;
+    }
+    if !third {
+        sqlx::raw_sql(MIGRATION_3_SQL).execute(pool).await?;
+    }
     Ok(())
 }

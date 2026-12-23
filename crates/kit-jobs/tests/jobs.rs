@@ -794,3 +794,41 @@ async fn only_the_first_waiting_job_of_the_kind_is_made_due() {
     assert!(!kit_jobs::run_next(&db.pool, "encode").await.unwrap());
     db.drop_db().await;
 }
+
+#[tokio::test]
+async fn migrating_again_does_not_lock_the_table_and_completes_an_older_schema() {
+    let db = TestDb::new().await;
+    let mut busy = db.pool.begin().await.unwrap();
+    // Conflicts with an index build and with a change of the settings.
+    sqlx::query("LOCK TABLE kit_jobs.jobs IN SHARE UPDATE EXCLUSIVE MODE")
+        .execute(&mut *busy)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), kit_jobs::migrate(&db.pool))
+        .await
+        .expect("waits for no lock")
+        .unwrap();
+    busy.rollback().await.unwrap();
+
+    // As the second migration left it.
+    sqlx::raw_sql(
+        "ALTER TABLE kit_jobs.jobs RESET (autovacuum_vacuum_scale_factor, autovacuum_vacuum_threshold)",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(kit_jobs::MIGRATION_SQL)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    kit_jobs::migrate(&db.pool).await.unwrap();
+    let (old_index, options): (bool, i32) = sqlx::query_as(
+        "SELECT to_regclass('kit_jobs.jobs_claim_idx') IS NOT NULL,
+                (SELECT cardinality(reloptions) FROM pg_class WHERE oid = 'kit_jobs.jobs'::regclass)",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!((old_index, options), (false, 2));
+    db.drop_db().await;
+}
