@@ -27,7 +27,7 @@ kit-http = { path = "../kit-http" }
 kit-jobs = { path = "../kit-jobs" }
 ports = { path = "../ports" }
 chrono = { version = "0.4", features = ["serde"] }
-argon2 = "0.5"
+argon2 = "0.6"
 hmac = "0.12"
 sha1 = "0.10"
 sha2 = "0.10"
