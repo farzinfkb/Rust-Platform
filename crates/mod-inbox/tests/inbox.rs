@@ -2272,6 +2272,121 @@ async fn read_counts_follow_new_reads_only_and_survive_concurrent_read_alls() {
     );
 }
 
+/// Nobody who reads or edits a broadcast waits for somebody else whose read is not committed yet.
+#[tokio::test]
+async fn readers_of_one_broadcast_do_not_wait_for_each_other() {
+    let t = db().await;
+    let ids = [
+        broadcast(&t, plain("all", "First")).await,
+        broadcast(&t, plain("all", "Second")).await,
+    ];
+    // Another reader of both, whose transaction stays open.
+    let mut slow = t.db().pool().begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO inbox.broadcast_reads (broadcast_id, user_id)
+         SELECT id, gen_random_uuid() FROM inbox.broadcasts",
+    )
+    .execute(&mut *slow)
+    .await
+    .unwrap();
+    let reads = futures_util::future::join_all((1..=20u128).map(|n| {
+        let app = app(&t, uid(n));
+        let one = format!("/api/v1/notifications/{}/read", ids[0]);
+        async move {
+            for uri in [one.as_str(), "/api/v1/notifications/read-all"] {
+                let (st, v) = call(&app, "POST", uri, None).await;
+                assert_eq!(st, StatusCode::OK, "{v}");
+            }
+        }
+    }));
+    let limit = std::time::Duration::from_secs(20);
+    tokio::time::timeout(limit, reads)
+        .await
+        .expect("the readers wait for the open transaction");
+    let uri = format!("{BASE}/{}", ids[0]);
+    let edit = async { send(&staff(&t), "PATCH", &uri, Some(json!({"body": "New"}))).await };
+    let (st, v) = tokio::time::timeout(limit, edit)
+        .await
+        .expect("the edit waits for the open transaction");
+    assert_eq!((st, &v["read_count"]), (StatusCode::OK, &json!(20)));
+
+    let counts = |n| ["First", "Second"].map(|t| (t.to_owned(), n));
+    assert_eq!(read_counts(&t).await, counts(20));
+    slow.commit().await.unwrap();
+    assert_eq!(read_counts(&t).await, counts(21));
+}
+
+/// Marking again what is read already writes nothing and announces nothing.
+#[tokio::test]
+async fn a_repeated_read_is_silent() {
+    let t = db().await;
+    let user = uid(1);
+    invoice_paid(&t, user, 1, "10000").await;
+    broadcast(&t, plain("all", "News")).await;
+    let app = app(&t, user);
+    let (_, list) = call(&app, "GET", "/api/v1/notifications", None).await;
+    let uris: Vec<String> = list["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| format!("/api/v1/notifications/{}/read", n["id"].as_str().unwrap()))
+        .chain(["/api/v1/notifications/read-all".to_owned()])
+        .collect();
+    assert_eq!(uris.len(), 3);
+    let mut listener = sqlx::postgres::PgListener::connect_with(t.db().pool())
+        .await
+        .unwrap();
+    listener.listen("inbox_changed").await.unwrap();
+    let versions = "SELECT string_agg(xmin::text || ctid::text, ',') FROM inbox.notifications";
+    let mut stored: Vec<String> = Vec::new();
+    for _ in 0..2 {
+        for uri in &uris {
+            let (st, v) = call(&app, "POST", uri, None).await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+        }
+        stored.push(
+            sqlx::query_scalar(versions)
+                .fetch_one(t.db().pool())
+                .await
+                .unwrap(),
+        );
+    }
+    assert_eq!(stored[0], stored[1]);
+    // Sent last, so everything announced before has arrived.
+    exec(&t, "SELECT pg_notify('inbox_changed', 'end')")
+        .await
+        .unwrap();
+    let mut heard = Vec::new();
+    while heard.last().is_none_or(|p| p != "end") {
+        heard.push(listener.recv().await.unwrap().payload().to_owned());
+    }
+    let own = format!("u:{user}");
+    assert_eq!(heard, [own.as_str(), own.as_str(), "end"]);
+}
+
+/// Reads counted before the slots existed stay in the total.
+#[tokio::test]
+async fn reads_from_before_the_slots_are_kept() {
+    let before = kit_db::ModuleMigrations::new("inbox", mod_inbox::MIGRATIONS.items.split_at(5).0);
+    let t = TestDb::new(&[&before]).await;
+    exec(
+        &t,
+        "INSERT INTO inbox.broadcasts (id, audience, title, body, created_by)
+         VALUES (gen_random_uuid(), 'all', 'News', 'B', gen_random_uuid())",
+    )
+    .await
+    .unwrap();
+    let read = "INSERT INTO inbox.broadcast_reads (broadcast_id, user_id)
+                SELECT id, gen_random_uuid() FROM inbox.broadcasts, generate_series(1, 3)";
+    exec(&t, read).await.unwrap();
+    kit_db::migrate(t.db(), &[&mod_inbox::MIGRATIONS])
+        .await
+        .unwrap();
+    assert_eq!(read_counts(&t).await, [("News".to_owned(), 3)]);
+    exec(&t, read).await.unwrap();
+    assert_eq!(read_counts(&t).await, [("News".to_owned(), 6)]);
+}
+
 #[tokio::test]
 async fn existing_reads_are_counted_by_the_migration() {
     let before = kit_db::ModuleMigrations::new("inbox", mod_inbox::MIGRATIONS.items.split_at(4).0);

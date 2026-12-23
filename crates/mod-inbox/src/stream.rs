@@ -234,7 +234,7 @@ impl<C> Inbox<C> {
     {
         let first = connect(self.db().pool()).await;
         if let Err(e) = &first {
-            tracing::warn!(error = %e, "inbox listener could not connect; retrying");
+            tracing::warn!(error = %kit_db::Redacted(e), "inbox listener could not connect; retrying");
         }
         let hub = Arc::clone(&self.hub);
         let pool = self.db().pool().clone();
@@ -283,7 +283,7 @@ async fn listen_loop(
                     l
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "inbox listener reconnect failed");
+                    tracing::warn!(error = %kit_db::Redacted(&e), "inbox listener reconnect failed");
                     tokio::time::sleep(delay).await;
                     delay = (delay * 2).min(Duration::from_secs(30));
                     continue;
@@ -310,7 +310,7 @@ async fn listen_loop(
                     break;
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "inbox listener lost its connection");
+                    tracing::warn!(error = %kit_db::Redacted(&e), "inbox listener lost its connection");
                     break;
                 }
             }
@@ -363,7 +363,7 @@ async fn boundary_loop(pool: &sqlx::PgPool, hub: &Hub) {
                 }
             }
             Err(e) => {
-                tracing::warn!(error = %e, "inbox broadcast schedule lookup failed");
+                tracing::warn!(error = %kit_db::Redacted(&e), "inbox broadcast schedule lookup failed");
                 BOUNDARY_RETRY
             }
         };
