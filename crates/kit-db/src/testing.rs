@@ -102,6 +102,39 @@ impl TestDb {
         panic!("fewer than {n} statements wait for a lock");
     }
 
+    /// Vacuums and analyzes `table` until every page of it counts as visible to all. One `VACUUM` is not
+    /// always enough: a connection that opens at that moment, to any database of the server, holds it
+    /// back, and a test of a query plan would then see a scan that no settled table gets.
+    ///
+    /// # Panics
+    ///
+    /// After 60 seconds, or if the table cannot be vacuumed.
+    #[allow(
+        clippy::expect_used,
+        clippy::panic,
+        reason = "test helper: failing is a panic"
+    )]
+    pub async fn vacuum(&self, table: &str) {
+        for _ in 0..600 {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("VACUUM (ANALYZE) {table}")))
+                .execute(self.db().pool())
+                .await
+                .expect("vacuum");
+            let settled: bool = sqlx::query_scalar(
+                "SELECT relallvisible >= relpages FROM pg_class WHERE oid = $1::text::regclass",
+            )
+            .bind(table)
+            .fetch_one(self.db().pool())
+            .await
+            .expect("pg_class");
+            if settled {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("something keeps {table} from being vacuumed");
+    }
+
     /// Unique database name.
     #[must_use]
     pub fn name(&self) -> &str {

@@ -446,10 +446,7 @@ mod tests {
         .execute(t.db().pool())
         .await
         .unwrap();
-        sqlx::query("VACUUM (ANALYZE) inbox.notifications")
-            .execute(t.db().pool())
-            .await
-            .unwrap();
+        t.vacuum("inbox.notifications").await;
 
         let p = plan(&t, &count_sql(None), user, None).await;
         assert!(
