@@ -283,7 +283,7 @@ that reads wait too. Nothing here was timed on production data.
   `session_days` from the sign-in: somebody who used the site every day was signed out after that time. An
   unused session still ends after `session_days`, on the server. Names of invisible characters only, and
   the marks that change the direction of the text, are refused. A first Google sign-in on two devices at the
-  same moment works on both. The OpenAPI document names the 404 of `revokeMySession` and `deleteMySession`, and
+  same moment works on both, and one beside a link of the same Google account adds no second e-mail. The OpenAPI document names the 404 of `revokeMySession` and `deleteMySession`, and
   the 401 and 404 of `telegramWebhook`.
 - `kit-jobs`: after a slow claim the lease is renewed in time; a healthy job was stopped. `mod-inbox`: a stream that
   waits for the database ends at a shutdown too.

@@ -127,6 +127,11 @@ impl Env {
             .iter()
             .map(|v| v.to_str().expect("ascii").to_owned())
             .collect();
+        // Every session here is one of staff: its cookie lasts as long as such a session ever can.
+        let seven_days = format!("Max-Age={};", 7 * 86_400);
+        for c in set.iter().filter(|c| c.starts_with("sessionid=")) {
+            assert!(c.contains(&seven_days), "{c}");
+        }
         let bytes = body.collect().await.expect("body").to_bytes();
         let v = if bytes.is_empty() {
             Value::Null

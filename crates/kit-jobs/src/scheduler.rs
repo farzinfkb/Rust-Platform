@@ -210,7 +210,7 @@ impl Scheduler {
 
     /// Attempts for every tick of the task added last (at least 1); nothing without a task. A rare task
     /// needs more of them than the default: with the default backoff its 5 end after about a minute,
-    /// 10 after 40 to 85 minutes.
+    /// 10 after 21 to 43 minutes, plus the time the attempts take.
     ///
     /// ```
     /// # fn tasks(pool: sqlx::PgPool) -> Result<kit_jobs::Scheduler, kit_jobs::ScheduleError> {

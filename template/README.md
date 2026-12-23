@@ -16,6 +16,10 @@ source is open under the same [`LICENSE`](../LICENSE) once others use it.
    migrations to `MIGRATIONS`, and call `kit_http::i18n::register(<module>::MESSAGES)` once at startup
    for each that has `MESSAGES` (`mod-audit` and `mod-backup` have none): without it callers read error codes or English instead of text in their language.
 
+The app and its tests need PostgreSQL at `DATABASE_URL`. Without that variable, `APP_DEV=1` and the tests use
+`postgres://app:app_dev@127.0.0.1:5432/app_dev`; copy `scripts/dev-db` or `docker-compose.yml` from the platform
+to create it.
+
 Run locally: `APP_DEV=1 cargo run -p app-server` (API on 127.0.0.1:8080, `APP_LISTEN` to override).
 `/metrics` answers 503 until `APP_METRICS_TOKEN` is set; the scraper sends it as
 `Authorization: Bearer <token>`.

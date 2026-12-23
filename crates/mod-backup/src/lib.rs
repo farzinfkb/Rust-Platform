@@ -74,7 +74,7 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
 pub const BACKUP_JOB: &str = "backup.run";
 
 /// Attempts to give the scheduled job: with the default backoff of `kit-jobs` a run then outlasts an
-/// outage of Telegram or the network of about 40 minutes. The default of 5 gives up after about 3, and
+/// outage of Telegram or the network of at least 20 minutes, 40 at best. The default of 5 gives up after about 3, and
 /// the day has no backup.
 pub const BACKUP_ATTEMPTS: i32 = 10;
 

@@ -1548,6 +1548,31 @@ async fn a_first_sign_in_on_two_devices_at_once_shares_the_account() {
 }
 
 #[tokio::test]
+async fn a_sign_in_beside_a_link_adds_no_email_to_the_account() {
+    let e = env().await;
+    let owner = customer(&e, "bar@example.com", "active").await;
+    // The link of another device, not committed yet.
+    let mut tx = e.db.db().pool().begin().await.expect("tx");
+    kit_db::sqlx::query(
+        "INSERT INTO auth.identities (id, user_id, kind, value, verified_at)
+         VALUES (gen_random_uuid(), $1, 'google', 'sub-both', now())",
+    )
+    .bind(owner)
+    .execute(&mut *tx)
+    .await
+    .expect("link");
+    let mut here = Client::default();
+    let commit = async {
+        e.db.wait_for_locks(1).await;
+        tx.commit().await.expect("commit");
+    };
+    let (answer, ()) = tokio::join!(login(&e, &mut here, "sub-both", "foo@example.com"), commit);
+    assert_signed_in(&answer);
+    assert_eq!(user_for(&e, "email", "foo@example.com").await, None);
+    assert_eq!(count(&e, "SELECT count(*) FROM auth.users").await, 1);
+}
+
+#[tokio::test]
 async fn link_rules() {
     let e = env().await;
     let ana = customer(&e, "ana@example.com", "active").await;

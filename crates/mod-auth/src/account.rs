@@ -43,25 +43,26 @@ pub(crate) async fn is_staff(
 }
 
 /// The active user owning identity (`kind`, `value`), creating user + identity + customer role
-/// when none exists. `Ok(None)` means the account exists but is blocked or deleted. The user row
+/// when none exists, and whether it was created now. `Ok(None)` means the account exists but is blocked or deleted. The user row
 /// stays locked until the caller commits, so the session it opens cannot outlive a block.
 pub(crate) async fn find_or_create_customer(
     conn: &mut PgConnection,
     kind: &str,
     value: &str,
     display_name: Option<&str>,
-) -> Result<Option<Uuid>, ApiError> {
+) -> Result<Option<(Uuid, bool)>, ApiError> {
     if let Some(found) = find_customer(conn, kind, value).await? {
-        return Ok(found);
+        return Ok(found.map(|user| (user, false)));
     }
     if let Some(created) = create_customer(conn, kind, value, display_name).await? {
-        return Ok(Some(created));
+        return Ok(Some((created, true)));
     }
     // Another first sign-in with the same identity came first, and has ended by now.
-    find_customer(conn, kind, value).await?.ok_or_else(|| {
+    let found = find_customer(conn, kind, value).await?.ok_or_else(|| {
         tracing::error!(kind, "an identity came and went during a sign-in");
         ApiError::internal()
-    })
+    })?;
+    Ok(found.map(|user| (user, false)))
 }
 
 /// The owner of the identity: `None` when there is none, `Some(None)` when the account is not active.

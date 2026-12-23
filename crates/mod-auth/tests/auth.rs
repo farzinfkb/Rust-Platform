@@ -221,7 +221,9 @@ struct Client {
 }
 
 impl Client {
-    fn absorb(&mut self, resp: &Response<Body>) {
+    fn absorb(&mut self, path: &str, resp: &Response<Body>) {
+        // A session cookie lasts as long as a session of its kind ever can.
+        let days = if path.contains("/staff/") { 7 } else { 90 };
         for v in resp.headers().get_all(header::SET_COOKIE) {
             let s = v.to_str().expect("ascii");
             let (kv, _) = s.split_once(';').unwrap_or((s, ""));
@@ -229,6 +231,8 @@ impl Client {
             if v.is_empty() {
                 self.cookies.remove(k);
             } else {
+                let age = format!("Max-Age={};", days * 86_400);
+                assert!(k != "sessionid" || s.contains(&age), "{path}: {s}");
                 self.cookies.insert(k.into(), v.into());
             }
         }
@@ -264,7 +268,7 @@ impl Client {
         }
         .expect("request");
         let resp = app.clone().oneshot(req).await.expect("response");
-        self.absorb(&resp);
+        self.absorb(path, &resp);
         let (parts, body) = resp.into_parts();
         let bytes = body.collect().await.expect("body").to_bytes();
         let v = if bytes.is_empty() {
@@ -881,7 +885,7 @@ impl Client {
             .oneshot(b.body(Body::from(body.to_string())).expect("request"))
             .await
             .expect("response");
-        self.absorb(&resp);
+        self.absorb(path, &resp);
         let status = resp.status();
         let bytes = resp.into_body().collect().await.expect("body").to_bytes();
         (
@@ -1299,6 +1303,9 @@ async fn patch_me_edits_only_display_name_and_locale() {
         (json!({"display_name": "a\u{200f}b"}), "display_name"),
         (json!({"display_name": "\u{200b}"}), "display_name"),
         (json!({"display_name": "\u{200c}\u{200d}"}), "display_name"),
+        (json!({"display_name": "\u{fe0f}"}), "display_name"),
+        (json!({"display_name": "a\u{17b4}"}), "display_name"),
+        (json!({"display_name": "a\u{e0041}"}), "display_name"),
         (json!({"display_name": 5}), "body"),
         (json!({"locale": "de"}), "locale"),
         (json!({"locale": "FA"}), "locale"),

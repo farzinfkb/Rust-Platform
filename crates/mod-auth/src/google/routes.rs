@@ -387,28 +387,22 @@ async fn sign_in(auth: &Auth, headers: &HeaderMap, who: &Verified) -> Result<Str
     // New sub. Any account (customer, blocked, staff) that already owns this e-mail keeps it:
     // the person signs in the usual way and links Google from the profile. An account that has this
     // `sub` by now was made by the same person's sign-in on another device.
-    let taken: bool = kit_db::sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM auth.identities e WHERE e.kind = 'email' AND e.value = $1
-                          AND NOT EXISTS (SELECT 1 FROM auth.identities g WHERE g.user_id = e.user_id
-                                             AND g.kind = 'google' AND g.value = $2))
-             OR EXISTS (SELECT 1 FROM auth.staff_credentials WHERE email = $1)",
-    )
-    .bind(&who.email)
-    .bind(&who.sub)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(dbf)?;
+    let taken = email_taken(&mut tx, &who.email, &who.sub)
+        .await
+        .map_err(dbf)?;
     if taken {
         return Err("google_account_exists");
     }
-    let Some(user) =
+    let Some((user, created)) =
         crate::account::find_or_create_customer(&mut tx, "google", &who.sub, who.name.as_deref())
             .await
             .map_err(|_| "google_failed")?
     else {
         return Err("account_blocked");
     };
-    if !who.email_hosted {
+    // An account found after all was made or linked by another request of the same person meanwhile: it
+    // has the e-mail that request gave it.
+    if !created || !who.email_hosted {
         return open_session(auth, headers, tx, user).await;
     }
     // The verified e-mail becomes the account's e-mail identity so the same address signing in
@@ -425,20 +419,28 @@ async fn sign_in(auth: &Auth, headers: &HeaderMap, who: &Verified) -> Result<Str
     .map_err(dbf)?
     .rows_affected();
     if added == 0 {
-        // Lost a race with another sign-up on the same address: fine if it was the same person's, else
-        // nothing is kept.
-        let owner: Option<Uuid> = kit_db::sqlx::query_scalar(
-            "SELECT user_id FROM auth.identities WHERE kind = 'email' AND value = $1",
-        )
-        .bind(&who.email)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(dbf)?;
-        if owner != Some(user) {
-            return Err("google_account_exists");
-        }
+        // Lost a race with another sign-up on the same address: nothing is kept.
+        return Err("google_account_exists");
     }
     open_session(auth, headers, tx, user).await
+}
+
+/// Whether `email` belongs to an account that does not have the Google account `sub`.
+async fn email_taken(
+    conn: &mut kit_db::sqlx::PgConnection,
+    email: &str,
+    sub: &str,
+) -> Result<bool, kit_db::sqlx::Error> {
+    kit_db::sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM auth.identities e WHERE e.kind = 'email' AND e.value = $1
+                          AND NOT EXISTS (SELECT 1 FROM auth.identities g WHERE g.user_id = e.user_id
+                                             AND g.kind = 'google' AND g.value = $2))
+             OR EXISTS (SELECT 1 FROM auth.staff_credentials WHERE email = $1)",
+    )
+    .bind(email)
+    .bind(sub)
+    .fetch_one(conn)
+    .await
 }
 
 /// Opens the customer session on the sign-in's transaction and commits both.
@@ -623,4 +625,33 @@ where
     tx.commit().await.map_err(session::db_err)?;
     tracing::info!(user_id = %user, "google account unlinked");
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, reason = "a failed test should panic")]
+    use super::*;
+
+    #[tokio::test]
+    async fn an_email_is_not_taken_by_the_account_of_the_same_google_user() {
+        let t = kit_db::testing::TestDb::new(&[&crate::MIGRATIONS]).await;
+        let mut conn = t.db().pool().acquire().await.expect("connection");
+        kit_db::sqlx::raw_sql(
+            "WITH u AS (INSERT INTO auth.users (id) VALUES (gen_random_uuid()) RETURNING id)
+             INSERT INTO auth.identities (id, user_id, kind, value, verified_at)
+             SELECT gen_random_uuid(), u.id, k, v, now()
+               FROM u, (VALUES ('google', 'sub-1'), ('email', 'ana@example.com')) i (k, v)",
+        )
+        .execute(&mut *conn)
+        .await
+        .expect("account");
+        for (email, sub, taken) in [
+            ("ana@example.com", "sub-1", false),
+            ("ana@example.com", "sub-2", true),
+            ("new@example.com", "sub-2", false),
+        ] {
+            let got = email_taken(&mut conn, email, sub).await.expect("lookup");
+            assert_eq!(got, taken, "{email} {sub}");
+        }
+    }
 }

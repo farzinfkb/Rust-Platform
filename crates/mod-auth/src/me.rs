@@ -97,13 +97,18 @@ fn unwanted_in_name(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{AD}' | '\u{61C}' | '\u{115F}' | '\u{1160}' | '\u{180E}' | '\u{200B}'
             | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
-            | '\u{2800}' | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}')
+            | '\u{17B4}' | '\u{17B5}' | '\u{2800}' | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}'
+            | '\u{E0000}'..='\u{E007F}')
 }
 
-/// Whether nothing of `name` can be seen: it is empty or has only joiners.
+/// Whether nothing of `name` can be seen: it is empty or has only joiners and variation selectors, which
+/// change the character before them (emoji need them).
 fn is_blank(name: &str) -> bool {
-    name.chars()
-        .all(|c| c.is_whitespace() || matches!(c, '\u{200C}' | '\u{200D}'))
+    name.chars().all(|c| {
+        c.is_whitespace()
+            || matches!(c, '\u{34F}' | '\u{200C}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}'
+            | '\u{E0100}'..='\u{E01EF}')
+    })
 }
 
 /// The name a sign-in provider gives for a new account: unwanted characters dropped, trimmed, cut

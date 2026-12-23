@@ -42,4 +42,15 @@ if [ "$(psql_admin -tAc "SELECT 1 FROM pg_database WHERE datname='$DB'")" != 1 ]
   psql_admin -c "CREATE DATABASE $DB OWNER $ROLE"
   echo "dev-db: created database $DB"
 fi
-echo "dev-db: ready -> postgres://$ROLE:$PASS@$HOST:$PORT/$DB"
+# The role may be older than this script: another project's `app`, with its own password or fewer rights.
+if [ "$(PGPASSWORD=$PASS psql -X -q -w -h "$HOST" -p "$PORT" -U "$ROLE" -d "$DB" \
+    -tAc "SELECT rolsuper FROM pg_roles WHERE rolname = current_user" 2>/dev/null)" != t ]; then
+  echo "dev-db: role $ROLE exists, but cannot sign in with the dev password or is no superuser; fix or drop it" >&2
+  exit 1
+fi
+case "$HOST" in
+  /*)  URL="postgres://$ROLE:$PASS@localhost:$PORT/$DB?host=$HOST" ;;
+  *:*) URL="postgres://$ROLE:$PASS@[$HOST]:$PORT/$DB" ;;
+  *)   URL="postgres://$ROLE:$PASS@$HOST:$PORT/$DB" ;;
+esac
+echo "dev-db: ready -> $URL"

@@ -225,7 +225,7 @@ where
     }
     let user =
         crate::account::find_or_create_customer(&mut tx, "telegram", &tid, name.as_deref()).await?;
-    let Some(user_id) = user else {
+    let Some((user_id, _)) = user else {
         tx.commit().await.map_err(session::db_err)?;
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,

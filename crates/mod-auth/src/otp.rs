@@ -215,7 +215,7 @@ where
 
     // Find or create the user for this identity. Blocked or deleted accounts get the same
     // answer as a wrong code.
-    let Some(user_id) =
+    let Some((user_id, _)) =
         crate::account::find_or_create_customer(&mut tx, id.kind(), id.value(), None).await?
     else {
         return Err(otp_error("otp_invalid"));
