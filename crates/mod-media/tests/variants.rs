@@ -60,6 +60,9 @@ struct FakeStore {
     gets: Mutex<Vec<String>>,
     /// The put of a key with this ending waits, once written, until the test goes on.
     hold: Mutex<Option<(&'static str, Arc<Gate>)>>,
+    /// The delete of a key with this ending waits until the test goes on: before the file goes, or
+    /// (`true`) after. With `fail_delete` set by then, its answer is lost.
+    hold_delete: Mutex<Option<(&'static str, bool, Arc<Gate>)>>,
 }
 
 #[derive(Default)]
@@ -120,7 +123,27 @@ impl ObjectStore for FakeStore {
         if *self.fail_delete.lock().unwrap() {
             return Err(StoreError("storage down".into()));
         }
-        self.objects.lock().unwrap().remove(&Self::key(v, key));
+        let held = self
+            .hold_delete
+            .lock()
+            .unwrap()
+            .take_if(|(end, ..)| key.ends_with(*end));
+        let remove = || self.objects.lock().unwrap().remove(&Self::key(v, key));
+        if let Some((_, gone_first, gate)) = held {
+            if gone_first {
+                remove();
+            }
+            gate.reached.notify_one();
+            gate.open.notified().await;
+            if !gone_first {
+                remove();
+            }
+            if *self.fail_delete.lock().unwrap() {
+                return Err(StoreError("no answer".into()));
+            }
+        } else {
+            remove();
+        }
         self.deleted.lock().unwrap().push(key.to_owned());
         Ok(())
     }
@@ -894,6 +917,235 @@ async fn overlapping_runs_with_other_widths_never_list_a_removed_file() {
     assert_eq!(missing().await, Vec::<String>::new());
     assert_eq!(widths_of(&e, &id, "webp").await, [480, 960]);
     assert_eq!(e.store.keys().len(), 3);
+}
+
+/// An image with renditions at 480 and 960, and a run of a process that makes only 960: it has listed its
+/// own and hangs in the storage call that removes the other. `gone_first`: that call has done its work.
+async fn hanging_removal(
+    gone_first: bool,
+) -> (
+    Env,
+    Uuid,
+    Arc<Gate>,
+    tokio::task::JoinHandle<Result<VariantsOutcome, mod_media::MediaJobError>>,
+) {
+    let e = Env::new(Some(fake(vec![
+        (VariantFormat::Webp, 480, 5),
+        (VariantFormat::Webp, 960, 5),
+    ])))
+    .await;
+    let id = e
+        .upload(&e.editor(), "cms_image", "image/png", vec![1; 100])
+        .await;
+    let uuid: Uuid = id.parse().unwrap();
+    e.state.make_variants(uuid).await.unwrap();
+    e.want_again().await;
+    let gate = Arc::new(Gate::default());
+    *e.store.hold_delete.lock().unwrap() = Some(("_480w.webp", gone_first, gate.clone()));
+    let other = e
+        .state
+        .clone()
+        .with_transcoder(fake(vec![(VariantFormat::Webp, 960, 5)]));
+    let run = tokio::spawn(async move { other.make_variants(uuid).await });
+    gate.reached.notified().await;
+    (e, uuid, gate, run)
+}
+
+impl Env {
+    async fn want_again(&self) {
+        sqlx::query("UPDATE media.media SET variants_state = NULL")
+            .execute(self.t.db().pool())
+            .await
+            .unwrap();
+    }
+
+    /// Listed renditions that storage does not have.
+    async fn missing(&self) -> Vec<String> {
+        let listed: Vec<String> = sqlx::query_scalar("SELECT object_key FROM media.variants")
+            .fetch_all(self.t.db().pool())
+            .await
+            .unwrap();
+        let there = self.store.keys();
+        listed.into_iter().filter(|k| !there.contains(k)).collect()
+    }
+
+    /// Whatever the runs before left, one more makes both widths and leaves nothing else.
+    async fn settles(&self, id: Uuid) {
+        assert_eq!(
+            self.state.make_variants(id).await.unwrap(),
+            VariantsOutcome::Done { kept: 2 }
+        );
+        assert_eq!(self.missing().await, Vec::<String>::new());
+        assert_eq!(self.store.keys().len(), 3, "{:?}", self.store.keys());
+        let pending = "SELECT count(*) FROM media.media
+                        WHERE rendition_keys IS NOT NULL OR removing_keys IS NOT NULL";
+        assert_eq!(self.count(pending).await, 0);
+    }
+
+    async fn delete_and_purge(&self, id: Uuid) {
+        let uri = format!("/api/v1/admin/media/{id}");
+        let (st, _, _) = call(&self.librarian(), "DELETE", &uri, None).await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+        assert!(self.state.purge(id).await.unwrap());
+        assert!(self.store.keys().is_empty(), "{:?}", self.store.keys());
+    }
+}
+
+#[tokio::test]
+async fn no_lock_is_held_while_storage_removes_a_file() {
+    let (e, id, gate, run) = hanging_removal(false).await;
+    sqlx::query("SELECT 1 FROM media.media WHERE id = $1 FOR UPDATE NOWAIT")
+        .bind(id)
+        .execute(e.t.db().pool())
+        .await
+        .expect("the row is free");
+    let open = "SELECT count(*) FROM pg_stat_activity
+                 WHERE datname = current_database() AND state LIKE 'idle in transaction%'";
+    assert_eq!(e.count(open).await, 0);
+    gate.open.notify_one();
+    assert_eq!(
+        run.await.unwrap().unwrap(),
+        VariantsOutcome::Done { kept: 1 }
+    );
+    assert_eq!(e.store.keys().len(), 2, "{:?}", e.store.keys());
+    let pending = "SELECT count(*) FROM media.media WHERE removing_keys IS NOT NULL";
+    assert_eq!(e.count(pending).await, 0);
+}
+
+#[tokio::test]
+async fn a_removal_that_stops_half_way_is_taken_up_by_the_next_run_or_the_purge() {
+    for purge in [false, true] {
+        let (e, id, _gate, run) = hanging_removal(false).await;
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+        assert_eq!(e.store.keys().len(), 3, "the file is still there");
+        if purge {
+            e.delete_and_purge(id).await;
+            continue;
+        }
+        e.want_again().await;
+        // Storage fails at first, too.
+        *e.store.fail_delete.lock().unwrap() = true;
+        let narrow = e
+            .state
+            .clone()
+            .with_transcoder(fake(vec![(VariantFormat::Webp, 960, 5)]));
+        narrow.make_variants(id).await.unwrap();
+        *e.store.fail_delete.lock().unwrap() = false;
+        e.want_again().await;
+        narrow.make_variants(id).await.unwrap();
+        assert_eq!(e.store.keys().len(), 2, "{:?}", e.store.keys());
+    }
+}
+
+#[tokio::test]
+async fn a_file_written_and_listed_while_it_is_removed_is_made_again() {
+    for gone_first in [false, true] {
+        let (e, id, gate, run) = hanging_removal(gone_first).await;
+        e.want_again().await;
+        assert_eq!(
+            e.state.make_variants(id).await.unwrap(),
+            VariantsOutcome::Done { kept: 2 }
+        );
+        let jobs = e.count(jobs_for("variants")).await;
+        gate.open.notify_one();
+        run.await.unwrap().unwrap();
+        assert_eq!(e.missing().await, Vec::<String>::new());
+        assert_eq!(e.count(jobs_for("variants")).await, jobs + 1);
+        e.settles(id).await;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RemovalEnds {
+    /// The process dies; its last call still reaches storage.
+    Dead,
+    /// The file goes, but storage does not say so.
+    WithoutAnswer,
+    Well,
+}
+
+#[tokio::test]
+async fn a_listed_file_taken_by_an_older_removal_is_made_again() {
+    // With 1200 the run that lists the file has something of its own to remove, too.
+    for (widths, end) in [
+        ([480, 960], RemovalEnds::Dead),
+        ([480, 1200], RemovalEnds::Dead),
+        ([480, 960], RemovalEnds::WithoutAnswer),
+        ([480, 1200], RemovalEnds::WithoutAnswer),
+        ([480, 1200], RemovalEnds::Well),
+    ] {
+        a_removal_ends_after_the_file_was_listed(widths, end).await;
+    }
+}
+
+async fn a_removal_ends_after_the_file_was_listed(widths: [u32; 2], end: RemovalEnds) {
+    let (e, id, gate, run) = hanging_removal(false).await;
+    e.want_again().await;
+    let other = e
+        .state
+        .clone()
+        .with_transcoder(fake(widths.map(|w| (VariantFormat::Webp, w, 5)).to_vec()));
+    let made = VariantsOutcome::Done { kept: 2 };
+    assert_eq!(other.make_variants(id).await.unwrap(), made);
+    if end == RemovalEnds::Dead {
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+        let mut objects = e.store.objects.lock().unwrap();
+        objects.retain(|(_, key), _| !key.ends_with("_480w.webp"));
+    } else {
+        *e.store.fail_delete.lock().unwrap() = end == RemovalEnds::WithoutAnswer;
+        gate.open.notify_one();
+        run.await.unwrap().unwrap();
+        *e.store.fail_delete.lock().unwrap() = false;
+    }
+    if end == RemovalEnds::Well {
+        // It noticed, and has queued the job that makes the file again.
+        assert_eq!(other.make_variants(id).await.unwrap(), made);
+        assert_eq!(e.missing().await, Vec::<String>::new());
+    } else {
+        assert_eq!(e.missing().await.len(), 1, "{widths:?} {end:?}");
+    }
+    // Within the hour it might still be going on.
+    assert_eq!(e.state.variants_sweep().await.unwrap(), 0);
+    sqlx::query("UPDATE media.media SET removing_since = removing_since - interval '2 hours'")
+        .execute(e.t.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        e.state.variants_sweep().await.unwrap(),
+        1,
+        "{widths:?} {end:?}"
+    );
+    e.settles(id).await;
+    let marked = "SELECT count(*) FROM media.media WHERE removing_since IS NOT NULL";
+    assert_eq!(e.count(marked).await, 0);
+}
+
+#[tokio::test]
+async fn a_file_written_but_not_listed_while_it_is_removed_is_not_lost() {
+    for (gone_first, dies) in [(false, false), (true, false), (true, true)] {
+        let (e, id, gate, run) = hanging_removal(gone_first).await;
+        e.want_again().await;
+        let written = Arc::new(Gate::default());
+        *e.store.hold.lock().unwrap() = Some(("_960w.webp", written.clone()));
+        let state = e.state.clone();
+        let writer = tokio::spawn(async move { state.make_variants(id).await });
+        written.reached.notified().await;
+        gate.open.notify_one();
+        run.await.unwrap().unwrap();
+        if dies {
+            writer.abort();
+            assert!(writer.await.unwrap_err().is_cancelled());
+            e.delete_and_purge(id).await;
+            continue;
+        }
+        written.open.notify_one();
+        let first = writer.await.unwrap();
+        assert!(first.is_err(), "the job must run again: {first:?}");
+        assert_eq!(e.missing().await, Vec::<String>::new());
+        e.settles(id).await;
+    }
 }
 
 /// Counts its runs and blocks until the test lets it go.

@@ -125,7 +125,7 @@ impl<P: MediaPurpose> Media<P> {
         .bind(now + Duration::seconds(UPLOAD_TTL_SECS))
         .execute(self.db().pool())
         .await
-        .map_err(|e| format!("database: {e}"))?;
+        .map_err(|e| format!("database: {}", kit_db::Redacted(&e)))?;
         if let Err(e) = storage
             .store
             .put(rules.visibility, &key, &mime, bytes)
@@ -152,7 +152,7 @@ impl<P: MediaPurpose> Media<P> {
             Err(e) => {
                 // The update may have been committed all the same.
                 self.abandon_import(id).await;
-                Err(format!("database: {e}"))
+                Err(format!("database: {}", kit_db::Redacted(&e)))
             }
         }
     }
@@ -165,7 +165,7 @@ impl<P: MediaPurpose> Media<P> {
             tx.commit().await
         };
         if let Err(e) = retired.await {
-            tracing::warn!(media_id = %id, error = %e, "failed import left to the clean-up");
+            tracing::warn!(media_id = %id, error = %kit_db::Redacted(&e), "failed import left to the clean-up");
         }
     }
 }

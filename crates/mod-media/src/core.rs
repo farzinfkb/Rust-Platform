@@ -157,7 +157,7 @@ impl std::error::Error for MediaJobError {}
 
 impl From<sqlx::Error> for MediaJobError {
     fn from(e: sqlx::Error) -> Self {
-        MediaJobError(e.to_string())
+        MediaJobError(kit_db::Redacted(&e).to_string())
     }
 }
 
@@ -174,7 +174,7 @@ impl<P: MediaPurpose> Media<P> {
             .ok_or_else(|| MediaJobError("media storage is not configured".into()))?;
         let row: Option<(String, String, Vec<String>)> = sqlx::query_as(
             "SELECT visibility, object_key,
-                    COALESCE(rendition_keys, '{}')
+                    COALESCE(rendition_keys, '{}') || COALESCE(removing_keys, '{}')
                     || ARRAY(SELECT object_key FROM media.variants WHERE media_id = $1)
                FROM media.media
               WHERE id = $1 AND status = 'deleted'

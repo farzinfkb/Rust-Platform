@@ -298,8 +298,7 @@ fn content_fits(content_type: &str, bytes: &[u8]) -> bool {
             || bytes.starts_with(b"\xff\xd8\xff")
             || bytes.starts_with(b"GIF8")
             || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"))
-            // AVIF, HEIC and the rest of the ISO media family.
-            || bytes.get(4..8) == Some(b"ftyp")
+            || is_iso_image(bytes)
             || bytes.starts_with(b"BM")
             // ICO (favicons).
             || bytes.starts_with(b"\0\0\x01\0")
@@ -310,6 +309,32 @@ fn content_fits(content_type: &str, bytes: &[u8]) -> bool {
         return bytes.windows(5).any(|w| w == b"%PDF-");
     }
     true
+}
+
+/// Brands of still images and image sequences in the ISO media family (AVIF, HEIC, HEIF).
+const ISO_IMAGE_BRANDS: [&[u8]; 14] = [
+    b"avif", b"avis", b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"hevm", b"hevs",
+    b"mif1", b"mif2", b"msf1", b"miaf",
+];
+
+/// Whether an ISO media file says that it is an image, as its main brand or among the compatible ones.
+/// MP4 and MOV start with the same `ftyp` box and name other brands.
+fn is_iso_image(bytes: &[u8]) -> bool {
+    let Some((head, brands)) = bytes.split_at_checked(8) else {
+        return false;
+    };
+    let (size, kind) = head.split_at(4);
+    if kind != b"ftyp" {
+        return false;
+    }
+    let size = size.iter().fold(0, |n, b| n << 8 | usize::from(*b));
+    // The box: main brand, a version number, compatible brands.
+    brands[..brands.len().min(size.saturating_sub(8))]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .any(|(i, b)| i != 1 && ISO_IMAGE_BRANDS.contains(&b.as_slice()))
 }
 
 /// The view of the uploader's own row right after upload: the permanent URL of a ready public
@@ -448,6 +473,32 @@ mod tests {
                 other => panic!("no sample for {other}"),
             };
             assert!(content_fits(mime, real), "{mime}");
+        }
+    }
+
+    #[test]
+    fn a_video_is_no_image() {
+        // Main brand, version, compatible brands.
+        let avif_by_compatible = b"\0\0\0\x18ftypisom\0\0\0\0mif1avif";
+        let heic = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic";
+        for image in [&avif_by_compatible[..], heic] {
+            assert!(content_fits("image/avif", image));
+        }
+        let mp4 = b"\0\0\0\x20ftypisom\0\0\x02\0isomiso2avc1mp41";
+        let mov = b"\0\0\0\x14ftypqt  \0\0\0\0qt  ";
+        // An image brand after the box, or in place of the version, says nothing.
+        let after = b"\0\0\0\x14ftypisom\0\0\0\0isomavif";
+        let version = b"\0\0\0\x14ftypisomavifisom";
+        for video in [
+            &mp4[..],
+            mov,
+            after,
+            version,
+            b"\0\0\0\x08ftypavif",
+            b"\0\0\0\x20ftyp",
+        ] {
+            assert!(!content_fits("image/avif", video));
+            assert!(content_fits("video/mp4", video));
         }
     }
 

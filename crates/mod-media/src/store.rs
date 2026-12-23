@@ -254,7 +254,9 @@ impl ObjectStore for S3Store {
         if resp.content_length().is_some_and(|n| n > max_bytes) {
             return Err(too_big());
         }
-        let mut out = Vec::new();
+        // At most `max_bytes`, checked above. Growing step by step would hold up to three times the object.
+        let size = resp.content_length().unwrap_or(0);
+        let mut out = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
         while let Some(chunk) = resp
             .chunk()
             .await

@@ -30,7 +30,8 @@ pub(crate) struct Presign<'a> {
     pub path: &'a str,
     /// Extra query parameters (unencoded), e.g. `response-content-type`.
     pub query: &'a [(&'a str, &'a str)],
-    /// Extra signed headers (name, value). The caller must send exactly these values.
+    /// Extra signed headers (name, value). The caller must send exactly these values. Each name once, and
+    /// no runs of spaces inside a value: those would have to be merged for the signature.
     pub headers: &'a [(&'a str, &'a str)],
     pub expires_secs: u32,
     pub now: DateTime<Utc>,
