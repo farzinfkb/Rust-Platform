@@ -25,8 +25,11 @@ use crate::model::{
 use crate::stream::{self, Signal};
 use kit_api::Caller;
 
+/// The reads are counted in slots (migration 6), on top of those `b.read_count` held before.
 const COLS: &str = "b.id, b.audience, b.title, b.body, b.link, b.active, b.starts_at, b.ends_at,
-    b.created_by, b.created_at, b.updated_at, b.read_count";
+    b.created_by, b.created_at, b.updated_at,
+    (b.read_count + COALESCE((SELECT sum(c.reads) FROM inbox.broadcast_read_counts c
+                               WHERE c.broadcast_id = b.id), 0))::bigint AS read_count";
 
 #[derive(FromRow)]
 struct Row {
@@ -273,8 +276,9 @@ where
     let w = Inbox::<C>::from_ref(&s);
     let actor = caller.user()?;
     let mut tx = w.db().pool().begin().await.map_err(db_err)?;
+    // Not `FOR UPDATE`: storing a read refers to this row and would wait for the edit.
     let cur: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLS} FROM inbox.broadcasts b WHERE b.id = $1 FOR UPDATE OF b"
+        "SELECT {COLS} FROM inbox.broadcasts b WHERE b.id = $1 FOR NO KEY UPDATE OF b"
     )))
     .bind(id)
     .fetch_optional(&mut *tx)

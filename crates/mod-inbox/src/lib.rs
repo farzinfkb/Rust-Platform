@@ -74,6 +74,11 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             name: "audit_indexes",
             sql: include_str!("../migrations/0005_audit_indexes.sql"),
         },
+        Migration {
+            version: 6,
+            name: "read_counts",
+            sql: include_str!("../migrations/0006_read_counts.sql"),
+        },
     ],
 };
 

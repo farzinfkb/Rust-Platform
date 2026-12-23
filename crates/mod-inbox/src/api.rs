@@ -17,7 +17,7 @@ use crate::model::{ListQuery, Notification, NotificationSource, ReadAllResult, U
 use crate::stream::{self, Signal};
 
 pub(crate) fn db_err(e: sqlx::Error) -> ApiError {
-    ApiError::logged("inbox database error", e)
+    ApiError::logged("inbox database error", kit_db::Redacted(&e))
 }
 
 /// What decides which broadcasts a user may see.
@@ -280,11 +280,26 @@ where
     if erased(&mut tx, v.user).await? {
         return Err(ApiError::not_found());
     }
+    // One that is read already is left alone: nothing to write, and nothing to tell the streams.
+    let marked = sqlx::query(
+        "UPDATE inbox.notifications SET read_at = now()
+          WHERE id = $1 AND user_id = $2 AND kind = ANY($3) AND read_at IS NULL",
+    )
+    .bind(id)
+    .bind(v.user)
+    .bind(&v.kinds)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    if marked.rows_affected() > 0 {
+        stream::notify(&mut tx, Signal::User(v.user))
+            .await
+            .map_err(db_err)?;
+    }
     let row: Option<Row> = sqlx::query_as(
-        "UPDATE inbox.notifications SET read_at = COALESCE(read_at, now())
-         WHERE id = $1 AND user_id = $2 AND kind = ANY($3)
-         RETURNING id, 'personal'::text AS source, kind, params, link, NULL::text AS title,
-                   NULL::text AS body, created_at, read_at",
+        "SELECT id, 'personal'::text AS source, kind, params, link, NULL::text AS title,
+                NULL::text AS body, created_at, read_at
+           FROM inbox.notifications WHERE id = $1 AND user_id = $2 AND kind = ANY($3)",
     )
     .bind(id)
     .bind(v.user)
@@ -293,9 +308,6 @@ where
     .await
     .map_err(db_err)?;
     if let Some(row) = row {
-        stream::notify(&mut tx, Signal::User(v.user))
-            .await
-            .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
         return row
             .into_notification::<C>()
@@ -317,11 +329,6 @@ where
     .await
     .map_err(db_err)?;
     let mut b = b.ok_or_else(ApiError::not_found)?;
-    // Before the insert: its trigger counts in the row of the broadcast, which every reader shares, and
-    // holds it until the commit.
-    stream::notify(&mut tx, Signal::User(v.user))
-        .await
-        .map_err(db_err)?;
     let first: Option<DateTime<Utc>> = sqlx::query_scalar(
         "INSERT INTO inbox.broadcast_reads (broadcast_id, user_id) VALUES ($1, $2)
          ON CONFLICT DO NOTHING RETURNING read_at",
@@ -332,7 +339,12 @@ where
     .await
     .map_err(db_err)?;
     b.read_at = match first {
-        Some(at) => Some(at),
+        Some(at) => {
+            stream::notify(&mut tx, Signal::User(v.user))
+                .await
+                .map_err(db_err)?;
+            Some(at)
+        }
         None => sqlx::query_scalar(
             "SELECT read_at FROM inbox.broadcast_reads WHERE broadcast_id = $1 AND user_id = $2",
         )
@@ -371,10 +383,6 @@ where
     .execute(&mut *tx)
     .await
     .map_err(db_err)?;
-    // Before the insert, as in `mark_read`.
-    stream::notify(&mut tx, Signal::User(v.user))
-        .await
-        .map_err(db_err)?;
     let broadcasts: Vec<Uuid> = sqlx::query_scalar(concat!(
         "INSERT INTO inbox.broadcast_reads (broadcast_id, user_id)
          SELECT b.id, $1 FROM inbox.broadcasts b WHERE ",
@@ -387,12 +395,16 @@ where
     .fetch_all(&mut *tx)
     .await
     .map_err(db_err)?;
-    tx.commit().await.map_err(db_err)?;
     let personal = i64::try_from(personal.rows_affected()).unwrap_or(i64::MAX);
     let broadcasts = i64::try_from(broadcasts.len()).unwrap_or(i64::MAX);
-    Ok(Json(ReadAllResult {
-        updated: personal.saturating_add(broadcasts),
-    }))
+    let updated = personal.saturating_add(broadcasts);
+    if updated > 0 {
+        stream::notify(&mut tx, Signal::User(v.user))
+            .await
+            .map_err(db_err)?;
+    }
+    tx.commit().await.map_err(db_err)?;
+    Ok(Json(ReadAllResult { updated }))
 }
 
 #[cfg(test)]
