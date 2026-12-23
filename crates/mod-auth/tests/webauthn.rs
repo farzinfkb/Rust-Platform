@@ -331,13 +331,13 @@ fn secret_of(uri: &str) -> Vec<u8> {
 
 /// RFC 6238, independent of the crate under test.
 fn totp(secret: &[u8]) -> String {
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     let step = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("time")
         .as_secs()
         / 30;
-    let mut mac = <Hmac<sha1::Sha1> as Mac>::new_from_slice(secret).expect("key");
+    let mut mac = Hmac::<sha1::Sha1>::new_from_slice(secret).expect("key");
     mac.update(&step.to_be_bytes());
     let h = mac.finalize().into_bytes();
     let o = (h[19] & 0xf) as usize;

@@ -2,7 +2,7 @@
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chacha20poly1305::{
-    ChaCha20Poly1305, Key, Nonce,
+    ChaCha20Poly1305,
     aead::{Aead, KeyInit},
 };
 use hmac::{Hmac, Mac};
@@ -42,7 +42,7 @@ pub(crate) fn sha256(data: &[u8]) -> Vec<u8> {
 /// HMAC-SHA256 with the server key (used for OTP codes, so a database leak alone reveals nothing).
 #[allow(clippy::expect_used, reason = "HMAC takes a key of any length")]
 pub(crate) fn keyed_hash(key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("any key length");
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("any key length");
     for p in parts {
         mac.update(&(p.len() as u64).to_be_bytes());
         mac.update(p);
@@ -71,25 +71,17 @@ pub(crate) fn numeric_code(len: usize) -> String {
 #[cfg(test)]
 #[allow(clippy::expect_used, reason = "fails only for messages of 256 GB")]
 pub(crate) fn seal(key: &[u8; 32], plain: &[u8]) -> Vec<u8> {
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let cipher = ChaCha20Poly1305::new(key.into());
     let nonce = random_bytes::<12>();
     let mut out = nonce.to_vec();
-    out.extend(
-        cipher
-            .encrypt(Nonce::from_slice(&nonce), plain)
-            .expect("encrypt"),
-    );
+    out.extend(cipher.encrypt((&nonce).into(), plain).expect("encrypt"));
     out
 }
 
 pub(crate) fn unseal(key: &[u8; 32], sealed: &[u8]) -> Option<Vec<u8>> {
-    if sealed.len() < 12 {
-        return None;
-    }
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
-    cipher
-        .decrypt(Nonce::from_slice(&sealed[..12]), &sealed[12..])
-        .ok()
+    let (nonce, body) = sealed.split_first_chunk::<12>()?;
+    let cipher = ChaCha20Poly1305::new(key.into());
+    cipher.decrypt(nonce.into(), body).ok()
 }
 
 /// The key and associated data of a sealed PKCE verifier; the data names the row.
@@ -164,7 +156,7 @@ pub(crate) fn open_totp(server_key: &[u8; 32], user: Uuid, sealed: &[u8]) -> Opt
 /// RFC 6238 TOTP (SHA-1, 6 digits, 30 s) for time step `step`.
 #[allow(clippy::expect_used, reason = "HMAC takes a key of any length")]
 pub(crate) fn totp_at(secret: &[u8], step: u64) -> String {
-    let mut mac = <Hmac<sha1::Sha1> as Mac>::new_from_slice(secret).expect("any key length");
+    let mut mac = Hmac::<sha1::Sha1>::new_from_slice(secret).expect("any key length");
     mac.update(&step.to_be_bytes());
     let h = mac.finalize().into_bytes();
     let off = (h[19] & 0x0f) as usize;

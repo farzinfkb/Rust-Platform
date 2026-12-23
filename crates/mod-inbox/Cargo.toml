@@ -27,7 +27,7 @@ ports = { path = "../ports" }
 async-trait = "0.1"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "derive"] }
 chrono = { version = "0.4", features = ["serde"] }
-sha2 = "0.10"
+sha2 = "0.11"
 
 [dev-dependencies]
 kit-db = { path = "../kit-db", features = ["testing"] }

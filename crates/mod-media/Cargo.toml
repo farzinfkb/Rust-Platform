@@ -26,8 +26,8 @@ kit-jobs = { path = "../kit-jobs" }
 ports = { path = "../ports" }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "derive"] }
 chrono = { version = "0.4", features = ["serde"] }
-sha2 = "0.10"
-hmac = "0.12"
+sha2 = "0.11"
+hmac = "0.13"
 tokio.workspace = true
 async-trait = "0.1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "avif"] }

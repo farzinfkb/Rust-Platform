@@ -15,15 +15,15 @@ default = ["rng"]
 rng = ["dep:getrandom"]
 
 [dependencies]
-chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
-hkdf = "0.12"
-hmac = "0.12"
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+hkdf = "0.13"
+hmac = "0.13"
 base64 = { version = "0.22", default-features = false, features = ["alloc"] }
-sha2 = { version = "0.10", default-features = false }
+sha2 = { version = "0.11", default-features = false }
 subtle = { version = "2", default-features = false }
 zeroize = { version = "1", features = ["zeroize_derive"] }
 thiserror = "2"
-getrandom = { version = "0.3", optional = true }
+getrandom = { version = "0.4", optional = true }
 
 [lints]
 workspace = true

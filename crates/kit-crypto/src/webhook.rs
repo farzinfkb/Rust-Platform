@@ -12,7 +12,7 @@
 //! [`standard`] is the Standard Webhooks format (standardwebhooks.com) for apps whose receivers
 //! already expect it.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 /// Header carrying the timestamp (decimal Unix seconds).
@@ -58,7 +58,7 @@ fn within_window(timestamp: i64, now: i64) -> Result<(), VerifyError> {
 fn mac(secret: &[u8], timestamp: i64, body: &[u8]) -> Hmac<Sha256> {
     // HMAC (RFC 2104) takes a key of any length; `new_from_slice` cannot fail for it.
     #[allow(clippy::expect_used, reason = "HMAC takes a key of any length")]
-    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(secret).expect("any key length");
+    let mut m = Hmac::<Sha256>::new_from_slice(secret).expect("any key length");
     m.update(timestamp.to_string().as_bytes());
     m.update(b".");
     m.update(body);
@@ -153,7 +153,7 @@ pub fn verify(
 pub mod standard {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as B64;
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
     use zeroize::Zeroizing;
 
@@ -224,7 +224,7 @@ pub mod standard {
         fn mac(&self, id: &str, timestamp: i64, body: &[u8]) -> Hmac<Sha256> {
             // HMAC (RFC 2104) takes a key of any length; `new_from_slice` cannot fail for it.
             #[allow(clippy::expect_used, reason = "HMAC takes a key of any length")]
-            let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&self.0).expect("any key length");
+            let mut m = Hmac::<Sha256>::new_from_slice(&self.0).expect("any key length");
             m.update(id.as_bytes());
             m.update(b".");
             m.update(timestamp.to_string().as_bytes());

@@ -378,9 +378,9 @@ const TOTP_SECRET: &[u8; 20] = b"12345678901234567890";
 
 /// RFC 6238, apart from the crate's own code.
 fn totp(secret: &[u8]) -> String {
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     let step = chrono::Utc::now().timestamp() / 30;
-    let mut mac = <Hmac<sha1::Sha1> as Mac>::new_from_slice(secret).expect("key");
+    let mut mac = Hmac::<sha1::Sha1>::new_from_slice(secret).expect("key");
     mac.update(&step.to_be_bytes());
     let h = mac.finalize().into_bytes();
     let at = usize::from(h[19] & 0xf);

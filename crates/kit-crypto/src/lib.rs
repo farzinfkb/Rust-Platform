@@ -14,7 +14,7 @@
 //! Builds for wasm32 with `--no-default-features` (no OS randomness, so no [`seal`]).
 
 use chacha20poly1305::{
-    ChaCha20Poly1305, Nonce,
+    ChaCha20Poly1305,
     aead::{Aead, KeyInit, Payload},
 };
 use hmac::{Hmac, Mac};
@@ -123,12 +123,11 @@ pub fn seal(key: &Key, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, CryptoEr
 /// [`CryptoError::Open`] for everything that does not open: too short, changed, sealed with another
 /// key or bound to another `aad`.
 pub fn open(key: &Key, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, CryptoError> {
-    if sealed.len() < NONCE_LEN + TAG_LEN {
-        return Err(CryptoError::Open);
-    }
-    let (nonce, body) = sealed.split_at(NONCE_LEN);
+    let (nonce, body) = sealed
+        .split_first_chunk::<NONCE_LEN>()
+        .ok_or(CryptoError::Open)?;
     ChaCha20Poly1305::new((&key.0).into())
-        .decrypt(Nonce::from_slice(nonce), Payload { msg: body, aad })
+        .decrypt(nonce.into(), Payload { msg: body, aad })
         .map_err(|_| CryptoError::Open)
 }
 
@@ -139,7 +138,7 @@ pub fn open(key: &Key, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, CryptoError
     reason = "HMAC takes a key of any length"
 )]
 pub fn mac(key: &Key, data: &[u8]) -> [u8; 32] {
-    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&key.0).expect("any key length");
+    let mut m = Hmac::<Sha256>::new_from_slice(&key.0).expect("any key length");
     m.update(data);
     m.finalize().into_bytes().into()
 }
@@ -163,7 +162,7 @@ fn seal_with_nonce(
 ) -> Result<Vec<u8>, CryptoError> {
     let body = ChaCha20Poly1305::new((&key.0).into())
         .encrypt(
-            Nonce::from_slice(nonce),
+            nonce.into(),
             Payload {
                 msg: plaintext,
                 aad,

@@ -9,10 +9,7 @@
 //! - Second factors: [`FACTOR_LIMIT`] failures per account over all sign-ins, networks and factors.
 //!   Only somebody who passed the password step can add to that count.
 
-use argon2::{
-    Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
-    password_hash::{SaltString, rand_core::OsRng},
-};
+use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use axum::{
     Json,
     extract::{FromRef, State},
@@ -56,9 +53,9 @@ fn invalid() -> ApiError {
 }
 
 pub(crate) fn hash_password(password: &str) -> Result<String, String> {
-    let salt = SaltString::generate(&mut OsRng);
+    // The salt is made inside: 16 random bytes of the operating system.
     Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .map(|h| h.to_string())
         .map_err(|e| e.to_string())
 }
@@ -715,6 +712,24 @@ pub(crate) fn challenge_example() -> Value {
 mod tests {
     #![allow(clippy::expect_used, reason = "a failed test should panic")]
     use super::*;
+
+    /// Made by argon2 0.5.3: the passwords stored before an upgrade of the library must go on working,
+    /// and a new hash must be as expensive as an old one.
+    #[test]
+    fn hashes_of_earlier_versions_still_verify() {
+        const OLD: &str = "$argon2id$v=19$m=19456,t=2,p=1$MDEyMzQ1Njc4OWFiY2RlZg$mu7ZUDTFP24a06NPM09UlxkAYgHj+/vb3XsggC+bZ/s";
+        assert!(verify_password(OLD, "correct horse رمز"));
+        assert!(!verify_password(OLD, "correct horse"));
+        let new = hash_password("correct horse رمز").expect("hash");
+        let cost = |hash: &str| hash.split('$').take(4).collect::<Vec<_>>().join("$");
+        assert_eq!(cost(&new), cost(OLD));
+        assert_ne!(
+            new,
+            hash_password("correct horse رمز").expect("hash"),
+            "a salt of its own"
+        );
+        assert!(verify_password(&new, "correct horse رمز"));
+    }
 
     #[tokio::test]
     async fn password_checks_wait_for_a_slot_and_give_up() {

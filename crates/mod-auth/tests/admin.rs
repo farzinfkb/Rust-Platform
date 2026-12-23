@@ -369,7 +369,7 @@ impl Env {
 }
 
 fn totp_now(uri: &str) -> String {
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     let b32 = uri
         .split("secret=")
         .nth(1)
@@ -393,7 +393,7 @@ fn totp_now(uri: &str) -> String {
         .expect("time")
         .as_secs()
         / 30;
-    let mut mac = <Hmac<sha1::Sha1> as Mac>::new_from_slice(&secret).expect("key");
+    let mut mac = Hmac::<sha1::Sha1>::new_from_slice(&secret).expect("key");
     mac.update(&step.to_be_bytes());
     let h = mac.finalize().into_bytes();
     let o = (h[19] & 0xf) as usize;
