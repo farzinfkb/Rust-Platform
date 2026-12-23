@@ -34,7 +34,7 @@ impl GroupDoc {
     /// 500 when the document does not fit `T`; the group's key is logged, never a value.
     pub fn typed<T: DeserializeOwned>(&self) -> Result<T, ApiError> {
         // serde's error text quotes the offending value, so it is not logged.
-        serde_json::from_value(self.value.clone()).map_err(|_| {
+        T::deserialize(&self.value).map_err(|_| {
             tracing::error!(
                 group = self.key,
                 "settings: stored document does not fit its type"

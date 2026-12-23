@@ -1,10 +1,16 @@
 //! The backup run: record, dump, encrypt, split, send, record the outcome.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use chrono::{DateTime, Utc};
 use kit_db::Uuid;
 use kit_jobs::{CancellationToken, JobError};
+use tokio::task::JoinHandle;
 
 use crate::dump::DumpError;
 use crate::model::BackupRun;
@@ -86,6 +92,41 @@ async fn lock_lost(lock: &mut sqlx::PgConnection, every: Duration, answer: Durat
 /// Stored error code of a run whose process or job ended before it could record an outcome.
 const INTERRUPTED: &str = "interrupted";
 
+/// Settles the record of a run that is dropped half-way: nobody else does before the next run, a day
+/// later. When the process ends as well, that next run still does.
+struct Unsettled {
+    pool: sqlx::PgPool,
+    id: Uuid,
+    armed: bool,
+}
+
+impl Drop for Unsettled {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (pool, id) = (self.pool.clone(), self.id);
+        runtime.spawn(async move {
+            let marked = sqlx::query(
+                "UPDATE backup.runs SET status = 'failed', finished_at = now(), error_code = $2
+                 WHERE id = $1 AND status = 'running'",
+            )
+            .bind(id)
+            .bind(INTERRUPTED)
+            .execute(&pool)
+            .await;
+            match marked {
+                Ok(done) if done.rows_affected() == 0 => {}
+                Ok(_) => tracing::warn!("database backup stopped before its end"),
+                Err(e) => tracing::warn!(error = %kit_db::Redacted(&e), "stopped backup run could not be marked"),
+            }
+        });
+    }
+}
+
 /// What a finished run produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunReport {
@@ -119,7 +160,7 @@ impl Backup {
     }
 
     /// One run, now, outside the job queue; `None` when the backup is off. Takes as long as the dump
-    /// and the uploads do, and dropping the future stops it.
+    /// and the uploads do. Dropping the future stops it and records it as `interrupted`.
     ///
     /// # Errors
     ///
@@ -138,7 +179,7 @@ impl Backup {
                 return Err(BackupError::Running);
             }
             Err(e) => {
-                tracing::warn!(error = %e, "backup lock could not be taken");
+                tracing::warn!(error = %kit_db::Redacted(&e), "backup lock could not be taken");
                 return Err(BackupError::Db);
             }
         };
@@ -192,7 +233,9 @@ impl Backup {
                 );
             }
             Ok(_) => {}
-            Err(e) => tracing::warn!(error = %e, "interrupted backup runs could not be marked"),
+            Err(e) => {
+                tracing::warn!(error = %kit_db::Redacted(&e), "interrupted backup runs could not be marked")
+            }
         }
         let dir = a.tmp_dir.clone();
         let files = match tokio::task::spawn_blocking(move || temp_files(&dir)).await {
@@ -216,7 +259,7 @@ impl Backup {
         {
             Ok(ours) => ours,
             Err(e) => {
-                tracing::warn!(error = %e, "old backup temp files could not be looked up");
+                tracing::warn!(error = %kit_db::Redacted(&e), "old backup temp files could not be looked up");
                 return;
             }
         };
@@ -243,6 +286,11 @@ impl Backup {
         let pool = self.0.db.pool();
         let id = kit_db::new_id();
         let started = Utc::now();
+        let mut unsettled = Unsettled {
+            pool: pool.clone(),
+            id,
+            armed: true,
+        };
         sqlx::query("INSERT INTO backup.runs (id, started_at, status) VALUES ($1, $2, 'running')")
             .bind(id)
             .bind(started)
@@ -279,6 +327,7 @@ impl Backup {
                 .execute(pool)
                 .await,
             };
+        unsettled.armed = false;
         match recorded {
             Ok(r) if r.rows_affected() == 0 => {
                 tracing::warn!("another backup run has already settled the record of this one");
@@ -314,8 +363,31 @@ impl Backup {
 }
 
 async fn execute(a: &Active, id: Uuid, started: DateTime<Utc>) -> Result<RunReport, BackupError> {
+    let dir = a.tmp_dir.clone();
     let (tmp, file) =
-        TempFile::create(&a.tmp_dir, &id.simple().to_string()).map_err(|_| BackupError::Io)?;
+        tokio::task::spawn_blocking(move || TempFile::create(&dir, &id.simple().to_string()))
+            .await
+            .map_err(|_| BackupError::Io)?
+            .map_err(|_| BackupError::Io)?;
+    let result = dump_and_send(a, id, started, tmp.path(), file).await;
+    // Deleting a file of gigabytes takes a good part of a second. A run that is dropped does it on the
+    // spot, because the process may be about to end.
+    if tokio::task::spawn_blocking(move || drop(tmp))
+        .await
+        .is_err()
+    {
+        tracing::warn!("backup temp file could not be removed");
+    }
+    result
+}
+
+async fn dump_and_send(
+    a: &Active,
+    id: Uuid,
+    started: DateTime<Utc>,
+    path: &Path,
+    file: File,
+) -> Result<RunReport, BackupError> {
     let (size, sha256) = {
         let (dumper, recipient) = (a.dumper.clone(), a.recipient.clone());
         // A blocking task outlives an aborted job, which also frees the run lock: the guard stops
@@ -329,19 +401,16 @@ async fn execute(a: &Active, id: Uuid, started: DateTime<Utc>) -> Result<RunRepo
         .map_err(|_| BackupError::Io)?
         .map_err(run_error)?
     };
-    let path = tmp.path().to_owned();
     let n = part_count(size, a.part_bytes);
     let stamp = started.format("%Y%m%dT%H%MZ");
     let date = started.format("%Y-%m-%d");
     for i in 0..n {
-        let bytes = Arc::new({
-            let (path, part_bytes) = (path.clone(), a.part_bytes);
+        // Read for every attempt: a copy kept for the next one would double the memory of a part.
+        let read = || {
+            let (path, part_bytes) = (path.to_owned(), a.part_bytes);
             tokio::task::spawn_blocking(move || read_part(&path, i, part_bytes, size))
-                .await
-                .map_err(|_| BackupError::Io)?
-                .map_err(|_| BackupError::Io)?
-        });
-        let doc = || Document {
+        };
+        let doc = |bytes| Document {
             file_name: format!("db-{}-{stamp}.dump.gz.age.part{:03}", a.instance, i + 1),
             // Date, part and the checksum of the whole encrypted file: nothing else.
             caption: format!(
@@ -349,11 +418,10 @@ async fn execute(a: &Active, id: Uuid, started: DateTime<Utc>) -> Result<RunRepo
                 a.instance,
                 i + 1
             ),
-            bytes: bytes.clone(),
+            bytes: Arc::new(bytes),
         };
-        send_with_retries(a, doc).await?;
+        send_with_retries(a, read, doc).await?;
     }
-    drop(tmp);
     Ok(RunReport {
         id,
         size_bytes: size,
@@ -378,10 +446,18 @@ fn run_error(e: PipelineError) -> BackupError {
 
 /// Tries one part up to `attempts` times; waits Telegram's `retry_after` (at most 60 s) or an
 /// exponential backoff from `retry_base`.
-async fn send_with_retries(a: &Active, doc: impl Fn() -> Document) -> Result<(), BackupError> {
+async fn send_with_retries(
+    a: &Active,
+    read: impl Fn() -> JoinHandle<std::io::Result<Vec<u8>>>,
+    doc: impl Fn(Vec<u8>) -> Document,
+) -> Result<(), BackupError> {
     let mut wait = a.retry_base;
     for attempt in 1..=a.attempts.max(1) {
-        match a.sink.send(doc()).await {
+        let bytes = read()
+            .await
+            .map_err(|_| BackupError::Io)?
+            .map_err(|_| BackupError::Io)?;
+        match a.sink.send(doc(bytes)).await {
             Ok(()) => return Ok(()),
             Err(SendError::Rejected(status)) => {
                 tracing::warn!(status, "backup part refused by Telegram");

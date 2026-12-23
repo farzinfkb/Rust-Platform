@@ -23,6 +23,7 @@
 
 mod http_log;
 mod model;
+mod trail;
 mod view;
 
 use std::{collections::BTreeMap, sync::Arc};
@@ -32,7 +33,10 @@ pub use http_log::{
     BATCH_SIZE, HttpFilter, HttpLog, HttpRecord, HttpRow, QUEUE_CAPACITY, truncate_ip,
 };
 use kit_api::{Access, ErrorSpec, Method, Route};
-use kit_db::{Db, Migration, ModuleMigrations, Uuid};
+use kit_db::{
+    Db, Migration, ModuleMigrations, Redacted, Uuid,
+    sqlx::{Postgres, pool::PoolConnection},
+};
 pub use model::{
     AuditActor, AuditActorList, AuditExportQuery, AuditItem, AuditKinds, AuditPage, AuditQuery,
     HttpLogItem, HttpLogPage, HttpLogQuery,
@@ -134,6 +138,18 @@ impl Audit {
         self.sources.iter().map(|s| s.source()).collect()
     }
 
+    /// The sources named in `only`, all when it is empty.
+    pub(crate) fn chosen(&self, only: &[String]) -> impl Iterator<Item = &Arc<dyn AuditSource>> {
+        self.sources
+            .iter()
+            .filter(move |s| only.is_empty() || only.iter().any(|n| n == s.source()))
+    }
+
+    pub(crate) async fn connection(&self) -> Result<PoolConnection<Postgres>, String> {
+        let conn = self.db.pool().acquire().await;
+        conn.map_err(|e| Redacted(&e).to_string())
+    }
+
     /// Merges the named sources (all when `only` is empty) newest first, at most `limit` rows
     /// after `after`. A `limit` of [`MAX_ENTRIES`] or more is cut to one less, the most for which a
     /// source can still show that older rows remain; `next` then leads to them.
@@ -153,12 +169,11 @@ impl Audit {
             .unwrap_or(i64::MAX)
             .min(MAX_ENTRIES);
         let limit = usize::try_from(want - 1).unwrap_or(0);
-        let mut conn = self.db.pool().acquire().await.map_err(|e| e.to_string())?;
+        // One after the other on one connection: a connection per source would let a few viewers
+        // empty the pool.
+        let mut conn = self.connection().await?;
         let mut all: Vec<AuditEntry> = Vec::new();
-        for s in self.sources.iter() {
-            if !only.is_empty() && !only.iter().any(|n| n == s.source()) {
-                continue;
-            }
+        for s in self.chosen(only) {
             all.extend(
                 s.entries(&mut conn, filter, after, want)
                     .await
@@ -181,7 +196,8 @@ impl Audit {
     ///
     /// # Errors
     ///
-    /// The database's message if no connection can be acquired or the query fails.
+    /// A description of the failure (see [`Redacted`]) if no connection can be acquired or the query
+    /// fails.
     pub async fn http_rows(
         &self,
         filter: &HttpFilter,
@@ -191,7 +207,7 @@ impl Audit {
         let want = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
         http_log::page(&self.db, filter, after, want)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| Redacted(&e).to_string())
     }
 
     /// The distinct actors across the registered sources, at most [`ACTORS_MAX`], ordered by
@@ -209,7 +225,7 @@ impl Audit {
     /// [`Audit::actors`], and whether there are more than it returns.
     pub(crate) async fn actors_or_cut(&self) -> Result<(Vec<(Uuid, String)>, bool), String> {
         let cap = i64::try_from(ACTORS_MAX + 1).unwrap_or(501);
-        let mut conn = self.db.pool().acquire().await.map_err(|e| e.to_string())?;
+        let mut conn = self.connection().await?;
         let mut ids: Vec<Uuid> = Vec::new();
         for s in self.sources.iter() {
             ids.extend(
@@ -231,11 +247,7 @@ impl Audit {
                 (id, n)
             })
             .collect();
-        out.sort_by(|a, b| {
-            a.1.to_lowercase()
-                .cmp(&b.1.to_lowercase())
-                .then(a.0.cmp(&b.0))
-        });
+        out.sort_by_cached_key(|(id, name)| (name.to_lowercase(), *id));
         Ok((out, cut))
     }
 
@@ -264,7 +276,7 @@ impl Audit {
         if ids.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let mut conn = self.db.pool().acquire().await.map_err(|e| e.to_string())?;
+        let mut conn = self.connection().await?;
         let mut names: BTreeMap<Uuid, String> = users
             .summaries(&mut conn, ids)
             .await

@@ -6,7 +6,13 @@
     reason = "a failed test should panic"
 )]
 
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use axum::{
     Router,
@@ -22,6 +28,7 @@ use kit_db::{Uuid, testing::TestDb};
 use mod_settings::Settings;
 use ports::audit::{AuditFilter, AuditSource as _};
 use serde_json::{Value, json};
+use sqlx::Connection as _;
 use tower::ServiceExt;
 
 mod support;
@@ -312,6 +319,8 @@ async fn baseline_matches_history_except_documented_shop_parts() {
 /// Names one staff member; `fail` makes its statement fail in the database.
 struct Names {
     fail: bool,
+    /// Whether the last lookup ran inside a transaction.
+    in_transaction: Arc<AtomicBool>,
 }
 
 #[async_trait::async_trait]
@@ -321,6 +330,8 @@ impl ports::users::UserDirectoryPort for Names {
         conn: &mut sqlx::PgConnection,
         ids: &[Uuid],
     ) -> Result<Vec<ports::users::UserSummary>, ports::PortError> {
+        self.in_transaction
+            .store(conn.is_in_transaction(), Ordering::Relaxed);
         let sql = if self.fail { "SELECT 1/0" } else { "SELECT 1" };
         sqlx::query(sql).execute(&mut *conn).await?;
         Ok(ids
@@ -364,12 +375,16 @@ async fn staff_names_use_the_request_connection_and_never_break_the_save() {
         .connect_with(t.connect_options())
         .await
         .unwrap();
+    let in_transaction = Arc::new(AtomicBool::new(false));
     for (fail, etag, title, name) in [
         (false, "\"1\"", "a", json!("Sara")),
         (true, "\"2\"", "b", Value::Null),
     ] {
         let s = Settings::new(kit_db::Db::from_pool(pool.clone()), Toy, support::lists())
-            .with_user_directory(std::sync::Arc::new(Names { fail }));
+            .with_user_directory(Arc::new(Names {
+                fail,
+                in_transaction: in_transaction.clone(),
+            }));
         let a = app(&s, ALL);
         let r = call(
             &a,
@@ -381,8 +396,12 @@ async fn staff_names_use_the_request_connection_and_never_break_the_save() {
         .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.json);
         assert_eq!(r.json["general_by"], name);
+        assert!(in_transaction.load(Ordering::Relaxed));
         let r = call(&a, "GET", "/api/v1/admin/settings", &[], None).await;
         assert_eq!(r.json["general"], json!({"title": title}));
+        assert_eq!(r.json["general_by"], name);
+        // A read costs no BEGIN and COMMIT around the lookup.
+        assert!(!in_transaction.load(Ordering::Relaxed));
     }
 }
 

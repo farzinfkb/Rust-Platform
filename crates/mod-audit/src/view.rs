@@ -19,6 +19,7 @@ use crate::{
         AuditActor, AuditActorList, AuditExportQuery, AuditItem, AuditKinds, AuditPage, AuditQuery,
         HttpLogItem, HttpLogPage, HttpLogQuery,
     },
+    trail::Trail,
 };
 
 fn bad(field: &'static str) -> ApiError {
@@ -116,7 +117,13 @@ pub(crate) fn encode_cursor(c: &AuditCursor) -> String {
     URL_SAFE_NO_PAD.encode(format!("{}.{}", c.at.timestamp_micros(), c.id))
 }
 
+/// No text of [`encode_cursor`] is longer: a sign, at most 18 digits, a dot and a uuid.
+const CURSOR_CHARS: usize = (1 + 18 + 1 + 36_usize).div_ceil(3) * 4;
+
 pub(crate) fn decode_cursor(s: &str) -> Result<AuditCursor, ApiError> {
+    if s.len() > CURSOR_CHARS {
+        return Err(bad("cursor"));
+    }
     let raw = URL_SAFE_NO_PAD.decode(s).map_err(|_| bad("cursor"))?;
     let raw = String::from_utf8(raw).map_err(|_| bad("cursor"))?;
     let (micros, id) = raw.split_once('.').ok_or_else(|| bad("cursor"))?;
@@ -225,7 +232,7 @@ where
     })
 }
 
-/// Rows read per query while streaming the export.
+/// Rows handed on at a time while streaming the export.
 const EXPORT_BATCH: usize = 500;
 
 pub(crate) const CSV_HEADER: &str =
@@ -282,37 +289,32 @@ async fn write_rows(audit: &Audit, p: &Parsed, sink: &mut csv::Sink) -> End {
         tracing::error!(error = %e, "audit export failed");
         End::Failed
     };
-    let mut after: Option<AuditCursor> = None;
+    let mut trail = Trail::new(audit, &p.filter, &p.sources);
     let mut written = 0usize;
     // Few people act in many rows: ask for each name once per export.
     let mut names = std::collections::BTreeMap::new();
-    while written < EXPORT_MAX_ROWS {
-        let take = EXPORT_BATCH.min(EXPORT_MAX_ROWS - written);
-        let batch = match audit
-            .merged(&p.filter, &p.sources, after.as_ref(), take)
-            .await
-        {
-            Ok(m) => m,
+    loop {
+        let batch = match trail.next(EXPORT_BATCH).await {
+            Ok(rows) if rows.is_empty() => return End::Complete,
+            Ok(rows) => rows,
             Err(e) => return failed(e),
         };
-        let mut unknown = actor_ids(&batch.entries);
+        let mut unknown = actor_ids(&batch);
         unknown.retain(|id| !names.contains_key(id));
         match audit.actor_names(&unknown).await {
             Ok(n) => names.extend(n),
             Err(e) => return failed(e),
         }
-        written += batch.entries.len();
-        for item in items(batch.entries, &names) {
+        for item in items(batch, &names) {
+            if written == EXPORT_MAX_ROWS {
+                return End::RowLimit;
+            }
             if !sink.row(&csv_row(&item)).await {
                 return End::ClientGone;
             }
-        }
-        after = batch.next;
-        if after.is_none() {
-            return End::Complete;
+            written += 1;
         }
     }
-    End::RowLimit
 }
 
 pub(crate) async fn export<S>(
@@ -376,7 +378,8 @@ where
 
 /// `404` is one status, `5xx` a class; anything else is refused.
 fn parse_status(s: &str) -> Option<(i16, i16)> {
-    let s = s.trim();
+    // OpenAPI writes the class in capitals.
+    let s = s.trim().to_ascii_lowercase();
     if s.len() != 3 || !s.is_ascii() {
         return None;
     }
@@ -491,14 +494,32 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::parse_status;
+    use super::*;
 
     #[test]
     fn status_filter_accepts_one_status_or_a_class() {
         assert_eq!(parse_status("404"), Some((404, 404)));
         assert_eq!(parse_status("5xx"), Some((500, 599)));
+        assert_eq!(parse_status("5XX"), Some((500, 599)));
         assert_eq!(parse_status("6xx"), None);
         assert_eq!(parse_status("99"), None);
         assert_eq!(parse_status("abc"), None);
+    }
+
+    #[test]
+    fn every_cursor_we_give_is_taken_back_and_a_longer_one_is_not() {
+        for at in [
+            "0001-01-01T00:00:00Z",
+            "2026-12-19T10:00:00.123456Z",
+            "9999-12-31T23:59:59.999999Z",
+        ] {
+            let c = AuditCursor {
+                at: at.parse().unwrap(),
+                id: Uuid::from_u128(u128::MAX),
+            };
+            assert_eq!(decode_cursor(&encode_cursor(&c)).unwrap(), c, "{at}");
+        }
+        let long = URL_SAFE_NO_PAD.encode(format!("{:0>60}.{}", 1, Uuid::nil()));
+        assert!(decode_cursor(&long).is_err());
     }
 }

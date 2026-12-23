@@ -17,7 +17,7 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use kit_db::{Db, Uuid, sqlx};
+use kit_db::{Db, Redacted, Uuid, sqlx};
 use ports::audit::AuditCursor;
 use tokio::{
     sync::{Notify, mpsc, mpsc::error::TrySendError},
@@ -118,52 +118,56 @@ impl HttpLog {
 
     /// Starts the task that drains `rx` into `audit.http_log` until every handle is dropped or
     /// [`HttpLog::shutdown`] is called.
-    pub fn spawn_writer(&self, db: Db, mut rx: mpsc::Receiver<HttpRecord>) {
+    pub fn spawn_writer(&self, db: Db, rx: mpsc::Receiver<HttpRecord>) {
         let mut writer = Writer {
             db,
-            failed: self.failed.clone(),
             stop: self.stop.clone(),
             stopping: false,
         };
+        let mut open = Unwritten {
+            rx,
+            batch: Vec::with_capacity(BATCH_SIZE),
+            failed: self.failed.clone(),
+        };
         let task = tokio::spawn(async move {
-            let mut batch = Vec::with_capacity(BATCH_SIZE);
             while !writer.stopping {
                 tokio::select! {
                     // `recv_many` is cancel safe: a record is either in `batch` or still queued.
-                    n = rx.recv_many(&mut batch, BATCH_SIZE) => {
+                    n = open.rx.recv_many(&mut open.batch, BATCH_SIZE) => {
                         if n == 0 {
                             return;
                         }
-                        writer.write(&mut batch).await;
+                        writer.write(&mut open).await;
                     }
                     () = writer.stop.notified() => writer.stopping = true,
                 }
             }
             // Shutdown: refuse new records, then write everything already queued.
-            rx.close();
-            while rx.recv_many(&mut batch, BATCH_SIZE).await > 0 {
-                writer.write(&mut batch).await;
+            open.rx.close();
+            while open.rx.recv_many(&mut open.batch, BATCH_SIZE).await > 0 {
+                writer.write(&mut open).await;
             }
         });
         *self.writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
     }
 
     /// Stops accepting records and waits, at most `timeout`, until the records queued so far are
-    /// written; what is not written by then is lost. Call once at process shutdown, after the
-    /// server stopped taking requests. Records offered afterwards are dropped and counted. Without
-    /// a writer (see [`HttpLog::channel`]) it returns at once.
+    /// written; what is not written by then is lost and counted in [`HttpLog::failed`]. Call once at
+    /// process shutdown, after the server stopped taking requests. Records offered afterwards are
+    /// dropped and counted. Without a writer (see [`HttpLog::channel`]) it returns at once.
     pub async fn shutdown(&self, timeout: Duration) {
         let task = self.writer.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let Some(task) = task else {
+        let Some(mut task) = task else {
             return;
         };
         self.stop.notify_one();
-        let abort = task.abort_handle();
-        match tokio::time::timeout(timeout, task).await {
+        match tokio::time::timeout(timeout, &mut task).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => tracing::error!(error = %e, "http log writer failed"),
             Err(_) => {
-                abort.abort();
+                task.abort();
+                // The task counts what it leaves behind when it is dropped: wait for that.
+                let _ = task.await;
                 tracing::warn!(
                     timeout_ms = timeout.as_millis() as u64,
                     "http log not flushed before the shutdown timeout"
@@ -193,8 +197,9 @@ impl HttpLog {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    /// Records lost because the table refused them or the database stayed unreachable through
-    /// every retry.
+    /// Records lost because the table refused them, the database stayed unreachable through every
+    /// retry, or the time given to [`HttpLog::shutdown`] ran out. The batch being written at that
+    /// moment counts as lost, though the database may still store it.
     pub fn failed(&self) -> u64 {
         self.failed.load(Ordering::Relaxed)
     }
@@ -247,36 +252,67 @@ fn classify(e: &sqlx::Error) -> Failure {
     }
 }
 
+/// The records nobody has stored or given up yet. Whatever ends the writer early (the shutdown
+/// timeout, a panic, the end of the runtime) drops this, which counts them as lost.
+struct Unwritten {
+    rx: mpsc::Receiver<HttpRecord>,
+    batch: Vec<HttpRecord>,
+    failed: Arc<AtomicU64>,
+}
+
+impl Drop for Unwritten {
+    fn drop(&mut self) {
+        // Closed first: a record offered from here on is refused and counted as dropped.
+        self.rx.close();
+        let lost = (self.batch.len() + self.rx.len()) as u64;
+        if lost > 0 {
+            self.failed.fetch_add(lost, Ordering::Relaxed);
+            tracing::error!(
+                rows = lost,
+                "http log writer ended before its queue was empty"
+            );
+        }
+    }
+}
+
 /// The background task's side: where batches go and whether shutdown was asked for.
 struct Writer {
     db: Db,
-    failed: Arc<AtomicU64>,
     stop: Arc<Notify>,
     stopping: bool,
 }
 
 impl Writer {
     /// Stores the batch and empties it, counting what could not be stored.
-    async fn write(&mut self, batch: &mut Vec<HttpRecord>) {
-        if let Err((mut why, e)) = self.store(batch).await {
-            let mut lost = batch.len() as u64;
+    async fn write(&mut self, open: &mut Unwritten) {
+        if let Err((mut why, e)) = self.store(&open.batch).await {
+            let mut lost = open.batch.len() as u64;
             // One record the table refuses must not take the other 199 with it.
-            if why == Failure::Refused && batch.len() > 1 {
+            if why == Failure::Refused && open.batch.len() > 1 {
                 lost = 0;
-                for r in batch.iter() {
+                // Each leaves the batch once it is settled, so an abort counts only the rest.
+                while let Some(r) = open.batch.last() {
                     // Once the database is gone, retrying each record would take minutes.
-                    if why == Failure::Transient {
-                        lost += 1;
-                    } else if let Err((w, _)) = self.store(std::slice::from_ref(r)).await {
-                        why = w;
+                    let stored = why != Failure::Transient
+                        && match self.store(std::slice::from_ref(r)).await {
+                            Ok(()) => true,
+                            Err((w, _)) => {
+                                why = w;
+                                false
+                            }
+                        };
+                    open.batch.pop();
+                    if !stored {
+                        open.failed.fetch_add(1, Ordering::Relaxed);
                         lost += 1;
                     }
                 }
+            } else {
+                open.failed.fetch_add(lost, Ordering::Relaxed);
             }
-            self.failed.fetch_add(lost, Ordering::Relaxed);
-            tracing::error!(error = %e, rows = lost, "http log records not written");
+            tracing::error!(error = %Redacted(&e), rows = lost, "http log records not written");
         }
-        batch.clear();
+        open.batch.clear();
     }
 
     /// One insert, repeated after each of [`RETRY_DELAYS`] while the failure is transient. A
@@ -293,7 +329,7 @@ impl Writer {
             let Some(delay) = delay else {
                 return Err((why, e));
             };
-            tracing::warn!(error = %e, rows = rows.len(), "http log insert failed; retrying");
+            tracing::warn!(error = %Redacted(&e), rows = rows.len(), "http log insert failed; retrying");
             tokio::select! {
                 () = tokio::time::sleep(*delay) => {}
                 () = self.stop.notified() => self.stopping = true,
@@ -318,13 +354,9 @@ async fn insert(db: &Db, rows: &[HttpRecord]) -> Result<(), sqlx::Error> {
     .bind(rows.iter().map(|r| r.id).collect::<Vec<_>>())
     .bind(rows.iter().map(|r| r.at).collect::<Vec<_>>())
     .bind(rows.iter().map(|r| r.principal_id).collect::<Vec<_>>())
-    .bind(
-        rows.iter()
-            .map(|r| r.principal_kind.to_owned())
-            .collect::<Vec<_>>(),
-    )
-    .bind(rows.iter().map(|r| r.method.to_owned()).collect::<Vec<_>>())
-    .bind(rows.iter().map(|r| r.route.clone()).collect::<Vec<_>>())
+    .bind(rows.iter().map(|r| r.principal_kind).collect::<Vec<_>>())
+    .bind(rows.iter().map(|r| r.method).collect::<Vec<_>>())
+    .bind(rows.iter().map(|r| r.route.as_str()).collect::<Vec<_>>())
     .bind(rows.iter().map(|r| r.status as i16).collect::<Vec<_>>())
     .bind(
         rows.iter()
@@ -333,10 +365,14 @@ async fn insert(db: &Db, rows: &[HttpRecord]) -> Result<(), sqlx::Error> {
     )
     .bind(
         rows.iter()
-            .map(|r| r.request_id.clone())
+            .map(|r| r.request_id.as_str())
             .collect::<Vec<_>>(),
     )
-    .bind(rows.iter().map(|r| r.ip_prefix.clone()).collect::<Vec<_>>())
+    .bind(
+        rows.iter()
+            .map(|r| r.ip_prefix.as_deref())
+            .collect::<Vec<_>>(),
+    )
     .execute(db.pool())
     .await?;
     Ok(())

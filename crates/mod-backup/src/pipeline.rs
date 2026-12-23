@@ -12,6 +12,7 @@ use kit_jobs::CancellationToken;
 use sha2::{Digest, Sha256};
 
 use crate::dump::{DumpError, Dumper};
+use crate::telegram::MULTIPART_ROOM;
 
 /// Telegram bots may upload 50 MB; parts stay well under that (decimal megabytes).
 pub const MAX_PART_BYTES: u64 = 45_000_000;
@@ -174,13 +175,16 @@ pub(crate) fn part_count(size: u64, part: u64) -> u64 {
     size.div_ceil(part.max(1)).max(1)
 }
 
-/// Reads part `index` (0-based) of the file: bytes `[index*part, min(size, (index+1)*part))`.
+/// Reads part `index` (0-based) of the file: bytes `[index*part, min(size, (index+1)*part))`, with
+/// room for the request around it.
 pub(crate) fn read_part(path: &Path, index: u64, part: u64, size: u64) -> std::io::Result<Vec<u8>> {
     let start = index.saturating_mul(part);
     let len = size.saturating_sub(start).min(part);
     let mut f = File::open(path)?;
     f.seek(SeekFrom::Start(start))?;
-    let mut buf = vec![0u8; usize::try_from(len).unwrap_or(0)];
+    let len = usize::try_from(len).unwrap_or(0);
+    let mut buf = Vec::with_capacity(len + MULTIPART_ROOM);
+    buf.resize(len, 0);
     f.read_exact(&mut buf)?;
     Ok(buf)
 }
