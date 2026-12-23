@@ -244,18 +244,25 @@ impl<P: MediaPurpose> Media<P> {
         }
         // Before the source is loaded, too: it is held in memory.
         let Ok(slot) = Arc::clone(&self.0.encode_slot).try_acquire_owned() else {
-            return if enqueue_later(self.db().pool(), id).await? {
-                Ok(VariantsOutcome::Deferred)
-            } else {
-                self.nothing_to_make(id).await
-            };
+            if !enqueue_later(self.db().pool(), id).await? {
+                return self.nothing_to_make(id).await;
+            }
+            // The holder may have ended, and looked for the next job, before this one was queued.
+            if self.0.encode_slot.available_permits() > 0 {
+                self.wake_next().await;
+            }
+            return Ok(VariantsOutcome::Deferred);
         };
         let done = self.make_variants_in(slot, id).await;
+        self.wake_next().await;
+        done
+    }
+
+    async fn wake_next(&self) {
         if let Err(e) = kit_jobs::run_next(self.db().pool(), VARIANTS_JOB).await {
             // The next image then waits for its own time.
             tracing::warn!(error = %kit_db::Redacted(&e), "image variants: next job not woken");
         }
-        done
     }
 
     async fn make_variants_in(
