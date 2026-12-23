@@ -110,8 +110,11 @@ impl Backup {
         Backup(Arc::new(Inner { db, active: None }))
     }
 
-    /// Production wiring. `settings = None` is the off state. `database_url` is the app's
+    /// Production wiring. `settings = None` is the off state. `database_url` is usually the app's
     /// `DATABASE_URL`; calls to Telegram go through `egress`.
+    ///
+    /// `pg_dump` refuses a table with row-level security that applies to its login. A database with forced
+    /// row-level security needs a URL whose login has `BYPASSRLS` and may read every table.
     ///
     /// # Errors
     ///
