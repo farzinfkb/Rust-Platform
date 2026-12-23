@@ -56,11 +56,44 @@ struct Series {
     sum: f64,
 }
 
-type Key = (String, &'static str, &'static str);
+/// Method and status class.
+type Labels = (&'static str, &'static str);
+
+/// The series by route. The route is looked up on its own, so a request copies its text only when it is the
+/// first of that route.
+#[derive(Default)]
+struct Registry {
+    routes: HashMap<Arc<str>, HashMap<Labels, Series>>,
+    /// Series over all routes, for [`MAX_SERIES`].
+    len: usize,
+}
+
+impl Registry {
+    fn update(&mut self, route: &str, labels: Labels, change: impl FnOnce(&mut Series)) {
+        let known = self
+            .routes
+            .get(route)
+            .is_some_and(|s| s.contains_key(&labels));
+        let route = if known || self.len < MAX_SERIES {
+            route
+        } else {
+            "other"
+        };
+        if !self.routes.contains_key(route) {
+            self.routes.insert(route.into(), HashMap::new());
+        }
+        if let Some(series) = self.routes.get_mut(route) {
+            change(series.entry(labels).or_insert_with(|| {
+                self.len += 1;
+                Series::default()
+            }));
+        }
+    }
+}
 
 #[derive(Default)]
 struct Inner {
-    series: Mutex<HashMap<Key, Series>>,
+    series: Mutex<Registry>,
     in_flight: AtomicI64,
 }
 
@@ -105,7 +138,8 @@ fn esc(v: &str) -> String {
 /// mid-request and a handler that panics: no request is missed and the gauge never drifts.
 struct Running {
     metrics: Metrics,
-    route: String,
+    /// `None` when no route matched.
+    route: Option<MatchedPath>,
     method: &'static str,
     started: Instant,
     /// Status class of the response; `None` until there is one.
@@ -113,7 +147,7 @@ struct Running {
 }
 
 impl Running {
-    fn enter(metrics: Metrics, route: String, method: &'static str) -> Self {
+    fn enter(metrics: Metrics, route: Option<MatchedPath>, method: &'static str) -> Self {
         metrics.inner.in_flight.fetch_add(1, Ordering::Relaxed);
         Self {
             metrics,
@@ -136,7 +170,8 @@ impl Drop for Running {
             }
         });
         let seconds = self.started.elapsed().as_secs_f64();
-        self.metrics.add(&self.route, self.method, class, seconds);
+        let route = self.route.as_ref().map_or("unmatched", MatchedPath::as_str);
+        self.metrics.add(route, self.method, class, seconds);
     }
 }
 
@@ -164,27 +199,21 @@ impl Metrics {
             .series
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut key: Key = (route.to_owned(), method, class);
-        if !map.contains_key(&key) && map.len() >= MAX_SERIES {
-            key = ("other".to_owned(), method, class);
-        }
-        let s = map.entry(key).or_default();
-        s.count += 1;
-        s.sum += seconds;
-        for (i, le) in BUCKETS.iter().enumerate() {
-            if seconds <= *le {
-                s.buckets[i] += 1;
+        map.update(route, (method, class), |s| {
+            s.count += 1;
+            s.sum += seconds;
+            for (i, le) in BUCKETS.iter().enumerate() {
+                if seconds <= *le {
+                    s.buckets[i] += 1;
+                }
             }
-        }
+        });
     }
 
     /// axum middleware: `.layer(middleware::from_fn_with_state(metrics, Metrics::layer))`.
     /// Must be applied with `Router::layer` (not around it) so the matched route is known.
     pub async fn layer(State(m): State<Metrics>, req: Request, next: Next) -> Response {
-        let route = req
-            .extensions()
-            .get::<MatchedPath>()
-            .map_or_else(|| "unmatched".to_owned(), |p| p.as_str().to_owned());
+        let route = req.extensions().get::<MatchedPath>().cloned();
         let mut running = Running::enter(m, route, method_label(req.method()));
         let resp = next.run(req).await;
         running.class = Some(class_label(resp.status().as_u16()));
@@ -194,21 +223,27 @@ impl Metrics {
     /// The HTTP metrics in Prometheus text format.
     #[must_use]
     pub fn render(&self) -> String {
-        let mut rows: Vec<(Key, Series)> = self
+        // Copied under the lock and written after it: requests wait for the copy only.
+        let mut rows: Vec<(Arc<str>, Labels, Series)> = self
             .inner
             .series
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .routes
             .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .flat_map(|(route, series)| {
+                series
+                    .iter()
+                    .map(|(labels, s)| (Arc::clone(route), *labels, s.clone()))
+            })
             .collect();
-        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
         let mut out = String::new();
         out.push_str(
             "# HELP app_http_requests_total Requests by route template, method and status class.\n",
         );
         out.push_str("# TYPE app_http_requests_total counter\n");
-        for ((route, method, class), s) in &rows {
+        for (route, (method, class), s) in &rows {
             let _ = writeln!(
                 out,
                 "app_http_requests_total{{route=\"{}\",method=\"{method}\",status=\"{class}\"}} {}",
@@ -220,7 +255,7 @@ impl Metrics {
             "# HELP app_http_request_duration_seconds Time to the response headers by route template.\n",
         );
         out.push_str("# TYPE app_http_request_duration_seconds histogram\n");
-        for ((route, method, class), s) in &rows {
+        for (route, (method, class), s) in &rows {
             let labels = format!(
                 "route=\"{}\",method=\"{method}\",status=\"{class}\"",
                 esc(route)

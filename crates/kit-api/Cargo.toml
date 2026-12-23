@@ -20,6 +20,8 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 uuid = "1"
 
 [dev-dependencies]
+allocation-counter = "0.8"
+kit-metrics = { path = "../kit-metrics" }
 tokio.workspace = true
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

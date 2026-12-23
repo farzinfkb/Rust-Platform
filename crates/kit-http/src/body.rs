@@ -2,12 +2,12 @@
 
 use axum::{
     Json,
-    body::{Body, Bytes},
+    body::Bytes,
     extract::{
         FromRequest, Request,
         rejection::{BytesRejection, JsonRejection},
     },
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -30,18 +30,19 @@ where
     type Rejection = ApiError;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let (parts, body) = req.into_parts();
-        let limited = Request::from_parts(parts.clone(), body);
-        let bytes = Bytes::from_request(limited, state).await?;
-        let req = Request::from_parts(parts, Body::from(bytes.clone()));
-        match Json::<T>::from_request(req, state).await {
+        // Not `Json::from_request`: it keeps the bytes to itself, and the check for NUL reads them.
+        let is_json = sent_as_json(req.headers());
+        let bytes = Bytes::from_request(req, state).await?;
+        if !is_json {
+            return Err(ApiError::validation().field("body", "body_content_type"));
+        }
+        match Json::<T>::from_bytes(&bytes) {
             Ok(Json(v)) => match field_with_nul(&bytes) {
                 Some(field) => Err(ApiError::validation().field(field, "field_invalid")),
                 None => Ok(JsonBody(v)),
             },
             Err(e) => {
                 let code = match &e {
-                    JsonRejection::MissingJsonContentType(_) => "body_content_type",
                     JsonRejection::JsonSyntaxError(_) => "body_malformed",
                     JsonRejection::JsonDataError(_) => "body_fields_invalid",
                     _ => "field_invalid",
@@ -50,6 +51,18 @@ where
             }
         }
     }
+}
+
+/// Whether the content type is `application/json` or `application/...+json`: the rule of `axum::Json`.
+fn sent_as_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<mime::Mime>().ok())
+        .is_some_and(|m| {
+            m.type_() == mime::APPLICATION
+                && (m.subtype() == mime::JSON || m.suffix() == Some(mime::JSON))
+        })
 }
 
 /// The top-level field of a JSON document that holds a NUL character, or `body`.
@@ -105,6 +118,8 @@ impl From<BytesRejection> for ApiError {
 
 #[cfg(test)]
 mod tests {
+    use axum::body::Body;
+
     use super::*;
     use crate::i18n::{self, Locale};
     use axum::{Router, extract::DefaultBodyLimit, middleware, routing::post};
