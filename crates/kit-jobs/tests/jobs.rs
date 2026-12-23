@@ -759,5 +759,38 @@ async fn the_stored_error_of_a_failed_statement_holds_no_value() {
     let wrapped = kit_db::Error::from(failed.execute(&db.pool).await.unwrap_err());
     assert!(wrapped.to_string().contains("hunter2"));
     assert_eq!(JobError::from(wrapped).to_string(), "database error 22P02");
+    // Nor when the value arrives and does not fit its type.
+    let text = || sqlx::query_scalar::<_, sqlx::types::Json<u8>>("SELECT '\"hunter2\"'::jsonb");
+    let misfit = text().fetch_one(&db.pool).await.unwrap_err();
+    assert!(misfit.to_string().contains("hunter2"));
+    assert!(!JobError::from(misfit).to_string().contains("hunter2"));
+    let wrapped = kit_db::Error::from(text().fetch_one(&db.pool).await.unwrap_err());
+    assert!(!JobError::from(wrapped).to_string().contains("hunter2"));
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn only_the_first_waiting_job_of_the_kind_is_made_due() {
+    let db = TestDb::new().await;
+    let hour = Duration::from_secs(3600);
+    let mut ids = Vec::new();
+    for (kind, delay) in [("other", hour), ("encode", hour * 3), ("encode", hour * 2)] {
+        let job = Job::new(kind, json!({})).delay(delay);
+        ids.push(kit_jobs::enqueue(&db.pool, job).await.unwrap().unwrap());
+    }
+    assert!(kit_jobs::run_next(&db.pool, "encode").await.unwrap());
+    let due: Vec<uuid::Uuid> =
+        sqlx::query_scalar("SELECT id FROM kit_jobs.jobs WHERE run_at <= now()")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(due, [ids[2]]);
+    // A failed job waits for its backoff.
+    sqlx::query("UPDATE kit_jobs.jobs SET status = 'failed' WHERE id = $1")
+        .bind(ids[1])
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(!kit_jobs::run_next(&db.pool, "encode").await.unwrap());
     db.drop_db().await;
 }

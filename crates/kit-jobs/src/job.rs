@@ -192,6 +192,25 @@ pub async fn requeue_dead<'e, E: PgExecutor<'e>>(
     Ok(res.rows_affected() > 0)
 }
 
+/// Makes the waiting job of `kind` that is due first due now. Returns `false` if none waits for a later
+/// time. Jobs that failed keep their backoff.
+///
+/// For handlers of which only one can work at a time: the ones that find it busy enqueue themselves for
+/// later, and the one that ends calls this.
+pub async fn run_next<'e, E: PgExecutor<'e>>(executor: E, kind: &str) -> Result<bool, sqlx::Error> {
+    let res = sqlx::query(
+        "UPDATE kit_jobs.jobs SET run_at = now(), updated_at = now()
+         WHERE id = (SELECT id FROM kit_jobs.jobs
+                      WHERE status IN ('queued', 'failed') AND status = 'queued'
+                        AND kind = $1 AND run_at > now()
+                      ORDER BY run_at, id LIMIT 1 FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(kind)
+    .execute(executor)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
 /// Gives up on a dead job: moves it to `kit_jobs.jobs_archive`, still marked `dead`, which frees
 /// its dedupe key for a new job. Returns `false` and changes nothing if there is no such job or it
 /// is not dead.

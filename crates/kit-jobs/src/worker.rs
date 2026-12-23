@@ -44,15 +44,13 @@ impl std::fmt::Display for JobError {
 }
 
 /// Any ordinary error (sqlx, serde, ...) is retryable, so `?` works inside handlers. The text is kept as the
-/// job's `last_error`; where the cause is an error of the database server, it is
-/// that one as [`Redacted`], also when another error wraps it.
+/// job's `last_error`; where the cause is a database error, it is that one as [`Redacted`], also when
+/// another error wraps it: the server and the decoder both quote stored values.
 impl<E: std::error::Error + Send + Sync + 'static> From<E> for JobError {
     fn from(e: E) -> Self {
         let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&e);
         while let Some(c) = cause {
-            if let Some(db) = c.downcast_ref::<sqlx::Error>()
-                && db.as_database_error().is_some()
-            {
+            if let Some(db) = c.downcast_ref::<sqlx::Error>() {
                 return Self::Retry(Redacted(db).to_string());
             }
             cause = c.source();

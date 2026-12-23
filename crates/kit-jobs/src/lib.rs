@@ -9,8 +9,8 @@
 //! * [`requeue_dead`] and [`discard_dead`] settle a dead job, which otherwise holds its dedupe key.
 //! * [`archive_done`] is the retention hook (data is never deleted, only moved).
 //!
-//! The SQL lives in `migrations/` ([`MIGRATION_SQL`], then [`MIGRATION_2_SQL`]); it is idempotent
-//! and creates schema `kit_jobs`.
+//! The SQL lives in `migrations/` ([`MIGRATION_SQL`], [`MIGRATION_2_SQL`], [`MIGRATION_3_SQL`], in
+//! this order); it is idempotent and creates schema `kit_jobs`.
 
 mod job;
 mod retention;
@@ -18,7 +18,7 @@ mod scheduler;
 mod worker;
 
 pub use job::{
-    Job, JobRecord, JobStatus, discard_dead, enqueue, enqueue_many, get_job, requeue_dead,
+    Job, JobRecord, JobStatus, discard_dead, enqueue, enqueue_many, get_job, requeue_dead, run_next,
 };
 pub use retention::archive_done;
 pub use scheduler::{ScheduleError, Scheduler};
@@ -38,10 +38,15 @@ pub const MIGRATION_SQL: &str = include_str!("../migrations/0001_init.sql");
 /// `CREATE INDEX CONCURRENTLY`; the migration then finds them and does nothing.
 pub const MIGRATION_2_SQL: &str = include_str!("../migrations/0002_indexes.sql");
 
-/// Applies [`MIGRATION_SQL`] and [`MIGRATION_2_SQL`]. Convenience for tests and standalone use; a
+/// Third migration (idempotent): has the job table vacuumed early enough to keep claims fast, and drops an
+/// index that nothing reads any more. It locks the table for a moment, without reading it.
+pub const MIGRATION_3_SQL: &str = include_str!("../migrations/0003_claim_upkeep.sql");
+
+/// Applies all migrations in order. Convenience for tests and standalone use; a
 /// host app will normally register the SQL with its own migration runner instead.
 pub async fn migrate(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(MIGRATION_SQL).execute(pool).await?;
     sqlx::raw_sql(MIGRATION_2_SQL).execute(pool).await?;
+    sqlx::raw_sql(MIGRATION_3_SQL).execute(pool).await?;
     Ok(())
 }
