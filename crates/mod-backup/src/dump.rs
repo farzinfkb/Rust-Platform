@@ -284,14 +284,23 @@ mod tests {
         reason = "a failed test should panic"
     )]
     use super::*;
-    use std::os::unix::fs::PermissionsExt as _;
 
     fn script(body: &str) -> (std::path::PathBuf, String) {
         let dir = std::env::temp_dir().join(format!("bk-fake-{}", kit_db::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("pg_dump");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Written by a process of its own. A child that another test starts at this moment would inherit
+        // our handle, and Linux runs no file that is open for writing.
+        let written = Command::new("sh")
+            .args([
+                "-c",
+                r#"printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod 755 "$1""#,
+                "sh",
+            ])
+            .arg(&path)
+            .arg(body)
+            .status();
+        assert!(written.unwrap().success());
         let s = path.to_string_lossy().into_owned();
         (dir, s)
     }

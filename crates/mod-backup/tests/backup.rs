@@ -415,15 +415,20 @@ async fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
 /// A `pg_dump` in `bin_dir` that writes nothing for a minute, and the file it puts its process id in.
 #[cfg(unix)]
 fn silent_dump(bin_dir: &std::path::Path) -> (PgDump, PathBuf) {
-    use std::os::unix::fs::PermissionsExt as _;
     let (bin, pid_file) = (bin_dir.join("pg_dump"), bin_dir.join("pid"));
     // Stays silent, like a dump that waits for a lock.
     let script = format!(
         "#!/bin/sh\necho $$ > '{0}.new'; mv '{0}.new' '{0}'\nexec sleep 60\n",
         pid_file.display()
     );
-    std::fs::write(&bin, script).unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // By a process of its own: a child started elsewhere at this moment would inherit our handle, and
+    // Linux runs no file that is open for writing.
+    let written = std::process::Command::new("sh")
+        .args(["-c", r#"printf %s "$2" > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(&bin)
+        .arg(script)
+        .status();
+    assert!(written.unwrap().success());
     let target = DbTarget::from_url("postgres://127.0.0.1/none").unwrap();
     let dump = PgDump::new(bin.to_str().unwrap(), target, Duration::from_secs(120));
     (dump, pid_file)
