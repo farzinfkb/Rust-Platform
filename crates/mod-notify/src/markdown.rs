@@ -5,7 +5,7 @@
 //! shown as plain text). Each block yields an HTML fragment and a plain-text twin for the
 //! text/plain part.
 
-use crate::smtp::escape_html;
+use crate::smtp::{escape_html, escape_html_into};
 
 /// Both renderings of one body.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -253,9 +253,7 @@ fn inline(src: &str) -> (String, String) {
             }
             _ => {}
         }
-        let mut buf = [0u8; 4];
-        let s = c.encode_utf8(&mut buf);
-        html.push_str(&escape_html(s));
+        escape_html_into(&mut html, [c]);
         text.push(c);
         i += 1;
     }

@@ -132,6 +132,28 @@ async fn claims_of_a_run_that_was_cut_off_do_not_wait_an_hour() {
 }
 
 #[tokio::test]
+async fn a_message_under_way_when_its_run_died_does_not_keep_the_campaign_open() {
+    let env = Env::new().await;
+    let (app, id) = env.sending().await;
+    env.sink.down.store(true, Ordering::Relaxed);
+    env.run().await;
+    env.sink.down.store(false, Ordering::Relaxed);
+    exec(
+        &env,
+        "UPDATE notify.campaign_recipients
+            SET status = 'claimed', claimed_at = now(), handed_at = now(), claim_run = gen_random_uuid()
+          WHERE user_id = '00000000-0000-0000-0000-000000000001'",
+    )
+    .await;
+    // It may have arrived, so it is not sent again.
+    assert_eq!(env.run().await.sent, 5);
+    assert!(!env.sent_to().contains("u1@example.test"));
+    let campaign = get(&app, id).await;
+    assert_eq!(campaign["status"], "sent");
+    assert_eq!(campaign["stats"]["failed"], 1);
+}
+
+#[tokio::test]
 async fn a_provider_that_refuses_the_sender_does_not_use_up_the_audience() {
     let env = Env::new().await;
     let _ = env.sending().await;

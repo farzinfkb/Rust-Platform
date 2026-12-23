@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use crate::campaign::{Content, MarketingFormat, render_body, render_mail_with};
 use crate::campaign_admin::stats_of;
-use crate::campaign_audience::{AudienceError, evaluate};
+use crate::campaign_audience::{AudienceError, drop_withdrawn, evaluate};
 use crate::mail::MailSink;
 use crate::mail_failover::{is_about_address, is_recipient_rejection};
 use crate::preferences::{CAT_MARKETING, DeliveryChannel};
@@ -41,6 +41,18 @@ const DELIVERY_RETENTION_DAYS: i32 = 180;
 /// How long a lease lasts without being renewed. Longer than one message can take on two
 /// transports; a run that died holds up the next one this long.
 const LEASE_SECS: f64 = 180.0;
+/// Longest wait for one message. Below the lease, which is renewed right before: the next run settles what
+/// this one has handed over.
+const SEND_WITHIN: Duration = Duration::from_secs(150);
+
+/// A message whose sending is given up may have arrived.
+async fn within_lease(
+    sending: impl Future<Output = Result<(), NotifyError>>,
+) -> Result<(), NotifyError> {
+    tokio::time::timeout(SEND_WITHIN, sending)
+        .await
+        .unwrap_or(Err(NotifyError::Uncertain))
+}
 
 /// How fast the job sends.
 #[derive(Debug, Clone, Copy)]
@@ -62,7 +74,8 @@ pub struct RunConfig {
     /// each further one in a row, an hour at most.
     pub max_attempts: i16,
     /// How long a recipient waits after the first temporary failure; twice as long after the
-    /// second, and so on. Greylisting servers want several minutes.
+    /// second, three times as long after the third, and so on. Greylisting servers want several
+    /// minutes.
     pub retry_delay: Duration,
 }
 
@@ -116,7 +129,7 @@ struct Loaded {
 }
 
 pub(crate) fn job_db(e: sqlx::Error) -> JobError {
-    tracing::error!(error = %e, "campaign job database error");
+    tracing::error!(error = %kit_db::Redacted(&e), "campaign job database error");
     JobError::retry("database error")
 }
 
@@ -245,10 +258,12 @@ impl Notify {
         self.count_closed_campaigns().await
     }
 
-    /// Settles the claims of runs that died. One not handed over yet waits again, at once: its run
-    /// lost the lease and cannot send it any more. One handed over may have been sent, so it is not
-    /// repeated. The same goes for a claim without `claim_run`: a process of a version before that
-    /// column made it, and such a process never recorded the handing over.
+    /// Settles the claims of runs that died. The lease is ours, so the claims of every other run are
+    /// settled at once: it lasts longer than a message can take. One not handed over yet waits again.
+    /// One handed over may have been sent, so it is not repeated; should its run be alive after all, it
+    /// still records that the message was accepted. The same goes for a claim without `claim_run`: a
+    /// process of a version before that column made it, and such a process never recorded the handing
+    /// over. It took no lease either, so only the time tells that it is gone.
     async fn sweep_claims(&self, run: &Run<'_>) -> Result<(), JobError> {
         sqlx::query(
             "UPDATE notify.campaign_recipients
@@ -256,8 +271,8 @@ impl Notify {
                                   THEN 'pending' ELSE 'failed' END,
                     claim_run = NULL, updated_at = now()
               WHERE status = 'claimed'
-                AND (claimed_at < now() - interval '1 hour'
-                     OR (handed_at IS NULL AND claim_run <> $1))",
+                AND (claim_run <> $1
+                     OR (claim_run IS NULL AND claimed_at < now() - interval '1 hour'))",
         )
         .bind(run.id)
         .execute(self.db().pool())
@@ -404,9 +419,6 @@ impl Notify {
         else {
             return Ok(StartEnd::None);
         };
-        crate::account::hold_erasures(&mut tx)
-            .await
-            .map_err(job_db)?;
         // On the transaction's own connection: a second one from the pool could deadlock it.
         let audience = match evaluate(
             self,
@@ -462,6 +474,7 @@ impl Notify {
             .await
             .map_err(job_db)?;
         }
+        let gone = drop_withdrawn(&mut tx, c.id).await.map_err(job_db)?;
         sqlx::query(
                 "UPDATE notify.campaigns
                     SET status = 'sending', started_at = now(), updated_at = now(), version = version + 1
@@ -477,7 +490,7 @@ impl Notify {
         )
         .bind(kit_db::new_id())
         .bind(c.id)
-        .bind(json!({"recipients": audience.recipients}))
+        .bind(json!({"recipients": audience.recipients - gone}))
         .execute(&mut *tx)
         .await
         .map_err(job_db)?;
@@ -636,9 +649,8 @@ impl Notify {
                 }
                 return Ok(BatchEnd::Stalled);
             };
-            let result = sink
-                .send_marketing_in(email, &mail, &url, content.locale)
-                .await;
+            let result =
+                within_lease(sink.send_marketing_in(email, &mail, &url, content.locale)).await;
             let go_on = match result {
                 Ok(()) => {
                     self.set_recipient(id, *user, "sent").await?;
@@ -945,4 +957,18 @@ enum BatchEnd {
     Sent,
     /// Stop for this run (provider trouble, rate limit, cancel, shutdown, missing wiring).
     Stalled,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mail_sink_that_never_answers_is_given_up_before_the_lease_ends() {
+        let started = tokio::time::Instant::now();
+        let end = within_lease(std::future::pending()).await;
+        assert_eq!(end, Err(NotifyError::Uncertain));
+        assert!(started.elapsed() < Duration::from_secs_f64(LEASE_SECS));
+        assert_eq!(within_lease(async { Ok(()) }).await, Ok(()));
+    }
 }

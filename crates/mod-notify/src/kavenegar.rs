@@ -52,7 +52,8 @@ impl Kavenegar {
     ///
     /// * [`NotifyError::BadRecipient`]: not an Iranian mobile number, no token, more than three, or
     ///   one that is empty or has white space.
-    /// * [`NotifyError::Unreachable`]: no answer, a gateway's error page, or an answer over 64 KB.
+    /// * [`NotifyError::Unreachable`]: no answer, a gateway's error page (also for too many requests),
+    ///   or an answer over 64 KB.
     /// * [`NotifyError::Provider`]: the API's own status code.
     /// * [`NotifyError::BadResponse`]: an answer that is not the API's JSON.
     pub async fn lookup(
@@ -94,14 +95,15 @@ impl Kavenegar {
             .send()
             .await
             .map_err(|_| NotifyError::Unreachable)?;
-        let down = resp.status().is_server_error();
+        let status = resp.status();
+        let try_again = status.is_server_error() || status.as_u16() == 429;
         let bytes = resp
             .bytes_capped(MAX_ANSWER)
             .await
             .map_err(|_| NotifyError::Unreachable)?;
         let v: Value = serde_json::from_slice(&bytes).map_err(|_| {
             // A gateway's error page, not an answer of the API: trying again may help.
-            if down {
+            if try_again {
                 NotifyError::Unreachable
             } else {
                 NotifyError::BadResponse

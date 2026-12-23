@@ -143,3 +143,27 @@ pub(crate) async fn evaluate(
     }
     Ok(out)
 }
+
+/// Takes those off a freshly stored audience who were erased or withdrew their consent while it was
+/// read, and returns how many. Nobody is erased from here until the transaction ends.
+pub(crate) async fn drop_withdrawn(
+    conn: &mut PgConnection,
+    campaign: Uuid,
+) -> Result<i64, sqlx::Error> {
+    crate::account::hold_erasures(&mut *conn).await?;
+    // A statement of its own: it must see an erasure that the lock waited for. An erasure deletes the
+    // preferences of the account.
+    let gone = sqlx::query(
+        "DELETE FROM notify.campaign_recipients r
+          WHERE r.campaign_id = $1 AND r.status = 'pending'
+            AND NOT EXISTS (SELECT 1 FROM notify.notification_preferences p
+                             WHERE p.user_id = r.user_id AND p.category = $2 AND p.channel = $3
+                               AND p.enabled)",
+    )
+    .bind(campaign)
+    .bind(CAT_MARKETING)
+    .bind(DeliveryChannel::Email.key())
+    .execute(conn)
+    .await?;
+    Ok(i64::try_from(gone.rows_affected()).unwrap_or(i64::MAX))
+}

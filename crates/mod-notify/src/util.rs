@@ -7,7 +7,7 @@ use kit_http::ApiError;
 
 /// Database failures are logged without parameters (template texts are not logged).
 pub(crate) fn db_err(e: sqlx::Error) -> ApiError {
-    ApiError::logged("notify database error", e)
+    ApiError::logged("notify database error", kit_db::Redacted(&e))
 }
 
 /// `user id -> display name` for the staff in one response: one directory call for the unique
@@ -26,7 +26,12 @@ pub(crate) async fn staff_names(n: &crate::Notify, ids: Vec<Uuid>) -> HashMap<Uu
         return HashMap::new();
     }
     let found = async {
-        let mut conn = n.db().pool().acquire().await.map_err(|e| e.to_string())?;
+        let mut conn = n
+            .db()
+            .pool()
+            .acquire()
+            .await
+            .map_err(|e| kit_db::Redacted(&e).to_string())?;
         port.summaries(&mut conn, &ids)
             .await
             .map_err(|e| e.to_string())

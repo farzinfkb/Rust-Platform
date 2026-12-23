@@ -706,7 +706,13 @@ fn fa_digits(n: u32) -> String {
 /// HTML-escapes text for a mail body or attribute (`&`, `<`, `>`, `"`, `'`).
 pub fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
+    escape_html_into(&mut out, s.chars());
+    out
+}
+
+/// [`escape_html`] appended to `out`, for text that arrives in small pieces.
+pub(crate) fn escape_html_into(out: &mut String, text: impl IntoIterator<Item = char>) {
+    for c in text {
         match c {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -716,7 +722,6 @@ pub fn escape_html(s: &str) -> String {
             _ => out.push(c),
         }
     }
-    out
 }
 
 /// The default login-code mail (no overrides); see [`render_otp_with`].

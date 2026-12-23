@@ -18,7 +18,9 @@ pub struct AccountDataService;
 const LOCK: i64 = 0x6e6f_7469_0061_7564;
 
 /// Holds erasures up until the caller's transaction ends, after those in progress have ended. A
-/// freeze of an audience needs it: it stores ids that it read a moment before.
+/// freeze of an audience needs it before it commits: the ids it stored may have been erased since it
+/// read them, and an erasure cannot see them until then. Every account deletion waits meanwhile, so
+/// take it as late as possible.
 pub(crate) async fn hold_erasures(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
         .bind(LOCK)

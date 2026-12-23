@@ -344,6 +344,38 @@ async fn patch_persists_per_user() {
 }
 
 #[tokio::test]
+async fn a_patch_stores_all_its_cells_in_one_statement() {
+    let env = Env::new().await;
+    let pool = env.t.db().pool();
+    sqlx::raw_sql(
+        "CREATE SEQUENCE notify.writes;
+         CREATE FUNCTION notify.note_write() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN PERFORM nextval('notify.writes'); RETURN NULL; END $$;
+         CREATE TRIGGER note_write AFTER INSERT ON notify.notification_preferences
+             FOR EACH STATEMENT EXECUTE FUNCTION notify.note_write()",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let cells = json!({"preferences": [
+        {"category": "orders", "channel": "email", "enabled": true},
+        {"category": "orders", "channel": "email", "enabled": false},
+        {"category": "orders", "channel": "in_app", "enabled": false},
+        {"category": "tickets", "channel": "sms", "enabled": true}
+    ]});
+    let (st, m) = call(&env.app(ALICE), "PATCH", Some(cells)).await;
+    assert_eq!(st, StatusCode::OK, "{m}");
+    assert_eq!(cell(&m, "orders", "email")["enabled"], false);
+    assert_eq!(cell(&m, "orders", "in_app")["enabled"], false);
+    assert_eq!(cell(&m, "tickets", "sms")["enabled"], true);
+    let writes: i64 = sqlx::query_scalar("SELECT last_value FROM notify.writes WHERE is_called")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(writes, 1);
+}
+
+#[tokio::test]
 async fn dispatcher_skips_disabled_channels_and_channels_without_provider() {
     let env = Env::new().await;
     let pool = env.t.db().pool();
