@@ -926,7 +926,8 @@ async fn old_delivery_claims_are_pruned() {
     let env = Env::new().await;
     sqlx::query(
         "INSERT INTO notify.deliveries (dedupe_key, channel, created_at)
-         VALUES ('old', 'email', now() - interval '181 days'), ('new', 'email', now())",
+         SELECT 'old ' || n, 'email', now() - interval '181 days' FROM generate_series(1, 2500) n
+         UNION ALL SELECT 'new', 'email', now()",
     )
     .execute(env.t.db().pool())
     .await

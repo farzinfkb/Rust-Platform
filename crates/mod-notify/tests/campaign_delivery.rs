@@ -116,6 +116,20 @@ async fn a_shutdown_finishes_one_message_and_gives_the_rest_back() {
 }
 
 #[tokio::test]
+async fn what_a_message_takes_is_part_of_its_interval() {
+    let mut env = Env::new().await;
+    env.run.per_second = 2;
+    *env.sink.delay.lock().unwrap() = Duration::from_millis(450);
+    let _ = env.sending().await;
+    let started = std::time::Instant::now();
+    assert_eq!(env.run().await.sent, 6);
+    // Six intervals of 500 ms; a pause of 500 ms after each message would make it 5.7 s.
+    let took = started.elapsed();
+    assert!(took >= Duration::from_secs(3), "{took:?}");
+    assert!(took < Duration::from_millis(5500), "{took:?}");
+}
+
+#[tokio::test]
 async fn claims_of_a_run_that_was_cut_off_do_not_wait_an_hour() {
     let env = Env::new().await;
     let _ = env.sending().await;

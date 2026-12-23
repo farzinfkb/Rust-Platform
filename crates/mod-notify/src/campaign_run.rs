@@ -36,8 +36,6 @@ pub const CAMPAIGNS_JOB: &str = "notify.campaigns_run";
 const MAX_REJECTIONS: usize = 5;
 /// Temporary refusals in a row after which the provider, not the recipients, is the likely cause.
 const MAX_DEFERRALS: u32 = 3;
-/// Delivery claims older than this are deleted; no job is retried or replayed after so long.
-const DELIVERY_RETENTION_DAYS: i32 = 180;
 /// How long a lease lasts without being renewed. Longer than one message can take on two
 /// transports; a run that died holds up the next one this long.
 const LEASE_SECS: f64 = 180.0;
@@ -162,7 +160,9 @@ impl Notify {
         shutdown: &CancellationToken,
     ) -> Result<TickReport, JobError> {
         let mut report = TickReport::default();
-        self.prune_deliveries().await?;
+        crate::preferences::prune_deliveries(self.db().pool())
+            .await
+            .map_err(job_db)?;
         let Some(deps) = self.campaign_deps() else {
             return Ok(report);
         };
@@ -630,6 +630,7 @@ impl Notify {
         let addresses = self.current_addresses(users, batch.claimed).await?;
         let run = batch.run;
         for user in batch.claimed {
+            let began = Instant::now();
             if run.shutdown.is_cancelled() {
                 return Ok(BatchEnd::Stalled);
             }
@@ -708,7 +709,9 @@ impl Notify {
                 return Ok(BatchEnd::Stalled);
             }
             if run.config.per_second > 0 {
-                let pause = tokio::time::sleep(Duration::from_secs(1) / run.config.per_second);
+                // From start to start: what the message took is part of its interval.
+                let next = began + Duration::from_secs(1) / run.config.per_second;
+                let pause = tokio::time::sleep_until(next.into());
                 let _ = run.shutdown.run_until_cancelled(pause).await;
             }
         }
@@ -887,20 +890,6 @@ impl Notify {
                       GROUP BY p.id) s
               WHERE c.id = s.id AND c.total_count IS NULL",
         )
-        .execute(self.db().pool())
-        .await
-        .map_err(job_db)?;
-        Ok(())
-    }
-
-    async fn prune_deliveries(&self) -> Result<(), JobError> {
-        sqlx::query(
-            "DELETE FROM notify.deliveries WHERE (dedupe_key, channel) IN (
-                 SELECT dedupe_key, channel FROM notify.deliveries
-                  WHERE created_at < now() - make_interval(days => $1)
-                  ORDER BY created_at LIMIT 1000)",
-        )
-        .bind(DELIVERY_RETENTION_DAYS)
         .execute(self.db().pool())
         .await
         .map_err(job_db)?;

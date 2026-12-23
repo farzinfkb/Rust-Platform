@@ -235,6 +235,33 @@ pub async fn release_delivery(
     Ok(())
 }
 
+/// Claims older than this are deleted; no job is retried or replayed after so long.
+const DELIVERY_RETENTION_DAYS: i32 = 180;
+/// Claims one statement deletes, and how long a run goes on: it has campaigns to send.
+const PRUNE_BATCH: i64 = 1000;
+const PRUNE_FOR: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Deletes the claims that are past their retention, in batches, until none is left or the time is over.
+pub(crate) async fn prune_deliveries(pool: &PgPool) -> Result<(), sqlx::Error> {
+    let started = std::time::Instant::now();
+    loop {
+        let gone = sqlx::query(
+            "DELETE FROM notify.deliveries WHERE (dedupe_key, channel) IN (
+                 SELECT dedupe_key, channel FROM notify.deliveries
+                  WHERE created_at < now() - make_interval(days => $1)
+                  ORDER BY created_at LIMIT $2)",
+        )
+        .bind(DELIVERY_RETENTION_DAYS)
+        .bind(PRUNE_BATCH)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        if gone < PRUNE_BATCH.unsigned_abs() || started.elapsed() > PRUNE_FOR {
+            return Ok(());
+        }
+    }
+}
+
 // ------------------------------------------------------------------ API
 
 /// A channel and whether messages can be delivered on it right now.
