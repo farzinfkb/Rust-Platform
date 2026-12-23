@@ -99,8 +99,8 @@ A project pins all crates to the same tag, and publishes its own source ([Licens
 
 ```toml
 [dependencies]
-kit-api = { git = "https://github.com/farzinfkb/Rust-Platform", tag = "v0.3.0" }
-kit-db  = { git = "https://github.com/farzinfkb/Rust-Platform", tag = "v0.3.0" }
+kit-api = { git = "https://github.com/farzinfkb/Rust-Platform", tag = "v0.4.0" }
+kit-db  = { git = "https://github.com/farzinfkb/Rust-Platform", tag = "v0.4.0" }
 ```
 
 ## Development
