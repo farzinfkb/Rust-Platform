@@ -111,13 +111,17 @@ pub(crate) async fn notify(conn: &mut PgConnection, signal: Signal) -> Result<()
     Ok(())
 }
 
-/// Announces a change that is committed. When this fails, or the process ends before it, the other tabs of the
-/// user show the old count until the next change or their reconnect.
-pub(crate) async fn announce(pool: &sqlx::PgPool, signal: Signal) {
-    let sent = async { notify(&mut *pool.acquire().await?, signal).await };
-    if let Err(e) = sent.await {
-        tracing::warn!(error = %kit_db::Redacted(&e), "inbox change not announced");
-    }
+/// Announces a change that is committed. On a task of its own: a client that leaves drops the handler of its
+/// request, and the answer does not wait for a second connection. When this fails, or the process ends before
+/// it, the other tabs of the user show the old count until the next change or their reconnect.
+pub(crate) fn announce(pool: &sqlx::PgPool, signal: Signal) {
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        let sent = async { notify(&mut *pool.acquire().await?, signal).await };
+        if let Err(e) = sent.await {
+            tracing::warn!(error = %kit_db::Redacted(&e), "inbox change not announced");
+        }
+    });
 }
 
 /// One [`Signal::User`] per listed user, in one statement.

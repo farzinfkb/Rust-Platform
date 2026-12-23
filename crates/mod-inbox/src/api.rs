@@ -306,7 +306,7 @@ where
     if let Some(row) = row {
         tx.commit().await.map_err(db_err)?;
         if changed {
-            stream::announce(w.db().pool(), Signal::User(v.user)).await;
+            stream::announce(w.db().pool(), Signal::User(v.user));
         }
         return row
             .into_notification::<C>()
@@ -353,7 +353,7 @@ where
     };
     tx.commit().await.map_err(db_err)?;
     if changed {
-        stream::announce(w.db().pool(), Signal::User(v.user)).await;
+        stream::announce(w.db().pool(), Signal::User(v.user));
     }
     b.into_notification::<C>()
         .map(Json)
@@ -400,7 +400,7 @@ where
     let updated = personal.saturating_add(broadcasts);
     tx.commit().await.map_err(db_err)?;
     if updated > 0 {
-        stream::announce(w.db().pool(), Signal::User(v.user)).await;
+        stream::announce(w.db().pool(), Signal::User(v.user));
     }
     Ok(Json(ReadAllResult { updated }))
 }
