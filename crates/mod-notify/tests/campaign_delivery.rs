@@ -121,12 +121,13 @@ async fn what_a_message_takes_is_part_of_its_interval() {
     env.run.per_second = 2;
     *env.sink.delay.lock().unwrap() = Duration::from_millis(450);
     let _ = env.sending().await;
-    let started = std::time::Instant::now();
     assert_eq!(env.run().await.sent, 6);
-    // Six intervals of 500 ms; a pause of 500 ms after each message would make it 5.7 s.
-    let took = started.elapsed();
-    assert!(took >= Duration::from_secs(3), "{took:?}");
-    assert!(took < Duration::from_millis(5500), "{took:?}");
+    // 500 ms from start to start; a pause of 500 ms after each message would make it 950. The shortest one
+    // counts: a busy machine only makes them longer.
+    let began = env.sink.began.lock().unwrap();
+    let shortest = began.windows(2).map(|w| w[1] - w[0]).min().unwrap();
+    assert!(shortest < Duration::from_millis(900), "{shortest:?}");
+    assert!(began[5] - began[0] >= Duration::from_millis(2400));
 }
 
 #[tokio::test]

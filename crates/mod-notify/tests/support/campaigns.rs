@@ -150,6 +150,8 @@ pub struct Sink {
     pub errors: Mutex<Vec<(String, NotifyError)>>,
     /// How long every send takes.
     pub delay: Mutex<Duration>,
+    /// When each send began.
+    pub began: Mutex<Vec<std::time::Instant>>,
     /// Cancelled by the first send.
     pub shutdown: CancellationToken,
     pub active: AtomicUsize,
@@ -169,6 +171,7 @@ impl MailSink for Sink {
         mail: &CustomerMail,
         url: &str,
     ) -> Result<(), NotifyError> {
+        self.began.lock().unwrap().push(std::time::Instant::now());
         let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(active, Ordering::SeqCst);
         let delay = *self.delay.lock().unwrap();
@@ -228,6 +231,7 @@ impl Env {
             error: Mutex::default(),
             errors: Mutex::default(),
             delay: Mutex::default(),
+            began: Mutex::default(),
             shutdown: CancellationToken::new(),
             active: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
