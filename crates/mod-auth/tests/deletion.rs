@@ -785,6 +785,18 @@ async fn approval_anonymises_the_user_and_the_account_cannot_sign_in_again() {
     .execute(e.pool())
     .await
     .unwrap();
+    // A passkey from the time the user was staff, and one of somebody else.
+    kit_db::sqlx::query(
+        "INSERT INTO auth.webauthn_credentials
+                (id, user_id, credential_id, nickname, passkey, backup_eligible, backup_state)
+         SELECT gen_random_uuid(), u, u::text::bytea, 'Key', '{}', false, false
+           FROM unnest(ARRAY[$1, $2]) u",
+    )
+    .bind(user)
+    .bind(stranger)
+    .execute(e.pool())
+    .await
+    .unwrap();
     let notice = kit_db::new_id();
     kit_db::sqlx::query(
         "INSERT INTO auth.contact_notices (id, user_id, kind, email) VALUES ($1, $2, 'phone', 'sara@example.com')",
@@ -866,6 +878,12 @@ async fn approval_anonymises_the_user_and_the_account_cannot_sign_in_again() {
         .await
         .unwrap();
     assert_eq!(google, [stranger]);
+    let passkeys: Vec<Uuid> =
+        kit_db::sqlx::query_scalar("SELECT user_id FROM auth.webauthn_credentials")
+            .fetch_all(e.pool())
+            .await
+            .unwrap();
+    assert_eq!(passkeys, [stranger]);
     let leftover: Option<String> =
         kit_db::sqlx::query_scalar("SELECT email FROM auth.contact_notices WHERE id = $1")
             .bind(notice)

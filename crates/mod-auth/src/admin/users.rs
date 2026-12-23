@@ -158,8 +158,12 @@ where
         return Err(ApiError::not_found());
     }
     let rows: Vec<Row> = kit_db::sqlx::query_as(kit_db::sqlx::AssertSqlSafe(format!(
-        "SELECT {COLUMNS} FROM auth.users u WHERE {filter}
-         ORDER BY u.created_at DESC, u.id DESC LIMIT $8 OFFSET $9"
+        "SELECT {COLUMNS} FROM (
+             -- The page first: a column that needs a lookup is not computed for the rows passed over.
+             SELECT u.id, u.display_name, u.status, u.created_at, u.avatar_media_id
+               FROM auth.users u WHERE {filter}
+              ORDER BY u.created_at DESC, u.id DESC LIMIT $8 OFFSET $9) u
+         ORDER BY u.created_at DESC, u.id DESC"
     )))
     .bind(term)
     .bind(international)

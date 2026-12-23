@@ -234,7 +234,7 @@ pub(crate) fn created_example() -> Value {
 
 // ---- authentication ------------------------------------------------------------------------
 
-/// id, user id, scopes, last used.
+/// id, user id, scopes, last used, then the permissions of the owner as `authenticate` selects them.
 type AuthRow = (
     Uuid,
     Uuid,

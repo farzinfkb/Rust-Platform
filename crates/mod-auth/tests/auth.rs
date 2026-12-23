@@ -819,8 +819,7 @@ async fn telegram_sign_in_via_bot() {
     .fetch_all(e.auth.db().pool())
     .await
     .expect("events");
-    assert_eq!(events.len(), 1);
-    assert!(!events[0].to_string().contains("777"), "{}", events[0]);
+    assert_eq!(events, [json!({"user_id": me["user"]["id"]})]);
 }
 
 /// Signs `c` in with the phone's OTP; clears rate limits first so one test can sign in often.

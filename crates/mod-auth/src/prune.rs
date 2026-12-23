@@ -33,8 +33,9 @@ pub struct Pruned {
     pub notice_addresses: u64,
 }
 
-/// Deletes the dead rows of this module. Schedule it once a day (with `kit_jobs`, for example); it
-/// is safe to run at any time, twice at once, and next to live traffic.
+/// Deletes the dead rows of this module. Schedule it once an hour (with `kit_jobs`, for example): once a
+/// day is enough below 500,000 new rate-limit counters or codes a day, what one run deletes. It is safe to
+/// run at any time, twice at once, and next to live traffic.
 ///
 /// It works in batches of 1,000 rows, each its own transaction, and deletes at most 500
 /// batches per table and run; what is left waits for the next run. Of the sessions it also reads, once
