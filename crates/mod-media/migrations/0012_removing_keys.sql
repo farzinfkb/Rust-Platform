@@ -7,4 +7,3 @@
 ALTER TABLE media
     ADD COLUMN removing_keys  text[],
     ADD COLUMN removing_since timestamptz;
-CREATE INDEX media_removing_idx ON media (removing_since) WHERE removing_since IS NOT NULL;

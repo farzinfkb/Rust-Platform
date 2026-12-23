@@ -145,6 +145,11 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             name: "removing_keys",
             sql: include_str!("../migrations/0012_removing_keys.sql"),
         },
+        Migration {
+            version: 13,
+            name: "removing_index",
+            sql: include_str!("../migrations/0013_removing_index.sql"),
+        },
     ],
 };
 

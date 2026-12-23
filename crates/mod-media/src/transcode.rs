@@ -7,6 +7,7 @@
 use std::borrow::Cow;
 use std::io::Cursor;
 
+use fast_image_resize::{FilterType, ResizeAlg, ResizeOptions, Resizer};
 use image::{
     DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageFormat, Limits,
     codecs::{
@@ -14,7 +15,6 @@ use image::{
         png::PngDecoder,
         webp::{WebPDecoder, WebPEncoder},
     },
-    imageops::FilterType,
 };
 use moxcms::{ColorProfile, DataColorSpace, Layout, TransformOptions};
 use serde::{Deserialize, Serialize};
@@ -174,7 +174,17 @@ fn decode(src: &[u8], format: ImageFormat) -> Result<DynamicImage, TranscodeErro
     let profile = decoder.icc_profile().ok().flatten();
     // Browsers rotate a JPEG by its EXIF orientation; the renditions have no EXIF, so apply it.
     let orientation = decoder.orientation().ok();
-    let mut img = DynamicImage::from_decoder(decoder).map_err(|_| TranscodeError::Undecodable)?;
+    let img = DynamicImage::from_decoder(decoder).map_err(|_| TranscodeError::Undecodable)?;
+    // The renditions have 8 bits per channel; more would only double the memory of what follows.
+    let color = img.color();
+    let mut img = match (
+        color.bits_per_pixel() / u16::from(color.channel_count()),
+        color.has_alpha(),
+    ) {
+        (8, _) => img,
+        (_, true) => DynamicImage::ImageRgba8(img.into_rgba8()),
+        (_, false) => DynamicImage::ImageRgb8(img.into_rgb8()),
+    };
     if let Some(o) = orientation {
         img.apply_orientation(o);
     }
@@ -296,6 +306,17 @@ impl ImageTranscoder for ImageCrateTranscoder {
     }
 }
 
+/// `img` at another size. The filter of `image` goes through 32-bit floats, 16 bytes for each pixel of a
+/// picture as wide as the source; this one stays in the bytes of the source.
+fn resize(img: &DynamicImage, width: u32, height: u32) -> Result<DynamicImage, TranscodeError> {
+    let mut out = DynamicImage::new(width, height, img.color());
+    let lanczos = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
+    Resizer::new()
+        .resize(img, &mut out, &lanczos)
+        .map_err(|_| TranscodeError::Encode)?;
+    Ok(out)
+}
+
 /// Every format at every target width; a missing one would leave the formats with different widths.
 ///
 /// From the widest down, each made from the one before: resizing a large source once for every width takes
@@ -325,7 +346,7 @@ fn render(img: DynamicImage, widths: &[u32]) -> Result<Transcoded, TranscodeErro
                 .max(1)
         };
         if width != w {
-            current = current.resize_exact(width, height, FilterType::Lanczos3);
+            current = resize(&current, width, height)?;
         }
         for f in [VariantFormat::Webp, VariantFormat::Avif] {
             variants.push(EncodedVariant {
@@ -467,7 +488,7 @@ mod tests {
             if v.format == VariantFormat::Webp && v.width < 400 {
                 let got = image::load_from_memory(&v.bytes).unwrap().to_rgb8();
                 let direct = source
-                    .resize_exact(v.width, v.height, FilterType::Lanczos3)
+                    .resize_exact(v.width, v.height, image::imageops::FilterType::Lanczos3)
                     .to_rgb8();
                 let squares: f64 = got
                     .iter()

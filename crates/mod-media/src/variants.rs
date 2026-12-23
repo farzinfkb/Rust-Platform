@@ -237,11 +237,11 @@ impl<P: MediaPurpose> Media<P> {
     /// One image at a time per process: an AVIF encode holds a full core for about 15 seconds (2400
     /// pixels wide). A job that finds another one at work does not wait, it queues itself again
     /// ([`VariantsOutcome::Deferred`]), so a backlog of images takes one place of the job worker and
-    /// leaves the others to other jobs.
+    /// leaves the others to other jobs. The one at work makes the next one due when it ends.
     pub async fn make_variants(&self, id: Uuid) -> Result<VariantsOutcome, MediaJobError> {
-        let (Some(storage), Some(transcoder)) = (&self.0.storage, &self.0.transcoder) else {
+        if !self.variants_enabled() {
             return Ok(VariantsOutcome::Skipped);
-        };
+        }
         // Before the source is loaded, too: it is held in memory.
         let Ok(slot) = Arc::clone(&self.0.encode_slot).try_acquire_owned() else {
             return if enqueue_later(self.db().pool(), id).await? {
@@ -249,6 +249,22 @@ impl<P: MediaPurpose> Media<P> {
             } else {
                 self.nothing_to_make(id).await
             };
+        };
+        let done = self.make_variants_in(slot, id).await;
+        if let Err(e) = kit_jobs::run_next(self.db().pool(), VARIANTS_JOB).await {
+            // The next image then waits for its own time.
+            tracing::warn!(error = %kit_db::Redacted(&e), "image variants: next job not woken");
+        }
+        done
+    }
+
+    async fn make_variants_in(
+        &self,
+        slot: tokio::sync::OwnedSemaphorePermit,
+        id: Uuid,
+    ) -> Result<VariantsOutcome, MediaJobError> {
+        let (Some(storage), Some(transcoder)) = (&self.0.storage, &self.0.transcoder) else {
+            return Ok(VariantsOutcome::Skipped);
         };
         // Counted before the work, so a run that takes the process down counts too.
         let row: Option<(String, String, String)> = sqlx::query_as(

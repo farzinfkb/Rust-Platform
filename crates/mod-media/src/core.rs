@@ -200,7 +200,8 @@ impl<P: MediaPurpose> Media<P> {
         }
         sqlx::query(
             "WITH gone AS (DELETE FROM media.variants WHERE media_id = $1)
-             UPDATE media.media SET purged_at = now() WHERE id = $1",
+             UPDATE media.media SET purged_at = now(), removing_keys = NULL, removing_since = NULL
+              WHERE id = $1",
         )
         .bind(id)
         .execute(self.db().pool())
@@ -232,6 +233,17 @@ impl<P: MediaPurpose> Media<P> {
         .execute(self.db().pool())
         .await?
         .rows_affected();
+        // A process of the release before purges without looking at `removing_keys`.
+        sqlx::query(
+            "UPDATE media.media SET purged_at = NULL, purge_due_at = now()
+              WHERE id = ANY (ARRAY(
+                    SELECT id FROM media.media
+                     WHERE removing_keys IS NOT NULL AND status = 'deleted' AND purged_at IS NOT NULL
+                     LIMIT $1 FOR UPDATE SKIP LOCKED))",
+        )
+        .bind(CLEANUP_BATCH)
+        .execute(self.db().pool())
+        .await?;
         self.purge_due().await?;
         Ok(retired)
     }

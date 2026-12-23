@@ -1038,6 +1038,27 @@ async fn a_removal_that_stops_half_way_is_taken_up_by_the_next_run_or_the_purge(
     }
 }
 
+/// The release before purges without looking at `removing_keys`.
+#[tokio::test]
+async fn a_file_that_an_older_process_left_behind_is_purged_by_the_clean_up() {
+    let (e, id, _gate, run) = hanging_removal(false).await;
+    run.abort();
+    assert!(run.await.unwrap_err().is_cancelled());
+    let uri = format!("/api/v1/admin/media/{id}");
+    let (st, _, _) = call(&e.librarian(), "DELETE", &uri, None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    sqlx::query("UPDATE media.media SET purged_at = now()")
+        .execute(e.t.db().pool())
+        .await
+        .unwrap();
+    assert!(!e.store.keys().is_empty());
+    e.state.cleanup_pending().await.unwrap();
+    assert!(e.store.keys().is_empty(), "{:?}", e.store.keys());
+    let left =
+        "SELECT count(*) FROM media.media WHERE purged_at IS NULL OR removing_keys IS NOT NULL";
+    assert_eq!(e.count(left).await, 0);
+}
+
 #[tokio::test]
 async fn a_file_written_and_listed_while_it_is_removed_is_made_again() {
     for gone_first in [false, true] {
@@ -1208,16 +1229,9 @@ async fn an_aborted_job_keeps_the_encode_slot_until_its_encode_ends() {
         VariantsOutcome::Gone,
         "nothing to wait for"
     );
-    let later: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM kit_jobs.jobs
-          WHERE kind = 'media.variants' AND payload->>'media_id' = $1
-            AND run_at > now() + interval '4 minutes'",
-    )
-    .bind(&ids[1])
-    .fetch_one(e.t.db().pool())
-    .await
-    .unwrap();
-    assert_eq!(later, 1);
+    let later = "SELECT count(*) FROM kit_jobs.jobs
+                  WHERE kind = 'media.variants' AND run_at > now() + interval '4 minutes'";
+    assert_eq!(e.count(later).await, 1);
     let tries: i32 =
         sqlx::query_scalar("SELECT variants_tries FROM media.media WHERE id = $1::uuid")
             .bind(&ids[1])
@@ -1241,6 +1255,7 @@ async fn an_aborted_job_keeps_the_encode_slot_until_its_encode_ends() {
     };
     assert_eq!(last, VariantsOutcome::Failed);
     assert_eq!(started(), 2);
+    assert_eq!(e.count(later).await, 0, "the next one is due when one ends");
 }
 
 #[tokio::test]

@@ -31,6 +31,7 @@ hmac = "0.13"
 tokio.workspace = true
 async-trait = "0.1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "avif"] }
+fast_image_resize = { version = "6", features = ["image"] }
 moxcms = "0.8"
 
 [dev-dependencies]
