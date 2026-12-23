@@ -124,14 +124,28 @@ find crates template/crates -path '*/src/*' -name '*.rs' -print0 | xargs -0 awk 
   END { if (n > max) { print file ": " n; bad = 1 } exit bad }
 ' || { echo "source files over $MAX_CODE_LINES lines of code"; exit 1; }
 
-echo "== commit messages"
-# People sign commits; tools do not (CONTRIBUTING.md).
+echo "== signatures"
+# People sign their work; tools do not (CONTRIBUTING.md). Files first, then commit messages.
+SIGNATURE='(co-authored-by:.*(noreply@|[^a-z]bot([^a-z]|$))|^[^[:alnum:]]*generated (with|by) )'
+if git grep -niE --untracked -e "$SIGNATURE" -- ':!*Cargo.lock' ':!scripts/check'; then
+  echo "a file carries a tool signature"; exit 1
+fi
 if [[ -n "${CI:-}" && "$(git rev-parse --is-shallow-repository)" == true ]]; then
   echo "CI must fetch the full history"; exit 1
 fi
 if git log --format='%h%n%B' HEAD | grep -v 'dependabot\[bot\]' \
-    | grep -iE '(co-authored-by:.*(noreply@|[^a-z]bot([^a-z]|$))|^[^[:alnum:]]*generated (with|by) )'; then
+    | grep -iE "$SIGNATURE"; then
   echo "a commit message carries a tool signature"; exit 1
+fi
+
+echo "== private names"
+# The repository is public, its consumers are not: PLATFORM_PRIVATE_NAMES (an extended regular expression)
+# appears in no file and no commit message.
+if [[ -z "${PLATFORM_PRIVATE_NAMES:-}" ]]; then
+  echo "skipped (PLATFORM_PRIVATE_NAMES is not set)"
+elif git grep -niE --untracked -e "$PLATFORM_PRIVATE_NAMES" \
+    || git log --format='%h%n%B' HEAD | grep -iE "$PLATFORM_PRIVATE_NAMES"; then
+  echo "a private name in a file or commit message"; exit 1
 fi
 
 # --locked: what is tested is what Cargo.lock pins. Consumers build without it: pointing them at

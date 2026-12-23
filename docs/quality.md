@@ -19,7 +19,12 @@ fixed, or the standard is changed on its own with a reason in [`decisions.md`](d
 | Generated types | the reference output of `kit-tsgen` is valid TypeScript | gate (skipped without `tsc`), CI |
 | Migrations | forward-only and registered; a file of the last release never changes | gate |
 | Consumers | every configured project builds and passes on this checkout before a tag | gate (without `SKIP_CONSUMERS` and `ALLOW_MISSING_CONSUMERS`) |
-| History | each commit has one purpose; people sign commits, tools do not | gate, review |
+| History | each commit has one purpose; people sign commits and files, tools do not | gate, review |
+| Names | no brand in code; no name of a private project in any file or commit message | gate (with `PLATFORM_BRANDS` and `PLATFORM_PRIVATE_NAMES`) |
+
+A new crate, and all changes since the last tag before the next one, are also read as a whole against this
+table by somebody who did not write them. What they find is fixed before the tag, and a change that
+leaves an area worse than it found it does not merge.
 
 An exception to a lint is an `#[allow(..., reason = "...")]` on the smallest item, never on a crate
 (test files aside).
