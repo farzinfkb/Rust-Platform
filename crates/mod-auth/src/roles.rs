@@ -3,7 +3,7 @@
 //! Security notes: this is the only way another module changes `auth.user_roles`. It refuses
 //! staff roles, so a module bug can never hand out staff permissions; only roles with
 //! `staff = false` can be granted or revoked here. Permissions are computed per request from
-//! `auth.user_roles` (see `session::permissions`), so a change applies to the user's very next
+//! `auth.user_roles` (see `session::lookup`), so a change applies to the user's very next
 //! request, with no session refresh and no cache to invalidate.
 
 use async_trait::async_trait;

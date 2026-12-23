@@ -256,8 +256,7 @@ async fn flow(auth: &Auth, headers: &HeaderMap, q: CallbackQuery, ctx: &mut Ctx)
     let Some(g) = auth.0.google.as_ref() else {
         return Err("google_unavailable");
     };
-    let ip = ratelimit::client_tag(auth, headers);
-    ratelimit::hit(auth.db(), &format!("google-cb-ip:{ip}"), 3600, 60)
+    ratelimit::hit_client(auth, headers, "google-cb", 3600, 60)
         .await
         .map_err(|_| "rate_limited")?;
 

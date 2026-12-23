@@ -27,13 +27,14 @@ use axum::{
 use chrono::{DateTime, Duration, Utc};
 use kit_api::Principal;
 use kit_db::Uuid;
+use kit_db::sqlx::AssertSqlSafe;
 use kit_http::{ApiError, JsonBody, Path};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::admin::{audit, escalation};
-use crate::session::{SessionInfo, db_err};
+use crate::session::{ROLES_OF_USER, SessionInfo, db_err, joined_permissions};
 use crate::{Auth, crypto};
 
 /// Every API token starts with this; anything else in `Authorization: Bearer` is not ours.
@@ -234,7 +235,15 @@ pub(crate) fn created_example() -> Value {
 // ---- authentication ------------------------------------------------------------------------
 
 /// id, user id, scopes, last used.
-type AuthRow = (Uuid, Uuid, Vec<String>, Option<DateTime<Utc>>);
+type AuthRow = (
+    Uuid,
+    Uuid,
+    Vec<String>,
+    Option<DateTime<Utc>>,
+    Option<bool>,
+    Option<bool>,
+    Option<Vec<String>>,
+);
 
 /// Resolves a `pat_` bearer token. `None` for every failure (unknown, revoked, expired, owner not
 /// active, owner no longer staff, nothing left of the scopes): one query, one answer.
@@ -242,22 +251,24 @@ pub(crate) async fn authenticate(
     auth: &Auth,
     token: &str,
 ) -> Result<Option<(TokenInfo, Principal)>, ApiError> {
-    let row: Option<AuthRow> = kit_db::sqlx::query_as(
-        "SELECT t.id, t.user_id, t.scopes, t.last_used_at FROM auth.api_tokens t
-           JOIN auth.users u ON u.id = t.user_id
+    // One row per role of the owner, or a single one.
+    let rows: Vec<AuthRow> = kit_db::sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT t.id, t.user_id, t.scopes, t.last_used_at, r.staff, r.all_perms, r.perms
+           FROM auth.api_tokens t JOIN auth.users u ON u.id = t.user_id {ROLES_OF_USER}
           WHERE t.token_hash = $1 AND t.revoked_at IS NULL AND t.expires_at > now()
             AND u.status = 'active'
-            AND EXISTS (SELECT 1 FROM auth.staff_credentials c WHERE c.user_id = t.user_id)",
-    )
+            AND EXISTS (SELECT 1 FROM auth.staff_credentials c WHERE c.user_id = t.user_id)"
+    )))
     .bind(crypto::sha256(token.as_bytes()))
-    .fetch_optional(auth.db().pool())
+    .fetch_all(auth.db().pool())
     .await
     .map_err(db_err)?;
-    let Some((id, user_id, scopes, last_used)) = row else {
+    let Some((id, user_id, scopes, last_used, ..)) = rows.first().cloned() else {
         return Ok(None);
     };
     // The owner's permissions as of this request, as in a staff session.
-    let (_, current) = crate::session::permissions(auth, user_id, "staff").await?;
+    let roles = rows.into_iter().map(|r| (r.4, r.5, r.6));
+    let current = joined_permissions(auth, "staff", roles);
     let permissions: BTreeSet<String> = scopes
         .into_iter()
         .filter(|s| current.contains(s) && !auth.not_delegable(s))

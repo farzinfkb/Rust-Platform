@@ -39,7 +39,7 @@ pub struct SessionInfo {
 }
 
 pub(crate) fn db_err(e: kit_db::sqlx::Error) -> ApiError {
-    ApiError::logged("auth database error", e)
+    ApiError::logged("auth database error", kit_db::Redacted(&e))
 }
 
 pub(crate) fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -243,16 +243,6 @@ pub(crate) async fn end(
 }
 
 /// Permissions of a user for a session kind. Customer sessions never get staff-role permissions.
-pub(crate) async fn permissions(
-    auth: &Auth,
-    user_id: Uuid,
-    kind: &str,
-) -> Result<(Vec<String>, BTreeSet<String>), ApiError> {
-    let mut conn = auth.db().pool().acquire().await.map_err(db_err)?;
-    permissions_in(auth, &mut conn, user_id, kind).await
-}
-
-/// [`permissions`] on the caller's connection.
 pub(crate) async fn permissions_in(
     auth: &Auth,
     conn: &mut PgConnection,
@@ -270,16 +260,53 @@ pub(crate) async fn permissions_in(
     let mut roles = Vec::new();
     let mut perms = BTreeSet::new();
     for (name, staff, all, list) in rows {
-        if staff && kind != "staff" {
-            continue;
+        if add_role(auth, &mut perms, kind, (staff, all, list)) {
+            roles.push(name);
         }
-        roles.push(name);
-        if all {
-            perms.extend(auth.config().known_permissions.iter().cloned());
-        }
-        perms.extend(list);
     }
     Ok((roles, perms))
+}
+
+/// `staff`, `all_perms` and `perms` of a role.
+type Role = (bool, bool, Vec<String>);
+
+/// Adds what the role gives a session of `kind`, or says that it gives nothing.
+fn add_role(
+    auth: &Auth,
+    perms: &mut BTreeSet<String>,
+    kind: &str,
+    (staff, all, list): Role,
+) -> bool {
+    if staff && kind != "staff" {
+        return false;
+    }
+    if all {
+        perms.extend(auth.config().known_permissions.iter().cloned());
+    }
+    perms.extend(list);
+    true
+}
+
+/// Joins the roles of the user `u` as `r`. A user without one stays, with NULL in every column of `r`.
+pub(crate) const ROLES_OF_USER: &str = "LEFT JOIN (auth.user_roles ur
+              JOIN auth.roles r ON r.id = ur.role_id) ON ur.user_id = u.id";
+
+/// The role columns of a row joined with [`ROLES_OF_USER`].
+pub(crate) type JoinedRole = (Option<bool>, Option<bool>, Option<Vec<String>>);
+
+/// The permissions of a session of `kind` from its rows joined with [`ROLES_OF_USER`].
+pub(crate) fn joined_permissions(
+    auth: &Auth,
+    kind: &str,
+    roles: impl Iterator<Item = JoinedRole>,
+) -> BTreeSet<String> {
+    let mut perms = BTreeSet::new();
+    for role in roles {
+        if let (Some(staff), Some(all), Some(list)) = role {
+            add_role(auth, &mut perms, kind, (staff, all, list));
+        }
+    }
+    perms
 }
 
 /// Days for `make_interval`; a value past its range is as good as "never".
@@ -294,20 +321,31 @@ pub(crate) async fn lookup(
     headers: &HeaderMap,
 ) -> Result<Option<(SessionInfo, Principal)>, ApiError> {
     let limits = auth.0.session_limits;
-    let row: Option<(Uuid, Uuid, String, DateTime<Utc>)> =
-        kit_db::sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT s.id, s.user_id, s.kind, s.last_seen_at FROM auth.sessions s
-         JOIN auth.users u ON u.id = s.user_id
-         WHERE s.token_hash = $1 AND u.status = 'active' AND {}",
-            live(auth)
-        )))
-        .bind(crypto::sha256(token.as_bytes()))
-        .fetch_optional(auth.db().pool())
-        .await
-        .map_err(db_err)?;
-    let Some((id, user_id, kind, last_seen)) = row else {
+    // One row per role, or a single one: every signed-in request runs this, so it is one round trip.
+    type Row = (
+        Uuid,
+        Uuid,
+        String,
+        DateTime<Utc>,
+        Option<bool>,
+        Option<bool>,
+        Option<Vec<String>>,
+    );
+    let rows: Vec<Row> = kit_db::sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT s.id, s.user_id, s.kind, s.last_seen_at, r.staff, r.all_perms, r.perms
+           FROM auth.sessions s JOIN auth.users u ON u.id = s.user_id {ROLES_OF_USER}
+          WHERE s.token_hash = $1 AND u.status = 'active' AND {}",
+        live(auth)
+    )))
+    .bind(crypto::sha256(token.as_bytes()))
+    .fetch_all(auth.db().pool())
+    .await
+    .map_err(db_err)?;
+    let Some((id, user_id, kind, last_seen, ..)) = rows.first().cloned() else {
         return Ok(None);
     };
+    let roles = rows.into_iter().map(|r| (r.4, r.5, r.6));
+    let permissions = joined_permissions(auth, &kind, roles);
     if Utc::now() - last_seen > Duration::minutes(5) {
         // Sliding expiry (never past the maximum age) and the masked network, written together at
         // most every 5 minutes.
@@ -326,7 +364,6 @@ pub(crate) async fn lookup(
         .await
         .map_err(db_err)?;
     }
-    let (_, permissions) = permissions(auth, user_id, &kind).await?;
     Ok(Some((
         SessionInfo { id, user_id, kind },
         Principal {

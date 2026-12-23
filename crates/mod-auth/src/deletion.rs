@@ -276,6 +276,8 @@ pub(crate) async fn erase_user(conn: &mut PgConnection, user: Uuid) -> Result<()
         .await
         .map_err(session::db_err)?;
     }
+    // A former member of staff may still have some.
+    crate::webauthn::remove_all(&mut *conn, user).await?;
     for sql in [
         // One-time codes this user asked for, some sent to another contact, then those sent to the
         // identities that are about to go. Two statements: with OR neither index would serve.

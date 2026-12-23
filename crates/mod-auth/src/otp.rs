@@ -233,9 +233,8 @@ where
 
 /// Every check of a code counts against the client's address, whatever the code is for.
 pub(crate) async fn limit_checks(auth: &Auth, headers: &HeaderMap) -> Result<(), ApiError> {
-    let ip = ratelimit::client_tag(auth, headers);
     let limit = auth.config().otp.per_ip_per_hour.saturating_mul(4);
-    ratelimit::hit(auth.db(), &format!("otp-verify-ip:{ip}"), 3600, limit).await
+    ratelimit::hit_client(auth, headers, "otp-verify", 3600, limit).await
 }
 
 /// Checks `code` against the open challenges of `id` issued for `purpose` to `user`, and consumes

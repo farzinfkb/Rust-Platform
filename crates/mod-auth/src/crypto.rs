@@ -1,5 +1,7 @@
 //! Tokens, hashes, sealing and TOTP.
 
+use std::fmt::Write as _;
+
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chacha20poly1305::{
     ChaCha20Poly1305,
@@ -28,11 +30,12 @@ pub(crate) fn new_token() -> String {
 /// Lower-case hex of the first 16 bytes of [`keyed_hash`]: a stable name for a value that must not
 /// be stored itself (rate-limit keys).
 pub(crate) fn keyed_tag(key: &[u8], parts: &[&[u8]]) -> String {
-    keyed_hash(key, parts)
-        .iter()
-        .take(16)
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    let mut tag = String::with_capacity(32);
+    for b in keyed_hash(key, parts).iter().take(16) {
+        // Writing to a String cannot fail.
+        let _ = write!(tag, "{b:02x}");
+    }
+    tag
 }
 
 pub(crate) fn sha256(data: &[u8]) -> Vec<u8> {

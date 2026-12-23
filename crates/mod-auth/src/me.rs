@@ -80,7 +80,7 @@ pub(crate) async fn avatar_urls(
     let mut conn = match auth.db().pool().acquire().await {
         Ok(c) => c,
         Err(e) => {
-            tracing::warn!(error = %e, "avatar lookup: no connection");
+            tracing::warn!(error = %kit_db::Redacted(&e), "avatar lookup: no connection");
             return Default::default();
         }
     };
