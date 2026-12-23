@@ -358,6 +358,9 @@ impl Inner {
     /// open, all are returned (failing fast with no attempt would be worse).
     fn candidates(&self, policy: &Policy, destination: &str, now: Instant) -> Vec<usize> {
         let breakers = lock(&self.breakers);
+        if breakers.is_empty() {
+            return policy.routes.clone();
+        }
         let healthy: Vec<usize> = policy
             .routes
             .iter()
@@ -400,6 +403,9 @@ impl Inner {
 
     fn record_success(&self, route: usize, destination: &str) {
         let mut breakers = lock(&self.breakers);
+        if breakers.is_empty() {
+            return;
+        }
         breakers.remove(&(route, None));
         breakers.remove(&(route, Some(destination.to_owned())));
     }

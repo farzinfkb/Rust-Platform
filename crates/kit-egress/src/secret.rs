@@ -4,6 +4,7 @@ use std::fmt;
 
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
+use zeroize::Zeroize as _;
 
 /// A string that never shows up in `Debug`, `Display` or logs.
 ///
@@ -23,6 +24,13 @@ impl Secret {
     /// The raw value. Never log the result.
     pub fn expose(&self) -> &str {
         &self.0
+    }
+}
+
+/// Wiped from memory when dropped. Copies made from [`Secret::expose`] are not.
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.0.zeroize();
     }
 }
 

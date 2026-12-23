@@ -48,6 +48,9 @@ impl core::fmt::Display for VerifyError {
 
 impl std::error::Error for VerifyError {}
 
+/// Length of an HMAC-SHA256. A signature of another length is refused before it is decoded.
+const MAC_LEN: usize = 32;
+
 fn within_window(timestamp: i64, now: i64) -> Result<(), VerifyError> {
     if timestamp.abs_diff(now) > MAX_SKEW_SECS.unsigned_abs() {
         return Err(VerifyError::Stale);
@@ -137,6 +140,7 @@ pub fn verify(
     let given = signature_header
         .map(str::trim)
         .and_then(|s| s.strip_prefix(SIGNATURE_PREFIX))
+        .filter(|s| s.len() == 2 * MAC_LEN)
         .and_then(from_hex)
         .filter(|_| !secret.is_empty())
         .ok_or(VerifyError::BadSignature)?;
@@ -278,8 +282,12 @@ pub mod standard {
             .split_ascii_whitespace()
             .take(MAX_SIGNATURES)
             .filter_map(|e| e.strip_prefix("v1,"))
+            .filter(|b| b.len() == super::MAC_LEN.div_ceil(3) * 4)
             .filter_map(|b| B64.decode(b).ok())
             .collect();
+        if given.is_empty() {
+            return Err(VerifyError::BadSignature);
+        }
         let mut ok = false;
         for secret in secrets.iter().filter(|s| !s.0.is_empty()) {
             // Once per secret: hashing the body again for each signature would let a sender multiply
