@@ -35,7 +35,7 @@ flowchart TB
     subgraph kits["Infrastructure kits"]
         direction LR
         api[kit-api] ~~~ db[kit-db] ~~~ http[kit-http] ~~~ jobs[kit-jobs] ~~~ egress[kit-egress]
-        crypto[kit-crypto] ~~~ metrics[kit-metrics] ~~~ money[kit-money] ~~~ llm[kit-llm] ~~~ tsgen[kit-tsgen]
+        crypto[kit-crypto] ~~~ metrics[kit-metrics] ~~~ money[kit-money] ~~~ llm[kit-llm] ~~~ tsgen[kit-tsgen] ~~~ telegram[kit-telegram]
     end
     pg[(PostgreSQL)]
     app --> modules --> ports --> kits --> pg
@@ -69,6 +69,7 @@ This one declaration mounts the handler, enforces its access rule, documents it 
 | [`kit-llm`](crates/kit-llm) | LLM provider clients behind `ports::llm` |
 | [`kit-metrics`](crates/kit-metrics) | Prometheus text metrics, request layer, scrape endpoint |
 | [`kit-money`](crates/kit-money) | Money in integer minor units, with its currency |
+| [`kit-telegram`](crates/kit-telegram) | Telegram bots: client, webhook, router with stored flows, editable texts, broadcasts |
 | [`kit-tsgen`](crates/kit-tsgen) | OpenAPI → TypeScript generator (builds for wasm32) |
 
 ### Modules

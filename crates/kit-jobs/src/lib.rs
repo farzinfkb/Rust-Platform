@@ -19,7 +19,8 @@ mod scheduler;
 mod worker;
 
 pub use job::{
-    Job, JobRecord, JobStatus, discard_dead, enqueue, enqueue_many, get_job, requeue_dead, run_next,
+    Job, JobRecord, JobStatus, discard_dead, enqueue, enqueue_many, get_job, hand_over,
+    requeue_dead, run_next,
 };
 pub use retention::archive_done;
 pub use scheduler::{ScheduleError, Scheduler};

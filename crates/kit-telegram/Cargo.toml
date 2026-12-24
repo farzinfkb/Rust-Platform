@@ -1,0 +1,46 @@
+[package]
+name = "kit-telegram"
+description = "Telegram bots: Bot API types and client, keyboards, webhook intake, router with stored flows, editable texts, broadcasts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = ["server"]
+# Everything with I/O. Without it only `core` is built, also for wasm32.
+server = [
+    "dep:kit-api", "dep:kit-crypto", "dep:kit-db", "dep:kit-egress", "dep:kit-http", "dep:kit-jobs",
+    "dep:axum", "dep:chrono", "dep:schemars", "dep:serde_json", "dep:sqlx", "dep:tokio", "dep:tracing",
+]
+
+[dependencies]
+serde.workspace = true
+thiserror = "2"
+unicode-segmentation = "1"
+axum = { workspace = true, optional = true }
+chrono = { version = "0.4", features = ["serde"], optional = true }
+kit-api = { path = "../kit-api", optional = true }
+kit-crypto = { path = "../kit-crypto", optional = true }
+kit-db = { path = "../kit-db", optional = true }
+kit-egress = { path = "../kit-egress", optional = true }
+kit-http = { path = "../kit-http", optional = true }
+kit-jobs = { path = "../kit-jobs", optional = true }
+schemars = { version = "1.2", features = ["uuid1", "chrono04"], optional = true }
+serde_json = { workspace = true, optional = true }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "derive"], optional = true }
+tokio = { workspace = true, features = ["sync", "time"], optional = true }
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+http-body-util = "0.1"
+kit-db = { path = "../kit-db", features = ["testing"] }
+serde_json.workspace = true
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time"] }
+tower = { version = "0.5", features = ["util"] }
+
+[lints]
+workspace = true

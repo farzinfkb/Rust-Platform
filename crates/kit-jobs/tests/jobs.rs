@@ -16,7 +16,7 @@ use chrono::{TimeZone, Utc};
 use common::{TestDb, count, fast_worker, wait_for};
 use kit_jobs::{
     Backoff, CancellationToken, Job, JobError, JobStatus, Worker, archive_done, discard_dead,
-    enqueue, enqueue_many, get_job, reap_expired, requeue_dead,
+    enqueue, enqueue_many, get_job, hand_over, reap_expired, requeue_dead,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -831,4 +831,37 @@ async fn migrating_again_does_not_lock_the_table_and_completes_an_older_schema()
     .unwrap();
     assert_eq!((old_index, options), (false, 2));
     db.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_job_hands_the_rest_over_to_a_successor_with_its_key() {
+    let db = TestDb::new().await;
+    let job = |part: i32| Job::new("send", json!({ "part": part })).dedupe_key("send:1");
+    let first = enqueue(&db.pool, job(1)).await.unwrap().unwrap();
+
+    // Not running yet: it does the work itself.
+    assert!(!hand_over(&db.pool, job(2)).await.unwrap());
+    assert!(
+        !hand_over(&db.pool, Job::new("send", json!({})))
+            .await
+            .unwrap()
+    );
+    assert_eq!(count(&db.pool, "true").await, 1);
+
+    sqlx::query(
+        "UPDATE kit_jobs.jobs SET status = 'running', attempts = 1,
+                locked_until = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(first)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert!(hand_over(&db.pool, job(2)).await.unwrap());
+    let waiting = "status = 'queued' AND dedupe_key = 'send:1' AND attempts = 0";
+    assert_eq!(count(&db.pool, waiting).await, 1);
+
+    // The process of the first one died: it must not run beside its successor.
+    assert_eq!(reap_expired(&db.pool).await.unwrap(), 1);
+    let first = get_job(&db.pool, first).await.unwrap().unwrap();
+    assert_eq!(first.status, JobStatus::Dead);
 }

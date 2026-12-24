@@ -3,6 +3,17 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
+## Unreleased
+
+**New:**
+
+- `kit-telegram`: Telegram bots. Bot API client with its limits, webhook intake that handles each update once,
+  a router with flows stored in Postgres that takes one person's updates in turn, texts the staff can edit, and
+  broadcasts that resume. Schema `tg`. `core` builds for wasm32. The contract, with what differs from the
+  crate it comes from, is `docs/contracts/kit-telegram.md`.
+- `kit-jobs`: `hand_over(pool, job)` replaces the running job that holds the same dedupe key, for a handler that
+  got somewhere and wants the rest done by a job with all its attempts.
+
 ## v0.4.0 — 2026-12-24
 
 **New:**

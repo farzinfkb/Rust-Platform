@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sqlx::{FromRow, PgExecutor};
+use sqlx::{FromRow, PgExecutor, PgPool};
 use uuid::Uuid;
 
 /// Default attempts before a job becomes `dead`.
@@ -209,6 +209,31 @@ pub async fn run_next<'e, E: PgExecutor<'e>>(executor: E, kind: &str) -> Result<
     .execute(executor)
     .await?;
     Ok(res.rows_affected() > 0)
+}
+
+/// Puts `job` in the place of the running job that holds its `dedupe_key`: for a handler that got somewhere,
+/// cannot finish now, and wants the rest done by a job with all its attempts. The handler then returns `Ok`.
+///
+/// The running job loses its key and its remaining attempts in the same commit: if its process dies before
+/// it is marked done, it ends `dead` instead of running beside its successor. Returns `false` and changes
+/// nothing if a job that is not running holds the key, or `job` has none.
+pub async fn hand_over(pool: &PgPool, job: Job) -> Result<bool, sqlx::Error> {
+    let Some(key) = &job.dedupe_key else {
+        return Ok(false);
+    };
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE kit_jobs.jobs SET dedupe_key = NULL, max_attempts = attempts, updated_at = now()
+          WHERE dedupe_key = $1 AND status = 'running'",
+    )
+    .bind(key)
+    .execute(&mut *tx)
+    .await?;
+    if enqueue(&mut *tx, job).await?.is_none() {
+        return Ok(false);
+    }
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Gives up on a dead job: moves it to `kit_jobs.jobs_archive`, still marked `dead`, which frees

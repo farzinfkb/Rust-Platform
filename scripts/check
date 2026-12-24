@@ -43,7 +43,7 @@ REPO_URL="https://github.com/farzinfkb/Rust-Platform"
 read -ra PATCH_URLS <<<"$REPO_URL ${PLATFORM_PATCH_URLS:-}"
 
 # Crates that must also build for the browser/edge (decisions.md §5).
-WASM_CRATES=(kit-tsgen kit-money kit-crypto)
+WASM_CRATES=(kit-tsgen kit-money kit-crypto kit-telegram)
 
 CONSUMERS=${PLATFORM_CONSUMERS:-}
 if [[ "${SKIP_CONSUMERS:-}" != 1 && -n "$CONSUMERS" ]]; then

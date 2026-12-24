@@ -2337,6 +2337,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "kit-telegram"
+version = "0.4.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "http-body-util",
+ "kit-api",
+ "kit-crypto",
+ "kit-db",
+ "kit-egress",
+ "kit-http",
+ "kit-jobs",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "tracing",
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "kit-tsgen"
 version = "0.4.0"
 dependencies = [
@@ -4872,6 +4896,12 @@ name = "unicode-properties"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
+
+[[package]]
+name = "unicode-segmentation"
+version = "1.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 
 [[package]]
 name = "universal-hash"

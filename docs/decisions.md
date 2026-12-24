@@ -247,3 +247,13 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   another. Jobs and staff actions still notify inside theirs, where a lost signal would touch many users.
 - Images are resized in 8 bits per channel by `fast_image_resize`. The filter of `image` needs 16 bytes for
   each pixel of an intermediate picture as wide as the source.
+
+## 22. kit-telegram (2026-12-24)
+
+- The Telegram kit of the bot shop becomes a shared kit; its contract is
+  [`contracts/kit-telegram.md`](contracts/kit-telegram.md). It keeps the schema `tg` and its three migrations byte
+  for byte, so the existing database moves over without a step.
+- Number and calendar formats stay out: they are not about Telegram, and `kit-money` writes amounts in its own way.
+- The updates of one sender are handled in turn inside the router, not in each app. The turns hold in one
+  process, which is where the webhook of one bot is served. `FlowStore::advance` covers the rest.
+- §5 also holds for this crate: the gate builds its `core` for wasm32.
