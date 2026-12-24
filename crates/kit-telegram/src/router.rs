@@ -5,7 +5,9 @@
 //! get the flow without ending it.
 //!
 //! The updates of one person are handled one at a time: a handler reads the flow, acts and writes it back,
-//! so a double tap, an album or a second device must not run two of them at once.
+//! so a double tap, an album or a second device must not run two of them at once. A flow belongs to a chat:
+//! where several people share the flow of a group, move it with [`FlowStore::advance`] or take turns by chat
+//! ([`Router::turn_by`]).
 
 use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
 
@@ -143,6 +145,17 @@ pub fn parse_command_target(text: &str) -> Option<(String, Option<String>, Strin
     ok.then(|| (name, target, args.to_owned()))
 }
 
+/// What no handler took, of [`Router::dispatch_keeping_unhandled`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum Unhandled {
+    /// A message: an unknown command, or a kind without a handler.
+    Message(Message),
+    /// A press on a button nobody knows, such as one of an old release. Its spinner runs until
+    /// [`BotClient::answer_callback_query`](crate::BotClient::answer_callback_query) is called.
+    Callback(CallbackQuery),
+}
+
 /// Senders share this many locks; two on one lock only wait for each other.
 const TURNS: usize = 256;
 
@@ -212,8 +225,9 @@ impl Router {
     }
 
     /// Handles updates with the same key one at a time, instead of those of one sender (of one chat when the
-    /// update names no sender). `None` is not made to wait. A key other than the sender's must cover the
-    /// flows its handlers write.
+    /// update names no sender). `None` is not made to wait. Turns of the sender cover the
+    /// flows of private chats; those of the chat cover the flow of a group, but not a press in the group that
+    /// writes the flow of a private chat.
     #[must_use]
     pub fn turn_by(mut self, key: impl Fn(&Update) -> Option<i64> + Send + Sync + 'static) -> Self {
         self.turn_key = Arc::new(key);
@@ -283,17 +297,18 @@ impl Router {
     /// Runs the handler the update belongs to, when it is the sender's turn, loading the chat's flow first.
     /// The handler's error and flow store errors are returned as is.
     ///
-    /// A handler must not dispatch an update with the same turn: it would wait for itself.
+    /// A handler must not dispatch another update and wait for it: senders share a limited number of turns, so
+    /// it may wait for itself, whoever the update is from.
     pub async fn dispatch(&self, update: Update) -> Result<Dispatched, HandlerError> {
         Ok(self.dispatch_keeping_unhandled(update).await?.0)
     }
 
-    /// [`Router::dispatch`], which also gives back the message of an [`Dispatched::Unhandled`]
-    /// update, so that a host answering those need not copy every message first.
+    /// [`Router::dispatch`], which also gives back what an [`Dispatched::Unhandled`] update held, so that a host
+    /// answering those need not copy every update first.
     pub async fn dispatch_keeping_unhandled(
         &self,
         update: Update,
-    ) -> Result<(Dispatched, Option<Message>), HandlerError> {
+    ) -> Result<(Dispatched, Option<Unhandled>), HandlerError> {
         let _turn = match (self.turn_key)(&update) {
             Some(key) => {
                 let slot = usize::try_from(key.unsigned_abs() % TURNS as u64).unwrap_or_default();
@@ -304,11 +319,10 @@ impl Router {
         let update_id = update.update_id;
         if let Some(q) = update.callback_query {
             let chat_id = q.message.as_ref().map_or(q.from.id, |m| m.chat.id);
-            let Some(data) = q.data.as_deref().and_then(|d| Callback::decode(d).ok()) else {
-                return Ok((Dispatched::Unhandled, None));
-            };
-            let Some(h) = self.callbacks.get(&data.prefix) else {
-                return Ok((Dispatched::Unhandled, None));
+            let data = q.data.as_deref().and_then(|d| Callback::decode(d).ok());
+            let known = data.and_then(|d| Some((self.callbacks.get(&d.prefix)?, d)));
+            let Some((h, data)) = known else {
+                return Ok((Dispatched::Unhandled, Some(Unhandled::Callback(q))));
             };
             let incoming = Incoming {
                 update_id,
@@ -344,10 +358,10 @@ impl Router {
             if let (Some(me), Some(target)) = (&self.bot_username, &target)
                 && !target.eq_ignore_ascii_case(me)
             {
-                return Ok((Dispatched::Unhandled, Some(message)));
+                return Ok((Dispatched::Unhandled, Some(Unhandled::Message(message))));
             }
             let Some(h) = self.commands.get(&name) else {
-                return Ok((Dispatched::Unhandled, Some(message)));
+                return Ok((Dispatched::Unhandled, Some(Unhandled::Message(message))));
             };
             self.flows.clear(chat_id).await?;
             let incoming = Incoming {
@@ -375,7 +389,7 @@ impl Router {
         } else if message.text.is_some() {
             (Event::Text(message), self.text.as_ref())
         } else {
-            return Ok((Dispatched::Unhandled, Some(message)));
+            return Ok((Dispatched::Unhandled, Some(Unhandled::Message(message))));
         };
         let kind = match &event {
             Event::Photo(_) => Dispatched::Photo,
@@ -390,7 +404,7 @@ impl Router {
                 None => {
                     let message = match event {
                         Event::Photo(m) | Event::Document(m) | Event::Voice(m) | Event::Text(m) => {
-                            Some(m)
+                            Some(Unhandled::Message(m))
                         }
                         _ => None,
                     };

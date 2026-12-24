@@ -3,9 +3,12 @@
 //! An `update_id` is recorded before the update is handled, so delivery to the handlers is at most
 //! once: a redelivery of an update whose handler failed or crashed is dropped as a duplicate.
 
+use std::sync::Arc;
+
 use axum::http::StatusCode;
-use kit_db::{Db, Redacted};
+use kit_db::{Db, Redacted, describe};
 use kit_egress::Secret;
+use tokio::sync::Semaphore;
 use tracing::Instrument;
 
 use crate::core::types::Update;
@@ -14,9 +17,10 @@ use crate::router::HandlerError;
 /// The header with the secret given to `setWebhook`.
 pub const SECRET_HEADER: &str = "x-telegram-bot-api-secret-token";
 
-/// Why a delivery was not accepted. `BadSecret` and `BadBody` will fail the same way again; `Db` is
+/// Why a delivery was not accepted. `BadSecret` and `BadBody` will fail the same way again; the others are
 /// worth a redelivery.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum WebhookError {
     /// The secret header is absent or wrong: not from Telegram.
     #[error("bad webhook secret")]
@@ -27,15 +31,19 @@ pub enum WebhookError {
     /// The update could not be stored.
     #[error("database error")]
     Db,
+    /// [`Webhook::max_running`] updates are being handled.
+    #[error("too many updates at once")]
+    Busy,
 }
 
 impl WebhookError {
-    /// What to answer Telegram: 401, 400 or 500. It repeats the delivery after each of them.
+    /// What to answer Telegram: 401, 400, 500 or 503. It repeats the delivery after each of them.
     pub fn status(&self) -> StatusCode {
         match self {
             Self::BadSecret => StatusCode::UNAUTHORIZED,
             Self::BadBody => StatusCode::BAD_REQUEST,
             Self::Db => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Busy => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 }
@@ -55,17 +63,8 @@ fn secret_matches(expected: &str, provided: Option<&str>) -> bool {
         && provided.is_some_and(|p| kit_crypto::ct_eq(expected.as_bytes(), p.as_bytes()))
 }
 
-/// The text of a handler's error for the log; a database error anywhere below it is redacted.
-fn describe(e: &HandlerError) -> String {
-    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(e.as_ref());
-    while let Some(c) = cause {
-        if let Some(db) = c.downcast_ref::<sqlx::Error>() {
-            return Redacted(db).to_string();
-        }
-        cause = c.source();
-    }
-    e.to_string()
-}
+/// Updates handled at the same time, unless [`Webhook::max_running`] says otherwise.
+const MAX_RUNNING: usize = 1_000;
 
 /// Entry point of Telegram deliveries: authenticates, parses and records each `update_id` so a
 /// redelivery is not handled twice. The id is recorded before handling, so an update whose handler
@@ -74,12 +73,25 @@ fn describe(e: &HandlerError) -> String {
 pub struct Webhook {
     db: Db,
     secret: Secret,
+    running: Arc<Semaphore>,
 }
 
 impl Webhook {
     /// `secret` is the value given to `setWebhook`.
     pub fn new(db: Db, secret: Secret) -> Self {
-        Self { db, secret }
+        Self {
+            db,
+            secret,
+            running: Arc::new(Semaphore::new(MAX_RUNNING)),
+        }
+    }
+
+    /// How many updates [`Webhook::handle`] takes on at once, 1,000 at first. Telegram closes a delivery that
+    /// is answered too late and sends the next, so slow handlers would otherwise pile up without end.
+    #[must_use]
+    pub fn max_running(mut self, updates: usize) -> Self {
+        self.running = Arc::new(Semaphore::new(updates.min(Semaphore::MAX_PERMITS)));
+        self
     }
 
     /// `header` is the `X-Telegram-Bot-Api-Secret-Token` value.
@@ -90,9 +102,10 @@ impl Webhook {
     /// Accepts one delivery and runs `run` on its update, unless the update was seen before. `body` is as
     /// received; limit its size in the route, as axum does.
     ///
-    /// `run` works on a task of its own, so that a delivery whose connection closes half-way is handled to the
-    /// end: its update counts as seen and will not come again. This waits for it. An error or a panic of `run`
-    /// is logged and still `Ok`, because Telegram repeats a delivery that is not answered with 200.
+    /// The id is stored and `run` works on a task of their own, so that a delivery whose connection closes
+    /// half-way is handled to the end: its update counts as seen and will not come again. This waits for it. An
+    /// error or a panic of `run` is logged and still `Ok`, because Telegram repeats a delivery that is not
+    /// answered with 200. A handler without a time limit of its own holds its place for as long as it takes.
     ///
     /// # Errors
     ///
@@ -101,55 +114,80 @@ impl Webhook {
         &self,
         header: Option<&str>,
         body: &[u8],
-        run: impl FnOnce(Update) -> Fut,
+        run: impl FnOnce(Update) -> Fut + Send + 'static,
     ) -> Result<(), WebhookError>
     where
-        Fut: Future<Output = Result<T, HandlerError>> + Send + 'static,
-        T: Send + 'static,
+        Fut: Future<Output = Result<T, HandlerError>> + Send,
+        T: Send,
     {
-        let Intake::New(update) = self.intake(header, body).await? else {
-            return Ok(());
-        };
+        let update = self.parse(header, body)?;
         let update_id = update.update_id;
-        let running = run(*update);
+        let place = Arc::clone(&self.running)
+            .try_acquire_owned()
+            .map_err(|_| WebhookError::Busy)?;
+        let this = self.clone();
         let task = async move {
-            if let Err(e) = running.await {
-                tracing::error!(error = %describe(&e), update_id, "tg: update handling failed");
+            let _place = place;
+            if !this.record(update_id).await? {
+                return Ok(());
             }
+            if let Err(e) = run(update).await {
+                tracing::error!(error = %describe(e.as_ref()), update_id, "tg: update handling failed");
+            }
+            this.prune_now_and_then(update_id).await;
+            Ok(())
         };
-        if tokio::spawn(task.in_current_span()).await.is_err() {
-            tracing::error!(update_id, "tg: update handling panicked");
-        }
-        Ok(())
+        tokio::spawn(task.in_current_span())
+            .await
+            .unwrap_or_else(|_| {
+                tracing::error!(update_id, "tg: update handling panicked");
+                Ok(())
+            })
     }
 
-    /// Accepts one delivery: checks the secret, parses the update and records its id. Every 256th
-    /// update id also prunes old dedupe rows (a failure there is only logged).
+    /// Accepts one delivery: checks the secret, parses the update and records its id. Every 256th update id
+    /// also prunes old dedupe rows (a failure there is only logged).
+    ///
+    /// For a host with an order of its own. An update whose id is recorded and whose handling is then dropped,
+    /// with the connection for example, is lost: call this and the handler on one task, as
+    /// [`Webhook::handle`] does.
     pub async fn intake(&self, header: Option<&str>, body: &[u8]) -> Result<Intake, WebhookError> {
+        let update = self.parse(header, body)?;
+        if !self.record(update.update_id).await? {
+            return Ok(Intake::Duplicate(update.update_id));
+        }
+        self.prune_now_and_then(update.update_id).await;
+        Ok(Intake::New(Box::new(update)))
+    }
+
+    fn parse(&self, header: Option<&str>, body: &[u8]) -> Result<Update, WebhookError> {
         if !self.verify(header) {
             return Err(WebhookError::BadSecret);
         }
-        let update: Update = serde_json::from_slice(body).map_err(|_| WebhookError::BadBody)?;
+        serde_json::from_slice(body).map_err(|_| WebhookError::BadBody)
+    }
+
+    /// Stores the id; `false` when it was there.
+    async fn record(&self, update_id: i64) -> Result<bool, WebhookError> {
         let inserted = sqlx::query(
             "INSERT INTO tg.updates_seen (update_id) VALUES ($1) ON CONFLICT DO NOTHING",
         )
-        .bind(update.update_id)
+        .bind(update_id)
         .execute(self.db.pool())
         .await
         .map_err(|e| {
             tracing::error!(error = %Redacted(&e), "tg: updates_seen insert failed");
             WebhookError::Db
-        })?
-        .rows_affected();
-        if inserted == 0 {
-            return Ok(Intake::Duplicate(update.update_id));
-        }
-        if update.update_id % 256 == 0
+        })?;
+        Ok(inserted.rows_affected() > 0)
+    }
+
+    async fn prune_now_and_then(&self, update_id: i64) {
+        if update_id % 256 == 0
             && let Err(e) = prune_updates_seen(&self.db).await
         {
             tracing::warn!(error = %Redacted(&e), "tg: prune updates_seen failed");
         }
-        Ok(Intake::New(Box::new(update)))
     }
 }
 

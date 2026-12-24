@@ -11,8 +11,14 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
   a router with flows stored in Postgres that takes one person's updates in turn, texts the staff can edit, and
   broadcasts that resume. Schema `tg`. `core` builds for wasm32. The contract, with what differs from the
   crate it comes from, is `docs/contracts/kit-telegram.md`.
-- `kit-jobs`: `hand_over(pool, job)` replaces the running job that holds the same dedupe key, for a handler that
-  got somewhere and wants the rest done by a job with all its attempts.
+- `kit-jobs`: `hand_over(ctx, job)` replaces the running job `ctx` by one with the same dedupe key, for a handler
+  that got somewhere and wants the rest done by a job with all its attempts. `requeue_dead_key(key, attempts)`
+  is `requeue_dead` by dedupe key.
+- `kit-db`: `describe(error)` is the text of any error for a log, with a database error below it redacted.
+
+**Changed:**
+
+- `kit-jobs`: the `last_error` of a job is redacted also when another error shows a database error as its own.
 
 ## v0.4.0 — 2026-12-24
 

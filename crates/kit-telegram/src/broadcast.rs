@@ -208,7 +208,8 @@ impl Broadcasts {
         tx.commit().await
     }
 
-    /// Queues the send job of a broadcast made with [`Broadcasts::begin`]; safe to repeat.
+    /// Queues the send job of a broadcast made with [`Broadcasts::begin`]; safe to repeat. A job that gave up,
+    /// because the token was rejected or Telegram did not answer for days, gets all its attempts again.
     pub async fn start(&self, id: Uuid) -> Result<(), sqlx::Error> {
         let mut tx = self.db.pool().begin().await?;
         self.start_on(&mut tx, id).await?;
@@ -360,11 +361,17 @@ fn send_job(id: Uuid) -> Job {
     Job::new(BROADCAST_JOB, json!({ "broadcast_id": id }))
         .queue(BULK_QUEUE)
         .max_attempts(MAX_ATTEMPTS)
-        .dedupe_key(format!("{BROADCAST_JOB}:{id}"))
+        .dedupe_key(dedupe_key(id))
+}
+
+fn dedupe_key(id: Uuid) -> String {
+    format!("{BROADCAST_JOB}:{id}")
 }
 
 async fn enqueue_job(tx: &mut sqlx::PgConnection, id: Uuid) -> Result<(), sqlx::Error> {
-    kit_jobs::enqueue(tx, send_job(id)).await?;
+    if kit_jobs::enqueue(&mut *tx, send_job(id)).await?.is_none() {
+        kit_jobs::requeue_dead_key(tx, &dedupe_key(id), MAX_ATTEMPTS).await?;
+    }
     Ok(())
 }
 
@@ -382,7 +389,7 @@ pub async fn broadcast_job(
         .and_then(Value::as_str)
         .and_then(|s| Uuid::parse_str(s).ok())
         .ok_or_else(|| JobError::fatal("bad broadcast payload"))?;
-    run_broadcast(db, client, limiter, id, &ctx.shutdown).await
+    run::send(db, client, limiter, id, &ctx.shutdown, Some(ctx)).await
 }
 
 /// Registers the broadcast job handler on a worker, which must claim [`BULK_QUEUE`].

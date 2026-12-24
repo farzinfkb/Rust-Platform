@@ -247,6 +247,7 @@ crate::core::debug_only! {
     SendMessage { chat_id }
     EditMessageText { chat_id, message_id }
     SendMedia { chat_id, file }
+    TgFile { file_size }
 }
 
 /// The kind only: an address or a file name may say who it is about.
@@ -388,7 +389,8 @@ impl SendMedia {
 
 /// Answer of `getFile`. `file_path` is valid for about an hour and feeds
 /// [`BotClient::download_file`].
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
 pub struct TgFile {
     /// The id that was asked for; Telegram may give a new one.
     pub file_id: String,
@@ -573,6 +575,12 @@ impl BotClient {
 
     /// Sends a text message. A 403 means the user blocked the bot.
     pub async fn send_message(&self, m: &SendMessage) -> Result<Message, TelegramError> {
+        self.call("sendMessage", m).await
+    }
+
+    /// [`BotClient::send_message`] that reads nothing of the answer but the id: an answer with a message this
+    /// kit cannot read is still a message that arrived.
+    pub(crate) async fn send_for_id(&self, m: &SendMessage) -> Result<MessageId, TelegramError> {
         self.call("sendMessage", m).await
     }
 
@@ -771,7 +779,7 @@ impl BotClient {
 
     /// Registers where Telegram delivers updates; `secret_token` comes back in a header of every
     /// delivery and is what [`Webhook`](crate::webhook::Webhook) checks. `allowed_updates` is
-    /// [`ALLOWED_UPDATES`], unless the host handles other kinds itself.
+    /// [`ALLOWED_UPDATES`]; a host that asks for other kinds reads them from the body of the delivery itself.
     pub async fn set_webhook(
         &self,
         url: &str,

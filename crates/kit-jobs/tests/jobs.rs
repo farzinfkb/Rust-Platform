@@ -15,8 +15,9 @@ use std::time::Duration;
 use chrono::{TimeZone, Utc};
 use common::{TestDb, count, fast_worker, wait_for};
 use kit_jobs::{
-    Backoff, CancellationToken, Job, JobError, JobStatus, Worker, archive_done, discard_dead,
-    enqueue, enqueue_many, get_job, hand_over, reap_expired, requeue_dead,
+    Backoff, CancellationToken, Job, JobCtx, JobError, JobStatus, Worker, archive_done,
+    discard_dead, enqueue, enqueue_many, get_job, hand_over, reap_expired, requeue_dead,
+    requeue_dead_key,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -838,25 +839,38 @@ async fn a_job_hands_the_rest_over_to_a_successor_with_its_key() {
     let db = TestDb::new().await;
     let job = |part: i32| Job::new("send", json!({ "part": part })).dedupe_key("send:1");
     let first = enqueue(&db.pool, job(1)).await.unwrap().unwrap();
+    let ctx = |attempt: i32| JobCtx {
+        id: first,
+        queue: "default".into(),
+        kind: "send".into(),
+        attempt,
+        max_attempts: 20,
+        pool: db.pool.clone(),
+        shutdown: CancellationToken::new(),
+    };
+    assert!(!hand_over(&ctx(1), job(2)).await.unwrap(), "not running");
 
-    // Not running yet: it does the work itself.
-    assert!(!hand_over(&db.pool, job(2)).await.unwrap());
-    assert!(
-        !hand_over(&db.pool, Job::new("send", json!({})))
-            .await
-            .unwrap()
-    );
-    assert_eq!(count(&db.pool, "true").await, 1);
-
+    // A second worker has it since the lease of the first expired.
     sqlx::query(
-        "UPDATE kit_jobs.jobs SET status = 'running', attempts = 1,
+        "UPDATE kit_jobs.jobs SET status = 'running', attempts = 2,
                 locked_until = now() - interval '1 second' WHERE id = $1",
     )
     .bind(first)
     .execute(&db.pool)
     .await
     .unwrap();
-    assert!(hand_over(&db.pool, job(2)).await.unwrap());
+    assert!(!hand_over(&ctx(1), job(2)).await.unwrap(), "lost");
+    let other_key = Job::new("send", json!({})).dedupe_key("send:2");
+    assert!(!hand_over(&ctx(2), other_key).await.unwrap());
+    assert!(
+        !hand_over(&ctx(2), Job::new("send", json!({})))
+            .await
+            .unwrap()
+    );
+    assert_eq!(count(&db.pool, "dedupe_key = 'send:1'").await, 1);
+    assert_eq!(count(&db.pool, "true").await, 1);
+
+    assert!(hand_over(&ctx(2), job(2)).await.unwrap());
     let waiting = "status = 'queued' AND dedupe_key = 'send:1' AND attempts = 0";
     assert_eq!(count(&db.pool, waiting).await, 1);
 
@@ -864,4 +878,23 @@ async fn a_job_hands_the_rest_over_to_a_successor_with_its_key() {
     assert_eq!(reap_expired(&db.pool).await.unwrap(), 1);
     let first = get_job(&db.pool, first).await.unwrap().unwrap();
     assert_eq!(first.status, JobStatus::Dead);
+}
+
+#[tokio::test]
+async fn a_dead_job_is_requeued_by_its_key() {
+    let db = TestDb::new().await;
+    let job = || Job::new("send", json!({})).dedupe_key("send:1");
+    let id = enqueue(&db.pool, job()).await.unwrap().unwrap();
+    assert!(
+        !requeue_dead_key(&db.pool, "send:1", 3).await.unwrap(),
+        "waiting"
+    );
+    sqlx::query("UPDATE kit_jobs.jobs SET status = 'dead', attempts = 5, max_attempts = 5")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(!requeue_dead_key(&db.pool, "send:2", 3).await.unwrap());
+    assert!(requeue_dead_key(&db.pool, "send:1", 3).await.unwrap());
+    let job = get_job(&db.pool, id).await.unwrap().unwrap();
+    assert_eq!((job.status, job.max_attempts), (JobStatus::Queued, 8));
 }

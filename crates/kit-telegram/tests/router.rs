@@ -14,8 +14,8 @@ use axum::http::StatusCode;
 use kit_db::testing::TestDb;
 use kit_egress::Secret;
 use kit_telegram::{
-    Dispatched, Event, FlowStore, Intake, Router, SendMessage, Update, Webhook, WebhookError,
-    handler,
+    Dispatched, Event, FlowStore, Intake, Router, SendMessage, Unhandled, Update, Webhook,
+    WebhookError, handler,
 };
 use serde_json::{Value, json};
 
@@ -117,9 +117,16 @@ async fn an_accepted_update_is_answered_ok_whatever_its_handler_does() {
     handle(1, || Ok(())).await.unwrap();
     handle(2, || Err("failed".into())).await.unwrap();
     handle(3, || panic!("a handler that panics")).await.unwrap();
+    // One that panics before it returns its future.
+    let early = |_: Update| -> std::future::Ready<Result<(), kit_telegram::HandlerError>> {
+        panic!("a closure that panics")
+    };
+    wh.handle(Some("s"), plain_update(4).as_bytes(), early)
+        .await
+        .unwrap();
     assert_eq!(runs.load(Ordering::SeqCst), 3);
     // None of them runs a second time.
-    for id in 1..=3 {
+    for id in 1..=4 {
         handle(id, || Ok(())).await.unwrap();
     }
     assert_eq!(runs.load(Ordering::SeqCst), 3);
@@ -135,6 +142,7 @@ async fn an_accepted_update_is_answered_ok_whatever_its_handler_does() {
         .unwrap_err();
     assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
     assert_eq!(WebhookError::Db.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(WebhookError::Busy.status(), StatusCode::SERVICE_UNAVAILABLE);
     t.cleanup().await;
 }
 
@@ -159,6 +167,56 @@ async fn an_update_is_handled_to_the_end_when_its_delivery_is_dropped() {
     }
     go_on.send(()).unwrap();
     is_done.await.unwrap();
+    t.cleanup().await;
+}
+
+/// The id may be stored although the request was dropped meanwhile: the update must then be handled.
+#[tokio::test]
+async fn a_delivery_dropped_while_its_id_is_stored_is_still_handled() {
+    let t = db().await;
+    let wh = Webhook::new(t.db().clone(), Secret::new("s"));
+    let mut tx = t.db().pool().begin().await.unwrap();
+    kit_db::sqlx::query("LOCK TABLE tg.updates_seen IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let (done, is_done) = tokio::sync::oneshot::channel();
+    let body = plain_update(1);
+    let delivery = wh.handle(Some("s"), body.as_bytes(), |_| async move {
+        done.send(()).unwrap();
+        Ok(())
+    });
+    let dropped = tokio::time::timeout(Duration::from_millis(200), delivery).await;
+    assert!(dropped.is_err(), "answered before the id was stored");
+    tx.commit().await.unwrap();
+    is_done.await.unwrap();
+    t.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_delivery_over_the_limit_is_refused_and_comes_again() {
+    let t = db().await;
+    let wh = Webhook::new(t.db().clone(), Secret::new("s")).max_running(1);
+    let (started, has_started) = tokio::sync::oneshot::channel();
+    let (go_on, may_go_on) = tokio::sync::oneshot::channel::<()>();
+    let (first, second) = (plain_update(1), plain_update(2));
+    let slow = wh.handle(Some("s"), first.as_bytes(), |_| async move {
+        started.send(()).unwrap();
+        may_go_on.await?;
+        Ok(())
+    });
+    let deliver = || wh.handle(Some("s"), second.as_bytes(), |_| async { Ok(()) });
+    let (slow, ()) = tokio::join!(slow, async {
+        has_started.await.unwrap();
+        assert!(matches!(deliver().await, Err(WebhookError::Busy)));
+        go_on.send(()).unwrap();
+    });
+    slow.unwrap();
+    // Its id was not stored, so the repeated delivery is new.
+    let seen = "SELECT count(*) FROM tg.updates_seen";
+    assert_eq!(count(&t, seen).await, 1);
+    deliver().await.unwrap();
+    assert_eq!(count(&t, seen).await, 2);
     t.cleanup().await;
 }
 
@@ -585,6 +643,21 @@ async fn a_host_can_choose_whose_updates_wait_for_each_other() {
         done.unwrap();
     }
 
+    // Without a sender the chat counts: two posts of one channel.
+    let held = Held::new();
+    let r = Router::new(FlowStore::new(t.db().clone())).on_text(held.handler());
+    let post = |id: i64| {
+        let mut u = msg(id, -200, json!({"text": "x"}));
+        u.message.as_mut().unwrap().from = None;
+        u
+    };
+    let mut running = spawn_all(&r, [post(5), post(6)]);
+    assert_eq!(held.settled(1).await, 1);
+    held.gate.add_permits(2);
+    while let Some(done) = running.join_next().await {
+        done.unwrap();
+    }
+
     let held = Held::new();
     let r = build(&held).turn_by(none);
     let mut running = spawn_all(&r, [press(3, 9, -100), press(4, 9, -100)]);
@@ -596,8 +669,18 @@ async fn a_host_can_choose_whose_updates_wait_for_each_other() {
     t.cleanup().await;
 }
 
-#[test]
-fn debug_output_holds_nothing_a_person_wrote() {
+#[tokio::test]
+async fn debug_output_holds_nothing_a_person_wrote() {
+    let t = db().await;
+    let flows = FlowStore::new(t.db().clone());
+    let secret = json!({"password": "PRIVATE"});
+    flows
+        .set(1, "f", "s", &secret, Duration::from_secs(60))
+        .await
+        .unwrap();
+    let flow = flows.get(1).await.unwrap().unwrap();
+    let data = kit_telegram::Callback::decode("PRIVATE:PRIVATE".to_lowercase().as_str()).unwrap();
+    assert!(!format!("{data:?}").contains("private"));
     let mut u = msg(
         1,
         9,
@@ -615,9 +698,10 @@ fn debug_output_holds_nothing_a_person_wrote() {
     let file = kit_telegram::InputFile::Url("https://PRIVATE".into());
     let media = kit_telegram::SendMedia::new(9, file).caption("PRIVATE");
     let broadcast = kit_telegram::BroadcastSpec::new("PRIVATE");
-    let shown = format!("{u:?} {query:?} {send:?} {edit:?} {media:?} {broadcast:?}");
+    let shown = format!("{u:?} {query:?} {send:?} {edit:?} {media:?} {broadcast:?} {flow:?}");
     assert!(!shown.contains("PRIVATE"), "{shown}");
     assert!(shown.contains("message_id: 1"), "{shown}");
+    t.cleanup().await;
 }
 
 #[tokio::test]
@@ -647,7 +731,17 @@ async fn an_unhandled_message_is_handed_back() {
             .await
             .unwrap();
         assert_eq!(done, Dispatched::Unhandled);
-        assert_eq!(message.map(|m| m.chat.id), Some(9), "update {id}");
+        let Some(Unhandled::Message(m)) = message else {
+            panic!("update {id} came back without its message");
+        };
+        assert_eq!(m.chat.id, 9);
+    }
+    // A button nobody knows and one without readable data: the host answers both.
+    for data in ["old:1", ""] {
+        let mut press = press(5, 9, 9);
+        press.callback_query.as_mut().unwrap().data = Some(data.into());
+        let (_, left) = r.dispatch_keeping_unhandled(press).await.unwrap();
+        assert!(matches!(left, Some(Unhandled::Callback(q)) if q.id == "q"));
     }
     let (done, message) = r
         .dispatch_keeping_unhandled(msg(4, 9, json!({"text": "hi"})))

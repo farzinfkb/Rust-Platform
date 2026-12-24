@@ -743,3 +743,74 @@ async fn a_job_after_a_stop_sends_nothing_and_a_done_broadcast_stays_done() {
     assert_eq!(done.status, "done");
     t.cleanup().await;
 }
+
+// ------------------------------------------------------------------ the client as hosts build it
+
+/// The client waits a short `retry_after` out by itself in other calls; in a broadcast that would leave the
+/// other senders going, and send after a stop.
+#[tokio::test]
+async fn a_short_429_does_not_outlast_a_stop() {
+    let t = db().await;
+    let mock = spawn(|_| err(429, "Too Many Requests: retry after 1", Some(1))).await;
+    let b = Broadcasts::new(t.db().clone());
+    let id = b.create(&spec("x"), &[1, 2, 3]).await.unwrap();
+    let (done, ()) = tokio::join!(run(&t, &mock, id), async {
+        until_calls(&mock, 1).await;
+        stop(&t, id).await;
+    });
+    done.unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    for chat in [1, 2, 3] {
+        assert!(calls_to(&mock, chat) <= 1, "chat {chat} was tried again");
+    }
+    t.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_message_that_cannot_be_read_back_is_sent() {
+    let t = db().await;
+    let mock = spawn(|_| ok(serde_json::json!({"message_id": 5, "chat": "changed"}))).await;
+    let b = Broadcasts::new(t.db().clone());
+    let id = b.create(&spec("x"), &[1, 2]).await.unwrap();
+    run(&t, &mock, id).await.unwrap();
+    assert_eq!(b.recipients(id).await.unwrap()[0].message_id, Some(5));
+    assert_eq!(mock.requests().len(), 2);
+    t.cleanup().await;
+}
+
+/// It may have arrived, so nobody gets it again; the others wait for an answer that can be read.
+#[tokio::test]
+async fn an_unreadable_yes_is_not_repeated_and_stops_the_run() {
+    let t = db().await;
+    let mock = spawn(|_| (200, b"<html>".to_vec())).await;
+    let b = Broadcasts::new(t.db().clone());
+    let chats: Vec<i64> = (1..=40).collect();
+    let id = b.create(&spec("x"), &chats).await.unwrap();
+    for _ in 0..2 {
+        assert!(matches!(run(&t, &mock, id).await, Err(JobError::Retry(_))));
+    }
+    for chat in chats {
+        assert!(calls_to(&mock, chat) <= 1, "chat {chat}");
+    }
+    let s = b.status(id).await.unwrap().unwrap();
+    let most = i64::try_from(broadcast::SEND_CONCURRENCY * 2).unwrap();
+    assert!((2..=most).contains(&s.failed), "{}", s.failed);
+    assert_eq!((s.status.as_str(), s.pending), ("running", 40 - s.failed));
+    t.cleanup().await;
+}
+
+#[tokio::test]
+async fn starting_again_revives_a_job_that_gave_up() {
+    let t = db().await;
+    let b = Broadcasts::new(t.db().clone());
+    let id = b.create(&spec("x"), &[1]).await.unwrap();
+    sqlx::query("UPDATE kit_jobs.jobs SET status = 'dead', attempts = 1")
+        .execute(t.db().pool())
+        .await
+        .unwrap();
+    b.start(id).await.unwrap();
+    let waiting = "SELECT count(*) FROM kit_jobs.jobs WHERE status = 'queued' AND max_attempts > 1";
+    assert_eq!(count(&t, waiting).await, 1);
+    assert_eq!(count(&t, "SELECT count(*) FROM kit_jobs.jobs").await, 1);
+    t.cleanup().await;
+}

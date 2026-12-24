@@ -34,6 +34,7 @@ fn is_false(b: &bool) -> bool {
 /// One webhook delivery. At most one of the optional parts is set; other update kinds arrive with
 /// all of them absent.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[non_exhaustive]
 pub struct Update {
     /// Grows with every update of the bot; the key to tell a repeated delivery.
     pub update_id: i64,
@@ -51,6 +52,7 @@ pub struct Update {
 /// A Telegram account. `id` is the stable identity; names and `username` are user-chosen and may
 /// change.
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
+#[non_exhaustive]
 pub struct User {
     /// The person's number; also the id of their private chat.
     pub id: i64,
@@ -69,6 +71,20 @@ pub struct User {
     /// Language of the person's app, such as `fa` or `en-US`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language_code: Option<String>,
+}
+
+impl User {
+    /// A person with nothing but a first name, for tests and made-up data.
+    pub fn new(id: i64, first_name: impl Into<String>) -> Self {
+        Self {
+            id,
+            is_bot: false,
+            first_name: first_name.into(),
+            last_name: None,
+            username: None,
+            language_code: None,
+        }
+    }
 }
 
 /// Kind of a chat; kinds added by Telegram later decode as `Other`.
@@ -91,6 +107,7 @@ pub enum ChatKind {
 /// The chat a message belongs to. For a private chat `id` equals the user's id; groups and channels
 /// have negative ids.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[non_exhaustive]
 pub struct Chat {
     /// Its number; that of a group changes when it becomes a supergroup.
     pub id: i64,
@@ -101,6 +118,7 @@ pub struct Chat {
 
 /// One resolution of a photo.
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
+#[non_exhaustive]
 pub struct PhotoSize {
     /// Handle for re-sending or downloading; differs per bot.
     pub file_id: String,
@@ -118,6 +136,7 @@ pub struct PhotoSize {
 /// A file sent as an attachment. `file_name` and `mime_type` are whatever the sender's client
 /// claimed.
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
+#[non_exhaustive]
 pub struct Document {
     /// Handle for re-sending or downloading; differs per bot.
     pub file_id: String,
@@ -136,6 +155,7 @@ pub struct Document {
 
 /// A voice note; `duration` is in seconds.
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
+#[non_exhaustive]
 pub struct Voice {
     /// Handle for re-sending or downloading; differs per bot.
     pub file_id: String,
@@ -154,6 +174,7 @@ pub struct Voice {
 /// A marked span of a message text (command, link, mention). `offset` and `length` count UTF-16
 /// code units, not bytes or chars.
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
+#[non_exhaustive]
 pub struct MessageEntity {
     /// Such as `bot_command`, `url` or `mention`.
     #[serde(rename = "type")]
@@ -173,6 +194,7 @@ pub struct Present {}
 
 /// An incoming or sent message, reduced to the parts the bot reads.
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
+#[non_exhaustive]
 pub struct Message {
     /// Unique in its chat only.
     pub message_id: i64,
@@ -275,6 +297,7 @@ impl Message {
 /// A press on an inline button. `id` must be answered or the client keeps spinning; `message` is
 /// absent for very old messages.
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
+#[non_exhaustive]
 pub struct CallbackQuery {
     /// For [`BotClient::answer_callback_query`](crate::BotClient::answer_callback_query).
     pub id: String,
@@ -312,6 +335,7 @@ pub enum ChatMemberStatus {
 
 /// A user together with their role in one chat.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[non_exhaustive]
 pub struct ChatMember {
     /// The role.
     pub status: ChatMemberStatus,
@@ -338,6 +362,7 @@ impl ChatMember {
 
 /// A change of someone's membership; `old` and `new` give the transition.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[non_exhaustive]
 pub struct ChatMemberUpdated {
     /// Where it changed.
     pub chat: Chat,

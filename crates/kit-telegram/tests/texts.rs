@@ -220,6 +220,11 @@ async fn bot_texts_api() {
             .0,
         StatusCode::FORBIDDEN
     );
+    let path = "/api/v1/admin/bot-texts/menu.buy/en";
+    assert_eq!(
+        call(&nobody, "DELETE", path, None).await.0,
+        StatusCode::FORBIDDEN
+    );
     assert_eq!(
         call(
             &nobody,
@@ -423,5 +428,58 @@ async fn only_one_lookup_reloads_stale_texts() {
     assert!(!reloading.is_finished());
     tx.commit().await.unwrap();
     assert_eq!(reloading.await.unwrap(), "🛒 Buy");
+    t.cleanup().await;
+}
+
+#[tokio::test]
+async fn the_last_texts_are_served_while_the_database_fails() {
+    let t = db().await;
+    let texts = |ttl| Texts::with_ttl(t.db().clone(), TextRegistry::new(DEFS), ttl);
+    let (used, unused) = (texts(Duration::ZERO), texts(Duration::ZERO));
+    let key = TextKey("menu.buy");
+    used.set("menu.buy", Lang::En, "Store", None).await.unwrap();
+    assert_eq!(used.get(key, Lang::En).await.unwrap(), "Store");
+    kit_db::sqlx::query("DROP TABLE tg.texts")
+        .execute(t.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(used.get(key, Lang::En).await.unwrap(), "Store");
+    // One that never read them has the defaults.
+    assert_eq!(unused.get(key, Lang::En).await.unwrap(), "🛒 Buy");
+    t.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_replaced_label_still_finds_its_button() {
+    let t = db().await;
+    let texts = Texts::new(t.db().clone(), TextRegistry::new(DEFS));
+    let set = |body: &'static str| {
+        let texts = texts.clone();
+        async move { texts.set("menu.buy", Lang::En, body, None).await.unwrap() }
+    };
+    // Both see no override before theirs, and still one of them replaces the other's label.
+    tokio::join!(set("One"), set("Two"));
+    let now = texts.get(TextKey("menu.buy"), Lang::En).await.unwrap();
+    let old = if now == "One" { "Two" } else { "One" };
+    assert_eq!(
+        texts.old_label(old).await.unwrap().as_deref(),
+        Some("menu.buy")
+    );
+    assert_eq!(texts.old_label(&now).await.unwrap(), None);
+
+    texts.reset("menu.buy", Lang::En).await.unwrap();
+    assert_eq!(
+        texts.old_label(&now).await.unwrap().as_deref(),
+        Some("menu.buy")
+    );
+
+    // Other texts are not buttons.
+    for body in ["A {amount}", "B {amount}"] {
+        texts
+            .set("wallet.balance", Lang::En, body, None)
+            .await
+            .unwrap();
+    }
+    assert_eq!(texts.old_label("A {amount}").await.unwrap(), None);
     t.cleanup().await;
 }

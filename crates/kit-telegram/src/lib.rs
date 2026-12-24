@@ -59,7 +59,8 @@ pub use {
     flow::{FlowState, FlowStore},
     messages::MESSAGES,
     router::{
-        Dispatched, Event, Handler, HandlerError, Incoming, Router, handler, parse_command_target,
+        Dispatched, Event, Handler, HandlerError, Incoming, Router, Unhandled, handler,
+        parse_command_target,
     },
     stale_cache::StaleCache,
     text_routes::{PERMISSIONS, routes as text_routes},

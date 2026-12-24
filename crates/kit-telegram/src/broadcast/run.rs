@@ -8,7 +8,8 @@
 //! before the call. A run that finds claims of a dead run records them as `failed` with
 //! [`INTERRUPTED`]: they may or may not have arrived, and are not sent again. A call that ended
 //! with a transient error releases its claim and is repeated (after a lost answer Telegram may
-//! already have delivered it; there is no way to ask).
+//! already have delivered it; there is no way to ask). An answer that says yes but cannot be read is
+//! not repeated: the recipient is `failed` with the code `bad_response`, and the run stops.
 //!
 //! **Temporary failures.** A call is repeated within the run after the [`TRANSIENT_PAUSES`]. A
 //! recipient that still fails is left for later if others got through meanwhile; if nobody did,
@@ -29,7 +30,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use kit_db::{Db, Redacted, Uuid};
-use kit_jobs::{CancellationToken, JobError};
+use kit_jobs::{CancellationToken, JobCtx, JobError};
 use serde_json::Value;
 use sqlx::{FromRow, PgPool};
 use tokio::time::{Instant, sleep, sleep_until};
@@ -124,7 +125,7 @@ struct Run<'a> {
     parse_mode: Option<ParseMode>,
     markup: Option<InlineKeyboardMarkup>,
     queue: Mutex<VecDeque<i64>>,
-    /// Recipients this run recorded a result for.
+    /// Recipients Telegram gave this run an answer about.
     recorded: AtomicU64,
     /// No call starts before this (Telegram's `retry_after`).
     hold: Mutex<Instant>,
@@ -168,7 +169,9 @@ impl Run<'_> {
             if !self.wait(sleep_until(hold)).await {
                 return false;
             }
-            self.limiter.acquire().await;
+            if !self.wait(self.limiter.acquire()).await {
+                return false;
+            }
             // A 429 may have arrived while this sender waited for its slot.
             if *lock(&self.hold) <= Instant::now() {
                 return !self.halted();
@@ -216,13 +219,13 @@ impl Run<'_> {
             if !self.turn().await {
                 break;
             }
-            match self.client.send_message(&msg).await {
+            match self.client.send_for_id(&msg).await {
                 Ok(m) => {
-                    return self.record(chat_id, "sent", None, Some(m.message_id)).await;
+                    return self.settle(chat_id, "sent", None, Some(m.message_id)).await;
                 }
                 Err(TelegramError::Forbidden) => {
                     return self
-                        .record(chat_id, "blocked", Some("403".to_owned()), None)
+                        .settle(chat_id, "blocked", Some("403".to_owned()), None)
                         .await;
                 }
                 Err(TelegramError::Unauthorized) => {
@@ -243,6 +246,13 @@ impl Run<'_> {
                     self.halt(Stop::telegram(&e));
                     break;
                 }
+                // It may have arrived. The next ones would fare the same, so they wait for a later run,
+                // and it does not count as getting somewhere.
+                Err(e @ TelegramError::BadResponse) => {
+                    self.record(chat_id, "failed", Some(e.code()), None).await?;
+                    self.halt(Stop::telegram(&e));
+                    return Ok(());
+                }
                 Err(e) if e.is_transient() => {
                     let before =
                         *failed_at.get_or_insert_with(|| self.recorded.load(Ordering::SeqCst));
@@ -261,7 +271,7 @@ impl Run<'_> {
                     }
                 }
                 Err(e) => {
-                    return self.record(chat_id, "failed", Some(e.code()), None).await;
+                    return self.settle(chat_id, "failed", Some(e.code()), None).await;
                 }
             }
         }
@@ -295,6 +305,18 @@ impl Run<'_> {
         .bind(message_id)
         .execute(self.pool)
         .await?;
+        Ok(())
+    }
+
+    /// [`Run::record`] of an answer that shows Telegram works.
+    async fn settle(
+        &self,
+        chat_id: i64,
+        status: &str,
+        code: Option<String>,
+        message_id: Option<i64>,
+    ) -> Result<(), sqlx::Error> {
+        self.record(chat_id, status, code, message_id).await?;
         self.recorded.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -366,8 +388,9 @@ async fn join_all<F: Future<Output = ()>>(futures: impl Iterator<Item = F>) {
 }
 
 /// Sends the broadcast to its `pending` recipients (the module documentation says how). `Ok`
-/// means this job is finished: every recipient has a result, the broadcast was stopped, or a new
-/// job has taken over. An error asks for this job to be retried; a rejected bot token is fatal.
+/// means every recipient has a result or the broadcast was stopped. An error asks for another run; a
+/// rejected bot token is fatal. A job calls [`broadcast_job`](super::broadcast_job), which can also hand
+/// over to a new one.
 pub async fn run_broadcast(
     db: &Db,
     client: &BotClient,
@@ -375,7 +398,21 @@ pub async fn run_broadcast(
     id: Uuid,
     shutdown: &CancellationToken,
 ) -> Result<(), JobError> {
+    send(db, client, limiter, id, shutdown, None).await
+}
+
+/// [`run_broadcast`] as the job `job`, which ends `Ok` also when a new one has taken over.
+pub(super) async fn send(
+    db: &Db,
+    client: &BotClient,
+    limiter: &RateLimiter,
+    id: Uuid,
+    shutdown: &CancellationToken,
+    job: Option<&JobCtx>,
+) -> Result<(), JobError> {
     let pool = db.pool();
+    // A 429 is waited out here, by every sender and with an eye on a stop, not inside one call.
+    let client = &client.clone().with_max_retry_wait(Duration::ZERO);
     let row: Option<Row> = sqlx::query_as(
         "SELECT status, text, parse_mode, reply_markup FROM tg.broadcasts WHERE id = $1",
     )
@@ -458,11 +495,13 @@ pub async fn run_broadcast(
         tracing::info!(broadcast = %id, "broadcast stopped");
         return Ok(());
     }
-    if matches!(why, Stop::Unauthorized) || run.recorded.load(Ordering::SeqCst) == 0 {
+    let Some(job) = job
+        .filter(|_| !matches!(why, Stop::Unauthorized) && run.recorded.load(Ordering::SeqCst) > 0)
+    else {
         return Err(why.into_error());
-    }
+    };
     let rest = send_job(id).delay(why.follow_up_delay());
-    match kit_jobs::hand_over(pool, rest).await {
+    match kit_jobs::hand_over(job, rest).await {
         Ok(true) => {
             tracing::info!(broadcast = %id, "broadcast continues in a new job");
             Ok(())

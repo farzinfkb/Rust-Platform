@@ -20,7 +20,7 @@ mod worker;
 
 pub use job::{
     Job, JobRecord, JobStatus, discard_dead, enqueue, enqueue_many, get_job, hand_over,
-    requeue_dead, run_next,
+    requeue_dead, requeue_dead_key, run_next,
 };
 pub use retention::archive_done;
 pub use scheduler::{ScheduleError, Scheduler};

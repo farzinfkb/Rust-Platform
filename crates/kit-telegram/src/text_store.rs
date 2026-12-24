@@ -43,7 +43,7 @@ impl TextsError {
 }
 
 /// A staff override as stored; `lang` is a [`Lang::code`].
-#[derive(Debug, Clone, PartialEq, FromRow)]
+#[derive(Clone, PartialEq, FromRow)]
 pub struct Override {
     /// The [`TextKey`] it replaces.
     pub key: String,
@@ -55,6 +55,10 @@ pub struct Override {
     pub updated_by: Option<Uuid>,
     /// When it was saved last.
     pub updated_at: DateTime<Utc>,
+}
+
+crate::core::debug_only! {
+    Override { key, lang, updated_by, updated_at }
 }
 
 /// Overrides by language, then by key, so that a lookup borrows the key.
@@ -163,8 +167,16 @@ impl Texts {
         let def: &TextDef = self.0.registry.get(key).ok_or(TextsError::UnknownKey)?;
         def.validate_body(body)?;
         let mut tx = self.0.db.pool().begin().await?;
+        // One change at a time, also of a text without a row to lock: each keeps the label it replaces.
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended('tg.texts:' || $1 || ':' || $2, 0))",
+        )
+        .bind(key)
+        .bind(lang.code())
+        .execute(&mut *tx)
+        .await?;
         let old: Option<String> =
-            sqlx::query_scalar("SELECT body FROM tg.texts WHERE key = $1 AND lang = $2 FOR UPDATE")
+            sqlx::query_scalar("SELECT body FROM tg.texts WHERE key = $1 AND lang = $2")
                 .bind(key)
                 .bind(lang.code())
                 .fetch_optional(&mut *tx)

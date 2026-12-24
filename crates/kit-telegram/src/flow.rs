@@ -70,7 +70,8 @@ impl FlowStore {
     }
 
     /// Moves the chat's flow to `step` if it is still at `from`, a flow and its step; `false`, with nothing
-    /// changed, if it has moved on, ended or expired. It then expires after `ttl`.
+    /// changed, if it has moved on, ended or expired. It then expires after `ttl`. A `step` equal to the one it
+    /// is at tells two callers nothing: only a changed step shows the second that the first was there.
     pub async fn advance(
         &self,
         chat_id: i64,

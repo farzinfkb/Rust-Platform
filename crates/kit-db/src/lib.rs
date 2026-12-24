@@ -21,7 +21,7 @@ pub use id::new_id;
 pub use migrate::{
     Baseline, MigrateOptions, Migration, ModuleMigrations, NO_TRANSACTION, migrate, migrate_with,
 };
-pub use redact::Redacted;
+pub use redact::{Redacted, describe};
 
 /// Re-exported so modules use exactly the sqlx version this crate was built against.
 pub use sqlx;
