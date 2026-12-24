@@ -1,5 +1,5 @@
 //! The Postgres store. Every operation is one statement, so it is atomic without an explicit
-//! transaction, and all times are the database's `now()`. TTLs are bound as `bigint`
+//! transaction, and all times are those of the database's clock. TTLs are bound as `bigint`
 //! milliseconds, which keeps millisecond precision exact.
 
 use std::time::Duration;

@@ -33,7 +33,7 @@ pub enum Check {
     /// an upsert; name the table in the SQL text, since a placeholder for it is refused.
     ///
     /// Also what outlives the transaction on a pooled connection: `CREATE TEMP` without
-    /// `ON COMMIT DROP`, `SELECT ... INTO TEMP`, and `WITH HOLD`.
+    /// `ON COMMIT DROP`, `SELECT ... INTO TEMP`, a name in `pg_temp`, and a cursor `WITH HOLD`.
     ScopeEscape,
     /// Ways to a connection outside the tenant transaction: naming `Db`, `MaintenanceDb`, a sqlx
     /// pool, its options, `PgConnectOptions` or `PgListener`, calling a method `pool` or `db`, and
@@ -313,7 +313,13 @@ fn scope_escape(before: &[Token], tokens: &[Token]) -> Option<&'static str> {
             return Some("RESET SESSION AUTHORIZATION");
         }
     }
-    if word("with") && starts(rest, &["hold"]) {
+    if word("pg_temp") && starts(rest, &["."]) {
+        return Some("pg_temp.");
+    }
+    let cursor = before
+        .last()
+        .is_some_and(|t| t.text.eq_ignore_ascii_case("cursor"));
+    if word("with") && starts(rest, &["hold"]) && cursor {
         return Some("WITH HOLD");
     }
     if word("create") || word("into") {
@@ -340,6 +346,8 @@ fn scope_escape(before: &[Token], tokens: &[Token]) -> Option<&'static str> {
 
 /// A temporary object that stays on the connection: `rest` follows `CREATE` or `INTO`.
 fn outliving_temp(into: bool, rest: &[Token]) -> Option<&'static str> {
+    let replacing = usize::from(starts(rest, &["or", "replace"])) * 2;
+    let rest = rest.get(replacing..).unwrap_or_default();
     let scoped = starts(rest, &["local"]) || starts(rest, &["global"]);
     let rest = rest.get(usize::from(scoped)..).unwrap_or_default();
     if !(starts(rest, &["temp"]) || starts(rest, &["temporary"])) {

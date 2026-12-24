@@ -36,6 +36,8 @@
 //! - temporary tables and `WITH HOLD` cursors, which outlive the transaction and stay on the pooled
 //!   connection for whoever gets it next. Create temporary tables with `ON COMMIT DROP`;
 //!   [`boundary`] refuses them without it;
+//! - other state of the connection that a statement leaves behind, such as `SET` without `LOCAL`,
+//!   `LISTEN` and `pg_advisory_lock`;
 //! - advisory locks ([`TenantTx::lock`]), whose key space is shared by the whole database.
 //!
 //! # Install and migration order

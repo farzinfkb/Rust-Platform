@@ -326,12 +326,15 @@ fn a_table_command_is_read_wherever_it_stands() {
         "CREATE TABLE copy AS TABLE notes",
         "EXPLAIN TABLE notes",
         "EXPLAIN ANALYZE TABLE app.notes",
+        "SELECT kind AS table FROM app.notes WHERE id = $1",
     ]);
     passed(&[
         "CREATE TABLE notes (id int)",
         "ALTER TABLE notes ADD body text",
         "DROP TABLE notes",
         "LOCK TABLE notes",
+        "CREATE PUBLICATION p FOR TABLE notes",
+        "ALTER PUBLICATION p SET TABLE notes",
         "COMMENT ON TABLE notes IS 'x'",
     ]);
 }

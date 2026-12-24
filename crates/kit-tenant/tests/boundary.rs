@@ -79,6 +79,8 @@ fn scope_escapes_are_refused_in_any_spelling() {
             "CREATE TEMP TABLE a (i int) ON COMMIT DELETE ROWS",
             "CREATE TEMP",
         ),
+        ("CREATE OR REPLACE TEMP VIEW v AS SELECT 1", "CREATE TEMP"),
+        ("CREATE TABLE pg_temp.batch (id int)", "pg_temp."),
         ("SELECT * INTO TEMP batch FROM notes", "INTO TEMP"),
         ("DECLARE c CURSOR WITH HOLD FOR SELECT 1", "WITH HOLD"),
         // Comments and strings are scanned too.
@@ -115,6 +117,8 @@ fn ordinary_sql_and_code_pass() {
         "CREATE TEMP TABLE batch (id int) ON COMMIT DROP",
         "CREATE TEMPORARY TABLE batch ON COMMIT DROP AS SELECT 1",
         "INSERT INTO temperatures VALUES (1)",
+        "SET LOCAL search_path = pg_catalog, pg_temp",
+        "WITH hold AS (SELECT 1) SELECT * FROM hold",
         "",
     ] {
         assert_eq!(

@@ -184,7 +184,7 @@ pub trait Table: Send + Sync {
 
     /// The next rows with an id above `$1`, at most `$2` of them, `ORDER BY id` and `FOR UPDATE`.
     ///
-    /// It has to return every row that holds a sealed value: the report knows nothing of one it leaves out.
+    /// The run stops if the ids do not rise from there. It has to return every row that holds a sealed value: the report knows nothing of one it leaves out.
     /// That includes a row with the nil id, which is never above `$1`.
     fn select(&self) -> &'static str;
 
@@ -234,6 +234,15 @@ pub async fn run<T: Table>(
         let Some(last) = rows.last() else {
             break;
         };
+        let ids = || rows.iter().map(T::id);
+        if !std::iter::once(after)
+            .chain(ids())
+            .is_sorted_by(|a, b| a < b)
+        {
+            return Err(ResealError::Table(
+                "the select does not return rows above the given id, in the order of their id",
+            ));
+        }
         after = T::id(last);
         let mut done = ResealReport::default();
         let changes = decide(table, &rows, &mut done);

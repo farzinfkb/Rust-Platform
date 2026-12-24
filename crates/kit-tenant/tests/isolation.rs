@@ -7,6 +7,8 @@
 
 mod common;
 
+use std::future::Future;
+use std::task::Poll;
 use std::time::Duration;
 
 use common::{Fixture, Role, admin, code, exec, grant, scope, unique};
@@ -334,18 +336,27 @@ async fn a_cancelled_transaction_leaves_the_connection_clean() {
     let state = "SELECT current_user::text, coalesce(current_setting('app.scope_id', true), '')";
     let clean: (String, String) = sqlx::query_as(state).fetch_one(db.pool()).await.unwrap();
     let grant = grant(scope());
-    for micros in (0..2000).step_by(100) {
+    // Every wait of the transaction for the server is one poll more.
+    for polls in 0..12 {
         let work = async {
             let mut tx = tenant.begin(&grant).await.unwrap();
             insert(&mut tx, "cancelled").await;
-            sqlx::query("SELECT pg_sleep(0.005)")
-                .execute(tx.conn())
-                .await
-                .unwrap();
+            assert_eq!(bodies(&mut tx).await, ["cancelled"]);
         };
-        let _ = tokio::time::timeout(Duration::from_micros(micros), work).await;
+        let mut work = Box::pin(work);
+        let mut left = polls;
+        std::future::poll_fn(|cx| {
+            if left == 0 {
+                return Poll::Ready(());
+            }
+            left -= 1;
+            work.as_mut().poll(cx)
+        })
+        .await;
+        // Wherever it is.
+        drop(work);
         let after: (String, String) = sqlx::query_as(state).fetch_one(db.pool()).await.unwrap();
-        assert_eq!(after, clean, "cancelled after {micros} us");
+        assert_eq!(after, clean, "cancelled after {polls} polls");
     }
     let mut tx = tenant.begin(&grant).await.unwrap();
     assert_eq!(bodies(&mut tx).await, [""; 0]);

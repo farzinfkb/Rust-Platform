@@ -49,6 +49,9 @@ pub struct RegistryError {
 
 type Name = (String, String);
 
+/// Schema and table of a child and of its parent, and whether the child is a partition.
+type Child = (String, String, String, String, bool);
+
 /// Schema and table of a foreign key and of what it references, its name, and its columns on both
 /// sides.
 type Reference = (
@@ -109,11 +112,49 @@ impl TableRegistry {
             _ => None,
         })
     }
+}
+
+/// The classification together with what is a child of what.
+struct Lineage<'a> {
+    entries: &'a BTreeMap<Name, TableClass>,
+    children: Vec<(Name, Name)>,
+    /// The parent of each partition.
+    partitions: BTreeMap<Name, Name>,
+}
+
+impl<'a> Lineage<'a> {
+    fn new(registry: &'a TableRegistry, rows: Vec<Child>) -> Self {
+        let mut children = Vec::new();
+        let mut partitions = BTreeMap::new();
+        for (schema, table, parent_schema, parent_table, partition) in rows {
+            let (name, parent) = ((schema, table), (parent_schema, parent_table));
+            if partition {
+                partitions.insert(name.clone(), parent.clone());
+            }
+            children.push((name, parent));
+        }
+        Self {
+            entries: &registry.entries,
+            children,
+            partitions,
+        }
+    }
+
+    /// The class of a table; a partition without an entry has that of the table it is a part of.
+    fn class(&self, name: &Name) -> Option<TableClass> {
+        let mut at = name;
+        loop {
+            if let Some(class) = self.entries.get(at) {
+                return Some(*class);
+            }
+            at = self.partitions.get(at)?;
+        }
+    }
 
     /// Foreign keys between tenant tables that leave the scope out.
     fn crossing(&self, references: Vec<Reference>) -> Vec<RegistryProblem> {
-        let scope = |name: &Name| match self.entries.get(name) {
-            Some(TableClass::Tenant { scope_column }) => Some(*scope_column),
+        let scope = |name: &Name| match self.class(name) {
+            Some(TableClass::Tenant { scope_column }) => Some(scope_column),
             _ => None,
         };
         let mut problems = Vec::new();
@@ -132,22 +173,37 @@ impl TableRegistry {
         problems
     }
 
-    /// Classified children of a parent with another class. A tenant table as the parent is safe for
-    /// a child that is not one: its policy covers the rows of the child.
-    fn misplaced(&self, parents: Vec<(String, String, String, String)>) -> Vec<RegistryProblem> {
+    /// Classified children whose parent shows the tenant role more of them than their own class does.
+    fn misplaced(&self) -> Vec<RegistryProblem> {
         let mut problems = Vec::new();
-        for (schema, table, parent_schema, parent_table) in parents {
-            let (name, parent) = ((schema, table), (parent_schema, parent_table));
-            let Some(class) = self.entries.get(&name) else {
+        for (name, parent) in &self.children {
+            let Some(class) = self.entries.get(name) else {
                 continue;
             };
-            let above = self.entries.get(&parent);
-            let covered = matches!(above, Some(TableClass::Tenant { .. }))
-                && !matches!(class, TableClass::Tenant { .. });
-            if above != Some(class) && !covered {
+            let safe = match self.class(parent) {
+                None => false,
+                // The role reads nothing there.
+                Some(TableClass::Internal) => true,
+                // The policy of the parent covers the rows of the child.
+                Some(above @ TableClass::Tenant { .. }) => {
+                    above == *class || !matches!(class, TableClass::Tenant { .. })
+                }
+                Some(TableClass::Global {
+                    tenant_readable_columns: shown,
+                }) => {
+                    let own: &[&str] = match class {
+                        TableClass::Global {
+                            tenant_readable_columns,
+                        } => tenant_readable_columns,
+                        TableClass::Tenant { .. } | TableClass::Internal => &[],
+                    };
+                    shown.iter().all(|column| own.contains(column))
+                }
+            };
+            if !safe {
                 problems.push(RegistryProblem::ParentOfOtherClass {
-                    table: label(&name),
-                    parent: label(&parent),
+                    table: label(name),
+                    parent: label(parent),
                 });
             }
         }
@@ -242,8 +298,8 @@ pub enum RegistryProblem {
         /// The foreign key.
         constraint: String,
     },
-    /// The table inherits from, or is a partition of, one of another class. A read of the parent
-    /// returns its rows under the rules of the parent.
+    /// The table inherits from, or is a partition of, one that shows the tenant role more than the
+    /// class of the table allows. A read of the parent returns its rows under the rules of the parent.
     ParentOfOtherClass {
         /// The table.
         table: String,
@@ -275,7 +331,10 @@ impl fmt::Display for RegistryProblem {
                 return write!(f, "{table}: foreign key {constraint:?} can cross scopes");
             }
             Self::ParentOfOtherClass { table, parent } => {
-                return write!(f, "{table}: its parent {parent} has another class");
+                return write!(
+                    f,
+                    "{table}: its parent {parent} shows more of it than its class allows"
+                );
             }
             Self::Unclassified { table } => ("not classified", table),
             Self::MissingTable { table } => ("classified but does not exist", table),
@@ -316,6 +375,8 @@ SELECT c.oid, n.nspname::text AS schema, c.relname::text AS name, c.relkind::tex
        has_any_column_privilege($2::name, c.oid, 'SELECT') AS any_select
   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
  WHERE n.nspname = ANY($1) AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+   AND NOT EXISTS (SELECT 1 FROM pg_depend d
+                    WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
  ORDER BY 2, 3";
 
 /// Relations outside the checked schemas on which the tenant role holds a privilege. What belongs
@@ -345,13 +406,13 @@ SELECT n.nspname::text, c.relname::text, fn.nspname::text, fc.relname::text, k.c
  WHERE k.contype = 'f' AND k.conparentid = 0 AND n.nspname = ANY($1)
  ORDER BY 1, 2, 5";
 
-/// Children, by inheritance or as partitions, in the checked schemas and their parents.
+/// Every child, by inheritance or as a partition, and its parents.
 const PARENTS_SQL: &str = "
-SELECT n.nspname::text, c.relname::text, pn.nspname::text, p.relname::text
+SELECT n.nspname::text, c.relname::text, pn.nspname::text, p.relname::text, c.relispartition
   FROM pg_inherits i
   JOIN pg_class c ON c.oid = i.inhrelid JOIN pg_namespace n ON n.oid = c.relnamespace
   JOIN pg_class p ON p.oid = i.inhparent JOIN pg_namespace pn ON pn.oid = p.relnamespace
- WHERE n.nspname = ANY($1) AND c.relkind IN ('r', 'p', 'f')
+ WHERE c.relkind IN ('r', 'p', 'f')
  ORDER BY 1, 2, 3, 4";
 
 /// Policies of one table, with what is needed to judge them. Runs with an empty `search_path`
@@ -434,7 +495,8 @@ impl Tenant {
     /// what is wrong; an application test asserts the result is empty.
     ///
     /// Partitions need no entry: they must simply hold no privilege for the tenant role, which
-    /// reaches their rows through the parent. Functions and sequences are not examined.
+    /// reaches their rows through the parent. Functions, sequences and what belongs to an extension are
+    /// not examined.
     ///
     /// Pass every schema of the application. Of the others, only relations on which the tenant role
     /// holds a privilege are reported: a schema that was forgotten and grants it nothing is not.
@@ -499,12 +561,10 @@ impl Tenant {
             .bind(schemas)
             .fetch_all(&mut *tx)
             .await?;
-        problems.extend(registry.crossing(references));
-        let parents: Vec<(String, String, String, String)> = sqlx::query_as(PARENTS_SQL)
-            .bind(schemas)
-            .fetch_all(&mut *tx)
-            .await?;
-        problems.extend(registry.misplaced(parents));
+        let children: Vec<Child> = sqlx::query_as(PARENTS_SQL).fetch_all(&mut *tx).await?;
+        let lineage = Lineage::new(registry, children);
+        problems.extend(lineage.crossing(references));
+        problems.extend(lineage.misplaced());
         tx.rollback().await?;
         Ok(problems)
     }

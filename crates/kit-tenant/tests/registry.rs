@@ -316,12 +316,19 @@ async fn foreign_keys_that_can_cross_scopes_are_reported() {
            scope_id uuid NOT NULL, note bigint, author int REFERENCES app.users (id),
            CONSTRAINT loose FOREIGN KEY (note) REFERENCES app.notes (id) ON DELETE CASCADE,
            CONSTRAINT paired FOREIGN KEY (note, scope_id) REFERENCES app.notes (id, scope_id));
-         SELECT kit.enable_tenant_rls('app.tags');",
+         SELECT kit.enable_tenant_rls('app.tags');
+         CREATE TABLE app.events (scope_id uuid NOT NULL, at int NOT NULL, note bigint)
+           PARTITION BY RANGE (at);
+         CREATE TABLE app.events_1 PARTITION OF app.events FOR VALUES FROM (0) TO (10);
+         ALTER TABLE app.events_1
+           ADD CONSTRAINT of_a_part FOREIGN KEY (note) REFERENCES app.notes (id);
+         SELECT kit.enable_tenant_rls('app.events');",
     )
     .await;
     let registry = registry(&[
         entry("app", "notes", TENANT),
         entry("app", "tags", TENANT),
+        entry("app", "events", TENANT),
         entry("app", "users", CLOSED),
     ]);
     let crossing = |table: &str, constraint: &str| P::CrossScopeReference {
@@ -331,6 +338,7 @@ async fn foreign_keys_that_can_cross_scopes_are_reported() {
     assert_eq!(
         tenant.check_registry(&registry, &["app"]).await.unwrap(),
         [
+            crossing("app.events_1", "of_a_part"),
             crossing("app.notes", "notes_parent"),
             crossing("app.tags", "loose")
         ]
@@ -346,7 +354,18 @@ async fn a_tenant_table_below_a_shared_one_is_reported() {
          SELECT kit.grant_tenant_read('app.base', ARRAY['id']);
          CREATE TABLE app.leaks (scope_id uuid NOT NULL) INHERITS (app.base);
          SELECT kit.enable_tenant_rls('app.leaks');
-         CREATE TABLE app.more (extra int) INHERITS (app.notes);",
+         CREATE TABLE app.more (extra int) INHERITS (app.notes);
+         CREATE TABLE app.wider (name text) INHERITS (app.base);
+         SELECT kit.grant_tenant_read('app.wider', ARRAY['id', 'name']);
+         CREATE TABLE app.model (scope_id uuid NOT NULL);
+         CREATE TABLE app.modelled () INHERITS (app.model);
+         SELECT kit.enable_tenant_rls('app.modelled');
+         CREATE TABLE app.log (scope_id uuid NOT NULL, at int NOT NULL) PARTITION BY RANGE (at);
+         CREATE TABLE app.log_1 PARTITION OF app.log FOR VALUES FROM (0) TO (10)
+           PARTITION BY RANGE (at);
+         CREATE TABLE app.log_1_1 PARTITION OF app.log_1 FOR VALUES FROM (0) TO (5);
+         SELECT kit.enable_tenant_rls('app.log');
+         SELECT kit.enable_tenant_rls('app.log_1_1');",
     )
     .await;
     let registry = registry(&[
@@ -362,6 +381,13 @@ async fn a_tenant_table_below_a_shared_one_is_reported() {
         entry("app", "leaks", TENANT),
         // Read through `notes`, its rows are under the policy of `notes`.
         entry("app", "more", TableClass::Internal),
+        // Shows more itself than its parent does.
+        entry("app", "wider", NAMES),
+        entry("app", "model", TableClass::Internal),
+        entry("app", "modelled", TENANT),
+        // Two levels below `log`.
+        entry("app", "log", TENANT),
+        entry("app", "log_1_1", TENANT),
     ]);
     assert_eq!(
         tenant.check_registry(&registry, &["app"]).await.unwrap(),

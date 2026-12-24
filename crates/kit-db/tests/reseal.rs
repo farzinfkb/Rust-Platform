@@ -36,10 +36,13 @@ fn open(key: u8, sealed: &[u8]) -> Option<Vec<u8>> {
 }
 
 struct Secrets {
+    select: &'static str,
     update: &'static str,
 }
 
 const SECRETS: Secrets = Secrets {
+    select: "SELECT id, a, b FROM vault.secrets WHERE (a IS NOT NULL OR b IS NOT NULL) AND id > $1
+          ORDER BY id LIMIT $2 FOR UPDATE",
     update: "UPDATE vault.secrets SET a = COALESCE($2, a), b = COALESCE($3, b) WHERE id = $1",
 };
 
@@ -54,8 +57,7 @@ impl Table for Secrets {
     type Row = Row;
 
     fn select(&self) -> &'static str {
-        "SELECT id, a, b FROM vault.secrets WHERE (a IS NOT NULL OR b IS NOT NULL) AND id > $1
-          ORDER BY id LIMIT $2 FOR UPDATE"
+        self.select
     }
 
     fn update(&self) -> &'static str {
@@ -233,7 +235,7 @@ async fn an_update_that_does_not_fit_the_table_stops_the_run_and_writes_nothing(
             parameters,
         ),
     ] {
-        let error = run(t.db(), &Secrets { update }, 10, false).await;
+        let error = run(t.db(), &Secrets { update, ..SECRETS }, 10, false).await;
         assert_eq!(error, Err(ResealError::Table(problem)), "{update}");
         assert_eq!((stored(&t, one).await, stored(&t, two).await), before);
     }
@@ -271,5 +273,23 @@ async fn a_row_being_written_by_another_transaction_is_waited_for() {
     let (report, ()) = tokio::join!(run(t.db(), &SECRETS, 10, false), release);
     assert_eq!(report.unwrap(), counts(1, 1, 0, 0));
     assert_eq!(stored(&t, id).await.0, Some(seal(NEW, "after")));
+    t.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_select_that_would_skip_or_repeat_rows_stops_the_run() {
+    let t = TestDb::new(&[&VAULT]).await;
+    for text in ["a", "b", "c"] {
+        insert(&t, Some(seal(OLD, text)), None).await;
+    }
+    for select in [
+        // Backwards: the lower ids would never be read.
+        "SELECT id, a, b FROM vault.secrets WHERE id > $1 ORDER BY id DESC LIMIT $2 FOR UPDATE",
+        // From the start every time: the run would not end.
+        "SELECT id, a, b FROM vault.secrets WHERE $1::uuid IS NOT NULL ORDER BY id LIMIT $2 FOR UPDATE",
+    ] {
+        let error = run(t.db(), &Secrets { select, ..SECRETS }, 2, true).await;
+        assert!(matches!(error, Err(ResealError::Table(_))), "{error:?}");
+    }
     t.cleanup().await;
 }

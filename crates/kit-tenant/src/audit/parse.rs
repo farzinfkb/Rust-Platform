@@ -223,16 +223,18 @@ const AFTER_TABLE: [&str; 32] = [
 ];
 
 /// Words before `TABLE` where it is not the command that reads one.
-const NAMES_A_TABLE: [&str; 13] = [
+const NAMES_A_TABLE: [&str; 15] = [
     "add",
     "alter",
     "create",
     "drop",
+    "for",
     "foreign",
     "lock",
     "on",
     "reindex",
     "returns",
+    "set",
     "temp",
     "temporary",
     "truncate",
@@ -445,7 +447,13 @@ impl Reader<'_> {
                 self.inserted = need;
                 return Some(next);
             }
-            "table" if !self.follows(i, &NAMES_A_TABLE) => return Some(self.read_table(i + 1)),
+            "table"
+                if !self.follows(i, &NAMES_A_TABLE)
+                    // A label: `SELECT kind AS table FROM ...`.
+                    && !AFTER_TABLE.iter().any(|w| self.is(i + 1, w)) =>
+            {
+                return Some(self.read_table(i + 1));
+            }
             "copy" if self.starts_statement(i) => return Some(self.read_copy(i + 1)),
             "truncate" if self.starts_statement(i) => return Some(self.read_truncate(i + 1)),
             "where" | "having" => self.enter(Clause::Filter),

@@ -120,8 +120,14 @@ async fn taken_over<K: KeyValue + ?Sized + 'static>(s: Arc<K>) {
     assert!(s.delete(KEY).await.expect("delete"));
     let second = s.lock(KEY, TTL).await.expect("lock").expect("free");
     let token = s.get(KEY).await.expect("get").expect("held");
-    sleep(TTL * 2 / 3).await;
-    assert!(first.is_lost());
+    let noticed = async {
+        while !first.is_lost() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(TTL * 5, noticed)
+        .await
+        .expect("notices the takeover");
     assert!(!first.release().await.expect("release"));
     assert_eq!(s.get(KEY).await.expect("get"), Some(token));
     assert!(!second.is_lost());
@@ -224,6 +230,10 @@ async fn a_slow_start_never_hands_out_a_dying_lock() {
     let s = Faulty::new([Fault::Slow(TTL * 2), Fault::Slow(TTL / 2)]);
     assert!(matches!(s.lock(KEY, TTL).await, Err(KvError::TooSlow)));
     assert_eq!(s.get(KEY).await.expect("get"), None, "left behind");
+
+    let s = Faulty::new([Fault::Slow(TTL / 2), Fault::Fail]);
+    assert!(matches!(s.lock(KEY, TTL).await, Err(KvError::Backend(_))));
+    assert_eq!(s.get(KEY).await.expect("get"), None, "left behind");
 }
 
 #[test]
@@ -243,11 +253,45 @@ fn a_runtime_without_time_leaves_no_entry() {
 async fn debug_output_of_a_backend_error_quotes_no_row() {
     let t = TestDb::new(&[&MIGRATIONS]).await;
     let refused =
-        kit_db::sqlx::query("INSERT INTO kit_kv.entries VALUES ('', 'private-text', now())")
+        kit_db::sqlx::query("INSERT INTO kit_kv.entries VALUES ('private-text', '', NULL)")
             .execute(t.db().pool())
             .await
-            .expect_err("empty key");
+            .expect_err("no expiry");
+    assert!(format!("{refused:?}").contains("private-text"));
     let error = KvError::Backend(Box::new(refused));
     assert!(!format!("{error} {error:?}").contains("private-text"));
+    t.cleanup().await;
+}
+
+/// A renewal that waited for a newer one counts from the moment it is written.
+#[tokio::test]
+async fn a_renewal_held_up_by_another_write_does_not_shorten_the_entry() {
+    let t = TestDb::new(&[&MIGRATIONS]).await;
+    let pool = t.db().pool();
+    let s = PgKeyValue::new(t.db().clone());
+    let long = Duration::from_secs(20);
+    s.set_for(KEY, b"token", long).await.expect("set");
+    let mut newer = pool.begin().await.expect("begin");
+    kit_db::sqlx::query("UPDATE kit_kv.entries SET expires_at = now() + interval '20 seconds'")
+        .execute(&mut *newer)
+        .await
+        .expect("newer renewal");
+    let release = async {
+        let waiting = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                        WHERE datname = current_database() AND wait_event_type = 'Lock')";
+        while !kit_db::sqlx::query_scalar::<_, bool>(waiting)
+            .fetch_one(pool)
+            .await
+            .expect("activity")
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+        sleep(Duration::from_secs(2)).await;
+        newer.commit().await.expect("commit");
+    };
+    let (renewed, ()) = tokio::join!(s.expire_if(KEY, b"token", long), release);
+    assert!(renewed.expect("renewed"));
+    let left = s.ttl(KEY).await.expect("ttl").expect("live");
+    assert!(left > Duration::from_secs(18), "{left:?}");
     t.cleanup().await;
 }

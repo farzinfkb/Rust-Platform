@@ -22,7 +22,8 @@ pub trait LockExt: KeyValue + 'static {
     ///
     /// The lock is an entry holding a random token, expiring after `ttl`. While the returned
     /// [`Lock`] lives, a task renews it every `ttl / 3`, and tries again soon after a renewal
-    /// that failed or hung. A caller that wants to wait retries on its own schedule. Use a key
+    /// that failed or took longer than `ttl / 6`: choose a TTL that leaves the store that time
+    /// also when it is busy. A caller that wants to wait retries on its own schedule. Use a key
     /// prefix that nothing else writes, such as `lock:`.
     ///
     /// If this future is dropped part-way, the entry may have been written: it then expires by
@@ -66,14 +67,15 @@ pub trait LockExt: KeyValue + 'static {
         if !self.set_if_absent(key, &token, ttl).await? {
             return Ok(None);
         }
-        // The wait for a connection counts too: do not hand out a lock that is almost over.
-        if started.elapsed() > ttl / 3 {
+        // The wait for a connection counts too: do not hand out a lock that is almost over, nor one
+        // of a store that is too slow for its renewals.
+        if started.elapsed() > call_limit(ttl) {
             started = Instant::now();
-            let renewed = self.expire_if(key, &token, ttl).await?;
-            if !renewed || started.elapsed() > ttl / 3 {
+            let renewed = self.expire_if(key, &token, ttl).await;
+            if !matches!(renewed, Ok(true)) || started.elapsed() > call_limit(ttl) {
                 // Best effort: the entry also expires by itself.
                 let _ = self.delete_if(key, &token).await;
-                return Err(KvError::TooSlow);
+                return renewed.and(Err(KvError::TooSlow));
             }
         }
         let deadline: Deadline = Arc::new(Mutex::new(Some(started + ttl)));
@@ -116,7 +118,8 @@ impl<K: KeyValue + ?Sized + 'static> LockExt for K {}
 ///   the next renewal.
 /// - On Postgres, renewal takes connections from the pool of the store. If the work under the
 ///   locks can use up that pool, the renewals wait with everyone else and the locks are lost:
-///   give the locks a store with a small pool of its own.
+///   give the locks a store with a pool of its own, of at least two connections, since one can
+///   hang.
 /// - There is **no fencing token**. Where an overlap would be harmful, protect the write
 ///   itself (a unique constraint, a version check, a row lock) and treat this lock as an
 ///   optimisation that avoids duplicate work.
@@ -166,6 +169,11 @@ impl<K: KeyValue + ?Sized> fmt::Debug for Lock<K> {
     }
 }
 
+/// How long one call to the store may take. After a renewal that hangs, two more fit into the TTL.
+fn call_limit(ttl: Duration) -> Duration {
+    ttl / 6
+}
+
 /// Renews until the lock is lost; the guard aborts it on release or drop.
 async fn renew<K: KeyValue + ?Sized>(
     store: Arc<K>,
@@ -183,8 +191,7 @@ async fn renew<K: KeyValue + ?Sized>(
         if open().is_none_or(|d| started >= d) {
             break;
         }
-        // Short enough to leave time for two more attempts after a call that hangs.
-        match timeout(ttl / 6, store.expire_if(&key, &token, ttl)).await {
+        match timeout(call_limit(ttl), store.expire_if(&key, &token, ttl)).await {
             Ok(Ok(true)) => {
                 // Checked and moved under one guard: a lock once seen as lost stays lost.
                 let mut until = open();
