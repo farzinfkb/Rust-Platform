@@ -3,7 +3,7 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
-## Unreleased
+## v0.4.2 — 2026-12-24
 
 **New:**
 
@@ -20,6 +20,9 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 **Changed:**
 
 - `mod-backup`: a dump leaves out the rows of `UNLOGGED` tables.
+
+**Migrations:** only `kit-kv` 1, in its own schema `kit_kv`. `kit-tenant` has none: `Tenant::install` creates a role and
+the schema `kit`.
 
 ## v0.4.1 — 2026-12-24
 
