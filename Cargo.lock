@@ -2306,6 +2306,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "kit-kv"
+version = "0.4.1"
+dependencies = [
+ "async-trait",
+ "kit-db",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "kit-llm"
 version = "0.4.1"
 dependencies = [
@@ -2360,6 +2374,18 @@ dependencies = [
  "tower",
  "tracing",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "kit-tenant"
+version = "0.4.1"
+dependencies = [
+ "kit-db",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

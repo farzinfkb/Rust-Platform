@@ -173,7 +173,9 @@ impl Dumper for PgDump {
         }
         let mut cmd = Command::new(&self.binary);
         // Compression happens once, in the pipeline (gzip), not twice.
+        // An UNLOGGED table holds what may be lost: Postgres itself empties it after a crash.
         cmd.args(["--format=custom", "--compress=0", "--no-password"])
+            .arg("--no-unlogged-table-data")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -335,6 +337,7 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         let args = text.lines().next().unwrap();
         assert!(args.contains("--format=custom") && args.contains("--compress=0"));
+        assert!(args.contains("--no-unlogged-table-data"));
         assert!(!args.contains("s3cret") && !args.contains("appdb"));
         assert!(text.contains("PW:s3cret DB:appdb PORT:25432"));
         cleanup(&dir);

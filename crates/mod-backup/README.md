@@ -25,6 +25,8 @@ file** (the parts joined), the same in all parts of one run. The staff list
 `pg_dump` on the server must have the major version of the database or a newer one. An older one refuses:
 every run then ends with `dump_failed` and exit code 1 in the log.
 
+An `UNLOGGED` table is dumped without its rows, so it is empty after a restore.
+
 ## Restore
 
 Needed: `age`, `gunzip`, the private key that belongs to `BACKUP_AGE_RECIPIENT`, and `pg_restore` of

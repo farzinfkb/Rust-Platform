@@ -15,7 +15,7 @@ fixed, or the standard is changed on its own with a reason in [`decisions.md`](d
 | Dependencies | no known advisory, an allowed license, a known source; exceptions state why | gate / CI (`cargo deny`) |
 | Security | limits on every input that costs memory or time; secrets and personal data never in logs, errors or `Debug`, so a database error is logged as `kit_db::Redacted`; checks and writes in one transaction | review |
 | Performance | every query of a request path has an index and a `LIMIT`; no query in a loop over rows; no second pool connection inside a transaction; what a request pays before its handler (allocations of the kits, statements of the sign-in check) stays within the measured bound; a claim about speed comes with a number from before and after | tests for the bounds, review for the rest |
-| Portability | `kit-tsgen`, `kit-money`, `kit-crypto` and `kit-telegram` build for wasm32 without default features and without warnings; in every other crate a `core` module has no I/O, which nothing builds for wasm32 yet | gate for the four, review for the rest |
+| Portability | `kit-tsgen`, `kit-money`, `kit-crypto`, `kit-telegram` and `kit-kv` build for wasm32 without default features and without warnings; in every other crate a `core` module has no I/O, which nothing builds for wasm32 yet | gate for the five, review for the rest |
 | Generated types | the reference output of `kit-tsgen` is valid TypeScript | gate (skipped without `tsc`), CI |
 | Migrations | forward-only and registered; a file of the last release never changes | gate |
 | Consumers | every configured project builds and passes on this checkout before a tag | gate (without `SKIP_CONSUMERS` and `ALLOW_MISSING_CONSUMERS`) |

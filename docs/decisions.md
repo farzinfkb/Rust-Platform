@@ -257,3 +257,13 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - The updates of one sender are handled in turn inside the router, not in each app. The turns hold in one
   process, which is where the webhook of one bot is served. `FlowStore::advance` covers the rest.
 - §5 also holds for this crate: the gate builds its `core` for wasm32.
+
+## 23. kit-tenant and kit-kv (2026-12-24)
+
+- Both come from an app that serves many tenants from one database, and became kits because nothing in them is
+  about that app. Whoever has no tenants does not depend on `kit-tenant`.
+- The database keeps tenants apart, not a condition in every query: a forgotten condition returns the rows
+  of the tenant that asks, not those of another. The conditions stay, for the indexes, and a test finds queries without one.
+- `kit-kv` has no Redis behind it. An `UNLOGGED` table does for caches, flags and locks, and it is one server
+  less to run; an app that outgrows it implements the same trait over something else. Its rows may be lost at any time, so backups leave them out.
+- Rate limits stay in `kit_db::ratelimit`; there is no second one in `kit-kv`.

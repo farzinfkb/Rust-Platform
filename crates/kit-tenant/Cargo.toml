@@ -1,0 +1,25 @@
+[package]
+name = "kit-tenant"
+description = "Tenant transactions with Postgres row-level security and a table-classification check"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+kit-db = { path = "../kit-db" }
+serde.workspace = true
+thiserror = "2"
+tokio = { version = "1", features = ["time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+kit-db = { path = "../kit-db", features = ["testing"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tracing-subscriber = "0.3"
+
+[lints]
+workspace = true

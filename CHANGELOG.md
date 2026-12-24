@@ -7,10 +7,19 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 
 **New:**
 
+- `kit-tenant`: tenants in one database. Code that serves a tenant works in a transaction that Postgres limits
+  to its rows with row-level security. Its checks, for the tests of an app, find tables that are not classified,
+  foreign keys that cross tenants and queries without a condition on the tenant. Needs PostgreSQL 15. Source commit a5af6826.
+- `kit-kv`: values with a time to live that may be lost, counters and a distributed lock, on an `UNLOGGED` table
+  (schema `kit_kv`) or in memory. Builds for wasm32. Source commit a5af6826.
 - `kit-db`: module `reseal` for key rotation. A module describes its tables (`Table`), and `run` opens every sealed
   value with the old key and seals it with the new one, in batches that can be repeated and tried dry. Source
   commit f5c1b5c3. Here a row plan is a list of `Blob`, `Blob::decide` takes a sealer that can fail, reports
   add up with `+=`, and an `update` that does not write exactly one row stops the run.
+
+**Changed:**
+
+- `mod-backup`: a dump leaves out the rows of `UNLOGGED` tables.
 
 ## v0.4.1 — 2026-12-24
 

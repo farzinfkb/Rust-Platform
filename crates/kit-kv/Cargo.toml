@@ -1,0 +1,30 @@
+[package]
+name = "kit-kv"
+description = "Key-value store with TTL and a distributed lock, on a Postgres UNLOGGED table or in memory"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+serde.workspace = true
+serde_json.workspace = true
+thiserror = "2"
+
+# Postgres, the lock's renewal task and the system clock do not exist on wasm32.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+kit-db = { path = "../kit-db" }
+tokio = { version = "1", features = ["rt", "time"] }
+tracing.workspace = true
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+kit-db = { path = "../kit-db", features = ["testing"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "test-util"] }
+
+[lints]
+workspace = true
