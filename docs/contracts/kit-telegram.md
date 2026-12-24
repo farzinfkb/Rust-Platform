@@ -1,0 +1,63 @@
+# kit-telegram contract
+
+Status: **agreed with the bot shop, for the release after v0.4.0** (2026-12-24). The crate moves here from
+the bot shop, which keeps its schema, its stored data and its HTTP API unchanged.
+
+## What it is
+
+- `core` (always built, no I/O, builds for wasm32 without default features): Bot API types, keyboards, the
+  label rule, the callback codec, `{name}` templates, Telegram HTML, the registry of editable texts.
+- Feature `server` (default): `BotClient` over `kit-egress`, `Webhook`, `Router` with flows, `Texts` with a
+  staff API, `Broadcasts` on `kit-jobs`.
+- Schema `tg`, migrations 1 to 3. An existing database of the bot shop passes the checksums.
+- Permission `bot_texts.manage`; routes `adminListBotTexts`, `adminPutBotText`, `adminResetBotText`; field
+  codes `bot_text_*` (`MESSAGES`).
+
+## Behaviour a host relies on
+
+1. **At most once.** An `update_id` is stored before its update is handled. An update whose handler fails, or
+   whose process dies, is not handled again.
+2. **`Webhook::handle(header, body, run)`** checks the secret, stores the id and runs `run(update)` on a task
+   of its own: a delivery whose connection closes half-way is still handled to the end. It returns `Ok` also
+   when `run` fails or panics, which is logged; Telegram would send the update again for any other answer.
+   `WebhookError::status()` gives the answer to a refused delivery (401, 400, 500). `intake` stays for a host
+   with an order of its own.
+3. **One update at a time per sender.** `Router::dispatch` handles the updates of one person in turn, across
+   chats: a press in a group may write the flow of that person's private chat. Without a sender the chat
+   counts. `Router::turn_by` replaces the key; `None` means no turn. The turns hold in one process. A handler
+   must not dispatch another update of its own sender: it would wait for itself.
+4. **`FlowStore::advance(chat_id, from, step, data, ttl)`** moves a flow on only if it is still at the flow and step
+   `from`, in one statement. It covers several processes.
+5. **Broadcasts** send up to 8 calls at once at the pace of one `RateLimiter`, claim a recipient before the
+   call, record `interrupted` instead of sending twice after a crash, wait out a 429 and stop within 500 ms.
+   The job runs on the queue `bulk`, which the host must give a worker.
+6. **Texts** never fail for the database: the last copy is served, else the default in the code.
+
+## Different from the bot shop's crate
+
+| Change | What an app does |
+|---|---|
+| `Debug` of updates, messages, users, flows and outgoing messages shows ids and kinds only | nothing |
+| Database errors are redacted in logs and in `last_error` of a broadcast | do not match on their text |
+| `TelegramError`, `Event`, `Dispatched`, `SendMessage`, `EditMessageText`, `SendMedia`, `InputFile` and `BroadcastSpec` are `#[non_exhaustive]` | a `match` gets a `_` arm; literals become `new` with setters |
+| `Lang::from_telegram(code, default)` takes the default language | pass it |
+| `client::ALLOWED_UPDATES`: the kinds of updates the router knows | use it with `set_webhook` |
+| A broadcast is handed over with `kit_jobs::hand_over` | nothing |
+| Not in the kit, because it is not about Telegram: `persian_digits`, `group_thousands`, `format_toman`, `format_toman_from_rials`, `format_gb`, module `jalali` (`JalaliDate`, `from_unix`, `TEHRAN_OFFSET_SECS`) | keep them in a crate of the app |
+
+## Limits
+
+- One bot per database: `update_id` and `chat_id` are not unique across bots.
+- A `RateLimiter` holds in one process: run one process with a worker for `bulk`.
+- `Broadcasts::status` counts the recipients on every call.
+- Two people who edit the same text overwrite each other. `If-Match`, as for settings and templates, changes
+  the API and comes as a step of its own.
+- Telegram knows one webhook address per bot, and `mod-auth` has a webhook for signing in. One bot for both
+  needs a door between the two, which is built when an app asks for it.
+
+## Acceptance
+
+1. The `openapi.json` and `schema.ts` of the bot shop stay byte-identical.
+2. Its existing database migrates without a checksum error.
+3. Its own checks pass on this crate with the changes of the table above.
+4. The tests of the crate move with it; each point 2 to 4 and the first two rows of the table get a test.
