@@ -18,7 +18,7 @@ use tokio::{
 };
 
 #[derive(Clone, Copy)]
-pub enum Mode {
+pub(crate) enum Mode {
     /// Reply with this status line and body.
     Respond(&'static str, &'static str),
     /// Redirect to this path-less address.
@@ -27,17 +27,17 @@ pub enum Mode {
     Hang,
 }
 
-pub struct TestServer {
-    pub addr: SocketAddr,
+pub(crate) struct TestServer {
+    pub(crate) addr: SocketAddr,
     /// Request heads (request line + headers, lower-cased) in arrival order.
     heads: Arc<Mutex<Vec<String>>>,
 }
 
 impl TestServer {
-    pub fn hits(&self) -> usize {
+    pub(crate) fn hits(&self) -> usize {
         self.heads.lock().unwrap().len()
     }
-    pub fn last_head(&self) -> String {
+    pub(crate) fn last_head(&self) -> String {
         self.heads
             .lock()
             .unwrap()
@@ -50,7 +50,7 @@ impl TestServer {
 /// A server that records request heads and answers per `mode`. Used both as an
 /// origin and as a relay: for plain-http destinations a proxy receives an
 /// absolute-form request line, so answering directly proves the path taken.
-pub async fn spawn(mode: Mode) -> TestServer {
+pub(crate) async fn spawn(mode: Mode) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let heads = Arc::new(Mutex::new(Vec::new()));
@@ -111,21 +111,21 @@ pub async fn spawn(mode: Mode) -> TestServer {
 }
 
 /// An address nothing listens on (connection refused).
-pub async fn dead_addr() -> SocketAddr {
+pub(crate) async fn dead_addr() -> SocketAddr {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     l.local_addr().unwrap()
 }
 
-pub fn relay(name: &str, addr: SocketAddr, user: &str, pass: &str) -> String {
+pub(crate) fn relay(name: &str, addr: SocketAddr, user: &str, pass: &str) -> String {
     format!(
         "[[relays]]\nname = \"{name}\"\nurl = \"http://{addr}\"\nusername = \"{user}\"\npassword = \"{pass}\"\n"
     )
 }
 
-pub fn egress(toml: &str) -> Egress {
+pub(crate) fn egress(toml: &str) -> Egress {
     Egress::new(toml::from_str::<EgressConfig>(toml).unwrap()).unwrap()
 }
 
-pub async fn body(r: kit_egress::Response) -> String {
+pub(crate) async fn body(r: kit_egress::Response) -> String {
     r.text().await.unwrap()
 }

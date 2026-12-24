@@ -16,7 +16,7 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 pub(crate) struct TestDb {
-    pub pool: PgPool,
+    pub(crate) pool: PgPool,
     admin: PgPool,
     name: String,
 }

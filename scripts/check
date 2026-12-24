@@ -169,7 +169,7 @@ echo "== clippy"; cargo clippy --locked --workspace --all-features -- -D warning
 # Test code may panic, share helpers and tell a long story; every other lint applies to it too.
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings \
   -A clippy::unwrap_used -A clippy::expect_used -A clippy::missing_panics_doc \
-  -A clippy::too_many_lines -A unreachable_pub
+  -A clippy::too_many_lines
 echo "== test";   cargo test --locked --workspace --all-features
 echo "== docs";   RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
 echo "== dependencies"

@@ -3,7 +3,7 @@
 #![allow(dead_code, reason = "each test binary uses its part")]
 
 #[path = "catalog.rs"]
-pub mod shop;
+pub(crate) mod shop;
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -35,21 +35,21 @@ use ports::{
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-pub const LABELS: SignerLabels = SignerLabels {
+pub(crate) const LABELS: SignerLabels = SignerLabels {
     key: b"test.notify.unsubscribe.key.v1",
     mac: b"test.notify.unsubscribe.mac.v1",
 };
 
-pub const STAFF: u128 = 100;
-pub const BASE: &str = "https://app.test";
+pub(crate) const STAFF: u128 = 100;
+pub(crate) const BASE: &str = "https://app.test";
 
-pub fn uid(n: u128) -> Uuid {
+pub(crate) fn uid(n: u128) -> Uuid {
     Uuid::from_u128(n)
 }
 
 /// Users 1..=8 are active with an address (odd = English, even = Persian); 9 has no address and
 /// 10 is blocked; the staff member 100 has an address.
-pub struct Dir;
+pub(crate) struct Dir;
 
 #[async_trait::async_trait]
 impl UserDirectoryPort for Dir {
@@ -88,7 +88,7 @@ impl UserDirectoryPort for Dir {
 }
 
 /// A user directory whose database is gone.
-pub struct BrokenDir;
+pub(crate) struct BrokenDir;
 
 #[async_trait::async_trait]
 impl UserDirectoryPort for BrokenDir {
@@ -115,8 +115,8 @@ impl UserDirectoryPort for BrokenDir {
 
 /// Users 1, 2 and 8 paid recently.
 #[derive(Default)]
-pub struct Paid {
-    pub since: Mutex<Option<DateTime<Utc>>>,
+pub(crate) struct Paid {
+    pub(crate) since: Mutex<Option<DateTime<Utc>>>,
 }
 
 #[async_trait::async_trait]
@@ -138,25 +138,25 @@ impl PaidCustomersPort for Paid {
 
 /// Records every marketing mail; can cancel a campaign after the n-th one (to test cancel in the
 /// middle of a batch).
-pub struct Sink {
-    pub pool: sqlx::PgPool,
-    pub sent: Mutex<Vec<(String, CustomerMail, String)>>,
-    pub cancel_after: Mutex<Option<usize>>,
+pub(crate) struct Sink {
+    pub(crate) pool: sqlx::PgPool,
+    pub(crate) sent: Mutex<Vec<(String, CustomerMail, String)>>,
+    pub(crate) cancel_after: Mutex<Option<usize>>,
     /// Every send fails as if the provider were unreachable.
-    pub down: std::sync::atomic::AtomicBool,
+    pub(crate) down: std::sync::atomic::AtomicBool,
     /// Every send fails with this error.
-    pub error: Mutex<Option<NotifyError>>,
+    pub(crate) error: Mutex<Option<NotifyError>>,
     /// Sends to these addresses fail with the error.
-    pub errors: Mutex<Vec<(String, NotifyError)>>,
+    pub(crate) errors: Mutex<Vec<(String, NotifyError)>>,
     /// How long every send takes.
-    pub delay: Mutex<Duration>,
+    pub(crate) delay: Mutex<Duration>,
     /// When each send began.
-    pub began: Mutex<Vec<std::time::Instant>>,
+    pub(crate) began: Mutex<Vec<std::time::Instant>>,
     /// Cancelled by the first send.
-    pub shutdown: CancellationToken,
-    pub active: AtomicUsize,
+    pub(crate) shutdown: CancellationToken,
+    pub(crate) active: AtomicUsize,
     /// Most sends that ran at the same time.
-    pub peak: AtomicUsize,
+    pub(crate) peak: AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -210,16 +210,16 @@ impl MailSink for Sink {
     }
 }
 
-pub struct Env {
-    pub t: TestDb,
-    pub sink: Arc<Sink>,
-    pub paid: Arc<Paid>,
+pub(crate) struct Env {
+    pub(crate) t: TestDb,
+    pub(crate) sink: Arc<Sink>,
+    pub(crate) paid: Arc<Paid>,
     /// Small batches, no pacing, no wait before another try.
-    pub run: RunConfig,
+    pub(crate) run: RunConfig,
 }
 
 impl Env {
-    pub async fn new() -> Env {
+    pub(crate) async fn new() -> Env {
         kit_http::i18n::register(mod_notify::MESSAGES);
         let t = TestDb::new(&[&mod_notify::MIGRATIONS]).await;
         kit_jobs::migrate(t.db().pool()).await.expect("kit_jobs");
@@ -249,11 +249,11 @@ impl Env {
         }
     }
 
-    pub fn notify(&self) -> Notify {
+    pub(crate) fn notify(&self) -> Notify {
         self.notify_on(self.t.db().clone())
     }
 
-    pub fn notify_on(&self, db: kit_db::Db) -> Notify {
+    pub(crate) fn notify_on(&self, db: kit_db::Db) -> Notify {
         Notify::new(db, &shop::CATALOG)
             .with_user_directory(Arc::new(Dir))
             .with_providers(Providers {
@@ -272,11 +272,11 @@ impl Env {
             )
     }
 
-    pub fn app(&self, perms: &[&str]) -> Router {
+    pub(crate) fn app(&self, perms: &[&str]) -> Router {
         self.app_on(self.notify(), perms)
     }
 
-    pub fn app_on(&self, notify: Notify, perms: &[&str]) -> Router {
+    pub(crate) fn app_on(&self, notify: Notify, perms: &[&str]) -> Router {
         self.app_as(notify, Some(Self::staff(perms)))
     }
 
@@ -292,7 +292,7 @@ impl Env {
     }
 
     /// `None`: nobody is signed in.
-    pub fn app_as(&self, notify: Notify, principal: Option<Principal>) -> Router {
+    pub(crate) fn app_as(&self, notify: Notify, principal: Option<Principal>) -> Router {
         Api::<Notify>::new()
             .module(mod_notify::routes())
             .router()
@@ -310,12 +310,12 @@ impl Env {
     }
 
     /// Staff with both permissions.
-    pub fn full(&self) -> Router {
+    pub(crate) fn full(&self) -> Router {
         self.app(&["campaigns.manage", "campaigns.send"])
     }
 
     /// Opted in: 1..=6, 9 and 10; opted out explicitly: 7; no row: 8.
-    pub async fn seed_consent(&self) {
+    pub(crate) async fn seed_consent(&self) {
         for (u, on) in [
             (1, true),
             (2, true),
@@ -331,7 +331,7 @@ impl Env {
         }
     }
 
-    pub async fn set_consent(&self, user: u128, on: bool) {
+    pub(crate) async fn set_consent(&self, user: u128, on: bool) {
         sqlx::query(
             "INSERT INTO notify.notification_preferences (user_id, category, channel, enabled)
              VALUES ($1, 'marketing', 'email', $2)
@@ -344,7 +344,7 @@ impl Env {
         .unwrap();
     }
 
-    pub async fn consent(&self, user: u128) -> Option<bool> {
+    pub(crate) async fn consent(&self, user: u128) -> Option<bool> {
         sqlx::query_scalar(
             "SELECT enabled FROM notify.notification_preferences
               WHERE user_id = $1 AND category = 'marketing' AND channel = 'email'",
@@ -355,7 +355,7 @@ impl Env {
         .unwrap()
     }
 
-    pub fn sent_to(&self) -> BTreeSet<String> {
+    pub(crate) fn sent_to(&self) -> BTreeSet<String> {
         self.sink
             .sent
             .lock()
@@ -365,27 +365,27 @@ impl Env {
             .collect()
     }
 
-    pub fn sent_count(&self) -> usize {
+    pub(crate) fn sent_count(&self) -> usize {
         self.sink.sent.lock().unwrap().len()
     }
 
-    pub async fn run(&self) -> mod_notify::TickReport {
+    pub(crate) async fn run(&self) -> mod_notify::TickReport {
         self.notify().run_campaigns().await.expect("run")
     }
 }
 
-pub struct Resp {
-    pub status: StatusCode,
-    pub headers: HeaderMap,
-    pub text: String,
+pub(crate) struct Resp {
+    pub(crate) status: StatusCode,
+    pub(crate) headers: HeaderMap,
+    pub(crate) text: String,
 }
 
 impl Resp {
-    pub fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         serde_json::from_str(&self.text).unwrap_or(Value::Null)
     }
 
-    pub fn etag(&self) -> String {
+    pub(crate) fn etag(&self) -> String {
         self.headers
             .get("etag")
             .map(|v| v.to_str().unwrap().to_owned())
@@ -393,7 +393,7 @@ impl Resp {
     }
 }
 
-pub async fn call(
+pub(crate) async fn call(
     app: &Router,
     method: &str,
     uri: &str,
@@ -417,7 +417,7 @@ pub async fn call(
 }
 
 /// What a browser sends for an HTML form.
-pub async fn call_form(app: &Router, uri: &str, body: &'static str) -> Resp {
+pub(crate) async fn call_form(app: &Router, uri: &str, body: &'static str) -> Resp {
     let req = axum::http::Request::post(uri)
         .header("accept-language", "en")
         .header("content-type", "application/x-www-form-urlencoded")
@@ -437,7 +437,7 @@ async fn answer(app: &Router, req: Request) -> Resp {
     }
 }
 
-pub fn draft(audience: Value) -> Value {
+pub(crate) fn draft(audience: Value) -> Value {
     json!({
         "subject": "Winter offers",
         "body": "# Offers\n\nUp to **20%** off. [See](https://example.com/offers)",
@@ -447,7 +447,7 @@ pub fn draft(audience: Value) -> Value {
     })
 }
 
-pub async fn create(app: &Router, audience: Value) -> (Uuid, String) {
+pub(crate) async fn create(app: &Router, audience: Value) -> (Uuid, String) {
     let r = call(
         app,
         "POST",
@@ -460,7 +460,13 @@ pub async fn create(app: &Router, audience: Value) -> (Uuid, String) {
     (r.json()["id"].as_str().unwrap().parse().unwrap(), r.etag())
 }
 
-pub async fn send(app: &Router, id: Uuid, etag: &str, key: &str, body: Option<Value>) -> Resp {
+pub(crate) async fn send(
+    app: &Router,
+    id: Uuid,
+    etag: &str,
+    key: &str,
+    body: Option<Value>,
+) -> Resp {
     call(
         app,
         "POST",
@@ -471,7 +477,7 @@ pub async fn send(app: &Router, id: Uuid, etag: &str, key: &str, body: Option<Va
     .await
 }
 
-pub async fn get(app: &Router, id: Uuid) -> Value {
+pub(crate) async fn get(app: &Router, id: Uuid) -> Value {
     let r = call(
         app,
         "GET",
@@ -485,7 +491,7 @@ pub async fn get(app: &Router, id: Uuid) -> Value {
 }
 
 impl Env {
-    pub async fn statuses(&self) -> Vec<(String, i64)> {
+    pub(crate) async fn statuses(&self) -> Vec<(String, i64)> {
         sqlx::query_as(
             "SELECT status, count(*) FROM notify.campaign_recipients GROUP BY status ORDER BY status",
         )
@@ -495,7 +501,7 @@ impl Env {
     }
 
     /// A campaign to the six consenting customers, accepted for sending.
-    pub async fn sending(&self) -> (Router, Uuid) {
+    pub(crate) async fn sending(&self) -> (Router, Uuid) {
         self.seed_consent().await;
         let app = self.full();
         let (id, etag) = create(&app, json!({})).await;

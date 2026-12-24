@@ -14,46 +14,46 @@ use sqlx::PgConnection;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
-pub enum ToyGroup {
+pub(crate) enum ToyGroup {
     General,
     Flags,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
-pub struct General {
-    pub title: String,
+pub(crate) struct General {
+    pub(crate) title: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
-pub struct Flags {
-    pub maintenance: bool,
+pub(crate) struct Flags {
+    pub(crate) maintenance: bool,
 }
 
 #[derive(Serialize, JsonSchema)]
 #[serde(untagged)]
-pub enum ToyBody {
+pub(crate) enum ToyBody {
     General(General),
     Flags(Flags),
 }
 
 #[derive(Serialize, JsonSchema)]
-pub struct ToyAdmin {
-    pub general: General,
-    pub general_version: i32,
-    pub general_by: Option<String>,
-    pub flags: Flags,
-    pub flags_version: i32,
+pub(crate) struct ToyAdmin {
+    pub(crate) general: General,
+    pub(crate) general_version: i32,
+    pub(crate) general_by: Option<String>,
+    pub(crate) flags: Flags,
+    pub(crate) flags_version: i32,
 }
 
 #[derive(Serialize, JsonSchema)]
-pub struct ToyPublic {
-    pub title: String,
-    pub maintenance: bool,
+pub(crate) struct ToyPublic {
+    pub(crate) title: String,
+    pub(crate) maintenance: bool,
 }
 
-pub struct Toy;
+pub(crate) struct Toy;
 
 fn invalid() -> ApiError {
     ApiError::validation().field("body", "setting_invalid")
@@ -144,7 +144,7 @@ impl SettingsCatalog for Toy {
 }
 
 /// The lists the source app uses, with their view permissions.
-pub fn lists() -> SavedLists {
+pub(crate) fn lists() -> SavedLists {
     let mut r = SavedListMeta::registry();
     for (k, p) in [
         ("tickets", "tickets.view"),

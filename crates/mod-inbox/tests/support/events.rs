@@ -12,50 +12,50 @@ use sqlx::PgPool;
 
 use super::kind::{Catalog, NotificationKind};
 
-pub const INVOICE_PAID_EVENT: &str = "orders.invoice_paid";
-pub const ORDER_STATUS_CHANGED_EVENT: &str = "orders.order_status_changed";
-pub const DELIVERY_UPDATED_EVENT: &str = "orders.delivery_updated";
-pub const ORDER_REFUNDED_EVENT: &str = "orders.order_refunded";
+pub(crate) const INVOICE_PAID_EVENT: &str = "orders.invoice_paid";
+pub(crate) const ORDER_STATUS_CHANGED_EVENT: &str = "orders.order_status_changed";
+pub(crate) const DELIVERY_UPDATED_EVENT: &str = "orders.delivery_updated";
+pub(crate) const ORDER_REFUNDED_EVENT: &str = "orders.order_refunded";
 /// Not in [`EVENT_KINDS`]: the customer is also e-mailed, and the order must be re-read before
 /// either, so the app-server owns the handler.
-pub const ORDER_EXPIRY_REMINDER_EVENT: &str = "orders.expiry_reminder";
-pub const PAYMENT_SUCCEEDED_EVENT: &str = "payments.succeeded";
+pub(crate) const ORDER_EXPIRY_REMINDER_EVENT: &str = "orders.expiry_reminder";
+pub(crate) const PAYMENT_SUCCEEDED_EVENT: &str = "payments.succeeded";
 
-pub const FX_PAID_EVENT: &str = "fx.request.paid";
-pub const FX_DONE_EVENT: &str = "fx.request.done";
-pub const FX_FAILED_EVENT: &str = "fx.request.failed";
+pub(crate) const FX_PAID_EVENT: &str = "fx.request.paid";
+pub(crate) const FX_DONE_EVENT: &str = "fx.request.done";
+pub(crate) const FX_FAILED_EVENT: &str = "fx.request.failed";
 
 /// The FX request events (payload `{request_id, user_id}`). Not in [`EVENT_KINDS`]:
 /// the customer is also e-mailed about them (kit-jobs keeps one handler per kind), so the
 /// app-server registers one handler per kind that calls [`handle_event`] and then the mailer.
-pub const FX_EVENT_KINDS: [&str; 3] = [FX_PAID_EVENT, FX_DONE_EVENT, FX_FAILED_EVENT];
+pub(crate) const FX_EVENT_KINDS: [&str; 3] = [FX_PAID_EVENT, FX_DONE_EVENT, FX_FAILED_EVENT];
 
 /// Staff replaced a customer's phone or e-mail (payload `{notice_id, user_id, kind}`). Not in
 /// [`EVENT_KINDS`]: the old contact is also e-mailed (kit-jobs keeps one handler per kind), so the
 /// app-server registers one handler that calls [`handle_event`] and then the mailer.
-pub const CONTACT_CHANGED_BY_STAFF_EVENT: &str = "auth.contact_changed_by_staff";
+pub(crate) const CONTACT_CHANGED_BY_STAFF_EVENT: &str = "auth.contact_changed_by_staff";
 
-pub const REFERRAL_REWARDED_EVENT: &str = "referral.rewarded";
+pub(crate) const REFERRAL_REWARDED_EVENT: &str = "referral.rewarded";
 /// A proposal was applied, failed, rejected by someone else or expired (payload `{proposal_id,
 /// user_id (the proposer), status, proposal_kind}`).
-pub const PROPOSAL_DECIDED_EVENT: &str = "proposals.decided";
+pub(crate) const PROPOSAL_DECIDED_EVENT: &str = "proposals.decided";
 
-pub const WELCOME_GRANTED_EVENT: &str = "vouchers.welcome_granted";
+pub(crate) const WELCOME_GRANTED_EVENT: &str = "vouchers.welcome_granted";
 
 /// Support staff answered a ticket. Not in [`EVENT_KINDS`]: the event has other consumers (staff
 /// alerts for customer replies), so the app-server owns the handler and calls [`handle_event`]
 /// from it. Only `by = "staff"` produces a notification.
-pub const TICKET_REPLIED_EVENT: &str = "tickets.replied";
+pub(crate) const TICKET_REPLIED_EVENT: &str = "tickets.replied";
 
 /// The HR outbox events. Their recipients are resolved by `mod_hr` (who holds
 /// `hr.manage`, who is staff), so the app-server owns the handlers and calls [`plan_hr`].
-pub const HR_LEAVE_REQUESTED_EVENT: &str = "hr.leave_requested";
-pub const HR_LEAVE_CANCELLED_EVENT: &str = "hr.leave_cancelled";
-pub const HR_LEAVE_DECIDED_EVENT: &str = "hr.leave_decided";
-pub const HR_ANNOUNCEMENT_POSTED_EVENT: &str = "hr.announcement_posted";
+pub(crate) const HR_LEAVE_REQUESTED_EVENT: &str = "hr.leave_requested";
+pub(crate) const HR_LEAVE_CANCELLED_EVENT: &str = "hr.leave_cancelled";
+pub(crate) const HR_LEAVE_DECIDED_EVENT: &str = "hr.leave_decided";
+pub(crate) const HR_ANNOUNCEMENT_POSTED_EVENT: &str = "hr.announcement_posted";
 
 /// Event kinds whose handler the app-server registers for the inbox alone.
-pub const EVENT_KINDS: [&str; 7] = [
+pub(crate) const EVENT_KINDS: [&str; 7] = [
     PROPOSAL_DECIDED_EVENT,
     WELCOME_GRANTED_EVENT,
     INVOICE_PAID_EVENT,
@@ -78,7 +78,7 @@ const NOTIFIED_STATUSES: [&str; 5] = [
 ];
 
 /// A notification to insert.
-pub type NewNotification = mod_inbox::NewNotification<NotificationKind>;
+pub(crate) type NewNotification = mod_inbox::NewNotification<NotificationKind>;
 
 /// The one place links are built: always a panel-relative path, never absolute. Ids are parsed
 /// UUIDs, so no segment can carry a slash or a scheme.
@@ -88,7 +88,7 @@ fn panel_link(segments: &[&str]) -> String {
 
 /// The link a notification of `kind` points to. `invoice_id` doubles as the ticket id for
 /// [`NotificationKind::TicketReplied`].
-pub fn link_for(
+pub(crate) fn link_for(
     kind: NotificationKind,
     invoice_id: Option<Uuid>,
     order_number: Option<&str>,
@@ -145,7 +145,7 @@ fn string(p: &Value, key: &str) -> Option<String> {
 
 /// Everything an event produces (`referral.rewarded` tells two people, every other event at most
 /// one). Pure.
-pub fn plan_all(event_kind: &str, job_id: Uuid, payload: &Value) -> Vec<NewNotification> {
+pub(crate) fn plan_all(event_kind: &str, job_id: Uuid, payload: &Value) -> Vec<NewNotification> {
     if event_kind != REFERRAL_REWARDED_EVENT {
         return plan(event_kind, job_id, payload).into_iter().collect();
     }
@@ -178,7 +178,7 @@ pub fn plan_all(event_kind: &str, job_id: Uuid, payload: &Value) -> Vec<NewNotif
 }
 
 /// Decides what (if anything) a single-recipient event produces. Pure, so it is unit-testable.
-pub fn plan(event_kind: &str, job_id: Uuid, payload: &Value) -> Option<NewNotification> {
+pub(crate) fn plan(event_kind: &str, job_id: Uuid, payload: &Value) -> Option<NewNotification> {
     let user_id = uuid(payload, "user_id")?;
     match event_kind {
         INVOICE_PAID_EVENT => {
@@ -348,7 +348,7 @@ pub fn plan(event_kind: &str, job_id: Uuid, payload: &Value) -> Option<NewNotifi
 /// One in-app item of an HR event for one staff member. `params` carries the id that makes the
 /// item unique (`leave_id` or `announcement_id`) and the display texts (names, dates, title).
 /// Pure.
-pub fn plan_hr(event_kind: &str, user_id: Uuid, params: &Value) -> Option<NewNotification> {
+pub(crate) fn plan_hr(event_kind: &str, user_id: Uuid, params: &Value) -> Option<NewNotification> {
     let (kind, id_key) = match event_kind {
         HR_LEAVE_REQUESTED_EVENT => (NotificationKind::HrLeaveRequested, "leave_id"),
         HR_LEAVE_CANCELLED_EVENT => (NotificationKind::HrLeaveCancelled, "leave_id"),
@@ -369,7 +369,7 @@ pub fn plan_hr(event_kind: &str, user_id: Uuid, params: &Value) -> Option<NewNot
 
 /// Handles one event; `Ok(true)` when at least one notification was created, `Ok(false)` for a no-op or a
 /// replay.
-pub async fn handle_event(
+pub(crate) async fn handle_event(
     pool: &PgPool,
     event_kind: &str,
     job_id: Uuid,
@@ -385,13 +385,16 @@ pub async fn handle_event(
 /// Inserts the notifications in one transaction; `Ok(true)` when at least one was new. The
 /// dispatcher (app-server) filters [`plan_all`] by the user's in-app preferences
 /// and inserts what is left through this.
-pub async fn insert_plans(pool: &PgPool, plans: Vec<NewNotification>) -> Result<bool, sqlx::Error> {
+pub(crate) async fn insert_plans(
+    pool: &PgPool,
+    plans: Vec<NewNotification>,
+) -> Result<bool, sqlx::Error> {
     mod_inbox::insert_plans::<Catalog>(pool, plans).await
 }
 
 /// The in-app item for an order expiry reminder. The dedupe key is the reminder's
 /// own identity (order, threshold, expiry date), so a retried or replayed job never doubles it.
-pub fn plan_expiry_reminder(
+pub(crate) fn plan_expiry_reminder(
     user_id: Uuid,
     reminder: &ExpiryReminder,
     days_before: i32,
@@ -417,7 +420,7 @@ pub fn plan_expiry_reminder(
 }
 
 /// Writes the expiry reminder item; `Ok(true)` when created, `Ok(false)` for a replay.
-pub async fn handle_expiry_reminder(
+pub(crate) async fn handle_expiry_reminder(
     pool: &PgPool,
     user_id: Uuid,
     reminder: &ExpiryReminder,

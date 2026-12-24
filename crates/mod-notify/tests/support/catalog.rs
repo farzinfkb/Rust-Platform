@@ -10,25 +10,25 @@ use mod_notify::{
     CAT_MARKETING, CAT_SECURITY, CategoryDef, Channel, Entry, NotifyCatalog, Text, Var, text, var,
 };
 
-pub const INVENTORY_LOW_STOCK: &str = "inventory.low_stock";
-pub const TICKETS_CREATED: &str = "tickets.created";
-pub const TICKETS_REPLIED: &str = "tickets.replied";
-pub const KYC_VERIFIED: &str = "kyc.verified";
-pub const KYC_REJECTED: &str = "kyc.rejected";
-pub const FX_PAID: &str = "fx.request.paid";
-pub const FX_DONE: &str = "fx.request.done";
-pub const FX_FAILED: &str = "fx.request.failed";
-pub const ORDER_EXPIRY_REMINDER: &str = "orders.expiry_reminder";
-pub const REFERRAL_REWARDED: &str = "referral.rewarded";
+pub(crate) const INVENTORY_LOW_STOCK: &str = "inventory.low_stock";
+pub(crate) const TICKETS_CREATED: &str = "tickets.created";
+pub(crate) const TICKETS_REPLIED: &str = "tickets.replied";
+pub(crate) const KYC_VERIFIED: &str = "kyc.verified";
+pub(crate) const KYC_REJECTED: &str = "kyc.rejected";
+pub(crate) const FX_PAID: &str = "fx.request.paid";
+pub(crate) const FX_DONE: &str = "fx.request.done";
+pub(crate) const FX_FAILED: &str = "fx.request.failed";
+pub(crate) const ORDER_EXPIRY_REMINDER: &str = "orders.expiry_reminder";
+pub(crate) const REFERRAL_REWARDED: &str = "referral.rewarded";
 /// Ordinary order mails. `ORDER_PAID` and `ORDER_REFUNDED` are outbox kinds;
 /// `orders.in_progress` and `orders.completed` are the two targets of `orders.order_status_changed`
 /// that are mailed.
-pub const ORDER_PAID: &str = "orders.invoice_paid";
-pub const ORDER_IN_PROGRESS: &str = "orders.in_progress";
-pub const ORDER_COMPLETED: &str = "orders.completed";
-pub const ORDER_REFUNDED: &str = "orders.order_refunded";
+pub(crate) const ORDER_PAID: &str = "orders.invoice_paid";
+pub(crate) const ORDER_IN_PROGRESS: &str = "orders.in_progress";
+pub(crate) const ORDER_COMPLETED: &str = "orders.completed";
+pub(crate) const ORDER_REFUNDED: &str = "orders.order_refunded";
 /// Support replaced a customer's phone or e-mail.
-pub const CONTACT_CHANGED_BY_STAFF: &str = "auth.contact_changed_by_staff";
+pub(crate) const CONTACT_CHANGED_BY_STAFF: &str = "auth.contact_changed_by_staff";
 
 const LOW_STOCK_VARS: &[Var] = &[
     var(
@@ -232,7 +232,7 @@ const ORDER_MAIL_VARS: &[Var] = &[
     ),
 ];
 
-pub static ENTRIES: &[Entry] = &[
+pub(crate) static ENTRIES: &[Entry] = &[
     Entry {
         event: INVENTORY_LOW_STOCK,
         channel: Channel::Telegram,
@@ -744,13 +744,13 @@ pub static ENTRIES: &[Entry] = &[
 
 // ------------------------------------------------------------------ categories
 
-pub const CAT_PAYMENT: &str = "payment";
-pub const CAT_KYC: &str = "kyc";
-pub const CAT_ORDERS: &str = "orders";
-pub const CAT_TICKETS: &str = "tickets";
-pub const CAT_REFERRAL: &str = "referral";
+pub(crate) const CAT_PAYMENT: &str = "payment";
+pub(crate) const CAT_KYC: &str = "kyc";
+pub(crate) const CAT_ORDERS: &str = "orders";
+pub(crate) const CAT_TICKETS: &str = "tickets";
+pub(crate) const CAT_REFERRAL: &str = "referral";
 
-pub static CATEGORIES: &[CategoryDef] = &[
+pub(crate) static CATEGORIES: &[CategoryDef] = &[
     CategoryDef {
         key: CAT_SECURITY,
         locked: true,
@@ -825,7 +825,7 @@ pub static CATEGORIES: &[CategoryDef] = &[
 
 /// The category of an outbox event kind or template event key; `None` for staff-only and
 /// internal events (never customer messages). The module answers `auth.otp` itself.
-pub fn category_of(kind: &str) -> Option<&'static str> {
+pub(crate) fn category_of(kind: &str) -> Option<&'static str> {
     Some(match kind {
         CONTACT_CHANGED_BY_STAFF => CAT_SECURITY,
         ORDER_PAID | ORDER_REFUNDED | "payments.succeeded" | FX_PAID | FX_DONE | FX_FAILED => {
@@ -843,7 +843,7 @@ pub fn category_of(kind: &str) -> Option<&'static str> {
     })
 }
 
-pub static CATALOG: NotifyCatalog = NotifyCatalog {
+pub(crate) static CATALOG: NotifyCatalog = NotifyCatalog {
     entries: ENTRIES,
     categories: CATEGORIES,
     category_of,

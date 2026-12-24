@@ -7,22 +7,22 @@
     reason = "shared by several test binaries, not all use everything"
 )]
 
-pub mod events;
-pub mod kind;
-pub mod messages;
-pub mod render;
+pub(crate) mod events;
+pub(crate) mod kind;
+pub(crate) mod messages;
+pub(crate) mod render;
 
 use axum::extract::FromRef;
 use kit_api::Route;
 
-pub use events::*;
-pub use kind::{Audience, Catalog, NotificationKind, RESELLER_PERMISSION};
-pub use messages::MESSAGES;
-pub use render::{render, toman};
+pub(crate) use events::*;
+pub(crate) use kind::{Audience, Catalog, NotificationKind, RESELLER_PERMISSION};
+pub(crate) use messages::MESSAGES;
+pub(crate) use render::{render, toman};
 
-pub type Inbox = mod_inbox::Inbox<Catalog>;
+pub(crate) type Inbox = mod_inbox::Inbox<Catalog>;
 
-pub fn routes<S>() -> Vec<Route<S>>
+pub(crate) fn routes<S>() -> Vec<Route<S>>
 where
     Inbox: FromRef<S>,
     S: Clone + Send + Sync + 'static,

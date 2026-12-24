@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 /// What a file is for. Decides bucket, allowed types, size limit and permissions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum Purpose {
+pub(crate) enum Purpose {
     /// Image inside CMS content (public).
     CmsImage,
     /// Product or category image (public).
@@ -39,7 +39,7 @@ pub enum Purpose {
 }
 
 /// Rendition widths of product images: small app-icon cards and a gallery.
-pub const CATALOG_WIDTHS: &[u32] = &[128, 256, 512, 1024];
+pub(crate) const CATALOG_WIDTHS: &[u32] = &[128, 256, 512, 1024];
 
 impl MediaPurpose for Purpose {
     fn all() -> &'static [Self] {

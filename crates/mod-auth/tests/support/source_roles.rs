@@ -4,7 +4,7 @@
 use kit_db::Uuid;
 use mod_auth::DefaultRole;
 
-pub const SOURCE_ROLES: &[DefaultRole] = &[
+pub(crate) const SOURCE_ROLES: &[DefaultRole] = &[
     DefaultRole {
         id: Uuid::from_u128(0x01938000_0000_7000_8000_000000000003),
         name: "support",
@@ -37,7 +37,7 @@ pub const SOURCE_ROLES: &[DefaultRole] = &[
 ];
 
 /// A fresh test database with the module and the source app's default roles.
-pub async fn test_db() -> kit_db::testing::TestDb {
+pub(crate) async fn test_db() -> kit_db::testing::TestDb {
     let db = kit_db::testing::TestDb::new(&[&mod_auth::MIGRATIONS]).await;
     mod_auth::apply_default_roles(db.db(), SOURCE_ROLES)
         .await

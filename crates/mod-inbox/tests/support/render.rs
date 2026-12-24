@@ -20,7 +20,7 @@ fn param<'a>(params: &'a Value, key: &str) -> &'a str {
 }
 
 /// Rial decimal string -> toman with thousands separators; a non-numeric value is shown as is.
-pub fn toman(rial: &str) -> String {
+pub(crate) fn toman(rial: &str) -> String {
     let int_part = rial.split('.').next().unwrap_or("");
     let Ok(n) = int_part.parse::<i128>() else {
         return rial.to_owned();
@@ -43,7 +43,7 @@ fn fill(template: String, vars: &[(&str, String)]) -> String {
 }
 
 /// Title and body of a notification in `locale`.
-pub fn render(kind: NotificationKind, params: &Value, locale: Locale) -> (String, String) {
+pub(crate) fn render(kind: NotificationKind, params: &Value, locale: Locale) -> (String, String) {
     let k = kind.as_str();
     let title = text(&format!("inbox_{k}_title"), locale);
     let mut vars: Vec<(&str, String)> = vec![("number", param(params, "number").to_owned())];

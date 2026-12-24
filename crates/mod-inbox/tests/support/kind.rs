@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum NotificationKind {
+pub(crate) enum NotificationKind {
     InvoicePaid,
     OrderStatusChanged,
     OrderDelivered,
@@ -47,7 +47,7 @@ pub enum NotificationKind {
 }
 
 impl NotificationKind {
-    pub const ALL: [NotificationKind; 21] = [
+    pub(crate) const ALL: [NotificationKind; 21] = [
         NotificationKind::InvoicePaid,
         NotificationKind::OrderStatusChanged,
         NotificationKind::OrderDelivered,
@@ -71,7 +71,7 @@ impl NotificationKind {
         NotificationKind::ProposalDecided,
     ];
 
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             NotificationKind::InvoicePaid => "invoice_paid",
             NotificationKind::OrderStatusChanged => "order_status_changed",
@@ -97,14 +97,14 @@ impl NotificationKind {
         }
     }
 
-    pub fn parse(s: &str) -> Option<NotificationKind> {
+    pub(crate) fn parse(s: &str) -> Option<NotificationKind> {
         NotificationKind::ALL.into_iter().find(|k| k.as_str() == s)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum Audience {
+pub(crate) enum Audience {
     /// Every signed-in user.
     All,
     /// Users without the reseller permission.
@@ -114,7 +114,7 @@ pub enum Audience {
 }
 
 impl Audience {
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Audience::All => "all",
             Audience::Customers => "customers",
@@ -122,7 +122,7 @@ impl Audience {
         }
     }
 
-    pub fn parse(s: &str) -> Option<Audience> {
+    pub(crate) fn parse(s: &str) -> Option<Audience> {
         [Audience::All, Audience::Customers, Audience::Resellers]
             .into_iter()
             .find(|a| a.as_str() == s)
@@ -131,11 +131,11 @@ impl Audience {
 
 /// Permission carried by the `reseller` role (mod-reseller); decides the `resellers`/`customers`
 /// broadcast audiences.
-pub const RESELLER_PERMISSION: &str = "reseller.access";
+pub(crate) const RESELLER_PERMISSION: &str = "reseller.access";
 
 /// The shop's inbox catalog.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Catalog;
+pub(crate) struct Catalog;
 
 const AUDIENCES: [Audience; 3] = [Audience::All, Audience::Customers, Audience::Resellers];
 

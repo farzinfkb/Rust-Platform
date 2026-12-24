@@ -488,7 +488,7 @@ fn base32_decode(uri: &str) -> Vec<u8> {
 
 mod hmac_test {
     // Independent TOTP implementation for the test (RFC 6238), via the crate's dependencies.
-    pub fn totp(secret: &[u8]) -> String {
+    pub(crate) fn totp(secret: &[u8]) -> String {
         use hmac::{Hmac, KeyInit, Mac};
         let step = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

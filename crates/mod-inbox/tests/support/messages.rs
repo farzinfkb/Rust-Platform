@@ -2,7 +2,7 @@
 
 use kit_http::i18n::Message;
 
-pub static MESSAGES: &[Message] = &[
+pub(crate) static MESSAGES: &[Message] = &[
     Message {
         code: "inbox_proposal_decided_title",
         fa: "نتیجهٔ پیشنهاد شما",
