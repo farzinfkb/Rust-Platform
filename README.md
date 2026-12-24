@@ -62,7 +62,7 @@ This one declaration mounts the handler, enforces its access rule, documents it 
 |---|---|
 | [`kit-api`](crates/kit-api) | Route table → axum router with access checks, OpenAPI 3.1, MCP action catalog |
 | [`kit-crypto`](crates/kit-crypto) | Keys, sealing (ChaCha20-Poly1305), HKDF/HMAC derivation, webhook signatures |
-| [`kit-db`](crates/kit-db) | Postgres pool, per-module forward-only migrations, UUIDv7, test databases |
+| [`kit-db`](crates/kit-db) | Postgres pool, per-module forward-only migrations, UUIDv7, key rotation, test databases |
 | [`kit-egress`](crates/kit-egress) | Outbound HTTP through configurable relays and proxies, with circuit breakers |
 | [`kit-http`](crates/kit-http) | Error envelope, localized messages, JSON body, query and path extractors, CSV export |
 | [`kit-jobs`](crates/kit-jobs) | Durable Postgres jobs: worker, scheduler, retention |

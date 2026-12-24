@@ -3,6 +3,15 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
+## Unreleased
+
+**New:**
+
+- `kit-db`: module `reseal` for key rotation. A module describes its tables (`Table`), and `run` opens every sealed
+  value with the old key and seals it with the new one, in batches that can be repeated and tried dry. Source
+  commit f5c1b5c3. Here a row plan is a list of `Blob`, `Blob::decide` takes a sealer that can fail, reports
+  add up with `+=`, and an `update` that does not write exactly one row stops the run.
+
 ## v0.4.1 — 2026-12-24
 
 **New:**

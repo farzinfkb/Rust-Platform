@@ -12,6 +12,7 @@ mod migrate;
 pub mod ratelimit;
 mod redact;
 pub mod report_range;
+pub mod reseal;
 #[cfg(feature = "testing")]
 pub mod testing;
 
