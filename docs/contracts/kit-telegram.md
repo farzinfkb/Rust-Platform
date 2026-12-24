@@ -1,6 +1,6 @@
 # kit-telegram contract
 
-Status: **agreed with the bot shop, for the release after v0.4.0** (2026-12-24). The crate moves here from
+Status: **agreed with the bot shop, released with v0.4.1** (2026-12-24). The crate moves here from
 the bot shop, which keeps its schema, its stored data and its HTTP API unchanged.
 
 ## What it is
