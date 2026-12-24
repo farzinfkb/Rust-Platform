@@ -408,17 +408,10 @@ async fn a_temporary_error_is_repeated_within_the_run() {
     t.cleanup().await;
 }
 
-/// A run that got somewhere hands over to a new job: neither the used attempts nor the backoff
-/// (an hour here) delay the rest.
-#[tokio::test]
-async fn a_run_that_made_progress_continues_in_a_new_job() {
-    let t = db().await;
-    // Fails through the whole first run (four calls), then works.
-    let mock = spawn(failing_first(3, 4)).await;
-    let b = Broadcasts::new(t.db().clone());
-    let id = b.create(&spec("x"), &[1, 2, 3, 4]).await.unwrap();
+/// A worker for the queue of broadcasts that repeats a failed job after an hour.
+fn patient_worker(t: &TestDb, mock: &Mock) -> Worker {
     let hour = Duration::from_secs(3600);
-    let worker = broadcast::register(
+    broadcast::register(
         Worker::new(t.db().pool().clone())
             .queues([broadcast::BULK_QUEUE])
             .poll_interval(Duration::from_millis(20))
@@ -429,9 +422,20 @@ async fn a_run_that_made_progress_continues_in_a_new_job() {
         t.db().clone(),
         mock.client(),
         Arc::new(RateLimiter::new(1000)),
-    );
+    )
+}
+
+/// A run that got somewhere hands over to a new job: neither the used attempts nor the backoff
+/// (an hour here) delay the rest.
+#[tokio::test]
+async fn a_run_that_made_progress_continues_in_a_new_job() {
+    let t = db().await;
+    // Fails through the whole first run (four calls), then works.
+    let mock = spawn(failing_first(3, 4)).await;
+    let b = Broadcasts::new(t.db().clone());
+    let id = b.create(&spec("x"), &[1, 2, 3, 4]).await.unwrap();
     let cancel = CancellationToken::new();
-    let handle = tokio::spawn(worker.run(cancel.clone()));
+    let handle = tokio::spawn(patient_worker(&t, &mock).run(cancel.clone()));
     let mut done = false;
     for _ in 0..600 {
         if count(
@@ -458,6 +462,31 @@ async fn a_run_that_made_progress_continues_in_a_new_job() {
     for chat in [1, 2, 4] {
         assert_eq!(calls_to(&mock, chat), 1);
     }
+    t.cleanup().await;
+}
+
+#[tokio::test]
+async fn the_job_that_takes_over_keeps_to_a_retry_after() {
+    let t = db().await;
+    let mock = spawn(|r| match chat_of(r) {
+        1 => ok(message(1, 1)),
+        _ => err(429, "Too Many Requests: retry after 300", Some(300)),
+    })
+    .await;
+    let b = Broadcasts::new(t.db().clone());
+    let id = b.create(&spec("x"), &[1, 2]).await.unwrap();
+    let cancel = CancellationToken::new();
+    let handle = tokio::spawn(patient_worker(&t, &mock).run(cancel.clone()));
+    while b.status(id).await.unwrap().unwrap().sent == 0 || calls_to(&mock, 2) == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The answer of the second call has to reach the run.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    cancel.cancel();
+    handle.await.unwrap();
+    let waiting = "SELECT count(*) FROM kit_jobs.jobs
+                    WHERE status = 'queued' AND attempts = 0 AND run_at > now() + interval '4 minutes'";
+    assert_eq!(count(&t, waiting).await, 1);
     t.cleanup().await;
 }
 
@@ -796,6 +825,29 @@ async fn an_unreadable_yes_is_not_repeated_and_stops_the_run() {
     let most = i64::try_from(broadcast::SEND_CONCURRENCY * 2).unwrap();
     assert!((2..=most).contains(&s.failed), "{}", s.failed);
     assert_eq!((s.status.as_str(), s.pending), ("running", 40 - s.failed));
+    t.cleanup().await;
+}
+
+/// Otherwise a new job would follow at once, and a few more people miss the message with each.
+#[tokio::test]
+async fn an_unreadable_yes_does_not_count_as_getting_somewhere() {
+    let t = db().await;
+    let mock = spawn(|_| (200, b"<html>".to_vec())).await;
+    let b = Broadcasts::new(t.db().clone());
+    b.create(&spec("x"), &(1..=40).collect::<Vec<_>>())
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let handle = tokio::spawn(patient_worker(&t, &mock).run(cancel.clone()));
+    let ended = "SELECT count(*) FROM kit_jobs.jobs WHERE status <> 'running' AND attempts > 0";
+    while count(&t, ended).await == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    cancel.cancel();
+    handle.await.unwrap();
+    let repeated = "SELECT count(*) FROM kit_jobs.jobs WHERE status = 'failed' AND attempts = 1";
+    assert_eq!(count(&t, repeated).await, 1);
+    assert_eq!(count(&t, "SELECT count(*) FROM kit_jobs.jobs").await, 1);
     t.cleanup().await;
 }
 

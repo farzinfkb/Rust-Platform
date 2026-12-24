@@ -3,6 +3,7 @@
 use std::error::Error as StdError;
 use std::fmt;
 
+use serde_json::error::Category;
 use sqlx::error::DatabaseError;
 
 /// A database error without the values of the statement: `Display` gives what is needed to find the
@@ -56,15 +57,31 @@ fn answer(e: &dyn DatabaseError) -> String {
     text
 }
 
-/// How the messages of sqlx begin that go on with a text of the server or a decoder.
-const QUOTING: [&str; 3] = [
+/// Without the message, which quotes the value that did not fit. The place is 0 for a value that was not text.
+fn json(e: &serde_json::Error) -> String {
+    let kind = match e.classify() {
+        Category::Io => "could not be read or written",
+        Category::Syntax => "is malformed",
+        Category::Data => "does not fit its type",
+        Category::Eof => "ends too early",
+    };
+    format!("JSON {kind} at line {} column {}", e.line(), e.column())
+}
+
+/// How the messages of sqlx and serde begin that go on with a text of the server or a decoder, or with the
+/// value itself.
+const QUOTING: [&str; 6] = [
     "error returned from database",
     "error occurred while decoding",
     "error occurred while encoding a value",
+    "invalid type",
+    "invalid value",
+    "unknown variant",
 ];
 
-/// The text of any error for a log. A database error below it is shown as [`Redacted`]; one that is only
-/// part of the text, because another error took it over, is cut before what it quotes.
+/// The text of any error for a log. A database error below it is shown as [`Redacted`], and one of JSON as
+/// its kind and place; one that is only part of the text, because another error took it over, is cut before
+/// what it quotes.
 ///
 /// ```
 /// use kit_db::{describe, sqlx};
@@ -82,6 +99,9 @@ pub fn describe(error: &(dyn StdError + 'static)) -> String {
         // What is left of a database error under a transparent wrapper: it passes `source` through.
         if let Some(e) = e.downcast_ref::<Box<dyn DatabaseError>>() {
             return answer(e.as_ref());
+        }
+        if let Some(e) = e.downcast_ref::<serde_json::Error>() {
+            return json(e);
         }
         cause = e.source();
     }

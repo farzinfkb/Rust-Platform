@@ -7,13 +7,15 @@ use std::{
 
 struct State<T> {
     value: Option<(Instant, Arc<T>)>,
+    /// The value is known to be out of date: it is served only if it cannot be loaded again.
+    outdated: bool,
     /// Counts [`StaleCache::invalidate`]: a load that began before one is not kept.
     generation: u64,
     failures: u64,
 }
 
 /// While one caller reloads a value that went stale, the others are served the previous copy.
-/// Only callers that have no copy at all (the first use, or after [`StaleCache::invalidate`])
+/// Only callers without a copy to use (the first use, or after [`StaleCache::invalidate`])
 /// wait, and they share the one load.
 pub struct StaleCache<T> {
     ttl: Duration,
@@ -28,6 +30,7 @@ impl<T: Default> StaleCache<T> {
             ttl,
             state: Mutex::new(State {
                 value: None,
+                outdated: false,
                 generation: 0,
                 failures: 0,
             }),
@@ -40,16 +43,17 @@ impl<T: Default> StaleCache<T> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Drops the copy: the next caller reads the value again and waits for it.
+    /// Marks the copy as out of date: the next caller reads the value again and waits for it. The copy is
+    /// served only if that fails.
     pub fn invalidate(&self) {
         let mut s = self.state();
-        s.value = None;
+        s.outdated = true;
         s.generation += 1;
     }
 
     fn fresh(&self, s: &State<T>) -> Option<Arc<T>> {
         let (at, v) = s.value.as_ref()?;
-        (at.elapsed() < self.ttl).then(|| v.clone())
+        (!s.outdated && at.elapsed() < self.ttl).then(|| v.clone())
     }
 
     /// The cached value, else what `load` returns. When `load` fails the previous copy is
@@ -64,7 +68,8 @@ impl<T: Default> StaleCache<T> {
             if let Some(v) = self.fresh(&s) {
                 return v;
             }
-            (s.value.as_ref().map(|(_, v)| v.clone()), s.failures)
+            let stale = s.value.as_ref().filter(|_| !s.outdated);
+            (stale.map(|(_, v)| v.clone()), s.failures)
         };
         let _turn = match stale {
             Some(stale) => match self.refresh.try_lock() {
@@ -90,6 +95,7 @@ impl<T: Default> StaleCache<T> {
                 let mut s = self.state();
                 if s.generation == generation {
                     s.value = Some((Instant::now(), v.clone()));
+                    s.outdated = false;
                 }
                 v
             }
@@ -186,5 +192,16 @@ mod tests {
         assert_eq!(old.await.ok(), Some(1));
         assert_eq!(new.await.ok(), Some(2));
         assert_eq!(spawn(&cache, &loads, &gate, 3).await.ok(), Some(2));
+    }
+
+    #[tokio::test]
+    async fn after_an_invalidation_the_old_copy_is_only_the_last_resort() {
+        let (cache, loads, gate) = parts(Duration::from_secs(60));
+        gate.add_permits(3);
+        assert_eq!(spawn(&cache, &loads, &gate, 1).await.ok(), Some(1));
+        cache.invalidate();
+        assert_eq!(spawn(&cache, &loads, &gate, 0).await.ok(), Some(1));
+        // The failure did not make it good again.
+        assert_eq!(spawn(&cache, &loads, &gate, 2).await.ok(), Some(2));
     }
 }

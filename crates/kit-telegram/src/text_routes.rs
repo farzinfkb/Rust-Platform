@@ -30,7 +30,7 @@ pub const PERMISSIONS: &[&str] = &[PERMISSION];
     missing_docs,
     reason = "a doc comment is part of the published schema, which stays as it is"
 )]
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Clone, Serialize, JsonSchema)]
 pub struct BotTextTranslation {
     /// `fa`, `ar` or `en`.
     pub lang: String,
@@ -78,9 +78,14 @@ pub struct BotTextQuery {
     missing_docs,
     reason = "a doc comment is part of the published schema, which stays as it is"
 )]
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Clone, Deserialize, JsonSchema)]
 pub struct BotTextBody {
     pub body: String,
+}
+
+crate::core::debug_only! {
+    BotTextTranslation { lang, updated_at, updated_by }
+    BotTextBody {}
 }
 
 fn view(def: &TextDef, overrides: &[Override]) -> BotText {
@@ -292,4 +297,25 @@ where
         .dangerous(false)
         .errors(RESET_ERRORS),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_output_shows_no_text() {
+        let body = BotTextBody {
+            body: "PRIVATE".into(),
+        };
+        let text = BotTextTranslation {
+            lang: "en".into(),
+            default: "Buy".into(),
+            override_body: Some("PRIVATE".into()),
+            updated_at: None,
+            updated_by: None,
+        };
+        let shown = format!("{body:?} {text:?}");
+        assert!(!shown.contains("PRIVATE"), "{shown}");
+    }
 }

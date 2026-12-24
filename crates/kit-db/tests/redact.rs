@@ -65,3 +65,30 @@ async fn a_wrapped_database_error_shows_no_value_either() {
     assert_eq!(describe(&std::io::Error::other("no file")), "no file");
     t.cleanup().await;
 }
+
+#[test]
+fn an_error_of_json_shows_no_value() {
+    let stored = serde_json::json!("hunter2");
+    let bad = serde_json::from_value::<u32>(stored).unwrap_err();
+    assert!(bad.to_string().contains("hunter2"), "{bad}");
+    assert_eq!(
+        describe(&bad),
+        "JSON does not fit its type at line 0 column 0"
+    );
+    let as_text = std::io::Error::other(format!("step: {bad}"));
+    assert_eq!(describe(&as_text), "step: invalid type");
+
+    #[derive(Debug, serde::Deserialize)]
+    enum Step {
+        Amount,
+    }
+    assert!(matches!(
+        serde_json::from_str("\"Amount\""),
+        Ok(Step::Amount)
+    ));
+    let bad = serde_json::from_str::<Step>("\"hunter2\"").unwrap_err();
+    let as_text = std::io::Error::other(bad.to_string());
+    assert_eq!(describe(&as_text), "unknown variant");
+    let cut = serde_json::from_str::<Step>("\"hunt").unwrap_err();
+    assert_eq!(describe(&cut), "JSON ends too early at line 1 column 5");
+}

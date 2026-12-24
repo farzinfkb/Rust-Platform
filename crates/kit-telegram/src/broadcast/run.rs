@@ -2,7 +2,7 @@
 //!
 //! **Concurrency.** Up to [`SEND_CONCURRENCY`] sends are on the way at once, all paced by the one
 //! [`RateLimiter`]: one at a time, the latency of a call and not the limiter set the speed. A 429
-//! holds every sender for the `retry_after` Telegram asked.
+//! holds every sender for the `retry_after` Telegram asked, also those of the job that takes over.
 //!
 //! **No second copy after a crash.** A recipient is claimed (`attempted_at` set, still `pending`)
 //! before the call. A run that finds claims of a dead run records them as `failed` with
@@ -500,7 +500,9 @@ pub(super) async fn send(
     else {
         return Err(why.into_error());
     };
-    let rest = send_job(id).delay(why.follow_up_delay());
+    // A 429 still holds for the next run, which starts without knowing of it.
+    let held = lock(&run.hold).saturating_duration_since(Instant::now());
+    let rest = send_job(id).delay(why.follow_up_delay().max(held));
     match kit_jobs::hand_over(job, rest).await {
         Ok(true) => {
             tracing::info!(broadcast = %id, "broadcast continues in a new job");

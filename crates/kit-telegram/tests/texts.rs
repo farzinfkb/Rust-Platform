@@ -439,6 +439,8 @@ async fn the_last_texts_are_served_while_the_database_fails() {
     let key = TextKey("menu.buy");
     used.set("menu.buy", Lang::En, "Store", None).await.unwrap();
     assert_eq!(used.get(key, Lang::En).await.unwrap(), "Store");
+    // An edit just before the failure does not throw the copy away.
+    used.set("menu.buy", Lang::Fa, "x", None).await.unwrap();
     kit_db::sqlx::query("DROP TABLE tg.texts")
         .execute(t.db().pool())
         .await
@@ -482,4 +484,28 @@ async fn a_replaced_label_still_finds_its_button() {
     }
     assert_eq!(texts.old_label("A {amount}").await.unwrap(), None);
     t.cleanup().await;
+}
+
+/// Both write the row of the text and that of its old label, and must do so in the same order.
+#[tokio::test]
+async fn an_edit_and_a_reset_of_one_label_do_not_block_each_other() {
+    let t = db().await;
+    let texts = Texts::new(t.db().clone(), TextRegistry::new(DEFS));
+    for _ in 0..40 {
+        texts.set("menu.buy", Lang::En, "A", None).await.unwrap();
+        let (set, reset) = tokio::join!(
+            texts.set("menu.buy", Lang::En, "B", None),
+            texts.reset("menu.buy", Lang::En)
+        );
+        set.unwrap();
+        reset.unwrap();
+    }
+    t.cleanup().await;
+}
+
+#[test]
+fn debug_output_of_an_error_shows_no_value() {
+    let decode = kit_db::sqlx::Error::Decode("PRIVATE".into());
+    let shown = format!("{:?}", TextsError::from(decode));
+    assert!(!shown.contains("PRIVATE"), "{shown}");
 }

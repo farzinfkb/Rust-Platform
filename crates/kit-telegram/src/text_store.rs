@@ -4,7 +4,7 @@
 //! loaded, the last loaded copy (else the defaults) is served. Overrides are validated on write,
 //! with the same rules as the defaults.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 
 use chrono::{DateTime, Utc};
 use kit_db::{Db, Redacted, Uuid};
@@ -18,7 +18,7 @@ use crate::core::{
 use crate::stale_cache::StaleCache;
 
 /// Why a text could not be read or changed.
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub enum TextsError {
     /// No text with this key is registered.
     #[error("unknown text key")]
@@ -29,6 +29,17 @@ pub enum TextsError {
     /// The database failed.
     #[error("database error")]
     Db(#[from] sqlx::Error),
+}
+
+/// The database error as [`Redacted`] shows it.
+impl fmt::Debug for TextsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownKey => f.write_str("UnknownKey"),
+            Self::Invalid(e) => f.debug_tuple("Invalid").field(e).finish(),
+            Self::Db(e) => f.debug_tuple("Db").field(&Redacted(e)).finish(),
+        }
+    }
 }
 
 impl TextsError {
@@ -116,10 +127,14 @@ impl Texts {
             .await
     }
 
+    /// Every override of a registered text: at most one for each language of each.
     pub(crate) async fn load(&self) -> Result<Vec<Override>, sqlx::Error> {
+        let keys: Vec<&str> = self.0.registry.iter().map(|def| def.key.0).collect();
         sqlx::query_as(
-            "SELECT key, lang, body, updated_by, updated_at FROM tg.texts ORDER BY key, lang",
+            "SELECT key, lang, body, updated_by, updated_at FROM tg.texts WHERE key = ANY($1)
+              ORDER BY key, lang",
         )
+        .bind(keys)
         .fetch_all(self.0.db.pool())
         .await
     }
@@ -167,14 +182,7 @@ impl Texts {
         let def: &TextDef = self.0.registry.get(key).ok_or(TextsError::UnknownKey)?;
         def.validate_body(body)?;
         let mut tx = self.0.db.pool().begin().await?;
-        // One change at a time, also of a text without a row to lock: each keeps the label it replaces.
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtextextended('tg.texts:' || $1 || ':' || $2, 0))",
-        )
-        .bind(key)
-        .bind(lang.code())
-        .execute(&mut *tx)
-        .await?;
+        lock_text(&mut tx, key, lang).await?;
         let old: Option<String> =
             sqlx::query_scalar("SELECT body FROM tg.texts WHERE key = $1 AND lang = $2")
                 .bind(key)
@@ -204,6 +212,7 @@ impl Texts {
     pub async fn reset(&self, key: &str, lang: Lang) -> Result<bool, TextsError> {
         let def = self.0.registry.get(key).ok_or(TextsError::UnknownKey)?;
         let mut tx = self.0.db.pool().begin().await?;
+        lock_text(&mut tx, key, lang).await?;
         let old: Option<String> =
             sqlx::query_scalar("DELETE FROM tg.texts WHERE key = $1 AND lang = $2 RETURNING body")
                 .bind(key)
@@ -228,6 +237,23 @@ impl Texts {
                 .await?,
         )
     }
+}
+
+/// One change of a text at a time, until the commit, also when it has no row to lock: each change keeps the
+/// label it replaces. Every writer takes this lock first, so none waits for another in the opposite order.
+async fn lock_text(
+    conn: &mut sqlx::PgConnection,
+    key: &str,
+    lang: Lang,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('tg.texts:' || $1 || ':' || $2, 0))",
+    )
+    .bind(key)
+    .bind(lang.code())
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Remembers a replaced button label; other texts are not kept.

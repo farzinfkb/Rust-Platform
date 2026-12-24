@@ -220,6 +220,44 @@ async fn a_delivery_over_the_limit_is_refused_and_comes_again() {
     t.cleanup().await;
 }
 
+#[tokio::test]
+async fn the_end_of_the_process_can_wait_for_updates_whose_delivery_is_gone() {
+    let t = db().await;
+    let wh = Webhook::new(t.db().clone(), Secret::new("s"));
+    let (started, has_started) = tokio::sync::oneshot::channel();
+    let (go_on, may_go_on) = tokio::sync::oneshot::channel::<()>();
+    let handled = Arc::new(Mutex::new(false));
+    let done = handled.clone();
+    let body = plain_update(1);
+    let delivery = wh.handle(Some("s"), body.as_bytes(), |_| async move {
+        started.send(()).unwrap();
+        may_go_on.await?;
+        *done.lock().unwrap() = true;
+        Ok(())
+    });
+    tokio::select! {
+        _ = delivery => panic!("answered before the handler ended"),
+        started = has_started => started.unwrap(),
+    }
+    let clone = wh.clone();
+    let waited = tokio::time::timeout(Duration::from_millis(100), clone.finish()).await;
+    assert!(waited.is_err(), "did not wait for the handler");
+    go_on.send(()).unwrap();
+    clone.finish().await;
+    assert!(*handled.lock().unwrap());
+    let late = wh.handle(Some("s"), body.as_bytes(), |_| async { Ok(()) });
+    assert!(matches!(late.await, Err(WebhookError::Busy)));
+    t.cleanup().await;
+}
+
+/// What a person typed is in the message of the error when the step of a flow has another form.
+#[test]
+fn an_error_of_stored_flow_data_is_logged_without_the_data() {
+    let e = serde_json::from_value::<i64>(json!("PRIVATE")).unwrap_err();
+    let e: kit_telegram::HandlerError = e.into();
+    assert!(!kit_db::describe(e.as_ref()).contains("PRIVATE"));
+}
+
 // ------------------------------------------------------------------ flow state
 
 #[tokio::test]
@@ -698,7 +736,10 @@ async fn debug_output_holds_nothing_a_person_wrote() {
     let file = kit_telegram::InputFile::Url("https://PRIVATE".into());
     let media = kit_telegram::SendMedia::new(9, file).caption("PRIVATE");
     let broadcast = kit_telegram::BroadcastSpec::new("PRIVATE");
-    let shown = format!("{u:?} {query:?} {send:?} {edit:?} {media:?} {broadcast:?} {flow:?}");
+    let tg_file: kit_telegram::TgFile =
+        serde_json::from_value(json!({"file_id": "PRIVATE", "file_path": "PRIVATE"})).unwrap();
+    let shown =
+        format!("{u:?} {query:?} {send:?} {edit:?} {media:?} {broadcast:?} {flow:?} {tg_file:?}");
     assert!(!shown.contains("PRIVATE"), "{shown}");
     assert!(shown.contains("message_id: 1"), "{shown}");
     t.cleanup().await;

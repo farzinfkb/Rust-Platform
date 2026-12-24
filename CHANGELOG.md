@@ -14,11 +14,12 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 - `kit-jobs`: `hand_over(ctx, job)` replaces the running job `ctx` by one with the same dedupe key, for a handler
   that got somewhere and wants the rest done by a job with all its attempts. `requeue_dead_key(key, attempts)`
   is `requeue_dead` by dedupe key.
-- `kit-db`: `describe(error)` is the text of any error for a log, with a database error below it redacted.
+- `kit-db`: `describe(error)` is the text of any error for a log, with a database or JSON error below it redacted.
 
 **Changed:**
 
-- `kit-jobs`: the `last_error` of a job is redacted also when another error shows a database error as its own.
+- `kit-jobs`: the `last_error` of a job is redacted also when another error shows a database error as its own. Of a JSON
+  error it holds the kind and the place, not the message.
 
 **Migrations:** only `kit-telegram` 1 to 3, in its own schema `tg`. A host that does not register it has none.
 

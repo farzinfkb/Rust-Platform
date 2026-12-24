@@ -21,7 +21,8 @@ the bot shop, which keeps its schema, its stored data and its HTTP API unchanged
    of its own: a delivery whose connection closes half-way is still handled to the end. It returns `Ok` also
    when `run` fails or panics, which is logged; Telegram would send the update again for any other answer.
    `WebhookError::status()` gives the answer to a refused delivery: 401, 400, 500, or 503 while
-   `max_running` updates (1,000) are being handled. `intake` stays for a host
+   `max_running` updates (1,000) are being handled. `finish()` waits at the end of the process for updates
+   whose delivery is gone; call it with a time limit after the server has stopped. `intake` stays for a host
    with an order of its own.
 3. **One update at a time per sender.** `Router::dispatch` handles the updates of one person in turn, across
    chats: a press in a group may write the flow of that person's private chat. Without a sender the chat
@@ -32,7 +33,7 @@ the bot shop, which keeps its schema, its stored data and its HTTP API unchanged
    `from`, in one statement. It covers several processes, as long as the step changes.
 5. **Broadcasts** send up to 8 calls at once at the pace of one `RateLimiter`, claim a recipient before the
    call, record `interrupted` instead of sending twice after a crash and `bad_response` after an answer that
-   cannot be read, wait out a 429 and stop within 500 ms. `start` revives a job that gave up.
+   cannot be read, wait out a 429 (a job that takes over does too) and stop within 500 ms. `start` revives a job that gave up.
    The job runs on the queue `bulk`, which the host must give a worker.
 6. **Texts** never fail for the database: the last copy is served, else the default in the code.
 

@@ -64,7 +64,12 @@ fn secret_matches(expected: &str, provided: Option<&str>) -> bool {
 }
 
 /// Updates handled at the same time, unless [`Webhook::max_running`] says otherwise.
-const MAX_RUNNING: usize = 1_000;
+const MAX_RUNNING: u32 = 1_000;
+
+fn places(updates: u32) -> Arc<Semaphore> {
+    let most = usize::try_from(updates).unwrap_or(Semaphore::MAX_PERMITS);
+    Arc::new(Semaphore::new(most.min(Semaphore::MAX_PERMITS)))
+}
 
 /// Entry point of Telegram deliveries: authenticates, parses and records each `update_id` so a
 /// redelivery is not handled twice. The id is recorded before handling, so an update whose handler
@@ -74,6 +79,7 @@ pub struct Webhook {
     db: Db,
     secret: Secret,
     running: Arc<Semaphore>,
+    max_running: u32,
 }
 
 impl Webhook {
@@ -82,16 +88,27 @@ impl Webhook {
         Self {
             db,
             secret,
-            running: Arc::new(Semaphore::new(MAX_RUNNING)),
+            running: places(MAX_RUNNING),
+            max_running: MAX_RUNNING,
         }
     }
 
     /// How many updates [`Webhook::handle`] takes on at once, 1,000 at first. Telegram closes a delivery that
     /// is answered too late and sends the next, so slow handlers would otherwise pile up without end.
     #[must_use]
-    pub fn max_running(mut self, updates: usize) -> Self {
-        self.running = Arc::new(Semaphore::new(updates.min(Semaphore::MAX_PERMITS)));
+    pub fn max_running(mut self, updates: u32) -> Self {
+        self.running = places(updates);
+        self.max_running = updates;
         self
+    }
+
+    /// Takes on no more updates and waits for those [`Webhook::handle`] still runs, whose deliveries may be
+    /// closed already. Call it after the server has stopped and before the process ends, with a time limit:
+    /// an update cut off then does not come again. Every clone answers [`WebhookError::Busy`] from here on.
+    pub async fn finish(&self) {
+        if let Ok(places) = self.running.acquire_many(self.max_running).await {
+            places.forget();
+        }
     }
 
     /// `header` is the `X-Telegram-Bot-Api-Secret-Token` value.

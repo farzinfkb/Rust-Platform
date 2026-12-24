@@ -19,12 +19,14 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 tokio = { version = "1", features = ["rt", "time"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 sha2 = "0.11"
+serde_json.workspace = true
 thiserror = "2"
 chrono = "0.4"
 tracing.workspace = true
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+serde.workspace = true
 
 [lints]
 workspace = true
