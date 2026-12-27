@@ -333,3 +333,11 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - Replaces the point of §2 about issues labelled `platform`. A project that is not public asks the maintainer directly;
   its names, code and internals never go into an issue, a pull request or a comment here.
 - Issues are for what anyone may read: a defect or a wish that is described in terms of this repo alone.
+
+## 29. kit-telegram beyond the router (2026-12-27)
+
+- The kit reads and sends what the Bot API has for groups, media and connected accounts; what it means for a product stays
+  in the host. So the router keeps its kinds, and the host reads the others from the `Update`.
+- The kit has no table for the secret of a webhook: hosts keep it with their channel, encrypted or hashed, and lock it in their
+  own way. `heal_webhook` asks for it through a trait and holds the order of the steps, which is what is easy to get wrong.
+- The content of a contact or a place is now kept in the types, because hosts need it. `Debug` still shows none of it.

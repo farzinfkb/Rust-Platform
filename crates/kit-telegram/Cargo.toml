@@ -14,7 +14,7 @@ default = ["server"]
 # Everything with I/O. Without it only `core` is built, also for wasm32.
 server = [
     "dep:kit-api", "dep:kit-crypto", "dep:kit-db", "dep:kit-egress", "dep:kit-http", "dep:kit-jobs",
-    "dep:axum", "dep:chrono", "dep:schemars", "dep:serde_json", "dep:sqlx", "dep:tokio", "dep:tracing",
+    "dep:axum", "dep:chrono", "dep:getrandom", "dep:schemars", "dep:serde_json", "dep:sqlx", "dep:tokio", "dep:tracing",
 ]
 
 [dependencies]
@@ -23,6 +23,7 @@ thiserror = "2"
 unicode-segmentation = "1"
 axum = { workspace = true, optional = true }
 chrono = { version = "0.4", features = ["serde"], optional = true }
+getrandom = { version = "0.4", optional = true }
 kit-api = { path = "../kit-api", optional = true }
 kit-crypto = { path = "../kit-crypto", optional = true }
 kit-db = { path = "../kit-db", optional = true }

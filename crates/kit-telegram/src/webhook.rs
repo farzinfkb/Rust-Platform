@@ -3,7 +3,7 @@
 //! An `update_id` is recorded before the update is handled, so delivery to the handlers is at most
 //! once: a redelivery of an update whose handler failed or crashed is dropped as a duplicate.
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use axum::http::StatusCode;
 use kit_db::{Db, Redacted, describe};
@@ -77,20 +77,27 @@ fn places(updates: u32) -> Arc<Semaphore> {
 #[derive(Clone)]
 pub struct Webhook {
     db: Db,
-    secret: Secret,
+    secret: Arc<RwLock<Secret>>,
     running: Arc<Semaphore>,
     max_running: u32,
 }
 
 impl Webhook {
-    /// `secret` is the value given to `setWebhook`.
+    /// `secret` is the value given to `setWebhook`. A host that checks deliveries itself, see
+    /// [`Webhook::handle_verified`], gives an empty one, which matches nothing.
     pub fn new(db: Db, secret: Secret) -> Self {
         Self {
             db,
-            secret,
+            secret: Arc::new(RwLock::new(secret)),
             running: places(MAX_RUNNING),
             max_running: MAX_RUNNING,
         }
+    }
+
+    /// Replaces the secret in this one and in every clone, for example when
+    /// [`heal_webhook`](crate::heal_webhook) has set a new one. It reaches this process only.
+    pub fn set_secret(&self, secret: Secret) {
+        *self.secret.write().unwrap_or_else(PoisonError::into_inner) = secret;
     }
 
     /// How many updates [`Webhook::handle`] takes on at once, 1,000 at first. Telegram closes a delivery that
@@ -113,7 +120,8 @@ impl Webhook {
 
     /// `header` is the `X-Telegram-Bot-Api-Secret-Token` value.
     pub fn verify(&self, header: Option<&str>) -> bool {
-        secret_matches(self.secret.expose(), header)
+        let secret = self.secret.read().unwrap_or_else(PoisonError::into_inner);
+        secret_matches(secret.expose(), header)
     }
 
     /// Accepts one delivery and runs `run` on its update, unless the update was seen before. `body` is as
@@ -137,7 +145,29 @@ impl Webhook {
         Fut: Future<Output = Result<T, HandlerError>> + Send,
         T: Send,
     {
-        let update = self.parse(header, body)?;
+        if !self.verify(header) {
+            return Err(WebhookError::BadSecret);
+        }
+        self.handle_verified(body, run).await
+    }
+
+    /// [`Webhook::handle`] for a host that has checked the header itself: it keeps the secret where several
+    /// processes read it, or only its hash. Anybody can write to the address of a webhook, so an unchecked
+    /// body must never come here.
+    ///
+    /// # Errors
+    ///
+    /// As [`Webhook::handle`], without `BadSecret`.
+    pub async fn handle_verified<Fut, T>(
+        &self,
+        body: &[u8],
+        run: impl FnOnce(Update) -> Fut + Send + 'static,
+    ) -> Result<(), WebhookError>
+    where
+        Fut: Future<Output = Result<T, HandlerError>> + Send,
+        T: Send,
+    {
+        let update = parse(body)?;
         let update_id = update.update_id;
         let place = Arc::clone(&self.running)
             .try_acquire_owned()
@@ -169,19 +199,15 @@ impl Webhook {
     /// with the connection for example, is lost: call this and the handler on one task, as
     /// [`Webhook::handle`] does.
     pub async fn intake(&self, header: Option<&str>, body: &[u8]) -> Result<Intake, WebhookError> {
-        let update = self.parse(header, body)?;
+        if !self.verify(header) {
+            return Err(WebhookError::BadSecret);
+        }
+        let update = parse(body)?;
         if !self.record(update.update_id).await? {
             return Ok(Intake::Duplicate(update.update_id));
         }
         self.prune_now_and_then(update.update_id).await;
         Ok(Intake::New(Box::new(update)))
-    }
-
-    fn parse(&self, header: Option<&str>, body: &[u8]) -> Result<Update, WebhookError> {
-        if !self.verify(header) {
-            return Err(WebhookError::BadSecret);
-        }
-        serde_json::from_slice(body).map_err(|_| WebhookError::BadBody)
     }
 
     /// Stores the id; `false` when it was there.
@@ -206,6 +232,10 @@ impl Webhook {
             tracing::warn!(error = %Redacted(&e), "tg: prune updates_seen failed");
         }
     }
+}
+
+fn parse(body: &[u8]) -> Result<Update, WebhookError> {
+    serde_json::from_slice(body).map_err(|_| WebhookError::BadBody)
 }
 
 /// Deletes dedupe rows older than 7 days.

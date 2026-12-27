@@ -3,6 +3,32 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
+## v0.7.0 — unreleased
+
+**New in `kit-telegram`:**
+
+- Sending: videos, round videos, animations, music, stickers and albums; answers, topics and messages for a connected
+  account (`SendContext`); `edit_message_caption`.
+- Receiving: `Update` reads edited messages and the updates of connected accounts, `Message` has the usual kinds of media
+  (`attachment()`) and the service messages of groups. `ALL_UPDATES` asks for all of it; the router is unchanged.
+- `download` fetches a file by its id, within a limit.
+- `heal_webhook` sets a webhook again that was lost or that asks for an old list of updates. `Webhook::set_secret` and
+  `Webhook::handle_verified` let a running host follow the new secret.
+- `BotIdentity` tells whether a group message speaks to the bot and what changed in the group.
+- Connected accounts: `get_business_connection`, `delete_business_messages`, `post_story`, `delete_story`.
+- `get_me`, `get_chat`, `get_profile_photo`, `get_webhook_info`, `delete_webhook`, admin rights in `ChatMember`, and time limits for
+  calls and uploads.
+
+**Changed in `kit-telegram`:**
+
+- A call that could not connect is `TelegramError::NotSent` instead of `Unreachable`; `code()` is the same.
+- Deleting a message that is gone is `TelegramError::MessageGone` instead of `BadRequest`.
+- `Message::{video, video_note, animation, audio, sticker, contact, location}` have types of their own; `Present` is gone.
+- `Message::has_unread_content` is also true for a poll.
+- `get_file` answers `TooLarge` for a file Telegram does not give to bots, instead of `BadRequest`.
+- A stored `Update` or `Message`: one with such media from an earlier version cannot be read back, and a new one holds the
+  phone number or the place that was shared.
+
 ## v0.6.0 — 2026-12-27
 
 **New:**

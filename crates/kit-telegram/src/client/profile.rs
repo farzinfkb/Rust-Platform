@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{BotClient, TelegramError};
-use crate::multipart::Multipart;
+use crate::multipart::FilePart;
 
 #[derive(Deserialize)]
 struct BotName {
@@ -104,14 +104,14 @@ impl BotClient {
     /// Replaces the bot's picture by a still one. `jpeg` is the content of a `.jpg` file: Telegram takes no
     /// other format here, and neither a `file_id` nor an address.
     pub async fn set_my_profile_photo(&self, jpeg: &[u8]) -> Result<(), TelegramError> {
-        let photo = json!({"type": "static", "photo": "attach://picture"}).to_string();
-        let form = || {
-            let mut form = Multipart::new();
-            form.text("photo", &photo);
-            form.file("picture", "picture.jpg", "image/jpeg", jpeg);
-            Ok(form.finish())
+        let photo = json!({"photo": {"type": "static", "photo": "attach://picture"}});
+        let picture = FilePart {
+            name: "picture",
+            filename: "picture.jpg",
+            mime: "image/jpeg",
+            data: jpeg,
         };
-        self.execute::<bool>("setMyProfilePhoto", form)
+        self.call_with_files::<bool>("setMyProfilePhoto", &photo, &[picture])
             .await
             .map(|_| ())
     }

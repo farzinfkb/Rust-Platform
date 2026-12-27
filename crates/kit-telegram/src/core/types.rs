@@ -2,10 +2,15 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::debug_only;
+use super::{
+    business::{BusinessConnection, BusinessMessagesDeleted},
+    debug_only,
+    media::{Animation, Audio, Contact, Location, Poll, Sticker, Venue, Video, VideoNote},
+};
 
 debug_only! {
     User { id, is_bot }
+    Chat { id, kind }
     PhotoSize { width, height, file_size }
     Document { file_size }
     Voice { duration, file_size }
@@ -48,6 +53,21 @@ pub struct Update {
     /// The bot's own membership in a chat changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub my_chat_member: Option<ChatMemberUpdated>,
+    /// A message as it is after an edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_message: Option<Message>,
+    /// A person connected the bot to their own account, changed its rights or disconnected it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub business_connection: Option<BusinessConnection>,
+    /// A new message in a chat of a connected account, from either side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub business_message: Option<Message>,
+    /// Such a message as it is after an edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_business_message: Option<Message>,
+    /// Messages that were deleted in a chat of a connected account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_business_messages: Option<BusinessMessagesDeleted>,
 }
 
 /// A Telegram account. `id` is the stable identity; names and `username` are user-chosen and may
@@ -107,7 +127,7 @@ pub enum ChatKind {
 
 /// The chat a message belongs to. For a private chat `id` equals the user's id; groups and channels
 /// have negative ids.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct Chat {
     /// Its number; that of a group changes when it becomes a supergroup.
@@ -115,6 +135,21 @@ pub struct Chat {
     /// What kind of chat it is.
     #[serde(rename = "type")]
     pub kind: ChatKind,
+    /// Name of a group or channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Without `@`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// First name of the other person of a private chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_name: Option<String>,
+    /// Last name of the other person of a private chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_name: Option<String>,
+    /// Whether the group is divided into topics.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_forum: bool,
 }
 
 /// One resolution of a photo.
@@ -190,11 +225,35 @@ pub struct MessageEntity {
     /// Which emoji a `custom_emoji` is; the text holds an ordinary one in its place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_emoji_id: Option<String>,
+    /// Who a `text_mention` means: a person without a username.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<User>,
 }
 
-/// Content that is there but not read; its fields (a phone number, a place) are not kept.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
-pub struct Present {}
+impl MessageEntity {
+    /// The marked part of `text`, the text or caption the entity came with. `None` when it lies outside.
+    pub fn slice<'a>(&self, text: &'a str) -> Option<&'a str> {
+        let end = self.offset.checked_add(self.length)?;
+        let (mut units, mut from) = (0_u32, None);
+        for (at, c) in text.char_indices() {
+            if units == self.offset {
+                from = Some(at);
+            }
+            if units == end {
+                return text.get(from?..at);
+            }
+            units += if c.len_utf16() == 2 { 2 } else { 1 };
+        }
+        // The part ends with the text, or is empty behind it.
+        if units != end {
+            return None;
+        }
+        match from {
+            Some(at) => text.get(at..),
+            None => (self.length == 0).then_some(""),
+        }
+    }
+}
 
 /// An incoming or sent message, reduced to the parts the bot reads.
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
@@ -231,28 +290,78 @@ pub struct Message {
     /// A voice note.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice: Option<Voice>,
-    /// Content of the kinds no bot here reads, kept only so it can be told apart from a service
-    /// message (see [`Message::has_unread_content`]).
+    /// A video.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub video: Option<Present>,
+    pub video: Option<Video>,
     /// A round video.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub video_note: Option<Present>,
-    /// A GIF or a silent video.
+    pub video_note: Option<VideoNote>,
+    /// A GIF or a silent video. Telegram fills `document` with the same file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub animation: Option<Present>,
+    pub animation: Option<Animation>,
     /// A music file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audio: Option<Present>,
+    pub audio: Option<Audio>,
     /// A sticker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sticker: Option<Present>,
-    /// A shared phone number.
+    pub sticker: Option<Sticker>,
+    /// A shared phone number; see [`Message::shares_own_contact`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub contact: Option<Present>,
+    pub contact: Option<Contact>,
     /// A shared place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub location: Option<Present>,
+    pub location: Option<Location>,
+    /// A shared place with a name. Telegram fills `location` with the same place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub venue: Option<Venue>,
+    /// A poll.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll: Option<Poll>,
+    /// When it was edited last, Unix time in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_date: Option<i64>,
+    /// The message this one answers, without the one that answers in turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_message: Option<Box<Message>>,
+    /// The topic of a group, or the thread of an answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_thread_id: Option<i64>,
+    /// Whether it is in a topic. The first message of a topic then counts as answered by those that answer nothing.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_topic_message: bool,
+    /// The same for all messages of one album.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_group_id: Option<String>,
+    /// The group or channel that wrote it: an anonymous admin, or a post of the linked channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_chat: Option<Chat>,
+    /// The bot whose inline result the person sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_bot: Option<User>,
+    /// The connection through which a message of somebody's own account came.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub business_connection_id: Option<String>,
+    /// The bot that wrote it for the owner of a connected account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_business_bot: Option<User>,
+    /// People who were added to the group or joined it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub new_chat_members: Vec<User>,
+    /// Who left the group or was removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_chat_member: Option<User>,
+    /// The new name of the group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_chat_title: Option<String>,
+    /// The group was just created with the bot in it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub group_chat_created: bool,
+    /// The id of the supergroup this group became.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migrate_to_chat_id: Option<i64>,
+    /// The id this supergroup had as a group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migrate_from_chat_id: Option<i64>,
 }
 
 impl Message {
@@ -274,19 +383,35 @@ impl Message {
     }
 
     /// Whether the message carries something a person sent that is not text, a photo, a
-    /// document or a voice note.
+    /// document or a voice note: what [`Router`](crate::Router) has no handler for.
     pub fn has_unread_content(&self) -> bool {
-        [
-            &self.video,
-            &self.video_note,
-            &self.animation,
-            &self.audio,
-            &self.sticker,
-            &self.contact,
-            &self.location,
-        ]
-        .iter()
-        .any(|c| c.is_some())
+        self.video.is_some()
+            || self.video_note.is_some()
+            || self.animation.is_some()
+            || self.audio.is_some()
+            || self.sticker.is_some()
+            || self.contact.is_some()
+            || self.location.is_some()
+            || self.poll.is_some()
+    }
+
+    /// What the person wrote: the text, or the caption of a file.
+    pub fn text_or_caption(&self) -> Option<&str> {
+        self.text.as_deref().or(self.caption.as_deref())
+    }
+
+    /// Whether the contact is the sender's own card, so that its number is theirs. Anybody can send the card
+    /// of somebody else.
+    pub fn shares_own_contact(&self) -> bool {
+        let card = self.contact.as_ref().and_then(|c| c.user_id);
+        card.is_some() && card == self.from.as_ref().map(|u| u.id)
+    }
+
+    /// In a chat of a connected account: whether the owner of the account wrote it, or a bot for them, and
+    /// not the other person. `false` for every other message.
+    pub fn is_from_business_owner(&self) -> bool {
+        self.business_connection_id.is_some()
+            && self.from.as_ref().is_some_and(|u| u.id != self.chat.id)
     }
 
     /// The largest photo size (Telegram sends several), if the message has a photo.
@@ -348,9 +473,49 @@ pub struct ChatMember {
     /// Only sent for `restricted`: whether the user is currently in the chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_member: Option<bool>,
+    /// Channels only: may post. Ask [`ChatMember::may`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_post_messages: bool,
+    /// Channels only: may edit the posts of others.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_edit_messages: bool,
+    /// May delete the messages of others.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_delete_messages: bool,
+    /// May post stories for the chat.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_post_stories: bool,
+}
+
+/// Something only an administrator may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AdminRight {
+    /// Post in a channel. In a group no right is needed for it.
+    PostMessages,
+    /// Edit what others posted in a channel.
+    EditMessages,
+    /// Delete what others wrote.
+    DeleteMessages,
+    /// Post stories for the chat.
+    PostStories,
 }
 
 impl ChatMember {
+    /// Whether the member has `right`. The creator has them all, and only administrators have any.
+    pub fn may(&self, right: AdminRight) -> bool {
+        match self.status {
+            ChatMemberStatus::Creator => true,
+            ChatMemberStatus::Administrator => match right {
+                AdminRight::PostMessages => self.can_post_messages,
+                AdminRight::EditMessages => self.can_edit_messages,
+                AdminRight::DeleteMessages => self.can_delete_messages,
+                AdminRight::PostStories => self.can_post_stories,
+            },
+            _ => false,
+        }
+    }
+
     /// Whether the user is currently in the chat (creator, administrator, member, or a
     /// restricted user who is still a member).
     pub fn is_present(&self) -> bool {
@@ -642,6 +807,40 @@ mod tests {
         assert_eq!(m.entities[0].custom_emoji_id.as_deref(), Some("53"));
         assert_eq!(m.caption_entities[0].custom_emoji_id.as_deref(), Some("54"));
         assert_eq!(m.caption_entities[1].custom_emoji_id, None);
+    }
+
+    #[test]
+    fn an_entity_marks_its_part_of_the_text() {
+        let part = |offset: u32, length: u32, text: &'static str| {
+            let e: MessageEntity =
+                serde_json::from_value(json!({"type": "bold", "offset": offset, "length": length}))
+                    .unwrap();
+            e.slice(text)
+        };
+        assert_eq!(part(3, 2, "🙂 ab"), Some("ab"));
+        assert_eq!(part(0, 2, "🙂 ab"), Some("🙂"));
+        assert_eq!(part(0, 0, "ab"), Some(""));
+        assert_eq!(part(2, 0, "ab"), Some(""));
+        // Inside the emoji, past the end, and beyond any number.
+        assert_eq!(part(1, 1, "🙂 ab"), None);
+        assert_eq!(part(3, 9, "🙂 ab"), None);
+        assert_eq!(part(u32::MAX, 2, "ab"), None);
+    }
+
+    #[test]
+    fn rights_come_from_the_role() {
+        let may = |v| {
+            let m: ChatMember = serde_json::from_value(v).unwrap();
+            m.may(AdminRight::PostMessages)
+        };
+        assert!(may(json!({"user": {"id": 1}, "status": "creator"})));
+        assert!(may(
+            json!({"user": {"id": 1}, "status": "administrator", "can_post_messages": true})
+        ));
+        assert!(!may(json!({"user": {"id": 1}, "status": "administrator"})));
+        assert!(!may(
+            json!({"user": {"id": 1}, "status": "restricted", "can_post_messages": true})
+        ));
     }
 
     #[test]

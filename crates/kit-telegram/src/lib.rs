@@ -20,9 +20,12 @@
 pub mod core;
 
 pub use core::{
+    business::{BusinessConnection, BusinessMessagesDeleted, BusinessRights},
     callback::{Callback, CallbackError},
+    groups::{BotIdentity, GroupChange},
     keyboard::{Keyboard, KeyboardError, MAX_CALLBACK_DATA_BYTES},
     label::{LabelError, LabelWidth, check_label, label_len, take_graphemes},
+    media::*,
     template::{TemplateError, escape_html, placeholders, render, validate_template},
     texts::{Lang, TextDef, TextError, TextKey, TextRegistry, validate_html},
     types::*,
@@ -48,13 +51,17 @@ pub mod text_routes;
 pub mod text_store;
 #[cfg(feature = "server")]
 pub mod webhook;
+#[cfg(feature = "server")]
+mod webhook_heal;
 
 #[cfg(feature = "server")]
 pub use {
     broadcast::{BroadcastSpec, BroadcastStatus, Broadcasts, RateLimiter},
     client::{
-        ALLOWED_UPDATES, BotClient, CallGate, CallPass, DEFAULT_BASE_URL, EditMessageText, Health,
-        InputFile, SendMedia, SendMessage, TelegramError, TgFile,
+        ALL_UPDATES, ALLOWED_UPDATES, AlbumError, AlbumItem, AlbumKind, BotClient, BotInfo,
+        CallGate, CallPass, ChatRef, DEFAULT_BASE_URL, EditMessageCaption, EditMessageText, Health,
+        InputFile, PostStory, ReplyParameters, SendAlbum, SendContext, SendMedia, SendMessage,
+        StoryContent, StoryPeriod, TelegramError, TgFile, WebhookInfo,
     },
     flow::{FlowState, FlowStore},
     messages::MESSAGES,
@@ -66,6 +73,7 @@ pub use {
     text_routes::{PERMISSIONS, routes as text_routes},
     text_store::{Texts, TextsError},
     webhook::{Intake, Webhook, WebhookError},
+    webhook_heal::{HealError, HealOutcome, WebhookSecretStore, heal_webhook},
 };
 
 #[cfg(feature = "server")]

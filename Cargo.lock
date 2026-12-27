@@ -2365,6 +2365,7 @@ version = "0.6.0"
 dependencies = [
  "axum",
  "chrono",
+ "getrandom 0.4.4",
  "http-body-util",
  "kit-api",
  "kit-crypto",

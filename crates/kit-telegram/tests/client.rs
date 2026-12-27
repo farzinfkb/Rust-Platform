@@ -162,7 +162,7 @@ async fn token_never_appears_in_errors_or_debug() {
         .send_message(&SendMessage::new(1, "secret text"))
         .await
         .unwrap_err();
-    assert_eq!(e, TelegramError::Unreachable);
+    assert_eq!(e, TelegramError::NotSent);
     let shown = format!("{e} {e:?} {c:?}");
     assert!(
         !shown.contains("SECRET-TOKEN") && !shown.contains("secret text"),

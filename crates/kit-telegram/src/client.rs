@@ -1,22 +1,48 @@
 //! Bot API client over `kit-egress`. Never logs the bot token or message contents.
 
+mod album;
+mod business;
+mod chats;
+mod context;
+mod media;
 mod profile;
+mod webhook_info;
 
 use std::{sync::Arc, time::Duration};
 
-use kit_egress::{BodyError, Egress, ResponseExt, Secret, header};
+use kit_egress::{BodyError, Egress, EgressError, ErrorKind, ResponseExt, Secret, header};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::core::types::{
     BotCommand, ChatMember, InlineKeyboardMarkup, Message, ParseMode, ReplyMarkup,
 };
-use crate::multipart::Multipart;
+use crate::multipart::FilePart;
+
+pub use album::{AlbumError, AlbumItem, AlbumKind, SendAlbum};
+pub use business::{PostStory, StoryContent, StoryPeriod};
+pub use chats::{BotInfo, ChatRef};
+pub use context::{ReplyParameters, SendContext};
+pub use media::{EditMessageCaption, InputFile, SendMedia};
+pub use webhook_info::WebhookInfo;
 
 /// Telegram's public Bot API.
 pub const DEFAULT_BASE_URL: &str = "https://api.telegram.org";
 
 /// The kinds of updates [`Router`](crate::Router) knows, for [`BotClient::set_webhook`].
 pub const ALLOWED_UPDATES: &[&str] = &["message", "callback_query", "my_chat_member"];
+
+/// Every kind [`Update`](crate::Update) reads, for a host that handles edits and connected accounts itself.
+/// The router leaves those unhandled.
+pub const ALL_UPDATES: &[&str] = &[
+    "message",
+    "callback_query",
+    "my_chat_member",
+    "edited_message",
+    "business_connection",
+    "business_message",
+    "edited_business_message",
+    "deleted_business_messages",
+];
 
 /// Largest answer of an API call that is read. Real ones are a few kilobytes.
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -44,6 +70,9 @@ pub enum TelegramError {
     /// Editing a message to the content it already has.
     #[error("message is not modified")]
     NotModified,
+    /// Deleting a message that is not there, or not any more.
+    #[error("message to delete not found")]
+    MessageGone,
     /// 400: refused for its content, or the chat is unknown; the same call fails again.
     #[error("bad request")]
     BadRequest,
@@ -53,13 +82,16 @@ pub enum TelegramError {
         /// The HTTP status or Telegram's `error_code`.
         code: u16,
     },
-    /// No answer: the connection failed, broke off or timed out. The call may have arrived.
+    /// No answer: the connection broke off or timed out. The call may have arrived.
     #[error("telegram unreachable")]
     Unreachable,
+    /// No connection could be made: nothing was sent, so sending again cannot do it twice.
+    #[error("no connection to telegram")]
+    NotSent,
     /// An answer that is not the JSON the Bot API documents, or is over 1 MiB.
     #[error("unexpected response from telegram")]
     BadResponse,
-    /// A download over the limit the caller gave.
+    /// A download over the limit the caller gave, or over that of Telegram for bots.
     #[error("file larger than the allowed size")]
     TooLarge,
     /// The host's [`CallGate`] refused the call: nothing was sent.
@@ -97,9 +129,9 @@ impl TelegramError {
             Self::Forbidden => "403".into(),
             Self::Unauthorized => "401".into(),
             Self::NotFound => "404".into(),
-            Self::NotModified | Self::BadRequest => "400".into(),
+            Self::NotModified | Self::MessageGone | Self::BadRequest => "400".into(),
             Self::Api { code } => code.to_string(),
-            Self::Unreachable => "unreachable".into(),
+            Self::Unreachable | Self::NotSent => "unreachable".into(),
             Self::BadResponse => "bad_response".into(),
             Self::TooLarge => "too_large".into(),
             Self::CircuitOpen => "circuit_open".into(),
@@ -110,13 +142,24 @@ impl TelegramError {
     pub fn is_transient(&self) -> bool {
         matches!(
             self,
-            Self::RateLimited { .. } | Self::Unreachable | Self::BadResponse | Self::CircuitOpen
+            Self::RateLimited { .. }
+                | Self::Unreachable
+                | Self::NotSent
+                | Self::BadResponse
+                | Self::CircuitOpen
         ) || matches!(self, Self::Api { code } if *code >= 500)
+    }
+
+    /// Whether Telegram may have done what was asked: there was no answer, or none that can be read. A sender
+    /// that must not send twice stops here and does not repeat the call.
+    pub fn may_have_arrived(&self) -> bool {
+        matches!(self, Self::Unreachable | Self::BadResponse)
+            || matches!(self, Self::Api { code } if *code >= 500)
     }
 
     fn health<T>(result: &Result<T, Self>) -> Health {
         match result {
-            Err(Self::Unreachable | Self::BadResponse) => Health::Failed,
+            Err(Self::Unreachable | Self::NotSent | Self::BadResponse) => Health::Failed,
             Err(Self::Api { code }) if *code >= 500 => Health::Failed,
             _ => Health::Answered,
         }
@@ -148,8 +191,24 @@ fn map_error(code: u16, description: Option<&str>, retry_after: Option<u64>) -> 
         400 if description.is_some_and(|d| d.contains("message is not modified")) => {
             TelegramError::NotModified
         }
+        400 if description.is_some_and(|d| d.contains("message to delete not found")) => {
+            TelegramError::MessageGone
+        }
+        400 if description.is_some_and(|d| d.contains("file is too big")) => {
+            TelegramError::TooLarge
+        }
         400 => TelegramError::BadRequest,
         c => TelegramError::Api { code: c },
+    }
+}
+
+/// The error for a call that got no answer.
+fn unanswered(e: &EgressError) -> TelegramError {
+    let sent = matches!(e, EgressError::Transport { kind, .. } if *kind != ErrorKind::Connect);
+    if sent {
+        TelegramError::Unreachable
+    } else {
+        TelegramError::NotSent
     }
 }
 
@@ -201,6 +260,9 @@ pub struct SendMessage {
     /// `true` delivers without a sound.
     #[serde(skip_serializing_if = "is_false")]
     pub disable_notification: bool,
+    /// What it answers, its topic, and the account it is sent for.
+    #[serde(flatten)]
+    pub context: SendContext,
 }
 
 impl SendMessage {
@@ -213,6 +275,7 @@ impl SendMessage {
             reply_markup: None,
             link_preview_options: None,
             disable_notification: false,
+            context: SendContext::default(),
         }
     }
 
@@ -237,6 +300,13 @@ impl SendMessage {
         self
     }
 
+    /// Makes it an answer, puts it in a topic or sends it for a connected account.
+    #[must_use]
+    pub fn context(mut self, context: SendContext) -> Self {
+        self.context = context;
+        self
+    }
+
     /// Delivers the message without a sound.
     #[must_use]
     pub fn silent(mut self) -> Self {
@@ -248,19 +318,7 @@ impl SendMessage {
 crate::core::debug_only! {
     SendMessage { chat_id }
     EditMessageText { chat_id, message_id }
-    SendMedia { chat_id, file }
     TgFile { file_size }
-}
-
-/// The kind only: an address or a file name may say who it is about.
-impl std::fmt::Debug for InputFile {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::FileId(_) => "FileId",
-            Self::Url(_) => "Url",
-            Self::Upload { .. } => "Upload",
-        })
-    }
 }
 
 impl From<InlineKeyboardMarkup> for ReplyMarkup {
@@ -291,6 +349,9 @@ pub struct EditMessageText {
     /// The buttons afterwards.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_markup: Option<InlineKeyboardMarkup>,
+    /// The connection the message was sent through, for one of a connected account.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub business_connection_id: Option<String>,
 }
 
 impl EditMessageText {
@@ -302,6 +363,7 @@ impl EditMessageText {
             text: text.into(),
             parse_mode: None,
             reply_markup: None,
+            business_connection_id: None,
         }
     }
 
@@ -312,79 +374,17 @@ impl EditMessageText {
         self
     }
 
+    /// The message was sent for a connected account, through this connection.
+    #[must_use]
+    pub fn business(mut self, connection_id: impl Into<String>) -> Self {
+        self.business_connection_id = Some(connection_id.into());
+        self
+    }
+
     /// The keyboard the message has afterwards.
     #[must_use]
     pub fn markup(mut self, markup: InlineKeyboardMarkup) -> Self {
         self.reply_markup = Some(markup);
-        self
-    }
-}
-
-/// A file to send: already on Telegram, a public URL, or bytes to upload.
-#[derive(Clone)]
-#[non_exhaustive]
-pub enum InputFile {
-    /// The `file_id` of a file this bot has seen.
-    FileId(String),
-    /// A public address Telegram downloads from.
-    Url(String),
-    /// Bytes sent with the call.
-    Upload {
-        /// The name the recipient sees.
-        filename: String,
-        /// Media type, such as `image/png`.
-        mime: String,
-        /// The whole file; the client copies it once per try.
-        data: Vec<u8>,
-    },
-}
-
-/// Parameters of `sendPhoto`, `sendDocument` and `sendVoice`.
-#[derive(Clone)]
-#[non_exhaustive]
-pub struct SendMedia {
-    /// The chat to send to.
-    pub chat_id: i64,
-    /// What to send.
-    pub file: InputFile,
-    /// At most 1024 characters (Telegram).
-    pub caption: Option<String>,
-    /// How Telegram reads the caption; plain when absent.
-    pub parse_mode: Option<ParseMode>,
-    /// Buttons under the file, or the reply keyboard.
-    pub reply_markup: Option<ReplyMarkup>,
-}
-
-impl SendMedia {
-    /// A file with no caption or keyboard.
-    pub fn new(chat_id: i64, file: InputFile) -> Self {
-        Self {
-            chat_id,
-            file,
-            caption: None,
-            parse_mode: None,
-            reply_markup: None,
-        }
-    }
-
-    /// Text under the file, at most 1024 characters.
-    #[must_use]
-    pub fn caption(mut self, caption: impl Into<String>) -> Self {
-        self.caption = Some(caption.into());
-        self
-    }
-
-    /// Interprets the caption as Telegram HTML; every interpolated value must already be escaped.
-    #[must_use]
-    pub fn html(mut self) -> Self {
-        self.parse_mode = Some(ParseMode::Html);
-        self
-    }
-
-    /// Attaches an inline or reply keyboard.
-    #[must_use]
-    pub fn markup(mut self, markup: impl Into<ReplyMarkup>) -> Self {
-        self.reply_markup = Some(markup.into());
         self
     }
 }
@@ -419,6 +419,8 @@ pub struct BotClient {
     base_url: String,
     max_retry_wait: Duration,
     gate: Option<Arc<dyn CallGate>>,
+    timeout: Option<Duration>,
+    upload_timeout: Option<Duration>,
 }
 
 impl std::fmt::Debug for BotClient {
@@ -439,6 +441,8 @@ impl BotClient {
             base_url: DEFAULT_BASE_URL.to_owned(),
             max_retry_wait: Duration::from_secs(30),
             gate: None,
+            timeout: None,
+            upload_timeout: None,
         }
     }
 
@@ -446,6 +450,21 @@ impl BotClient {
     #[must_use]
     pub fn with_gate(mut self, gate: Arc<dyn CallGate>) -> Self {
         self.gate = Some(gate);
+        self
+    }
+
+    /// How long one try of a call may take. At first the time `egress` allows for the host.
+    #[must_use]
+    pub fn with_timeout(mut self, d: Duration) -> Self {
+        self.timeout = Some(d);
+        self
+    }
+
+    /// The same for calls that upload a file, and for downloads. At first the time `egress` allows for the
+    /// host, which is short for a file of 50 MB.
+    #[must_use]
+    pub fn with_upload_timeout(mut self, d: Duration) -> Self {
+        self.upload_timeout = Some(d);
         self
     }
 
@@ -486,22 +505,24 @@ impl BotClient {
     async fn attempt<T: DeserializeOwned>(
         &self,
         method: &str,
+        timeout: Option<Duration>,
         body: &impl Fn() -> Result<(String, Vec<u8>), TelegramError>,
     ) -> Result<T, TelegramError> {
-        self.gated(self.request(method, body)).await
+        self.gated(self.request(method, timeout, body)).await
     }
 
     async fn request<T: DeserializeOwned>(
         &self,
         method: &str,
+        timeout: Option<Duration>,
         body: &impl Fn() -> Result<(String, Vec<u8>), TelegramError>,
     ) -> Result<T, TelegramError> {
-        let transport = |_| {
+        let transport = |e: EgressError| {
             tracing::warn!(method, "telegram request failed");
-            TelegramError::Unreachable
+            unanswered(&e)
         };
         let (content_type, body) = body()?;
-        let resp = self
+        let mut request = self
             .egress
             .post(&self.method_url(method))
             .map_err(transport)?
@@ -510,10 +531,11 @@ impl BotClient {
                 header::HeaderValue::from_str(&content_type)
                     .map_err(|_| TelegramError::BadRequest)?,
             )
-            .body(body)
-            .send()
-            .await
-            .map_err(transport)?;
+            .body(body);
+        if let Some(d) = timeout {
+            request = request.timeout(d);
+        }
+        let resp = request.send().await.map_err(transport)?;
         let http = resp.status().as_u16();
         let bytes = match resp.bytes_capped(MAX_RESPONSE_BYTES).await {
             Ok(b) => b,
@@ -540,7 +562,7 @@ impl BotClient {
             env.description.as_deref(),
             env.parameters.and_then(|p| p.retry_after),
         );
-        if !matches!(err, TelegramError::NotModified) {
+        if !matches!(err, TelegramError::NotModified | TelegramError::MessageGone) {
             tracing::warn!(method, code = %err.code(), "telegram call refused");
         }
         Err(err)
@@ -550,14 +572,15 @@ impl BotClient {
     async fn execute<T: DeserializeOwned>(
         &self,
         method: &str,
+        timeout: Option<Duration>,
         body: impl Fn() -> Result<(String, Vec<u8>), TelegramError>,
     ) -> Result<T, TelegramError> {
-        match self.attempt(method, &body).await {
+        match self.attempt(method, timeout, &body).await {
             Err(TelegramError::RateLimited { retry_after })
                 if Duration::from_secs(retry_after) <= self.max_retry_wait =>
             {
                 tokio::time::sleep(Duration::from_secs(retry_after)).await;
-                self.attempt(method, &body).await
+                self.attempt(method, timeout, &body).await
             }
             other => other,
         }
@@ -568,9 +591,25 @@ impl BotClient {
         method: &str,
         params: &impl Serialize,
     ) -> Result<T, TelegramError> {
-        self.execute(method, || {
+        self.execute(method, self.timeout, || {
             let body = serde_json::to_vec(params).map_err(|_| TelegramError::BadRequest)?;
             Ok(("application/json".to_owned(), body))
+        })
+        .await
+    }
+
+    /// A call whose parameters refer to uploaded files by the name of their part.
+    async fn call_with_files<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &serde_json::Value,
+        files: &[FilePart<'_>],
+    ) -> Result<T, TelegramError> {
+        if files.is_empty() {
+            return self.call(method, params).await;
+        }
+        self.execute(method, self.upload_timeout, || {
+            Ok(crate::multipart::body(params, files))
         })
         .await
     }
@@ -620,80 +659,6 @@ impl BotClient {
             .map(|_| ())
     }
 
-    async fn send_media(
-        &self,
-        method: &str,
-        field: &str,
-        m: &SendMedia,
-    ) -> Result<Message, TelegramError> {
-        let reply_markup = match &m.reply_markup {
-            Some(r) => Some(serde_json::to_string(r).map_err(|_| TelegramError::BadRequest)?),
-            None => None,
-        };
-        let parse_mode = match m.parse_mode {
-            Some(p) => Some(
-                serde_json::to_value(p)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_owned))
-                    .ok_or(TelegramError::BadRequest)?,
-            ),
-            None => None,
-        };
-        match &m.file {
-            InputFile::FileId(s) | InputFile::Url(s) => {
-                let mut p = serde_json::json!({"chat_id": m.chat_id, field: s});
-                if let Some(c) = &m.caption {
-                    p["caption"] = c.clone().into();
-                }
-                if let Some(pm) = &parse_mode {
-                    p["parse_mode"] = pm.clone().into();
-                }
-                if let Some(r) = &m.reply_markup {
-                    p["reply_markup"] =
-                        serde_json::to_value(r).map_err(|_| TelegramError::BadRequest)?;
-                }
-                self.call(method, &p).await
-            }
-            InputFile::Upload {
-                filename,
-                mime,
-                data,
-            } => {
-                let form = || {
-                    let mut form = Multipart::new();
-                    form.text("chat_id", &m.chat_id.to_string());
-                    if let Some(c) = &m.caption {
-                        form.text("caption", c);
-                    }
-                    if let Some(pm) = &parse_mode {
-                        form.text("parse_mode", pm);
-                    }
-                    if let Some(r) = &reply_markup {
-                        form.text("reply_markup", r);
-                    }
-                    form.file(field, filename, mime, data);
-                    Ok(form.finish())
-                };
-                self.execute(method, form).await
-            }
-        }
-    }
-
-    /// Sends a picture with an optional caption.
-    pub async fn send_photo(&self, m: &SendMedia) -> Result<Message, TelegramError> {
-        self.send_media("sendPhoto", "photo", m).await
-    }
-
-    /// Sends a file without recompression.
-    pub async fn send_document(&self, m: &SendMedia) -> Result<Message, TelegramError> {
-        self.send_media("sendDocument", "document", m).await
-    }
-
-    /// Sends a voice note.
-    pub async fn send_voice(&self, m: &SendMedia) -> Result<Message, TelegramError> {
-        self.send_media("sendVoice", "voice", m).await
-    }
-
     /// Looks up a received file so it can be downloaded.
     pub async fn get_file(&self, file_id: &str) -> Result<TgFile, TelegramError> {
         self.call("getFile", &serde_json::json!({"file_id": file_id}))
@@ -723,17 +688,15 @@ impl BotClient {
             self.base_url,
             self.token.expose()
         );
-        let transport = |_| {
+        let transport = |e: EgressError| {
             tracing::warn!("telegram file download failed");
-            TelegramError::Unreachable
+            unanswered(&e)
         };
-        let resp = self
-            .egress
-            .get(&url)
-            .map_err(transport)?
-            .send()
-            .await
-            .map_err(transport)?;
+        let mut request = self.egress.get(&url).map_err(transport)?;
+        if let Some(d) = self.upload_timeout {
+            request = request.timeout(d);
+        }
+        let resp = request.send().await.map_err(transport)?;
         let status = resp.status();
         if !status.is_success() {
             return Err(map_error(status.as_u16(), None, None));
@@ -746,6 +709,18 @@ impl BotClient {
             Err(BodyError::Read(_)) => Err(TelegramError::Unreachable),
             Err(BodyError::TooLarge { .. }) => Err(TelegramError::TooLarge),
         }
+    }
+
+    /// Looks a received file up and downloads it, at most `max_bytes` of it. Telegram itself gives bots files of
+    /// up to 20 MB. The address of a file holds the bot token, so there is no method that returns it: a host
+    /// passes the bytes on.
+    pub async fn download(&self, file_id: &str, max_bytes: u64) -> Result<Vec<u8>, TelegramError> {
+        let file = self.get_file(file_id).await?;
+        if file.file_size.is_some_and(|size| size > max_bytes) {
+            return Err(TelegramError::TooLarge);
+        }
+        let path = file.file_path.ok_or(TelegramError::TooLarge)?;
+        self.download_file(&path, max_bytes).await
     }
 
     /// A user's role in a chat; the bot must be able to see the member list (admin in channels).
@@ -781,7 +756,8 @@ impl BotClient {
 
     /// Registers where Telegram delivers updates; `secret_token` comes back in a header of every
     /// delivery and is what [`Webhook`](crate::webhook::Webhook) checks. `allowed_updates` is
-    /// [`ALLOWED_UPDATES`]; a host that asks for other kinds reads them from the body of the delivery itself.
+    /// [`ALLOWED_UPDATES`] or [`ALL_UPDATES`]. Telegram keeps the list a webhook was set with:
+    /// [`heal_webhook`](crate::heal_webhook) notices an old one.
     pub async fn set_webhook(
         &self,
         url: &str,
@@ -797,7 +773,7 @@ impl BotClient {
     }
 
     /// Deletes a message. Telegram refuses for old messages, so callers that only tidy up ignore
-    /// the error.
+    /// the error; `MessageGone` means there is nothing left to do.
     pub async fn delete_message(&self, chat_id: i64, message_id: i64) -> Result<(), TelegramError> {
         self.call::<bool>(
             "deleteMessage",

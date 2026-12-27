@@ -40,6 +40,32 @@ the bot shop, which keeps its schema, its stored data and its HTTP API unchanged
    language, the picture is a new JPEG upload. Telegram limits these changes strictly and may ask for a wait
    of hours: `RateLimited { retry_after }` arrives at once unless the wait is within `with_max_retry_wait`.
 
+## More than the router needs (since v0.7.0)
+
+1. **More incoming kinds.** `Update` also reads edited messages and the four kinds of connected
+   accounts (Telegram Business). The router leaves them `Unhandled`; a host that wants them reads the `Update`
+   inside `Webhook::handle` and asks for them with `ALL_UPDATES`. Posts of channels, reactions and the like are not read. `ALLOWED_UPDATES` stays what the router knows.
+2. **`Message::attachment()`** gives the one thing a message carries, with the `file_id` to download.
+   `BotClient::download(file_id, max_bytes)` returns the bytes. The address of a file holds the bot token, so no
+   method returns it.
+3. **`SendContext`** makes a message an answer, puts it in a topic or sends it for a connected account. The
+   answer is sent also when the answered message is gone.
+4. **Sending twice.** `NotSent`: no connection, so nothing went out. `TelegramError::may_have_arrived()`: no
+   answer, or none that can be read. `code()` of both is still `unreachable`. `MessageGone`: the message to
+   delete is not there any more.
+5. **Groups.** `BotIdentity` (from `get_me`) tells what a service message changed, whether a message speaks to the
+   bot, and whether the bot evidently gets every message of the group.
+6. **Connected accounts.** Messages of both sides arrive as `business_message`;
+   `Message::is_from_business_owner()` tells them apart, also for what the bot itself sent. Anybody can connect a
+   bot, so the host checks the owner. The bot may write only within 24 hours of the other person's last message.
+7. **`heal_webhook(client, url, updates, store)`** sets a webhook again that is lost or asks for other updates. The host
+   stores the secret (`WebhookSecretStore`), because Telegram never tells it. The new secret is stored before Telegram
+   gets it, goes back after a clear refusal, unless another was set meanwhile, and stays when Telegram may have taken it. A webhook that leads elsewhere is
+   left alone. The check of deliveries must follow the new secret: `Webhook::set_secret` in one process,
+   `Webhook::handle_verified` for a host that reads the secret or its hash from its own store.
+8. **Time limits.** `with_timeout` for calls, `with_upload_timeout` for uploads and downloads. Without them the
+   limits of `kit-egress` hold, as before.
+
 ## Different from the bot shop's crate
 
 | Change | What an app does |

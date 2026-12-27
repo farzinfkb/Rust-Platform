@@ -449,6 +449,62 @@ async fn commands_addressed_to_another_bot_are_left_alone() {
 }
 
 #[tokio::test]
+async fn a_new_secret_holds_in_every_clone() {
+    let t = db().await;
+    let wh = Webhook::new(t.db().clone(), Secret::new("old"));
+    let clone = wh.clone();
+    wh.set_secret(Secret::new("new"));
+    assert!(clone.verify(Some("new")) && !clone.verify(Some("old")));
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (first, second) = (seen.clone(), seen.clone());
+    let refused = clone
+        .handle(Some("old"), br#"{"update_id": 1}"#, move |u| async move {
+            first.lock().unwrap().push(u.update_id);
+            Ok(())
+        })
+        .await;
+    assert!(matches!(refused, Err(WebhookError::BadSecret)));
+    clone
+        .handle_verified(br#"{"update_id": 2}"#, move |u| async move {
+            second.lock().unwrap().push(u.update_id);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(*seen.lock().unwrap(), [2]);
+    t.cleanup().await;
+}
+
+#[tokio::test]
+async fn edits_and_connected_accounts_reach_no_handler() {
+    let t = db().await;
+    let log: Arc<Mutex<Vec<String>>> = Arc::default();
+    let r = Router::new(FlowStore::new(t.db().clone()))
+        .command("start", recorder(&log, "start"))
+        .on_text(recorder(&log, "text"));
+    let message = json!({"message_id": 1, "date": 1, "text": "/start",
+        "chat": {"id": 9, "type": "private"}, "from": {"id": 9, "first_name": "A"}});
+    for (id, kind) in [
+        "edited_message",
+        "business_message",
+        "edited_business_message",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let u = update(json!({"update_id": id, kind: message}));
+        assert_eq!(
+            r.dispatch(u).await.unwrap(),
+            Dispatched::Unhandled,
+            "{kind}"
+        );
+    }
+    assert!(log.lock().unwrap().is_empty());
+    t.cleanup().await;
+}
+
+#[tokio::test]
 async fn router_dispatches_and_flows_survive_a_restart() {
     let t = db().await;
     let log: Arc<Mutex<Vec<String>>> = Arc::default();
