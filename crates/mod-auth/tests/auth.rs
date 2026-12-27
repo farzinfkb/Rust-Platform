@@ -4177,6 +4177,202 @@ const FORGOT: &str = "/api/v1/auth/staff/password/forgot";
 const RESET: &str = "/api/v1/auth/staff/password/reset";
 const NEW_PASSWORD: &str = "a brand new password";
 
+/// A new staff session, as the session layer hands it to a route of the host.
+async fn session_info(e: &Env, staff: kit_db::Uuid) -> mod_auth::SessionInfo {
+    session_by_host(&with_host_sessions(e), staff, "test")
+        .await
+        .expect("open");
+    let id = kit_db::sqlx::query_scalar("SELECT id FROM auth.sessions WHERE user_id = $1")
+        .bind(staff)
+        .fetch_one(e.auth.db().pool())
+        .await
+        .expect("session");
+    mod_auth::SessionInfo {
+        id,
+        user_id: staff,
+        kind: "staff".into(),
+    }
+}
+
+async fn confirm(
+    e: &Env,
+    session: &mod_auth::SessionInfo,
+    password: &str,
+) -> Result<(), &'static str> {
+    mod_auth::confirm_staff_password(&e.auth, session, password)
+        .await
+        .map_err(|e| e.code)
+}
+
+async fn lock_session(
+    e: &Env,
+    session: &mod_auth::SessionInfo,
+) -> Result<mod_auth::OpenStaffSession, &'static str> {
+    let mut tx = e.auth.db().pool().begin().await.expect("begin");
+    mod_auth::lock_open_staff_session(&e.auth, &mut tx, session.user_id, session.id)
+        .await
+        .map_err(|e| e.code)
+}
+
+#[tokio::test]
+async fn a_signed_in_staff_member_confirms_the_password() {
+    let e = env().await;
+    let (mut c, staff) = staff_client(&e).await;
+    let session = session_info(&e, staff.user_id).await;
+    let rows = async || -> (i64, i64) {
+        kit_db::sqlx::query_as(
+            "SELECT (SELECT count(*) FROM auth.sessions), (SELECT count(*) FROM auth.staff_challenges)",
+        )
+        .fetch_one(e.auth.db().pool())
+        .await
+        .expect("rows")
+    };
+    let before = rows().await;
+    assert_eq!(confirm(&e, &session, "correct horse battery").await, Ok(()));
+    assert_eq!(
+        confirm(&e, &session, "wrong").await,
+        Err("password_invalid")
+    );
+    let long = "x".repeat(2000);
+    assert_eq!(confirm(&e, &session, &long).await, Err("password_invalid"));
+    assert_eq!(rows().await, before, "no session and no sign-in is left");
+
+    // Right and wrong ones count alike, and the sign-in keeps its own limit.
+    for _ in 0..7 {
+        assert_eq!(
+            confirm(&e, &session, "wrong").await,
+            Err("password_invalid")
+        );
+    }
+    let spent = confirm(&e, &session, "correct horse battery").await;
+    assert_eq!(spent, Err("rate_limited"));
+    let (st, _) = staff_login(&e, &mut c, "correct horse battery").await;
+    assert_eq!(st, StatusCode::OK);
+    let forget = "DELETE FROM auth.rate_limits WHERE key LIKE 'staff-confirm:%'";
+    for _ in 0..2 {
+        kit_db::sqlx::query(forget)
+            .execute(e.auth.db().pool())
+            .await
+            .expect("forget");
+        for _ in 0..10 {
+            assert_eq!(
+                confirm(&e, &session, "wrong").await,
+                Err("password_invalid")
+            );
+        }
+    }
+    kit_db::sqlx::query(forget)
+        .execute(e.auth.db().pool())
+        .await
+        .expect("forget");
+    let spent = confirm(&e, &session, "correct horse battery").await;
+    assert_eq!(spent, Err("rate_limited"), "30 a day");
+}
+
+#[tokio::test]
+async fn only_an_open_staff_session_makes_a_link() {
+    let e = env().await;
+    let (_, staff) = staff_client(&e).await;
+    let session = session_info(&e, staff.user_id).await;
+    let open = lock_session(&e, &session).await.expect("open");
+    assert_eq!((open.staff, open.session_id), (staff.user_id, session.id));
+    // The time it gives opens a session, and a later recovery makes it too old.
+    let auth = with_host_sessions(&e);
+    let headers = axum::http::HeaderMap::new();
+    let sign_in = async || {
+        let mut conn = auth.db().pool().acquire().await.expect("connection");
+        mod_auth::open_staff_session(&auth, &mut conn, open.staff, "telegram", open.now, &headers)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.code)
+    };
+    assert_eq!(sign_in().await, Ok(()));
+
+    // Too old, unused for too long, ended, of a disabled account, of another kind, of somebody else.
+    let run = async |sql: &str| {
+        kit_db::sqlx::query(kit_db::sqlx::AssertSqlSafe(sql.to_owned()))
+            .execute(e.auth.db().pool())
+            .await
+            .expect("sql");
+    };
+    let refused = Err("not_authenticated");
+    for (break_it, mend_it) in [
+        (
+            "UPDATE auth.sessions SET created_at = created_at - interval '5 years'",
+            "UPDATE auth.sessions SET created_at = created_at + interval '5 years'",
+        ),
+        (
+            "UPDATE auth.sessions SET expires_at = expires_at - interval '5 years'",
+            "UPDATE auth.sessions SET expires_at = expires_at + interval '5 years'",
+        ),
+        (
+            "UPDATE auth.sessions SET revoked_at = now()",
+            "UPDATE auth.sessions SET revoked_at = NULL",
+        ),
+        (
+            "UPDATE auth.users SET status = 'blocked'",
+            "UPDATE auth.users SET status = 'active'",
+        ),
+        (
+            "UPDATE auth.sessions SET kind = 'customer'",
+            "UPDATE auth.sessions SET kind = 'staff'",
+        ),
+    ] {
+        run(break_it).await;
+        assert_eq!(
+            lock_session(&e, &session).await.map(|_| ()),
+            refused,
+            "{break_it}"
+        );
+        assert_eq!(
+            confirm(&e, &session, "correct horse battery").await,
+            refused,
+            "{break_it}"
+        );
+        run(mend_it).await;
+    }
+    let other = mod_auth::SessionInfo {
+        user_id: kit_db::Uuid::now_v7(),
+        ..session.clone()
+    };
+    assert_eq!(lock_session(&e, &other).await.map(|_| ()), refused);
+    assert_eq!(confirm(&e, &other, "x").await, refused);
+    assert_eq!(confirm(&e, &session, "correct horse battery").await, Ok(()));
+
+    mod_auth::reset_staff_totp(&e.auth, "boss@example.com")
+        .await
+        .expect("reset");
+    assert_eq!(lock_session(&e, &session).await.map(|_| ()), refused);
+    assert_eq!(sign_in().await, Err("credentials_invalid"));
+}
+
+#[tokio::test]
+async fn a_recovery_waits_for_a_link_and_then_makes_it_too_old() {
+    let e = env().await;
+    let (_, staff) = staff_client(&e).await;
+    let session = session_info(&e, staff.user_id).await;
+    let mut tx = e.auth.db().pool().begin().await.expect("begin");
+    let open = mod_auth::lock_open_staff_session(&e.auth, &mut tx, session.user_id, session.id)
+        .await
+        .expect("open");
+    let auth = e.auth.clone();
+    let recovery =
+        tokio::spawn(async move { mod_auth::reset_staff_totp(&auth, "boss@example.com").await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!recovery.is_finished(), "it waits for the lock");
+    tx.commit().await.expect("commit");
+    recovery.await.expect("task").expect("reset");
+    let old: bool = kit_db::sqlx::query_scalar(
+        "SELECT recovered_at > $2 FROM auth.staff_credentials WHERE user_id = $1",
+    )
+    .bind(open.staff)
+    .bind(open.now)
+    .fetch_one(e.auth.db().pool())
+    .await
+    .expect("times");
+    assert!(old);
+}
+
 async fn forgot(e: &Env, c: &mut Client, email: &str) -> StatusCode {
     let body = json!({"email": email});
     c.call(&e.app, "POST", FORGOT, Some(body)).await.0

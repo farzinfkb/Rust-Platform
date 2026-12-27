@@ -99,6 +99,12 @@ pub const MESSAGES: &[Message] = &[
         en: "The e-mail or password is not correct.",
     },
     Message {
+        code: "password_invalid",
+        fa: "رمز عبور درست نیست.",
+        ar: "كلمة المرور غير صحيحة.",
+        en: "The password is not correct.",
+    },
+    Message {
         code: "totp_invalid",
         fa: "کد تأیید دومرحله‌ای درست نیست.",
         ar: "رمز التحقق بخطوتين غير صحيح.",

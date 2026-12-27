@@ -129,6 +129,39 @@ fn dummy_hash() -> &'static str {
     H.get_or_init(|| hash_password("not-a-real-password").unwrap_or_default())
 }
 
+/// Compares a password with the stored hash in one of the slots of [`hashing`].
+pub(crate) async fn password_matches(hash: String, password: String) -> Result<bool, ApiError> {
+    if password.len() > MAX_PASSWORD_BYTES {
+        // No stored password is this long; do not spend a hash on it.
+        return Ok(false);
+    }
+    hashing(move || {
+        // Made on the first sign-in of the process whether or not the account exists, so that
+        // request does not tell either.
+        let _ = dummy_hash();
+        verify_password(&hash, &password)
+    })
+    .await
+}
+
+/// Counts a wrong password of `user`, for operators. `locked_until` is no longer set here, only honoured and
+/// cleared once it has passed.
+pub(crate) async fn count_wrong_password(auth: &Auth, user: Uuid) -> Result<(), ApiError> {
+    kit_db::sqlx::query(
+        "UPDATE auth.staff_credentials SET
+           failed_count = CASE WHEN locked_until <= now() THEN 1
+                               ELSE LEAST(failed_count, 1000000) + 1 END,
+           locked_until = CASE WHEN locked_until <= now() THEN NULL ELSE locked_until END,
+           updated_at = now()
+         WHERE user_id = $1",
+    )
+    .bind(user)
+    .execute(auth.db().pool())
+    .await
+    .map_err(session::db_err)?;
+    Ok(())
+}
+
 /// The sign-in throttle bucket of an e-mail; the one of a network adds `:` and the network's tag.
 fn email_throttle_key(auth: &Auth, email: &str) -> String {
     let key = &auth.config().server_key;
@@ -492,7 +525,6 @@ where
 
     let password = body.password;
     if password.len() > MAX_PASSWORD_BYTES {
-        // No stored password is this long; do not spend a hash on it.
         return Err(invalid());
     }
     let Some((user_id, hash, locked_until, status)) = row else {
@@ -507,31 +539,11 @@ where
         .await?;
         return Err(invalid());
     };
-    let stored = hash.clone();
-    let ok = hashing(move || {
-        // Made on the first sign-in of the process whether or not the account exists, so that
-        // request does not tell either.
-        let _ = dummy_hash();
-        verify_password(&stored, &password)
-    })
-    .await?;
+    let ok = password_matches(hash.clone(), password).await?;
     let locked = locked_until.is_some_and(|t| t > Utc::now());
     if !ok || locked || status != "active" {
         if !ok {
-            kit_db::sqlx::query(
-                // The count is for operators. `locked_until` is no longer set here, only honoured
-                // and cleared once it has passed.
-                "UPDATE auth.staff_credentials SET
-                   failed_count = CASE WHEN locked_until <= now() THEN 1
-                                       ELSE LEAST(failed_count, 1000000) + 1 END,
-                   locked_until = CASE WHEN locked_until <= now() THEN NULL ELSE locked_until END,
-                   updated_at = now()
-                 WHERE user_id = $1",
-            )
-            .bind(user_id)
-            .execute(auth.db().pool())
-            .await
-            .map_err(session::db_err)?;
+            count_wrong_password(&auth, user_id).await?;
         }
         return Err(invalid());
     }

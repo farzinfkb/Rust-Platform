@@ -45,6 +45,7 @@ mod session;
 mod staff;
 mod staff_email;
 mod staff_first_factor;
+mod staff_link;
 mod staff_password;
 mod staff_totp;
 mod telegram;
@@ -89,6 +90,7 @@ pub use staff::{SECOND_FACTOR_LOCKED, StaffCreated, create_staff};
 pub use staff_first_factor::{
     StaffSession, end_staff_sessions, open_staff_session, open_staff_sign_in,
 };
+pub use staff_link::{OpenStaffSession, confirm_staff_password, lock_open_staff_session};
 pub use staff_password::{
     STAFF_PASSWORD_CHANGED, STAFF_PASSWORD_RESET_REQUESTED, StaffPasswordMail, StaffPasswordMailer,
     send_staff_password_reset,

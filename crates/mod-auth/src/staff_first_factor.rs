@@ -125,9 +125,10 @@ impl std::fmt::Debug for StaffSession {
 /// `"telegram"`. When the link behind it is gone, end what it opened with [`end_staff_sessions`].
 /// `linked_at` is when the host linked its factor to the account, by the clock of the database. A link from before
 /// the last new authenticator or e-mail of the account is refused: those take the account back from
-/// whoever held it, also while the host has not removed the link yet. When you make a link, lock the row of
-/// the account in `auth.users`, check after that that the session which asks is still open, and take
-/// `clock_timestamp()`: a session that a recovery is ending must not leave a new link behind.
+/// whoever held it, also while the host has not removed the link yet. When you make a link, ask for the
+/// password with [`confirm_staff_password`](crate::confirm_staff_password) and take the time from
+/// [`lock_open_staff_session`](crate::lock_open_staff_session): a session that a recovery is ending must not leave a
+/// new link behind.
 /// `headers` are those of the browser's request, for the list of devices.
 ///
 /// The host answers for what [`open_staff_sign_in`] names, and tells the person about every such sign-in in
