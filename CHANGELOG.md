@@ -3,7 +3,7 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
-## v0.7.0 — unreleased
+## v0.7.0 — 2026-12-28
 
 **New in `kit-telegram`:**
 
