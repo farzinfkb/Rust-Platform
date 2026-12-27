@@ -225,6 +225,9 @@ async fn a_claim_does_not_read_the_whole_backlog() {
                 now() - interval '1 day' + n * interval '1 s',
                 CASE WHEN n % 10 = 0 THEN 'failed' ELSE 'queued' END
            FROM generate_series(1, 20000) n",
+        // An earlier priority whose jobs all wait for a later time is not read through.
+        "INSERT INTO kit_jobs.jobs (id, kind, priority, run_at)
+         SELECT gen_random_uuid(), 'k1', 1 + n % 3, now() + interval '1 day' FROM generate_series(1, 20000) n",
         "VACUUM ANALYZE kit_jobs.jobs",
     ] {
         sqlx::query(sql).execute(&db.pool).await.unwrap();
@@ -261,7 +264,7 @@ async fn a_claim_does_not_read_the_whole_backlog() {
         cancel.cancel();
         h.await.unwrap();
         let read = read_so_far(&pool).await - before;
-        assert!(read < 200, "{mode}: {read} of 20000 jobs read");
+        assert!(read < 200, "{mode}: {read} of 40000 jobs read");
         pool.close().await;
     }
     db.drop_db().await;

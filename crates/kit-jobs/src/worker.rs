@@ -11,6 +11,8 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::ctx::JobCtx;
+
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type Handler = Arc<dyn Fn(JobCtx, Value) -> BoxFuture<Result<(), JobError>> + Send + Sync>;
 
@@ -49,25 +51,6 @@ impl<E: std::error::Error + Send + Sync + 'static> From<E> for JobError {
     fn from(e: E) -> Self {
         Self::Retry(kit_db::describe(&e))
     }
-}
-
-/// Context handed to a handler.
-#[derive(Clone)]
-pub struct JobCtx {
-    /// The job's id, stable across retries, so usable as an idempotency key.
-    pub id: Uuid,
-    /// Queue the job was claimed from.
-    pub queue: String,
-    /// Kind the handler was registered under.
-    pub kind: String,
-    /// 1-based number of the current attempt.
-    pub attempt: i32,
-    /// When `attempt` reaches it, a failure makes the job `dead`.
-    pub max_attempts: i32,
-    /// The worker's own pool.
-    pub pool: PgPool,
-    /// Cancelled when the worker is shutting down; long handlers should observe it.
-    pub shutdown: CancellationToken,
 }
 
 /// Exponential backoff with jitter: `min(base * 2^(attempt-1), max)` scaled by a random 0.5..1.0.
@@ -118,12 +101,31 @@ struct Claimed {
     payload: Value,
     attempts: i32,
     max_attempts: i32,
+    put_offs: i32,
 }
 
 /// Background job worker. Build, register handlers, then [`Worker::run`].
 ///
 /// Delivery is at least once (a job whose lease is lost runs again), so handlers must be
 /// idempotent.
+///
+/// A process may run several workers. Each has places of its own, so slow jobs of one do not hold up the others: give
+/// a queue a worker for a limit of its own, and a kind for a limit such as one at a time. The limits are per process.
+///
+/// ```no_run
+/// # async fn demo(pool: sqlx::PgPool, shutdown: kit_jobs::CancellationToken) {
+/// use kit_jobs::Worker;
+///
+/// let mail = Worker::new(pool.clone())
+///     .queues(["mail"])
+///     .register("mail.send", |_ctx, _payload| async { Ok(()) })
+///     .concurrency(2);
+/// let imports = Worker::new(pool)
+///     .register("import", |_ctx, _payload| async { Ok(()) })
+///     .concurrency(1);
+/// tokio::join!(mail.run(shutdown.clone()), imports.run(shutdown));
+/// # }
+/// ```
 ///
 /// ```no_run
 /// # async fn demo(pool: sqlx::PgPool) {
@@ -329,19 +331,34 @@ impl Worker {
     async fn claim(&self, kinds: &[String], limit: usize) -> Result<Vec<Claimed>, sqlx::Error> {
         // An array instead of a join: a plan made without knowing the limit expects many rows and would
         // join by reading the whole table.
+        // One step per priority, so that jobs of an early one that wait for a later time are not read. The next step is
+        // only taken while places are left: LIMIT stops the loop, and no row is locked that is not claimed.
         sqlx::query_as(
-            "UPDATE kit_jobs.jobs j
+            "WITH RECURSIVE level (priority) AS (
+                 SELECT min(priority) FROM kit_jobs.jobs WHERE status IN ('queued', 'failed')
+                 UNION ALL
+                 SELECT (SELECT min(j.priority) FROM kit_jobs.jobs j
+                          WHERE j.status IN ('queued', 'failed') AND j.priority > level.priority)
+                 FROM level WHERE level.priority IS NOT NULL
+             )
+             UPDATE kit_jobs.jobs j
              SET status = 'running', attempts = j.attempts + 1,
-                 locked_until = now() + $4::float8 * interval '1 second', updated_at = now()
+                 locked_until = now() + $4::float8 * interval '1 second', put_off_until = NULL,
+                 updated_at = now()
              WHERE j.id = ANY (ARRAY(
-                 SELECT id FROM kit_jobs.jobs
-                 WHERE status IN ('queued', 'failed') AND run_at <= now()
-                   AND queue = ANY($1) AND kind = ANY($2)
-                 ORDER BY run_at, id
+                 SELECT due.id FROM level CROSS JOIN LATERAL (
+                     SELECT id FROM kit_jobs.jobs
+                     WHERE status IN ('queued', 'failed') AND priority = level.priority
+                       AND run_at <= now() AND queue = ANY($1) AND kind = ANY($2)
+                     ORDER BY run_at, id
+                     LIMIT $3
+                     FOR UPDATE SKIP LOCKED
+                 ) due
+                 WHERE level.priority IS NOT NULL
                  LIMIT $3
-                 FOR UPDATE SKIP LOCKED
              ))
-             RETURNING j.id, j.queue, j.kind, j.payload, j.attempts, j.max_attempts",
+             RETURNING j.id, j.queue, j.kind, j.payload, j.attempts, j.max_attempts,
+                       j.put_offs",
         )
         .bind(&self.queues)
         .bind(kinds)
@@ -375,10 +392,11 @@ impl Worker {
             pool: self.pool.clone(),
             shutdown,
         };
+        let given = ctx.clone();
         // Handler runs in its own task so a panic is contained and reported as a failure.
         // It is called inside the task too: a closure can panic before it returns its future.
         let payload = job.payload;
-        let mut handle = AbortOnDrop(tokio::spawn(async move { handler(ctx, payload).await }));
+        let mut handle = AbortOnDrop(tokio::spawn(async move { handler(given, payload).await }));
         // Counted from the claim like the lease: after a slow one the first renewal is due at once.
         let mut beat = tokio::time::interval_at(asked + self.lease / 3, self.lease / 3);
         beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -412,6 +430,7 @@ impl Worker {
                 }
             }
         };
+        let tries = job.attempts - job.put_offs;
         let result = match outcome {
             Ok(r) => r,
             Err(e) if e.is_panic() => Err(JobError::Retry("handler panicked".to_owned())),
@@ -419,10 +438,7 @@ impl Worker {
         };
         let stored = match &result {
             Ok(()) => self.complete(job.id, job.attempts).await,
-            Err(err) => {
-                self.fail(&job.kind, job.id, job.attempts, job.max_attempts, err)
-                    .await
-            }
+            Err(err) => self.fail(&ctx, tries, err).await,
         };
         if let Err(e) = stored {
             // Lease will expire and the job will be reclaimed.
@@ -445,10 +461,16 @@ impl Worker {
         Ok(res.rows_affected() > 0)
     }
 
+    /// Marks the job done, or has it wait again if its handler put it off.
     async fn complete(&self, id: Uuid, attempt: i32) -> Result<(), sqlx::Error> {
         let res = sqlx::query(
             "UPDATE kit_jobs.jobs
-             SET status = 'done', locked_until = NULL, last_error = NULL, updated_at = now()
+             SET status = CASE WHEN put_off_until IS NULL THEN 'done' ELSE 'queued' END,
+                 run_at = COALESCE(put_off_until, run_at),
+                 put_offs = put_offs + (put_off_until IS NOT NULL)::int,
+                 max_attempts = LEAST(max_attempts::bigint + (put_off_until IS NOT NULL)::int,
+                                      2147483647)::int,
+                 put_off_until = NULL, locked_until = NULL, last_error = NULL, updated_at = now()
              WHERE id = $1 AND status = 'running' AND attempts = $2",
         )
         .bind(id)
@@ -461,16 +483,10 @@ impl Worker {
         Ok(())
     }
 
-    async fn fail(
-        &self,
-        kind: &str,
-        id: Uuid,
-        attempt: i32,
-        max_attempts: i32,
-        err: &JobError,
-    ) -> Result<(), sqlx::Error> {
+    /// Records a failure. `tries` are the attempts so far without those that put the job off.
+    async fn fail(&self, job: &JobCtx, tries: i32, err: &JobError) -> Result<(), sqlx::Error> {
         let fatal = matches!(err, JobError::Fatal(_));
-        let delay = self.backoff.delay(attempt);
+        let delay = self.backoff.delay(tries);
         let res = sqlx::query(
             "UPDATE kit_jobs.jobs
              SET status = CASE WHEN $3 OR attempts >= max_attempts THEN 'dead' ELSE 'failed' END,
@@ -478,16 +494,16 @@ impl Worker {
                  run_at = now() + $5::float8 * interval '1 second', updated_at = now()
              WHERE id = $1 AND status = 'running' AND attempts = $2",
         )
-        .bind(id)
-        .bind(attempt)
+        .bind(job.id)
+        .bind(job.attempt)
         .bind(fatal)
         .bind(storable_error(err))
         .bind(delay.as_secs_f64())
         .execute(&self.pool)
         .await?;
         if res.rows_affected() > 0 {
-            let dead = fatal || attempt >= max_attempts;
-            tracing::warn!(job = %id, kind, attempt, dead, "kit-jobs job failed");
+            let dead = fatal || job.attempt >= job.max_attempts;
+            tracing::warn!(job = %job.id, kind = job.kind, attempt = job.attempt, dead, "kit-jobs job failed");
         }
         Ok(())
     }

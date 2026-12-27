@@ -3,6 +3,19 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
+## Unreleased
+
+**New in `kit-jobs`:**
+
+- `Job::priority`: among the jobs that are due, the lowest number runs first. The default is 100.
+- `JobCtx::put_off` has the job run again later without spending an attempt, for a handler that finds something busy or
+  was asked to wait.
+- `JobCtx::save_state` and `JobCtx::state` keep what the next attempt must know, such as that a message is already sent.
+- The documentation of `Worker` shows how several workers in one process give a queue or a kind a limit of its own.
+
+**Migrations:** `kit-jobs` has a fourth one, `MIGRATION_4_SQL`. **A host that registers these files with its own runner adds
+it**; `kit_jobs::migrate` runs it. It replaces the index `jobs_due_idx` with `jobs_next_idx`.
+
 ## v0.8.0 — 2026-12-28
 
 **New in `kit-egress`:**

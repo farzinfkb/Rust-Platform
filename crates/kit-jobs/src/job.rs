@@ -5,10 +5,12 @@ use serde_json::Value;
 use sqlx::{FromRow, PgExecutor};
 use uuid::Uuid;
 
-use crate::worker::JobCtx;
+use crate::ctx::JobCtx;
 
 /// Default attempts before a job becomes `dead`.
 pub(crate) const DEFAULT_MAX_ATTEMPTS: i32 = 5;
+/// Default priority.
+pub(crate) const DEFAULT_PRIORITY: i16 = 100;
 /// Default queue name.
 pub(crate) const DEFAULT_QUEUE: &str = "default";
 
@@ -36,11 +38,12 @@ pub struct Job {
     pub(crate) delay: Option<Duration>,
     pub(crate) max_attempts: i32,
     pub(crate) dedupe_key: Option<String>,
+    pub(crate) priority: i16,
 }
 
 impl Job {
     /// A job of `kind` (the name a [`Worker`](crate::Worker) handler is registered under) on the
-    /// `default` queue, due at once, with 5 attempts and no dedupe key.
+    /// `default` queue, due at once, with 5 attempts, priority 100 and no dedupe key.
     pub fn new(kind: impl Into<String>, payload: Value) -> Self {
         Self {
             queue: DEFAULT_QUEUE.to_owned(),
@@ -50,6 +53,7 @@ impl Job {
             delay: None,
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             dedupe_key: None,
+            priority: DEFAULT_PRIORITY,
         }
     }
 
@@ -91,6 +95,17 @@ impl Job {
         self
     }
 
+    /// Among the jobs that are due, the ones with the lowest priority run first; within one, the ones due first.
+    /// Default 100.
+    ///
+    /// Jobs of a higher number wait as long as lower ones keep every place of the worker busy: give work that
+    /// must not wait a [`Worker`](crate::Worker) of its own. Use a few fixed numbers, because a claim looks at
+    /// each one that waiting jobs have.
+    pub fn priority(mut self, priority: i16) -> Self {
+        self.priority = priority;
+        self
+    }
+
     /// At most one job with this key exists at a time; a duplicate enqueue is a no-op, whatever
     /// the state of the existing job. The key is held until the job leaves the table:
     ///
@@ -113,8 +128,8 @@ pub async fn enqueue<'e, E: PgExecutor<'e>>(
 ) -> Result<Option<Uuid>, sqlx::Error> {
     let id = Uuid::now_v7();
     let row: Option<(Uuid,)> = sqlx::query_as(
-        "INSERT INTO kit_jobs.jobs (id, queue, kind, payload, run_at, max_attempts, dedupe_key)
-         VALUES ($1, $2, $3, $4, COALESCE($5, now() + $6::float8 * interval '1 second', now()), $7, $8)
+        "INSERT INTO kit_jobs.jobs (id, queue, kind, payload, run_at, max_attempts, dedupe_key, priority)
+         VALUES ($1, $2, $3, $4, COALESCE($5, now() + $6::float8 * interval '1 second', now()), $7, $8, $9)
          ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
          RETURNING id",
     )
@@ -126,6 +141,7 @@ pub async fn enqueue<'e, E: PgExecutor<'e>>(
     .bind(job.delay.map(|d| d.as_secs_f64()))
     .bind(job.max_attempts)
     .bind(&job.dedupe_key)
+    .bind(job.priority)
     .fetch_optional(executor)
     .await?;
     Ok(row.map(|(id,)| id))
@@ -147,13 +163,14 @@ pub async fn enqueue_many<'e, E: PgExecutor<'e>>(
         jobs.iter().map(f).collect()
     }
     let res = sqlx::query(
-        "INSERT INTO kit_jobs.jobs (id, queue, kind, payload, run_at, max_attempts, dedupe_key)
+        "INSERT INTO kit_jobs.jobs (id, queue, kind, payload, run_at, max_attempts, dedupe_key, priority)
          SELECT j.id, j.queue, j.kind, j.payload,
                 COALESCE(j.run_at, now() + j.delay * interval '1 second', now()),
-                j.max_attempts, j.dedupe_key
+                j.max_attempts, j.dedupe_key, j.priority
          FROM unnest($1::uuid[], $2::text[], $3::text[], $4::jsonb[], $5::timestamptz[],
-                     $6::float8[], $7::int4[], $8::text[]) WITH ORDINALITY
-              AS j (id, queue, kind, payload, run_at, delay, max_attempts, dedupe_key, nth)
+                     $6::float8[], $7::int4[], $8::text[], $9::int2[]) WITH ORDINALITY
+              AS j (id, queue, kind, payload, run_at, delay, max_attempts, dedupe_key,
+                    priority, nth)
          ORDER BY j.dedupe_key, j.nth
          ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING",
     )
@@ -165,6 +182,7 @@ pub async fn enqueue_many<'e, E: PgExecutor<'e>>(
     .bind(column(jobs, |j| j.delay.map(|d| d.as_secs_f64())))
     .bind(column(jobs, |j| j.max_attempts))
     .bind(column(jobs, |j| j.dedupe_key.as_deref()))
+    .bind(column(jobs, |j| j.priority))
     .execute(executor)
     .await?;
     Ok(res.rows_affected())
@@ -223,7 +241,8 @@ pub async fn run_next<'e, E: PgExecutor<'e>>(executor: E, kind: &str) -> Result<
 pub async fn hand_over(ctx: &JobCtx, job: Job) -> Result<bool, sqlx::Error> {
     let mut tx = ctx.pool.begin().await?;
     let given_up = sqlx::query(
-        "UPDATE kit_jobs.jobs SET dedupe_key = NULL, max_attempts = attempts, updated_at = now()
+        "UPDATE kit_jobs.jobs SET dedupe_key = NULL, max_attempts = attempts, put_off_until = NULL,
+                updated_at = now()
           WHERE id = $1 AND attempts = $2 AND status = 'running' AND dedupe_key = $3",
     )
     .bind(ctx.id)
@@ -270,13 +289,14 @@ pub async fn discard_dead<'e, E: PgExecutor<'e>>(
         "WITH moved AS (
              DELETE FROM kit_jobs.jobs WHERE id = $1 AND status = 'dead'
              RETURNING id, queue, kind, payload, run_at, attempts, max_attempts, last_error,
-                       status, locked_until, dedupe_key, created_at, updated_at
+                       status, locked_until, dedupe_key, created_at, updated_at,
+                       priority, state, put_offs
          )
          INSERT INTO kit_jobs.jobs_archive
              (id, queue, kind, payload, run_at, attempts, max_attempts, last_error,
-              status, locked_until, dedupe_key, created_at, updated_at)
+              status, locked_until, dedupe_key, created_at, updated_at, priority, state, put_offs)
          SELECT id, queue, kind, payload, run_at, attempts, max_attempts, last_error,
-                status, locked_until, dedupe_key, created_at, updated_at
+                status, locked_until, dedupe_key, created_at, updated_at, priority, state, put_offs
          FROM moved",
     )
     .bind(id)

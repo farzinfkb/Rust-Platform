@@ -6,25 +6,30 @@
 //!   backoff + jitter and marks exhausted jobs `dead`.
 //! * [`Scheduler`] replaces cron: each tick enqueues a job whose `dedupe_key` is derived from the
 //!   scheduled time, so any number of server instances can run it without double execution.
+//! * [`Job::priority`] orders the jobs that are due. Several workers in one process keep slow work apart.
+//! * [`JobCtx::put_off`] has a job wait without spending an attempt; [`JobCtx::save_state`] keeps what the next
+//!   attempt must know.
 //! * [`requeue_dead`] and [`discard_dead`] settle a dead job, which otherwise holds its dedupe key.
 //! * [`archive_done`] is the retention hook (data is never deleted, only moved).
 //!
-//! The SQL lives in `migrations/` ([`MIGRATION_SQL`], [`MIGRATION_2_SQL`], [`MIGRATION_3_SQL`], in
-//! this order), creates schema `kit_jobs` and is idempotent. A runner of your own still applies each file
-//! once: the third drops an index of the first, which a repeat of all three would build again.
+//! The SQL lives in `migrations/` ([`MIGRATION_SQL`], [`MIGRATION_2_SQL`], [`MIGRATION_3_SQL`],
+//! [`MIGRATION_4_SQL`], in this order), creates schema `kit_jobs` and is idempotent. A runner of your own still applies
+//! each file once: later ones drop indexes of earlier ones, which a repeat of all would build again.
 
+mod ctx;
 mod job;
 mod retention;
 mod scheduler;
 mod worker;
 
+pub use ctx::JobCtx;
 pub use job::{
     Job, JobRecord, JobStatus, discard_dead, enqueue, enqueue_many, get_job, hand_over,
     requeue_dead, requeue_dead_key, run_next,
 };
 pub use retention::archive_done;
 pub use scheduler::{ScheduleError, Scheduler};
-pub use worker::{Backoff, JobCtx, JobError, Worker, queue_stats, reap_expired};
+pub use worker::{Backoff, JobError, Worker, queue_stats, reap_expired};
 
 pub use tokio_util::sync::CancellationToken;
 
@@ -44,16 +49,27 @@ pub const MIGRATION_2_SQL: &str = include_str!("../migrations/0002_indexes.sql")
 /// index that nothing reads any more. It locks the table for a moment, without reading it.
 pub const MIGRATION_3_SQL: &str = include_str!("../migrations/0003_claim_upkeep.sql");
 
+/// Fourth migration (idempotent): priorities, jobs that are put off and saved states. The worker and [`enqueue`] of this
+/// version need it; a worker of an earlier version goes on working beside it, without the order of priorities.
+///
+/// It locks `kit_jobs.jobs` while it builds one index, which reads the table once. If the table is too large for that,
+/// first run its `ALTER TABLE` statements by hand and create the index with the same name and
+/// `CREATE INDEX CONCURRENTLY`.
+pub const MIGRATION_4_SQL: &str = include_str!("../migrations/0004_priorities.sql");
+
 /// Applies the migrations that are missing, in order; with none missing it locks nothing, so an app can
 /// call it at every start.
 pub async fn migrate(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     // The catalog tells: these migrations have no record of their own.
-    let (second, third): (bool, bool) = sqlx::query_as(
-        "SELECT to_regclass('kit_jobs.jobs_due_idx') IS NOT NULL,
+    let (second, third, fourth): (bool, bool, bool) = sqlx::query_as(
+        "SELECT to_regclass('kit_jobs.jobs_due_idx') IS NOT NULL
+                OR to_regclass('kit_jobs.jobs_next_idx') IS NOT NULL,
                 to_regclass('kit_jobs.jobs_claim_idx') IS NULL
                 AND EXISTS (SELECT 1 FROM pg_class
                              WHERE oid = to_regclass('kit_jobs.jobs')
-                               AND 'autovacuum_vacuum_threshold=1000' = ANY (reloptions))",
+                               AND 'autovacuum_vacuum_threshold=1000' = ANY (reloptions)),
+                to_regclass('kit_jobs.jobs_due_idx') IS NULL
+                AND to_regclass('kit_jobs.jobs_next_idx') IS NOT NULL",
     )
     .fetch_one(pool)
     .await?;
@@ -63,6 +79,9 @@ pub async fn migrate(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     }
     if !third {
         sqlx::raw_sql(MIGRATION_3_SQL).execute(pool).await?;
+    }
+    if !fourth {
+        sqlx::raw_sql(MIGRATION_4_SQL).execute(pool).await?;
     }
     Ok(())
 }

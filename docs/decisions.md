@@ -357,3 +357,14 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - §26 stays: a new password leaves the links of a host alone. A host that wants it otherwise compares the time of its link with
   `staff_credentials_changed_at`, which counts a new password too.
 - The events stay aside (§25). A host that must not miss a change reads the time, which commits with the change.
+
+## 32. What a job can do besides succeed and fail (2026-12-28)
+
+- `JobError` gets no variant and `JobCtx` no field: hosts match the one and build the other in tests. Putting off and saving a
+  state are methods of `JobCtx`, and only the handlers that use them pay for a statement.
+- Putting off takes effect when the handler ends. Had it released the job at once, a second worker could run it beside the
+  rest of the handler.
+- The count of attempts never goes back, because an attempt that lost its job is told apart by it. The limit grows instead.
+- There is no setting for a limit per queue or kind: a worker of its own is that limit, and several run in one process.
+- A claim visits each priority that waiting jobs have. That is cheap for a few fixed numbers, and it never reads through
+  jobs that wait for a later time.

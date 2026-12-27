@@ -32,13 +32,14 @@ async fn archive_batch(pool: &PgPool, older_than: Duration) -> Result<u64, sqlx:
                  ORDER BY updated_at LIMIT $2 FOR UPDATE SKIP LOCKED
              ))
              RETURNING id, queue, kind, payload, run_at, attempts, max_attempts, last_error,
-                       status, locked_until, dedupe_key, created_at, updated_at
+                       status, locked_until, dedupe_key, created_at, updated_at,
+                       priority, state, put_offs
          )
          INSERT INTO kit_jobs.jobs_archive
              (id, queue, kind, payload, run_at, attempts, max_attempts, last_error,
-              status, locked_until, dedupe_key, created_at, updated_at)
+              status, locked_until, dedupe_key, created_at, updated_at, priority, state, put_offs)
          SELECT id, queue, kind, payload, run_at, attempts, max_attempts, last_error,
-                status, locked_until, dedupe_key, created_at, updated_at
+                status, locked_until, dedupe_key, created_at, updated_at, priority, state, put_offs
          FROM moved",
     )
     .bind(older_than.as_secs_f64())
