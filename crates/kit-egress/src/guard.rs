@@ -16,7 +16,7 @@ use reqwest::{
     redirect,
 };
 use tokio::time::timeout;
-use tracing::{Instrument, Span, field, info_span};
+use tracing::{Instrument, Span, field, info_span, warn};
 
 use crate::{
     body::{BodyError, ResponseExt},
@@ -29,7 +29,7 @@ use crate::{
 /// Longest URL that is asked for, in bytes. Signed media addresses are long, so it is above the usual 2048.
 const MAX_URL: usize = 8192;
 
-/// What a [`Guard`] lets through. The limits cannot be switched off, and one request can only lower them.
+/// What a [`Guard`] lets through. One request can only lower the limits.
 #[derive(Debug, Clone)]
 pub struct GuardPolicy {
     /// `None`: every public host, on any port.
@@ -105,7 +105,8 @@ impl GuardPolicy {
         self
     }
 
-    /// The largest body of an answer, in bytes.
+    /// The largest body of an answer, in bytes. The headers are not part of it; the HTTP client itself takes at most a
+    /// few hundred kilobytes of them.
     #[must_use]
     pub fn max_body(mut self, bytes: usize) -> Self {
         self.max_body = bytes;
@@ -166,7 +167,8 @@ impl GuardErrorKind {
 pub struct GuardError {
     /// What went wrong.
     pub kind: GuardErrorKind,
-    /// The host it went wrong at, which after a redirect is not the one asked for. Empty for what is not a URL.
+    /// The host it went wrong at, which after a redirect is not the one asked for. Empty for what is not a URL or is
+    /// too long.
     pub host: String,
     /// The error of the client, stripped of its URL.
     #[source]
@@ -180,6 +182,12 @@ impl GuardError {
             host: host.into(),
             source: None,
         }
+    }
+
+    fn record(&self, span: &Span) {
+        span.record("host", self.host.as_str());
+        span.record("outcome", self.kind.as_str());
+        span.in_scope(|| warn!(kind = self.kind.as_str(), "guarded request failed"));
     }
 
     fn client(url: &Url, source: reqwest::Error) -> Self {
@@ -207,7 +215,7 @@ pub struct GuardResponse {
     pub url: Url,
     /// The headers of the answer.
     pub headers: HeaderMap,
-    /// The body as it was sent. No compression is asked for.
+    /// The body as it was sent: no compression is asked for or undone.
     pub body: Bytes,
 }
 
@@ -309,6 +317,14 @@ impl Guard {
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
             .redirect(redirect::Policy::none())
             .no_proxy()
+            // Another crate of the host may have switched these on.
+            .no_gzip()
+            .no_brotli()
+            .no_zstd()
+            .no_deflate()
+            // The hosts are not ours, so there may be any number of them.
+            .pool_idle_timeout(Duration::from_secs(10))
+            .pool_max_idle_per_host(2)
             .dns_resolver(Arc::new(net))
             .build()
             .map_err(|source| EgressError::ClientBuild {
@@ -343,6 +359,19 @@ impl Guard {
     /// The refusals of [`GuardErrorKind`], [`GuardErrorKind::Network`] for a name that does not resolve and
     /// [`GuardErrorKind::Timeout`].
     pub async fn check(&self, url: &str) -> Result<Url, GuardError> {
+        let span = span("check");
+        let answer = self.look_up(url).instrument(span.clone()).await;
+        match &answer {
+            Ok(url) => {
+                span.record("host", host(url));
+                span.record("outcome", "ok");
+            }
+            Err(e) => e.record(&span),
+        }
+        answer
+    }
+
+    async fn look_up(&self, url: &str) -> Result<Url, GuardError> {
         let url = self.checked(Url::parse(url))?;
         let name = host(&url).to_owned();
         // The form of an address is checked already, and a resolver need not know one in brackets.
@@ -361,14 +390,14 @@ impl Guard {
     /// Everything that can be told from the text of a URL.
     fn checked<E>(&self, url: Result<Url, E>) -> Result<Url, GuardError> {
         let url = url.map_err(|_| GuardError::new(GuardErrorKind::InvalidUrl, ""))?;
+        if url.as_str().len() > MAX_URL {
+            return Err(GuardError::new(GuardErrorKind::InvalidUrl, ""));
+        }
         let name = host(&url);
         let port = url.port_or_known_default().unwrap_or_default();
         let kind = if url.scheme() != self.net.scheme {
             GuardErrorKind::NotHttps
-        } else if url.as_str().len() > MAX_URL
-            || !url.username().is_empty()
-            || url.password().is_some()
-        {
+        } else if !url.username().is_empty() || url.password().is_some() {
             GuardErrorKind::InvalidUrl
         } else if !host_may_be_public(&url) {
             GuardErrorKind::NotPublic
@@ -379,6 +408,18 @@ impl Guard {
         };
         Err(GuardError::new(kind, name))
     }
+}
+
+fn span(method: &str) -> Span {
+    info_span!(
+        "egress.guard",
+        method,
+        host = field::Empty,
+        redirects = field::Empty,
+        status = field::Empty,
+        latency_ms = field::Empty,
+        outcome = field::Empty,
+    )
 }
 
 fn host(url: &Url) -> &str {
@@ -447,40 +488,33 @@ impl GuardRequest {
     ///
     /// Every [`GuardErrorKind`]. An error status is not an error.
     pub async fn send(self) -> Result<GuardResponse, GuardError> {
-        let url = self.guard.checked(Url::parse(&self.url))?;
-        let span = info_span!(
-            "egress.guard",
-            host = %host(&url),
-            method = %self.method,
-            redirects = field::Empty,
-            status = field::Empty,
-            latency_ms = field::Empty,
-            outcome = field::Empty,
-        );
-        let first = host(&url).to_owned();
+        let span = span(self.method.as_str());
         let started = Instant::now();
         let limit = self.timeout;
-        let answer = timeout(limit, self.follow(url).instrument(span.clone()))
+        let mut at = String::new();
+        let answer = timeout(limit, self.follow(&mut at).instrument(span.clone()))
             .await
-            .unwrap_or_else(|_| Err(GuardError::new(GuardErrorKind::Timeout, first)));
+            .unwrap_or_else(|_| Err(GuardError::new(GuardErrorKind::Timeout, at)));
         span.record("latency_ms", started.elapsed().as_millis() as u64);
         match &answer {
             Ok(a) => {
+                span.record("host", host(&a.url));
                 span.record("status", a.status.as_u16());
                 span.record("outcome", "ok");
             }
-            Err(e) => {
-                span.record("outcome", e.kind.as_str());
-            }
+            Err(e) => e.record(&span),
         }
         answer
     }
 
-    async fn follow(mut self, mut url: Url) -> Result<GuardResponse, GuardError> {
+    /// `at` is the host being asked, for whoever stops waiting.
+    async fn follow(mut self, at: &mut String) -> Result<GuardResponse, GuardError> {
+        let mut url = self.guard.checked(Url::parse(&self.url))?;
         let may_follow = self.guard.policy.max_redirects > 0
             && matches!(self.method, Method::GET | Method::HEAD);
         let mut redirects = 0;
         loop {
+            host(&url).clone_into(at);
             let mut request = self
                 .guard
                 .client
@@ -561,6 +595,7 @@ mod tests {
                     "gone.example" => Err(io::Error::other("no such name")),
                     "empty.example" => Ok(vec![]),
                     "private.example" => Ok(vec![at("10.0.0.7")]),
+                    "slow.example" => std::future::pending().await,
                     "rebind.example" => Ok(vec![at("127.0.0.1"), at("10.0.0.7")]),
                     _ => Ok(vec![at("127.0.0.1")]),
                 }
@@ -620,7 +655,7 @@ mod tests {
         let none: [&str; 0] = [];
         let policy = GuardPolicy::hosts(none).unwrap();
         local(
-            ["a.example", "b.example", "private.example"]
+            ["a.example", "b.example", "private.example", "slow.example"]
                 .iter()
                 .fold(policy, |p, h| p.origin(h, port).unwrap()),
         )
@@ -678,6 +713,8 @@ mod tests {
         }
         let long = format!("https://media.example/{}", "a".repeat(MAX_URL));
         assert_eq!(kind(&long), Some(InvalidUrl));
+        let long = Url::parse(&format!("https://{}example/", "a.".repeat(MAX_URL)));
+        assert_eq!(g.checked(long).unwrap_err().host, "");
     }
 
     #[test]
@@ -705,6 +742,7 @@ mod tests {
 
     #[tokio::test]
     async fn redirects_are_followed_within_the_policy() {
+        static PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
         let (port, heads) = serve(|path| match path {
             "/1" => to("/2"),
             "/2" => to("/3"),
@@ -713,10 +751,14 @@ mod tests {
             "/out" => to("http://c.example/"),
             "/file" => to("file:///etc/passwd"),
             "/private" => to("http://10.0.0.7/"),
+            "/resolves" => to(&format!("//private.example:{}/", PORT.get().unwrap())),
+            "/slow" => to(&format!("//slow.example:{}/", PORT.get().unwrap())),
+            "/user" => to(&format!("//k3y@b.example:{}/", PORT.get().unwrap())),
             "/bare" => reply("302 Found", "", "no address"),
             _ => reply("404 Not Found", "x-kind: end\r\n", "done"),
         })
         .await;
+        PORT.set(port).unwrap();
         let g = listed(port);
         let at = |path: &str| format!("http://a.example:{port}{path}");
 
@@ -731,7 +773,15 @@ mod tests {
         assert_eq!(get(&g, &at("/out")).await.unwrap_err(), HostNotAllowed);
         assert_eq!(get(&g, &at("/file")).await.unwrap_err(), NotHttps);
         assert_eq!(get(&g, &at("/private")).await.unwrap_err(), NotPublic);
+        assert_eq!(get(&g, &at("/resolves")).await.unwrap_err(), NotPublic);
+        assert_eq!(get(&g, &at("/user")).await.unwrap_err(), InvalidUrl);
         assert_eq!(get(&g, &at("/bare")).await.unwrap().status, 302);
+
+        // One time for all of it, and the host that took it.
+        let slow = g.request(Method::GET, &at("/slow"));
+        let e = slow.timeout(Duration::from_millis(200)).send().await;
+        let e = e.unwrap_err();
+        assert_eq!((e.kind, &e.host[..]), (Timeout, "slow.example"));
 
         // Another method, or a policy without redirects: the redirect is the answer.
         let posted = g.request(Method::POST, &at("/1")).send().await.unwrap();
@@ -742,13 +792,20 @@ mod tests {
 
     #[tokio::test]
     async fn what_is_sent_stays_with_the_first_origin() {
+        static BACK: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         let (port, heads) = serve(|path| match path {
             "/same" => to("/same2"),
-            _ => reply("200 OK", "", ""),
+            "/same2" => reply("200 OK", "", ""),
+            _ => to(BACK.get().unwrap()),
         })
         .await;
         let next = format!("http://b.example:{port}/x");
-        let (from, other) = serve(move |_| to(&next)).await;
+        let (from, other) = serve(move |path| match path {
+            "/" => to(&next),
+            _ => reply("200 OK", "", ""),
+        })
+        .await;
+        BACK.set(format!("http://a.example:{from}/again")).unwrap();
         let none: [&str; 0] = [];
         let g = local(
             GuardPolicy::hosts(none)
@@ -771,6 +828,7 @@ mod tests {
         send(format!("http://a.example:{from}/")).await.unwrap();
         let other = other.lock().unwrap();
         assert!(other[0].contains("bearer k3y"));
+        assert!(other[1].starts_with("get /again") && !other[1].contains("k3y"));
         let heads = heads.lock().unwrap();
         assert_eq!(heads.len(), 3);
         assert!(heads[0].contains("bearer k3y") && heads[1].contains("bearer k3y"));
@@ -809,9 +867,11 @@ mod tests {
         let (port, _) = serve(|path| match path {
             "/exact" => reply("200 OK", "", "12345678"),
             "/declared" => "HTTP/1.1 200 OK\r\ncontent-length: 9\r\nx-hang: 1\r\n\r\n".into(),
+            "/long" => "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 9\r\n\r\n".into(),
             "/hidden" => "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n123456789".into(),
             "/stalled" => "HTTP/1.1 200 OK\r\ncontent-length: 8\r\nx-hang: 1\r\n\r\n123".into(),
             "/broken" => "HTTP/1.1 200 OK\r\ncontent-length: 8\r\n\r\n123".into(),
+            "/early" => "HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\n\r\n".into(),
             "/junk" => "junk\r\n\r\n".into(),
             _ => String::new(),
         })
@@ -834,6 +894,11 @@ mod tests {
         ] {
             assert_eq!(get(&g, &at(path)).await.unwrap_err(), want, "{path}");
         }
+        // Nobody asked to switch protocols: an answer like any other, without a body.
+        let early = get(&g, &at("/early")).await.unwrap();
+        assert_eq!((early.status.as_u16(), early.body.len()), (101, 0));
+        let head = g.request(Method::HEAD, &at("/long")).send().await;
+        assert_eq!(head.unwrap().body.len(), 0);
         // One request can lower the limits but not raise them.
         let lower = g.request(Method::GET, &at("/exact")).max_body(7).send();
         assert_eq!(lower.await.unwrap_err().kind, TooLarge);

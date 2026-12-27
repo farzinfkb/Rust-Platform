@@ -15,7 +15,7 @@ bytes = "1"
 serde.workspace = true
 subtle = "2.6"
 thiserror = "2"
-tokio = { workspace = true, features = ["net", "rt", "time"] }
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
 tracing.workspace = true
 zeroize = "1"
 

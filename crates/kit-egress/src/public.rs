@@ -13,6 +13,7 @@ use reqwest::{
     Url,
     dns::{Addrs, Name, Resolve, Resolving},
 };
+use tokio::sync::Semaphore;
 
 /// Whether `ip` is a globally routable unicast address. Addresses that embed an IPv4 one (mapped,
 /// NAT64, 6to4) are judged by it.
@@ -74,9 +75,9 @@ pub(crate) fn host_may_be_public(url: &Url) -> bool {
             .any(|s| host.ends_with(s))
 }
 
-/// The name resolves, but to no public address: a refusal, not a network failure.
+/// The addresses of a name are not ones to connect to: a refusal, not a network failure.
 #[derive(Debug, thiserror::Error)]
-#[error("the host has no public address")]
+#[error("the host is not public")]
 pub(crate) struct NotPublic;
 
 /// Whether [`NotPublic`] is what stopped the request that failed with `err`.
@@ -88,11 +89,23 @@ pub(crate) fn is_not_public(err: &(dyn Error + 'static)) -> bool {
 pub(crate) type Lookup =
     fn(String) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>>;
 
+/// Names looked up at the same time for requests to addresses that others choose. The system's resolver cannot be
+/// stopped, so without a limit names that never answer would take every blocking thread of the process.
+static LOOKUPS: Semaphore = Semaphore::const_new(64);
+
 /// The operating system's resolver.
 pub(crate) fn system_lookup(
     name: String,
 ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>> {
-    Box::pin(async move { Ok(tokio::net::lookup_host((name, 0)).await?.collect()) })
+    Box::pin(async move {
+        let permit = LOOKUPS.acquire().await.map_err(io::Error::other)?;
+        // A task of its own: the place is taken until the thread is free, also when nobody waits any more.
+        tokio::spawn(async move {
+            let _permit = permit;
+            Ok(tokio::net::lookup_host((name, 0)).await?.collect())
+        })
+        .await?
+    })
 }
 
 /// Resolves a name and keeps only its public addresses. Used by the client that connects, so a

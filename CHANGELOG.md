@@ -9,7 +9,13 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 
 - `Guard` asks for a URL that a user or a third party chose: `https` only, a list of hosts or any public one, every address of
   the name public, redirects checked one by one, one limit for the time and one for the body. `Guard::check` tells whether an
-  address may be stored. `Egress` and `public_only` are unchanged.
+  address may be stored. `Egress` is unchanged.
+
+**Better:**
+
+- `mod-wallet`: the export of every wallet bounds the transactions by the range too, and its count does not read them. For one
+  day out of a thousand in a ledger of a million movements, the rows take 3.6 ms instead of 15 and the count 1.2 ms instead of 7.4.
+- `kit-egress`: at most 64 names are looked up at the same time behind `public_only`.
 
 ## v0.7.0 — 2026-12-28
 
