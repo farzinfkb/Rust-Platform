@@ -1,0 +1,39 @@
+[package]
+name = "mod-wallet"
+description = "Double-entry wallet ledger: immutable entries, row-locked balances, idempotent movements"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+testing = ["kit-db/testing"]
+
+[dependencies]
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
+schemars = { version = "1.2", features = ["uuid1", "chrono04"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+kit-api = { path = "../kit-api" }
+kit-db = { path = "../kit-db" }
+kit-http = { path = "../kit-http" }
+kit-money = { path = "../kit-money" }
+ports = { path = "../ports" }
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+
+[dev-dependencies]
+kit-db = { path = "../kit-db", features = ["testing"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

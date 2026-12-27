@@ -13,7 +13,8 @@ pub enum WalletError {
         /// The balance at the time of the refusal.
         balance: Money,
     },
-    /// Amount not positive or currency not supported.
+    /// Amount not positive, currency not supported, or an idempotency key that is malformed
+    /// (`idempotency_key`) or was used for another movement (`idempotency_mismatch`).
     Invalid(&'static str),
     /// Infrastructure failure.
     Port(PortError),
@@ -40,11 +41,12 @@ pub struct Movement {
     pub subject: Subject,
     /// Staff user for manual movements.
     pub actor: Option<Uuid>,
-    /// Required for manual adjustments; shown to operators.
+    /// Required for manual adjustments. Shown to operators and to the customer, and never erased: no
+    /// internal notes and no personal data.
     pub reason: Option<String>,
     /// The same key moves money once; a repeated call returns the id of the first transaction. The keys
-    /// of all callers and users share one space, and a repeated key is not compared with the first
-    /// movement: start it with its source (`payment:<id>:wallet`) and never use it for anything else.
+    /// of all callers and users share one space: start it with its source (`payment:<id>:wallet`). A key
+    /// that comes back with another wallet, amount, kind or subject is refused.
     pub idempotency_key: String,
 }
 
@@ -191,8 +193,8 @@ pub trait CreditLinePort: Send + Sync {
         reason: &str,
     ) -> Result<CreditChange, CreditError>;
 
-    /// Freezes or unfreezes the limit (suspended resellers cannot spend credit). Idempotent;
-    /// a wallet without an account has nothing to freeze.
+    /// Freezes or unfreezes the limit (suspended resellers cannot spend credit). Idempotent.
+    /// Freezing also holds for a wallet that has no account yet: a limit set later stays frozen.
     async fn set_frozen(
         &self,
         conn: &mut PgConnection,
