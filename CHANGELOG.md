@@ -11,11 +11,18 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
   the name public, redirects checked one by one, one limit for the time and one for the body. `Guard::check` tells whether an
   address may be stored. `Egress` is unchanged.
 
+**New in `mod-auth`:**
+
+- `staff_credentials_changed_at` tells when the password, the authenticator or the e-mail of a staff account last changed, for a
+  host whose links must not outlive a new password. What makes a link too old for `open_staff_session` is the same as before.
+
 **Better:**
 
 - `mod-wallet`: the export of every wallet bounds the transactions by the range too, and its count does not read them. For one
   day out of a thousand in a ledger of a million movements, the rows take 3.6 ms instead of 15 and the count 1.2 ms instead of 7.4.
 - `kit-egress`: at most 64 names are looked up at the same time behind `public_only`.
+
+**Migrations:** `auth` 34; it takes the time of earlier new passwords from the audit log.
 
 ## v0.7.0 — 2026-12-28
 

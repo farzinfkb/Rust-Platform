@@ -188,6 +188,36 @@ async fn open_session(
     })
 }
 
+/// When the password, the authenticator or the e-mail of `staff` was last replaced, by the person, a colleague or the
+/// CLI; `None` when none of them was, or for an account without staff credentials. Passkeys do not count.
+///
+/// For a host whose links must not outlive a new password: [`open_staff_session`] refuses a link from before a new
+/// authenticator or e-mail, but not one from before a new password. A link holds only when its time, taken from
+/// [`lock_open_staff_session`](crate::lock_open_staff_session), is later than this one; an equal time is too old. This time
+/// commits with the change itself, so it is there also when the event about the change could not be queued.
+///
+/// Ask after [`open_staff_session`] or [`open_staff_sign_in`] in the same transaction: the account is locked then, and no
+/// change can slip in between. Roll that transaction back when the link is too old, or the session stays.
+///
+/// A new authenticator or e-mail counts from v0.5.1 on, and a new password as far back as the audit log goes. While
+/// a version before this function still runs beside this one, the new passwords it sets have no time.
+///
+/// # Errors
+/// 500 when the database fails.
+pub async fn staff_credentials_changed_at(
+    conn: &mut PgConnection,
+    staff: Uuid,
+) -> Result<Option<DateTime<Utc>>, ApiError> {
+    let changed: Option<Option<DateTime<Utc>>> = kit_db::sqlx::query_scalar(
+        "SELECT GREATEST(password_changed_at, recovered_at) FROM auth.staff_credentials WHERE user_id = $1",
+    )
+    .bind(staff)
+    .fetch_optional(conn)
+    .await
+    .map_err(db_err)?;
+    Ok(changed.flatten())
+}
+
 /// Ends the sessions of `staff` that began with this `method` of the host, by [`open_staff_session`] or
 /// [`open_staff_sign_in`], and its sign-ins that still wait for a second factor. Returns how many sessions ended. Other
 /// sessions and the API tokens stay. Call it in the transaction that removes the link, after the link's row is

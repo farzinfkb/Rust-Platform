@@ -289,7 +289,8 @@ pub(crate) async fn replace(
 ) -> Result<u64, ApiError> {
     kit_db::sqlx::query(
         "UPDATE auth.staff_credentials SET password_hash = $2, failed_count = 0,
-                locked_until = NULL, updated_at = now() WHERE user_id = $1",
+                locked_until = NULL, updated_at = now(), password_changed_at = clock_timestamp()
+          WHERE user_id = $1",
     )
     .bind(user)
     .bind(password_hash)

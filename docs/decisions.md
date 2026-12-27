@@ -351,3 +351,9 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - What a caller sends belongs to the first origin. A redirect to another one gets no header and no body, and the way back
   does not bring them back. A host that needs a key on the second origin asks for it itself.
 - An error status is an answer. What counts as media, or as a delivered webhook, is a question for the host.
+
+## 31. The time of a new staff password (2026-12-28)
+
+- §26 stays: a new password leaves the links of a host alone. A host that wants it otherwise compares the time of its link with
+  `staff_credentials_changed_at`, which counts a new password too.
+- The events stay aside (§25). A host that must not miss a change reads the time, which commits with the change.

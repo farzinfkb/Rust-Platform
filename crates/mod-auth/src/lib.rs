@@ -89,6 +89,7 @@ pub use session::{CSRF_COOKIE, SESSION_COOKIE, SessionInfo, csrf_layer, session_
 pub use staff::{SECOND_FACTOR_LOCKED, StaffCreated, create_staff};
 pub use staff_first_factor::{
     StaffSession, end_staff_sessions, open_staff_session, open_staff_sign_in,
+    staff_credentials_changed_at,
 };
 pub use staff_link::{OpenStaffSession, confirm_staff_password, lock_open_staff_session};
 pub use staff_password::{
@@ -281,6 +282,11 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             version: 33,
             name: "sign_in_method",
             sql: include_str!("../migrations/0033_sign_in_method.sql"),
+        },
+        Migration {
+            version: 34,
+            name: "staff_password_changed",
+            sql: include_str!("../migrations/0034_staff_password_changed.sql"),
         },
     ],
     // New databases get today's schema with only the module's own roles (owner, customer).

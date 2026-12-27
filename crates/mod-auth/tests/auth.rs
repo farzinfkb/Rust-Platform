@@ -4373,6 +4373,88 @@ async fn a_recovery_waits_for_a_link_and_then_makes_it_too_old() {
     assert!(old);
 }
 
+#[tokio::test]
+async fn every_change_of_staff_credentials_has_its_time_also_without_a_queue() {
+    let e = env().await;
+    let (mut c, staff) = staff_client(&e).await;
+    let id = staff.user_id;
+    let pool = e.auth.db().pool();
+    let changed = async |id| {
+        let mut conn = pool.acquire().await.expect("connection");
+        mod_auth::staff_credentials_changed_at(&mut conn, id)
+            .await
+            .expect("time")
+    };
+    assert_eq!(changed(id).await, None);
+    assert_eq!(changed(kit_db::Uuid::now_v7()).await, None);
+    let token = mailed_token(&e, id).await;
+    let session = session_info(&e, id).await;
+    let mut tx = pool.begin().await.expect("begin");
+    let link = mod_auth::lock_open_staff_session(&e.auth, &mut tx, id, session.id)
+        .await
+        .expect("open");
+    tx.commit().await.expect("commit");
+
+    // No event can be queued from here on; the time does not depend on one.
+    kit_db::sqlx::query("ALTER TABLE kit_jobs.jobs RENAME TO jobs_gone")
+        .execute(pool)
+        .await
+        .expect("break the queue");
+    let (st, _) = reset(&e, &mut c, &token, NEW_PASSWORD).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let by_mail = changed(id).await.expect("a new password by mail");
+    assert!(by_mail > link.now, "the link is too old");
+    mod_auth::set_staff_password(&e.auth, "boss@example.com", "correct horse battery")
+        .await
+        .expect("password");
+    let by_cli = changed(id).await.expect("a new password by the CLI");
+    assert!(by_cli > by_mail);
+    mod_auth::reset_staff_totp(&e.auth, "boss@example.com")
+        .await
+        .expect("totp");
+    let by_totp = changed(id).await.expect("a new authenticator");
+    assert!(by_totp > by_cli);
+    kit_db::sqlx::query("ALTER TABLE kit_jobs.jobs_gone RENAME TO jobs")
+        .execute(pool)
+        .await
+        .expect("mend the queue");
+    mod_auth::change_staff_email(&e.auth, "boss@example.com", "new@example.com")
+        .await
+        .expect("e-mail");
+    assert!(changed(id).await.expect("a new e-mail") > by_totp);
+}
+
+#[tokio::test]
+async fn new_passwords_from_before_their_time_was_kept_come_from_the_audit_log() {
+    let e = env().await;
+    let (_, staff) = staff_client(&e).await;
+    let pool = e.auth.db().pool();
+    mod_auth::set_staff_password(&e.auth, "boss@example.com", "correct horse battery")
+        .await
+        .expect("password");
+    let mut tx = pool.begin().await.expect("begin");
+    for sql in [
+        "SET LOCAL search_path TO auth",
+        "ALTER TABLE staff_credentials DROP COLUMN password_changed_at",
+        include_str!("../migrations/0034_staff_password_changed.sql"),
+    ] {
+        kit_db::sqlx::raw_sql(sql)
+            .execute(&mut *tx)
+            .await
+            .expect("migrate again");
+    }
+    let changed = mod_auth::staff_credentials_changed_at(&mut tx, staff.user_id)
+        .await
+        .expect("time");
+    let audited: chrono::DateTime<chrono::Utc> = kit_db::sqlx::query_scalar(
+        "SELECT created_at FROM auth.admin_audit WHERE action = 'staff.password_set'",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .expect("audit");
+    assert_eq!(changed, Some(audited));
+}
+
 async fn forgot(e: &Env, c: &mut Client, email: &str) -> StatusCode {
     let body = json!({"email": email});
     c.call(&e.app, "POST", FORGOT, Some(body)).await.0
