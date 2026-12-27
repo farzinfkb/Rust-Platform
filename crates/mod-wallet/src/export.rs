@@ -24,16 +24,16 @@ use crate::{
 /// (exports carry no contact data). `actor_id` is the staff user of a manual movement.
 const HEADER: &str = "id,created_at,user_id,kind,amount,currency,balance_after,subject_kind,subject_id,actor_id,reason";
 
-/// The two statements are static strings (no SQL is built from input): the same text for one
-/// user (`$1` = the owner, uses the account index) and for every user account (`$1` is NULL).
+/// The statements are static strings (no SQL is built from input): `$1` is the owner for one user
+/// (uses the account index) and NULL for every user account.
 macro_rules! ledger_sql {
-    ($filter:literal, $head:literal, $tail:literal) => {
+    ($head:literal, $join:literal, $filter:literal, $tail:literal) => {
         concat!(
             $head,
             " FROM wallet.entries e
-               JOIN wallet.accounts a ON a.id = e.account_id
-               JOIN wallet.transactions t ON t.id = e.transaction_id
-              WHERE a.kind = 'user' AND ",
+               JOIN wallet.accounts a ON a.id = e.account_id ",
+            $join,
+            " WHERE a.kind = 'user' AND ",
             $filter,
             " AND e.created_at >= $2 AND e.created_at < $3 ",
             $tail
@@ -41,28 +41,31 @@ macro_rules! ledger_sql {
     };
 }
 
-const ONE_FILTER_COUNT: &str = ledger_sql!(
-    "a.owner_id = $1",
-    "SELECT count(*) FROM (SELECT 1",
-    "LIMIT $4) x"
-);
-const ALL_FILTER_COUNT: &str = ledger_sql!(
-    "$1::uuid IS NULL",
-    "SELECT count(*) FROM (SELECT 1",
-    "LIMIT $4) x"
-);
-const ONE_ROWS: &str = ledger_sql!(
-    "a.owner_id = $1",
-    "SELECT e.id, e.created_at, a.owner_id, t.kind, e.amount, e.currency, e.balance_after,
-                t.subject_kind, t.subject_id, t.actor, t.reason",
-    "ORDER BY e.created_at DESC, e.id DESC LIMIT $4"
-);
-const ALL_ROWS: &str = ledger_sql!(
-    "$1::uuid IS NULL",
-    "SELECT e.id, e.created_at, a.owner_id, t.kind, e.amount, e.currency, e.balance_after,
-                t.subject_kind, t.subject_id, t.actor, t.reason",
-    "ORDER BY e.created_at DESC, e.id DESC LIMIT $4"
-);
+/// Every entry has its transaction, so a count need not look for it.
+macro_rules! count_sql {
+    ($filter:literal) => {
+        ledger_sql!("SELECT count(*) FROM (SELECT 1", "", $filter, "LIMIT $4) x")
+    };
+}
+
+macro_rules! rows_sql {
+    ($filter:literal) => {
+        ledger_sql!(
+            "SELECT e.id, e.created_at, a.owner_id, t.kind, e.amount, e.currency, e.balance_after,
+                    t.subject_kind, t.subject_id, t.actor, t.reason",
+            "JOIN wallet.transactions t ON t.id = e.transaction_id",
+            $filter,
+            "ORDER BY e.created_at DESC, e.id DESC LIMIT $4"
+        )
+    };
+}
+
+const ONE_COUNT: &str = count_sql!("a.owner_id = $1");
+const ALL_COUNT: &str = count_sql!("$1::uuid IS NULL");
+const ONE_ROWS: &str = rows_sql!("a.owner_id = $1");
+/// An entry carries the time of its transaction (see [`crate::ledger::post`]), so the range holds for
+/// both; said for both, neither table is read from end to end.
+const ALL_ROWS: &str = rows_sql!("$1::uuid IS NULL AND t.created_at >= $2 AND t.created_at < $3");
 
 pub(crate) fn too_large() -> ApiError {
     ApiError::new(
@@ -123,9 +126,9 @@ async fn export(
     let range = export_range(w, q).await?;
     let slot = slot(&w.staff_exports, "Too many exports are running")?;
     let (count_sql, rows_sql) = if scope.is_some() {
-        (ONE_FILTER_COUNT, ONE_ROWS)
+        (ONE_COUNT, ONE_ROWS)
     } else {
-        (ALL_FILTER_COUNT, ALL_ROWS)
+        (ALL_COUNT, ALL_ROWS)
     };
     // A range that would not fit is refused before streaming: a silently cut ledger is worse
     // than an error (the staff narrow the range and export in parts).

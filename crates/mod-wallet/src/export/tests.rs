@@ -1,7 +1,7 @@
 use crate::csv::CsvLine;
-use kit_db::Uuid;
+use kit_db::{Uuid, sqlx, testing::TestDb};
 
-use super::{Row, write_line};
+use super::{ALL_ROWS, Row, write_line};
 
 /// The bytes of the staff ledger export.
 #[test]
@@ -37,4 +37,57 @@ fn a_ledger_line_is_written_exactly() {
         line.as_row()[0],
         format!("{id},2026-12-13T09:30:00Z,{id},topup,500000,IRR,,payment,{id},{id},")
     );
+}
+
+/// A day of a long ledger is found through the range in both tables.
+#[tokio::test]
+async fn a_short_range_of_every_wallet_reads_no_table_from_end_to_end() {
+    let t = TestDb::new(&[&crate::MIGRATIONS]).await;
+    let mut tx = t.db().pool().begin().await.expect("begin");
+    for seed in [
+        "INSERT INTO wallet.accounts (id, owner_id, kind, currency)
+         SELECT gen_random_uuid(), gen_random_uuid(), 'user', 'IRR' FROM generate_series(1, 2)",
+        "INSERT INTO wallet.transactions (id, kind, subject_kind, subject_id, idempotency_key, created_at)
+         SELECT gen_random_uuid(), 'transfer', 'test', gen_random_uuid(), 'seed:' || g,
+                '2026-01-01Z'::timestamptz + g * interval '15 minutes'
+           FROM generate_series(1, 20000) g",
+        "INSERT INTO wallet.entries (id, transaction_id, account_id, amount, currency, created_at)
+         SELECT gen_random_uuid(), t.id, a.id, a.amount, 'IRR', t.created_at
+           FROM wallet.transactions t
+          CROSS JOIN (SELECT id, 2 * row_number() OVER () - 3 AS amount FROM wallet.accounts) a",
+    ] {
+        sqlx::query(seed).execute(&mut *tx).await.expect("seed");
+    }
+    tx.commit().await.expect("commit");
+    for table in [
+        "ANALYZE wallet.transactions",
+        "ANALYZE wallet.entries",
+        "ANALYZE wallet.accounts",
+    ] {
+        sqlx::query(table)
+            .execute(t.db().pool())
+            .await
+            .expect("analyze");
+    }
+    let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN {ALL_ROWS}")))
+        .bind(None::<Uuid>)
+        .bind(
+            "2026-02-01T00:00:00Z"
+                .parse::<super::DateTime<super::Utc>>()
+                .expect("from"),
+        )
+        .bind(
+            "2026-02-02T00:00:00Z"
+                .parse::<super::DateTime<super::Utc>>()
+                .expect("to"),
+        )
+        .bind(50_001_i64)
+        .fetch_all(t.db().pool())
+        .await
+        .expect("plan");
+    let plan = plan.join("\n");
+    for table in ["transactions", "entries"] {
+        assert!(!plan.contains(&format!("Seq Scan on {table}")), "{plan}");
+    }
+    t.cleanup().await;
 }
