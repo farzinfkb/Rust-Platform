@@ -399,3 +399,10 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   sweep, from ever running.
 - The job of a sweep succeeds also when a source fails. The next tick is the retry, and a source that is broken for a day
   must not leave thousands of dead jobs.
+
+## 35. Schedules stay in the code (2026-12-28)
+
+- There is no table of schedules and nothing that installs or repairs them. A scheduler computes its ticks from the clock, so a
+  database that is restored or emptied has them again at once, and a changed interval holds from the next start.
+- A module offers its tasks as a function that takes the `Scheduler` and returns it, so there is no trait for that.
+- `catch_up` looks into the archive as well, since archiving a job frees its key. Only tasks that ask for it pay for that.

@@ -38,6 +38,9 @@ struct Task {
     queue: String,
     payload: Value,
     max_attempts: i32,
+    priority: i16,
+    /// How long ago a missed tick may be and still run.
+    catch_up: Option<Duration>,
     schedule: Schedule,
     /// Earlier tasks with the same kind.
     nth: usize,
@@ -59,6 +62,20 @@ impl Task {
                 Utc.timestamp_millis_opt(next).single()
             }
         }
+    }
+
+    /// The tick that a process which starts at `now` has to make up for, if it is recent enough.
+    fn missed_by(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let within = chrono::Duration::from_std(self.catch_up?).unwrap_or(chrono::Duration::MAX);
+        let last = match &self.schedule {
+            Schedule::Cron(c) => c.find_previous_occurrence(&now, true).ok()?,
+            Schedule::Every(d) => {
+                let step = i64::try_from(d.as_millis()).ok()?.max(1);
+                let tick = now.timestamp_millis().div_euclid(step) * step;
+                Utc.timestamp_millis_opt(tick).single()?
+            }
+        };
+        (now - last <= within).then_some(last)
     }
 
     /// The latest tick due by `now`, starting from the due tick `at`.
@@ -109,9 +126,9 @@ impl Slot {
 /// task of the same kind adds its position among them (`:1`, `:2`, …), so register the tasks in
 /// the same order everywhere.
 ///
-/// Missed ticks (all instances down) are not back-filled. A tick whose enqueue fails (database
-/// unreachable) is tried again every 2 seconds until it succeeds or the task's next tick is due,
-/// which then takes its place.
+/// Missed ticks (all instances down) are not back-filled, except the last one of a task with
+/// [`Scheduler::catch_up`]. A tick whose enqueue fails (database unreachable) is tried again every
+/// 2 seconds until it succeeds or the task's next tick is due, which then takes its place.
 pub struct Scheduler {
     pool: PgPool,
     tasks: Vec<Task>,
@@ -119,7 +136,7 @@ pub struct Scheduler {
 
 impl Scheduler {
     /// A scheduler with no tasks. Ticks are enqueued on the default queue with the default attempt
-    /// limit, unless [`Scheduler::max_attempts`] sets another.
+    /// limit and priority, unless the methods for the task added last set others.
     pub fn new(pool: PgPool) -> Self {
         Self {
             pool,
@@ -160,6 +177,8 @@ impl Scheduler {
             queue: crate::job::DEFAULT_QUEUE.to_owned(),
             payload,
             max_attempts: crate::job::DEFAULT_MAX_ATTEMPTS,
+            priority: crate::job::DEFAULT_PRIORITY,
+            catch_up: None,
             schedule: Schedule::Cron(Box::new(cron)),
         };
         if task.next_after(Utc::now()).is_none() {
@@ -199,6 +218,8 @@ impl Scheduler {
             queue: crate::job::DEFAULT_QUEUE.to_owned(),
             payload,
             max_attempts: crate::job::DEFAULT_MAX_ATTEMPTS,
+            priority: crate::job::DEFAULT_PRIORITY,
+            catch_up: None,
             schedule: Schedule::Every(interval),
         };
         if task.next_after(Utc::now()).is_none() {
@@ -220,9 +241,46 @@ impl Scheduler {
     /// # Ok(tasks) }
     /// ```
     #[must_use]
-    pub fn max_attempts(mut self, n: i32) -> Self {
+    pub fn max_attempts(self, n: i32) -> Self {
+        self.set_last(|task| task.max_attempts = n.max(1))
+    }
+
+    /// Queue for every tick of the task added last; nothing without a task.
+    #[must_use]
+    pub fn queue(self, queue: impl Into<String>) -> Self {
+        self.set_last(|task| task.queue = queue.into())
+    }
+
+    /// [`Job::priority`] for every tick of the task added last; nothing without a task.
+    #[must_use]
+    pub fn priority(self, priority: i16) -> Self {
+        self.set_last(|task| task.priority = priority)
+    }
+
+    /// Makes up for the last tick of the task added last if no process was there to enqueue it and it is no longer ago
+    /// than `within`; nothing without a task. For a rare task: a daily one whose hour falls into a deployment would
+    /// otherwise wait for the next day.
+    ///
+    /// [`Scheduler::run`] does it once, when it starts. It enqueues only that one tick, however many were missed, and not one
+    /// whose job is there or in the archive. A task that is new makes up for a tick before its first start too.
+    ///
+    /// ```
+    /// # fn tasks(pool: sqlx::PgPool) -> Result<kit_jobs::Scheduler, kit_jobs::ScheduleError> {
+    /// use std::time::Duration;
+    ///
+    /// let tasks = kit_jobs::Scheduler::new(pool)
+    ///     .cron("report.daily", "0 4 * * *")?
+    ///     .catch_up(Duration::from_secs(12 * 3600));
+    /// # Ok(tasks) }
+    /// ```
+    #[must_use]
+    pub fn catch_up(self, within: Duration) -> Self {
+        self.set_last(|task| task.catch_up = Some(within))
+    }
+
+    fn set_last(mut self, change: impl FnOnce(&mut Task)) -> Self {
         if let Some(task) = self.tasks.last_mut() {
-            task.max_attempts = n.max(1);
+            change(task);
         }
         self
     }
@@ -247,19 +305,39 @@ impl Scheduler {
         task: &Task,
         scheduled_at: DateTime<Utc>,
     ) -> Result<Option<Uuid>, sqlx::Error> {
+        let tick = scheduled_at.timestamp_millis();
+        let key = match task.nth {
+            0 => format!("sched:{}:{tick}", task.kind),
+            n => format!("sched:{}:{tick}:{n}", task.kind),
+        };
         let job = Job::new(task.kind.clone(), task.payload.clone())
             .queue(task.queue.clone())
             .max_attempts(task.max_attempts)
+            .priority(task.priority)
             .run_at(scheduled_at)
-            .dedupe_key(match task.nth {
-                0 => format!("sched:{}:{}", task.kind, scheduled_at.timestamp_millis()),
-                n => format!(
-                    "sched:{}:{}:{n}",
-                    task.kind,
-                    scheduled_at.timestamp_millis()
-                ),
-            });
-        enqueue(&self.pool, job).await
+            .dedupe_key(key.clone());
+        if task.catch_up.is_none() {
+            return enqueue(&self.pool, job).await;
+        }
+        // An old tick may have run and be archived, which frees its key. Looked up after the insert: a job archived
+        // before that is seen here, and one that is not archived yet still holds the key.
+        let mut tx = self.pool.begin().await?;
+        let id = enqueue(&mut *tx, job).await?;
+        let archived: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM kit_jobs.jobs_archive
+                             WHERE kind = $1 AND created_at > $2 - interval '1 day' AND dedupe_key = $3)",
+        )
+        .bind(&task.kind)
+        .bind(scheduled_at)
+        .bind(&key)
+        .fetch_one(&mut *tx)
+        .await?;
+        if id.is_none() || archived {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        tx.commit().await?;
+        Ok(id)
     }
 
     /// Runs until cancelled: sleeps to each task's next tick and enqueues it.
@@ -267,7 +345,12 @@ impl Scheduler {
         let mut next: Vec<Option<Slot>> = self
             .tasks
             .iter()
-            .map(|t| t.next_after(Utc::now()).map(Slot::new))
+            .map(|t| {
+                let now = Utc::now();
+                t.missed_by(now)
+                    .or_else(|| t.next_after(now))
+                    .map(Slot::new)
+            })
             .collect();
         let mut seen = Utc::now();
         loop {
@@ -351,6 +434,8 @@ mod tests {
             queue: "q".into(),
             payload: Value::Null,
             max_attempts: 1,
+            priority: 0,
+            catch_up: None,
             schedule: Schedule::Every(d),
             nth: 0,
         }
@@ -372,6 +457,24 @@ mod tests {
         // Too many to walk through: ahead instead of a burst.
         let dense = every(Duration::from_secs(1));
         assert_eq!(dense.latest_due(t(1), t(100_000)), t(100_001));
+    }
+
+    #[test]
+    fn only_a_recent_missed_tick_is_made_up_for() {
+        let t = |s| Utc.timestamp_opt(s, 0).single().unwrap_or_default();
+        let mut hourly = every(Duration::from_secs(3600));
+        assert_eq!(hourly.missed_by(t(7300)), None, "not asked for");
+        hourly.catch_up = Some(Duration::from_secs(100));
+        assert_eq!(hourly.missed_by(t(7200)), Some(t(7200)));
+        assert_eq!(hourly.missed_by(t(7300)), Some(t(7200)));
+        assert_eq!(hourly.missed_by(t(7301)), None);
+        // Daily at 04:00.
+        let mut daily = every(Duration::from_secs(1));
+        daily.schedule = Schedule::Cron(Box::new("0 4 * * *".parse().unwrap()));
+        daily.catch_up = Some(Duration::MAX);
+        assert_eq!(daily.missed_by(t(3 * 3600)), Some(t(-20 * 3600)));
+        assert_eq!(daily.missed_by(t(4 * 3600)), Some(t(4 * 3600)));
+        assert_eq!(daily.missed_by(t(90_000)), Some(t(4 * 3600)));
     }
 
     #[test]
