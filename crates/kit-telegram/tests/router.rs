@@ -801,6 +801,16 @@ async fn debug_output_holds_nothing_a_person_wrote() {
     t.cleanup().await;
 }
 
+/// A host's own futures hold this one, so what routing needs must not be in it.
+#[tokio::test]
+async fn dispatching_holds_little_more_than_the_update() {
+    let t = db().await;
+    let r = Router::new(FlowStore::new(t.db().clone()));
+    let held = size_of_val(&r.dispatch_keeping_unhandled(update(json!({"update_id": 1}))));
+    assert!(held <= 3 * size_of::<Update>(), "{held}");
+    t.cleanup().await;
+}
+
 #[tokio::test]
 async fn handler_errors_propagate() {
     let t = db().await;

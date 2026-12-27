@@ -318,8 +318,8 @@ impl Router {
             }
             None => None,
         };
-        // Routed on the heap and before the handler runs: an update is large, and what routing holds of it would
-        // be stack below every handler.
+        // Routed on the heap and before the handler runs: an update is large, and the copies routing makes of it
+        // would be stack below every handler.
         match Box::pin(self.route(update)).await? {
             Route::Run(kind, handler) => {
                 handler.await?;
