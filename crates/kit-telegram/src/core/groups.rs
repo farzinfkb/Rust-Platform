@@ -85,7 +85,7 @@ impl BotIdentity {
             return Some(if user.id == self.id {
                 GroupChange::BotLeft
             } else {
-                GroupChange::MemberLeft(user.clone())
+                GroupChange::MemberLeft(User::clone(user))
             });
         }
         if m.group_chat_created || m.new_chat_members.iter().any(|u| u.id == self.id) {

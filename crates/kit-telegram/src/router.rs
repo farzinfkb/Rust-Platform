@@ -156,6 +156,12 @@ pub enum Unhandled {
     Callback(CallbackQuery),
 }
 
+/// Where an update goes.
+enum Route {
+    Run(Dispatched, BoxFuture),
+    Unhandled(Option<Box<Unhandled>>),
+}
+
 /// Senders share this many locks; two on one lock only wait for each other.
 const TURNS: usize = 256;
 
@@ -290,10 +296,6 @@ impl Router {
         self
     }
 
-    async fn run(h: &Handler, incoming: Incoming) -> Result<(), HandlerError> {
-        h(incoming).await
-    }
-
     /// Runs the handler the update belongs to, when it is the sender's turn, loading the chat's flow first.
     /// The handler's error and flow store errors are returned as is.
     ///
@@ -316,13 +318,26 @@ impl Router {
             }
             None => None,
         };
+        // Routed on the heap and before the handler runs: an update is large, and what routing holds of it would
+        // be stack below every handler.
+        match Box::pin(self.route(update)).await? {
+            Route::Run(kind, handler) => {
+                handler.await?;
+                Ok((kind, None))
+            }
+            Route::Unhandled(left) => Ok((Dispatched::Unhandled, left.map(|u| *u))),
+        }
+    }
+
+    /// The handler of the update, not started yet.
+    async fn route(&self, update: Update) -> Result<Route, HandlerError> {
         let update_id = update.update_id;
         if let Some(q) = update.callback_query {
             let chat_id = q.message.as_ref().map_or(q.from.id, |m| m.chat.id);
             let data = q.data.as_deref().and_then(|d| Callback::decode(d).ok());
             let known = data.and_then(|d| Some((self.callbacks.get(&d.prefix)?, d)));
             let Some((h, data)) = known else {
-                return Ok((Dispatched::Unhandled, Some(Unhandled::Callback(q))));
+                return Ok(Route::Unhandled(Some(Box::new(Unhandled::Callback(q)))));
             };
             let incoming = Incoming {
                 update_id,
@@ -331,12 +346,11 @@ impl Router {
                 flow: self.flows.get(chat_id).await?,
                 event: Event::Callback { query: q, data },
             };
-            Self::run(h, incoming).await?;
-            return Ok((Dispatched::Callback, None));
+            return Ok(Route::Run(Dispatched::Callback, h(incoming)));
         }
         if let Some(m) = update.my_chat_member {
             let Some(h) = &self.member_updated else {
-                return Ok((Dispatched::Unhandled, None));
+                return Ok(Route::Unhandled(None));
             };
             let incoming = Incoming {
                 update_id,
@@ -345,11 +359,10 @@ impl Router {
                 flow: None,
                 event: Event::MemberUpdated(m),
             };
-            Self::run(h, incoming).await?;
-            return Ok((Dispatched::MemberUpdated, None));
+            return Ok(Route::Run(Dispatched::MemberUpdated, h(incoming)));
         }
         let Some(message) = update.message else {
-            return Ok((Dispatched::Unhandled, None));
+            return Ok(Route::Unhandled(None));
         };
         let chat_id = message.chat.id;
         let user = message.from.clone();
@@ -358,10 +371,14 @@ impl Router {
             if let (Some(me), Some(target)) = (&self.bot_username, &target)
                 && !target.eq_ignore_ascii_case(me)
             {
-                return Ok((Dispatched::Unhandled, Some(Unhandled::Message(message))));
+                return Ok(Route::Unhandled(Some(Box::new(Unhandled::Message(
+                    message,
+                )))));
             }
             let Some(h) = self.commands.get(&name) else {
-                return Ok((Dispatched::Unhandled, Some(Unhandled::Message(message))));
+                return Ok(Route::Unhandled(Some(Box::new(Unhandled::Message(
+                    message,
+                )))));
             };
             self.flows.clear(chat_id).await?;
             let incoming = Incoming {
@@ -375,8 +392,7 @@ impl Router {
                     message,
                 },
             };
-            Self::run(h, incoming).await?;
-            return Ok((Dispatched::Command, None));
+            return Ok(Route::Run(Dispatched::Command, h(incoming)));
         }
 
         let flow = self.flows.get(chat_id).await?;
@@ -389,7 +405,9 @@ impl Router {
         } else if message.text.is_some() {
             (Event::Text(message), self.text.as_ref())
         } else {
-            return Ok((Dispatched::Unhandled, Some(Unhandled::Message(message))));
+            return Ok(Route::Unhandled(Some(Box::new(Unhandled::Message(
+                message,
+            )))));
         };
         let kind = match &event {
             Event::Photo(_) => Dispatched::Photo,
@@ -408,7 +426,7 @@ impl Router {
                         }
                         _ => None,
                     };
-                    return Ok((Dispatched::Unhandled, message));
+                    return Ok(Route::Unhandled(message.map(Box::new)));
                 }
             },
         };
@@ -419,8 +437,7 @@ impl Router {
             flow,
             event,
         };
-        Self::run(h, incoming).await?;
-        Ok((result, None))
+        Ok(Route::Run(result, h(incoming)))
     }
 }
 

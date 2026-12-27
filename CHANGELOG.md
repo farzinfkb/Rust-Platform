@@ -23,7 +23,8 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 
 - A call that could not connect is `TelegramError::NotSent` instead of `Unreachable`; `code()` is the same.
 - Deleting a message that is gone is `TelegramError::MessageGone` instead of `BadRequest`.
-- `Message::{video, video_note, animation, audio, sticker, contact, location}` have types of their own; `Present` is gone.
+- `Message::{video, video_note, animation, audio, sticker, contact, location}` have types of their own, boxed; `Present` is gone.
+- The router keeps nothing of an update on the stack while a handler runs, so the larger types need no larger stack.
 - `Message::has_unread_content` is also true for a poll.
 - `get_file` answers `TooLarge` for a file Telegram does not give to bots, instead of `BadRequest`.
 - A stored `Update` or `Message`: one with such media from an earlier version cannot be read back, and a new one holds the

@@ -55,19 +55,19 @@ pub struct Update {
     pub my_chat_member: Option<ChatMemberUpdated>,
     /// A message as it is after an edit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub edited_message: Option<Message>,
+    pub edited_message: Option<Box<Message>>,
     /// A person connected the bot to their own account, changed its rights or disconnected it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub business_connection: Option<BusinessConnection>,
+    pub business_connection: Option<Box<BusinessConnection>>,
     /// A new message in a chat of a connected account, from either side.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub business_message: Option<Message>,
+    pub business_message: Option<Box<Message>>,
     /// Such a message as it is after an edit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub edited_business_message: Option<Message>,
+    pub edited_business_message: Option<Box<Message>>,
     /// Messages that were deleted in a chat of a connected account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deleted_business_messages: Option<BusinessMessagesDeleted>,
+    pub deleted_business_messages: Option<Box<BusinessMessagesDeleted>>,
 }
 
 /// A Telegram account. `id` is the stable identity; names and `username` are user-chosen and may
@@ -292,31 +292,31 @@ pub struct Message {
     pub voice: Option<Voice>,
     /// A video.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub video: Option<Video>,
+    pub video: Option<Box<Video>>,
     /// A round video.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub video_note: Option<VideoNote>,
+    pub video_note: Option<Box<VideoNote>>,
     /// A GIF or a silent video. Telegram fills `document` with the same file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub animation: Option<Animation>,
+    pub animation: Option<Box<Animation>>,
     /// A music file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audio: Option<Audio>,
+    pub audio: Option<Box<Audio>>,
     /// A sticker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sticker: Option<Sticker>,
+    pub sticker: Option<Box<Sticker>>,
     /// A shared phone number; see [`Message::shares_own_contact`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub contact: Option<Contact>,
+    pub contact: Option<Box<Contact>>,
     /// A shared place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub location: Option<Location>,
+    pub location: Option<Box<Location>>,
     /// A shared place with a name. Telegram fills `location` with the same place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub venue: Option<Venue>,
+    pub venue: Option<Box<Venue>>,
     /// A poll.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub poll: Option<Poll>,
+    pub poll: Option<Box<Poll>>,
     /// When it was edited last, Unix time in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_date: Option<i64>,
@@ -334,22 +334,22 @@ pub struct Message {
     pub media_group_id: Option<String>,
     /// The group or channel that wrote it: an anonymous admin, or a post of the linked channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sender_chat: Option<Chat>,
+    pub sender_chat: Option<Box<Chat>>,
     /// The bot whose inline result the person sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub via_bot: Option<User>,
+    pub via_bot: Option<Box<User>>,
     /// The connection through which a message of somebody's own account came.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub business_connection_id: Option<String>,
     /// The bot that wrote it for the owner of a connected account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sender_business_bot: Option<User>,
+    pub sender_business_bot: Option<Box<User>>,
     /// People who were added to the group or joined it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub new_chat_members: Vec<User>,
     /// Who left the group or was removed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub left_chat_member: Option<User>,
+    pub left_chat_member: Option<Box<User>>,
     /// The new name of the group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_chat_title: Option<String>,
@@ -807,6 +807,13 @@ mod tests {
         assert_eq!(m.entities[0].custom_emoji_id.as_deref(), Some("53"));
         assert_eq!(m.caption_entities[0].custom_emoji_id.as_deref(), Some("54"));
         assert_eq!(m.caption_entities[1].custom_emoji_id, None);
+    }
+
+    /// Handlers pass these by value through nested futures, so their size is stack of every host.
+    #[test]
+    fn updates_stay_small_on_the_stack() {
+        assert!(size_of::<Message>() <= 864, "{}", size_of::<Message>());
+        assert!(size_of::<Update>() <= 2432, "{}", size_of::<Update>());
     }
 
     #[test]

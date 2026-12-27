@@ -305,17 +305,17 @@ impl Message {
     pub fn attachment(&self) -> Option<Attachment<'_>> {
         self.largest_photo()
             .map(Attachment::Photo)
-            .or_else(|| self.video.as_ref().map(Attachment::Video))
-            .or_else(|| self.animation.as_ref().map(Attachment::Animation))
-            .or_else(|| self.video_note.as_ref().map(Attachment::VideoNote))
+            .or_else(|| self.video.as_deref().map(Attachment::Video))
+            .or_else(|| self.animation.as_deref().map(Attachment::Animation))
+            .or_else(|| self.video_note.as_deref().map(Attachment::VideoNote))
             .or_else(|| self.voice.as_ref().map(Attachment::Voice))
-            .or_else(|| self.audio.as_ref().map(Attachment::Audio))
+            .or_else(|| self.audio.as_deref().map(Attachment::Audio))
             .or_else(|| self.document.as_ref().map(Attachment::Document))
-            .or_else(|| self.sticker.as_ref().map(Attachment::Sticker))
-            .or_else(|| self.venue.as_ref().map(Attachment::Venue))
-            .or_else(|| self.location.as_ref().map(Attachment::Location))
-            .or_else(|| self.contact.as_ref().map(Attachment::Contact))
-            .or_else(|| self.poll.as_ref().map(Attachment::Poll))
+            .or_else(|| self.sticker.as_deref().map(Attachment::Sticker))
+            .or_else(|| self.venue.as_deref().map(Attachment::Venue))
+            .or_else(|| self.location.as_deref().map(Attachment::Location))
+            .or_else(|| self.contact.as_deref().map(Attachment::Contact))
+            .or_else(|| self.poll.as_deref().map(Attachment::Poll))
     }
 }
 
