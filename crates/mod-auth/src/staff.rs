@@ -1,5 +1,5 @@
 //! Staff sign-in: e-mail + password (argon2id), then a mandatory second factor (TOTP here, a
-//! passkey in `webauthn`).
+//! passkey in `webauthn`). `staff_first_factor` lets the host check something else than a password.
 //!
 //! What slows guessing down, and whom it can lock out:
 //! - Passwords: [`EMAIL_NET_LIMIT`] tries per e-mail and network, and a far higher ceiling per
@@ -7,7 +7,7 @@
 //!   limit on the e-mail alone would let anyone keep an account out; the ceiling takes many
 //!   networks to reach. There is no other account lock for wrong passwords.
 //! - Second factors: [`FACTOR_LIMIT`] failures per account over all sign-ins, networks and factors.
-//!   Only somebody who passed the password step can add to that count.
+//!   Only somebody who passed the first step can add to that count.
 
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use axum::{
@@ -53,7 +53,7 @@ pub const SECOND_FACTOR_LOCKED: &str = "auth.second_factor_locked";
 const CHALLENGE_SECONDS: f64 = 300.0;
 const CHALLENGE_ATTEMPTS: i32 = 5;
 
-fn invalid() -> ApiError {
+pub(crate) fn invalid() -> ApiError {
     ApiError::new(
         StatusCode::UNPROCESSABLE_ENTITY,
         "credentials_invalid",
@@ -138,9 +138,38 @@ fn factor_key(user: Uuid) -> String {
     format!("staff-2fa:{user}")
 }
 
+/// Refuses with 429 when the account has too many failed second factors.
+pub(crate) async fn refuse_spent_factors(
+    conn: &mut PgConnection,
+    user: Uuid,
+) -> Result<(), ApiError> {
+    match ratelimit::spent(conn, &factor_key(user), FACTOR_WINDOW, FACTOR_LIMIT).await? {
+        Some(left) => {
+            tracing::warn!(user_id = %user, "too many failed second factors: the first may be known");
+            Err(ratelimit::limited(left))
+        }
+        None => Ok(()),
+    }
+}
+
 const CLEAR_THROTTLE: &str = "DELETE FROM auth.rate_limits
       WHERE key COLLATE \"C\" IN ($1, $2)
          OR (key COLLATE \"C\" > $1 || ':' AND key COLLATE \"C\" < $1 || ';')";
+
+/// Clears the password limits of an address that a staff account no longer has.
+pub(crate) async fn clear_email_throttle(
+    auth: &Auth,
+    conn: &mut PgConnection,
+    email: &str,
+) -> Result<(), kit_db::sqlx::Error> {
+    let key = email_throttle_key(auth, email);
+    kit_db::sqlx::query(CLEAR_THROTTLE)
+        .bind(&key)
+        .bind(&key)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
 
 /// Clears every sign-in limit of a staff account (recovery by an operator); whether there was one.
 pub(crate) async fn clear_throttle(
@@ -253,17 +282,37 @@ pub(crate) async fn lock_sign_in(
     if !active || expires_at <= Utc::now() || attempts >= CHALLENGE_ATTEMPTS {
         return Err(challenge_expired());
     }
-    if let Some(left) =
-        ratelimit::spent(conn, &factor_key(user), FACTOR_WINDOW, FACTOR_LIMIT).await?
-    {
-        tracing::warn!(user_id = %user, "too many failed second factors: the password may be known");
-        return Err(ratelimit::limited(left));
-    }
+    refuse_spent_factors(conn, user).await?;
     Ok(PendingSignIn {
         user,
         sealed,
         last_step,
         challenge_hash,
+    })
+}
+
+/// Stores a sign-in of `user` that waits for its second factor. The caller has checked the first one and
+/// holds the locks on the user and the credentials.
+pub(crate) async fn open_challenge(
+    auth: &Auth,
+    conn: &mut PgConnection,
+    user: Uuid,
+) -> Result<StaffChallenge, ApiError> {
+    let token = crypto::new_token();
+    kit_db::sqlx::query(
+        "INSERT INTO auth.staff_challenges (token_hash, user_id, expires_at)
+         VALUES ($1, $2, now() + make_interval(secs => $3))",
+    )
+    .bind(crypto::sha256(token.as_bytes()))
+    .bind(user)
+    .bind(CHALLENGE_SECONDS)
+    .execute(&mut *conn)
+    .await
+    .map_err(session::db_err)?;
+    Ok(StaffChallenge {
+        totp_required: true,
+        challenge: token,
+        webauthn_available: crate::webauthn::has_passkeys(auth, conn, user).await?,
     })
 }
 
@@ -493,23 +542,9 @@ where
     .execute(&mut *tx)
     .await
     .map_err(session::db_err)?;
-    let token = crypto::new_token();
-    kit_db::sqlx::query(
-        "INSERT INTO auth.staff_challenges (token_hash, user_id, expires_at)
-         VALUES ($1, $2, now() + make_interval(secs => $3))",
-    )
-    .bind(crypto::sha256(token.as_bytes()))
-    .bind(user_id)
-    .bind(CHALLENGE_SECONDS)
-    .execute(&mut *tx)
-    .await
-    .map_err(session::db_err)?;
+    let challenge = open_challenge(&auth, &mut tx, user_id).await?;
     tx.commit().await.map_err(session::db_err)?;
-    Ok(Json(StaffChallenge {
-        totp_required: true,
-        challenge: token,
-        webauthn_available: crate::webauthn::has_passkeys(&auth, user_id).await?,
-    }))
+    Ok(Json(challenge))
 }
 
 pub(crate) async fn totp<S>(

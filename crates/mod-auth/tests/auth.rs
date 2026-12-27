@@ -3745,3 +3745,128 @@ fn every_documented_example_fits_its_schema() {
         })
         .expect("examples");
 }
+
+/// Opens a sign-in the way a host does after its own first factor.
+async fn open_by_host(
+    e: &Env,
+    staff: kit_db::Uuid,
+) -> Result<mod_auth::StaffChallenge, kit_http::ApiError> {
+    let mut tx = e.auth.db().pool().begin().await.expect("begin");
+    let opened = mod_auth::open_staff_sign_in(&e.auth, &mut tx, staff, "telegram").await;
+    // Also after a refusal: the caller's transaction must still be usable.
+    tx.commit().await.expect("commit");
+    opened
+}
+
+async fn first_factor_audits(e: &Env) -> Vec<(kit_db::Uuid, kit_db::Uuid, Value)> {
+    kit_db::sqlx::query_as(
+        "SELECT actor_id, target_id, detail FROM auth.admin_audit WHERE action = 'staff.first_factor'",
+    )
+    .fetch_all(e.auth.db().pool())
+    .await
+    .expect("audits")
+}
+
+#[tokio::test]
+async fn a_first_factor_of_the_host_still_needs_the_second() {
+    let e = env().await;
+    let (mut c, staff) = staff_client(&e).await;
+    let ch = open_by_host(&e, staff.user_id).await.expect("open");
+    assert!(ch.totp_required && !ch.webauthn_available);
+    assert_eq!(
+        first_factor_audits(&e).await,
+        [(staff.user_id, staff.user_id, json!({"method": "telegram"}))]
+    );
+
+    let (st, _, _) = c.call(&e.app, "GET", "/api/v1/me", None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    for (code, want) in [
+        ("000000".to_owned(), StatusCode::UNPROCESSABLE_ENTITY),
+        (totp_now(&staff.otpauth_uri), StatusCode::OK),
+        (
+            totp_now(&staff.otpauth_uri),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let body = json!({"challenge": ch.challenge, "code": code});
+        let (st, v, _) = c
+            .call(&e.app, "POST", "/api/v1/auth/staff/totp", Some(body))
+            .await;
+        assert_eq!(st, want, "{v}");
+    }
+    let (st, me, _) = c.call(&e.app, "GET", "/api/v1/me", None).await;
+    assert_eq!((st, &me["roles"]), (StatusCode::OK, &json!(["owner"])));
+}
+
+#[tokio::test]
+async fn the_host_cannot_open_a_sign_in_for_an_account_that_may_not_sign_in() {
+    let e = env().await;
+    let (_, staff) = staff_client(&e).await;
+    let id = staff.user_id;
+    let customer = kit_db::new_id();
+    let run = |sql: &'static str, id: kit_db::Uuid| {
+        kit_db::sqlx::query(sql)
+            .bind(id)
+            .execute(e.auth.db().pool())
+    };
+    run("INSERT INTO auth.users (id) VALUES ($1)", customer)
+        .await
+        .expect("customer");
+    let refused = async |id| {
+        let err = open_by_host(&e, id).await.expect_err("refused");
+        (err.status.as_u16(), err.code)
+    };
+    for unknown in [customer, kit_db::new_id()] {
+        assert_eq!(refused(unknown).await, (422, "credentials_invalid"));
+    }
+    for (off, on) in [
+        (
+            "UPDATE auth.users SET status = 'blocked' WHERE id = $1",
+            "UPDATE auth.users SET status = 'active' WHERE id = $1",
+        ),
+        (
+            "UPDATE auth.staff_credentials SET locked_until = now() + interval '1 hour' WHERE user_id = $1",
+            "UPDATE auth.staff_credentials SET locked_until = now() - interval '1 hour' WHERE user_id = $1",
+        ),
+    ] {
+        run(off, id).await.expect("off");
+        assert_eq!(refused(id).await, (422, "credentials_invalid"));
+        run(on, id).await.expect("on");
+    }
+    run(
+        "INSERT INTO auth.rate_limits (key, window_start, count) VALUES ('staff-2fa:' || $1::text, now(), 20)",
+        id,
+    )
+    .await
+    .expect("spent");
+    assert_eq!(refused(id).await, (429, "rate_limited"));
+    run(
+        "DELETE FROM auth.rate_limits WHERE key = 'staff-2fa:' || $1::text",
+        id,
+    )
+    .await
+    .expect("clear");
+    assert!(first_factor_audits(&e).await.is_empty());
+
+    for _ in 0..30 {
+        open_by_host(&e, id).await.expect("open");
+    }
+    assert_eq!(refused(id).await, (429, "rate_limited"));
+    assert_eq!(first_factor_audits(&e).await.len(), 30);
+}
+
+#[tokio::test]
+async fn a_sign_in_the_host_rolls_back_does_not_exist() {
+    let e = env().await;
+    let (_, staff) = staff_client(&e).await;
+    let mut tx = e.auth.db().pool().begin().await.expect("begin");
+    mod_auth::open_staff_sign_in(&e.auth, &mut tx, staff.user_id, "telegram")
+        .await
+        .expect("open");
+    tx.rollback().await.expect("rollback");
+    let open: i64 = kit_db::sqlx::query_scalar("SELECT count(*) FROM auth.staff_challenges")
+        .fetch_one(e.auth.db().pool())
+        .await
+        .expect("count");
+    assert_eq!((open, first_factor_audits(&e).await.len()), (0, 0));
+}

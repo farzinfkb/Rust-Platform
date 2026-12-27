@@ -2267,6 +2267,11 @@ async fn every_admin_route_refuses_anonymous_and_callers_without_the_permission(
             "/api/v1/admin/staff".to_owned(),
             Some(json!({"email": "a@b.co", "password": PASSWORD, "roles": []})),
         ),
+        (
+            "PATCH",
+            format!("/api/v1/admin/staff/{nil}"),
+            Some(json!({})),
+        ),
         ("POST", format!("/api/v1/admin/staff/{nil}/disable"), None),
         ("POST", format!("/api/v1/admin/staff/{nil}/enable"), None),
         (
@@ -3781,4 +3786,257 @@ async fn the_cli_and_the_panel_creating_one_account_do_not_deadlock() {
             }
         }
     }
+}
+
+fn staff_path(id: Uuid) -> String {
+    format!("/api/v1/admin/staff/{id}")
+}
+
+/// Addresses that wait for a notice, with the account they belong to.
+async fn notices(e: &Env) -> Vec<(Uuid, String, Option<String>)> {
+    kit_db::sqlx::query_as(
+        "SELECT n.user_id, n.kind, n.email FROM auth.contact_notices n
+           JOIN kit_jobs.jobs j ON j.payload->>'notice_id' = n.id::text
+          WHERE j.kind = 'auth.contact_changed_by_staff'",
+    )
+    .fetch_all(e.pool())
+    .await
+    .expect("notices")
+}
+
+#[tokio::test]
+async fn a_new_staff_email_moves_the_sign_in_and_ends_everything_open() {
+    let e = &env().await;
+    let (_, bt) = owner(e, "boss@example.com").await;
+    let (id, uri) = cli_staff(e, "old@example.com", &["support"]).await;
+    let live = e
+        .login("old@example.com", PASSWORD, &uri)
+        .await
+        .expect("sign-in");
+    let login = json!({"email": "old@example.com", "password": PASSWORD});
+    let (_, open, _) = e
+        .call("POST", "/api/v1/auth/staff/login", Some(login), None)
+        .await;
+    assert!(open["challenge"].is_string(), "{open}");
+    // Failed second factors belong to the account, not to the address.
+    kit_db::sqlx::query(
+        "INSERT INTO auth.rate_limits (key, window_start, count) VALUES ($1, now(), 3)",
+    )
+    .bind(format!("staff-2fa:{id}"))
+    .execute(e.pool())
+    .await
+    .expect("count");
+
+    let body = json!({"email": " New@Example.com ", "display_name": " Sara\u{200C}m "});
+    let (st, v, _) = e
+        .call("PATCH", &staff_path(id), Some(body), Some(&bt))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_no_secrets(&v);
+    assert_eq!(v["id"], id.to_string());
+    assert_eq!(v["email"], "new@example.com");
+    assert_eq!(v["display_name"], "Sara\u{200C}m");
+    assert_eq!(v["roles"], json!(["support"]));
+
+    let (st, _, _) = e.call("GET", "/api/v1/me", None, Some(&live)).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "the session ended");
+    let challenges = "SELECT count(*) FROM auth.staff_challenges WHERE user_id = $1";
+    assert_eq!(e.count(challenges, id).await, 0, "the open sign-in ended");
+    let email_limits = "SELECT count(*) FROM auth.rate_limits WHERE key LIKE 'staff-email:%' AND key NOT LIKE '%:unknown'";
+    assert_eq!(e.total(email_limits).await, 0, "the old address is free");
+    let factor = format!("SELECT count FROM auth.rate_limits WHERE key = 'staff-2fa:{id}'");
+    let failed: i32 = kit_db::sqlx::query_scalar(kit_db::sqlx::AssertSqlSafe(factor))
+        .fetch_one(e.pool())
+        .await
+        .expect("factor");
+    assert_eq!(failed, 3);
+
+    assert!(e.login("old@example.com", PASSWORD, &uri).await.is_none());
+    let token = e
+        .login("new@example.com", PASSWORD, &uri)
+        .await
+        .expect("the new address signs in with the same password and authenticator");
+    let (_, me, _) = e.call("GET", "/api/v1/me", None, Some(&token)).await;
+    assert_eq!(me["user"]["email"], "new@example.com", "{me}");
+
+    assert_eq!(
+        notices(e).await,
+        [(id, "email".into(), Some("old@example.com".into()))]
+    );
+    let rows = cli_audits(e, "staff.update", id).await;
+    assert_eq!(rows.len(), 1);
+    let detail = rows[0].1.to_string();
+    assert!(
+        !detail.contains("old@") && !detail.contains("new@") && !detail.contains("Sara"),
+        "{detail}"
+    );
+    assert_eq!(rows[0].1["sessions_revoked"], 1);
+    assert_eq!(rows[0].1["display_name_changed"], true);
+}
+
+#[tokio::test]
+async fn a_staff_edit_that_changes_only_the_name_or_nothing_leaves_the_sessions() {
+    let e = &env().await;
+    let (_, bt) = owner(e, "boss@example.com").await;
+    let (id, live) = e.staff_session("old@example.com", &["support"]).await;
+    let edit = |body: Value| {
+        let bt = bt.clone();
+        async move {
+            e.call("PATCH", &staff_path(id), Some(body), Some(&bt))
+                .await
+        }
+    };
+    for body in [
+        json!({}),
+        json!({"email": null}),
+        json!({"email": "OLD@example.com", "display_name": "old"}),
+    ] {
+        let (st, v, _) = edit(body).await;
+        assert_eq!((st, &v["display_name"]), (StatusCode::OK, &json!("old")));
+    }
+    assert_eq!(e.audits("staff.update", id).await, 0);
+
+    for (name, want) in [
+        (json!("Sara"), json!("Sara")),
+        (json!("  "), Value::Null),
+        (json!("Sara"), json!("Sara")),
+        (Value::Null, Value::Null),
+    ] {
+        let (st, v, _) = edit(json!({"display_name": name})).await;
+        assert_eq!((st, &v["display_name"]), (StatusCode::OK, &want));
+    }
+    assert_eq!(e.audits("staff.update", id).await, 4);
+    assert!(notices(e).await.is_empty());
+    let (st, _, _) = e.call("GET", "/api/v1/me", None, Some(&live)).await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_staff_edit_is_refused_without_changing_anything() {
+    let e = &env().await;
+    e.role("staff_admin", &["staff.manage", "admin.access"])
+        .await;
+    let (boss, bt) = owner(e, "boss@example.com").await;
+    let (_, admin) = e.staff_session("sm@example.com", &["staff_admin"]).await;
+    let id = e.staff("old@example.com", &["support"]).await;
+    let c = e.customer("+989121234567", None).await;
+    // An address somebody typed but never proved is taken as well.
+    kit_db::sqlx::query(
+        "INSERT INTO auth.identities (id, user_id, kind, value) VALUES ($1, $2, 'email', 'cust@example.com')",
+    )
+    .bind(kit_db::new_id())
+    .bind(c)
+    .execute(e.pool())
+    .await
+    .expect("email");
+
+    let new = json!({"email": "new@example.com"});
+    for (target, token, body, status, want) in [
+        (boss, &bt, new.clone(), 403, "self_action_denied"),
+        (boss, &admin, new.clone(), 403, "escalation_denied"),
+        (id, &admin, new.clone(), 403, "escalation_denied"),
+        (c, &bt, new.clone(), 404, "not_found"),
+        (Uuid::nil(), &bt, new.clone(), 404, "not_found"),
+        (
+            id,
+            &bt,
+            json!({"email": "boss@example.com", "display_name": "X"}),
+            409,
+            "email_taken",
+        ),
+        (
+            id,
+            &bt,
+            json!({"email": "cust@example.com"}),
+            409,
+            "email_taken",
+        ),
+        (id, &bt, json!({"email": "no"}), 422, "validation_failed"),
+        (
+            id,
+            &bt,
+            json!({"display_name": "a\u{202E}b"}),
+            422,
+            "validation_failed",
+        ),
+        (
+            id,
+            &bt,
+            json!({"display_name": "x".repeat(101)}),
+            422,
+            "validation_failed",
+        ),
+    ] {
+        let (st, v, _) = e
+            .call("PATCH", &staff_path(target), Some(body), Some(token))
+            .await;
+        assert_eq!((st.as_u16(), code(&v)), (status, want), "{v}");
+    }
+    let (st, _, _) = e
+        .call(
+            "PATCH",
+            &staff_path(id),
+            Some(json!({"roles": ["owner"]})),
+            Some(&bt),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "unknown field");
+
+    let row: (String, String, Option<String>) = kit_db::sqlx::query_as(
+        "SELECT c.email, i.value, u.display_name FROM auth.users u
+           JOIN auth.staff_credentials c ON c.user_id = u.id
+           JOIN auth.identities i ON i.user_id = u.id WHERE u.id = $1",
+    )
+    .bind(id)
+    .fetch_one(e.pool())
+    .await
+    .expect("row");
+    assert_eq!(
+        row,
+        (
+            "old@example.com".into(),
+            "old@example.com".into(),
+            Some("old".into())
+        )
+    );
+    assert_eq!(e.audits("staff.update", id).await, 0);
+    assert!(notices(e).await.is_empty());
+
+    kit_db::sqlx::query("UPDATE auth.users SET status = 'deleted' WHERE id = $1")
+        .bind(id)
+        .execute(e.pool())
+        .await
+        .expect("delete");
+    let (st, v, _) = e.call("PATCH", &staff_path(id), Some(new), Some(&bt)).await;
+    assert_eq!((st, code(&v)), (StatusCode::CONFLICT, "invalid_state"));
+}
+
+#[tokio::test]
+async fn cli_changes_the_email_of_an_only_owner() {
+    let e = &env().await;
+    let (id, uri) = cli_staff(e, "owner@example.com", &["owner"]).await;
+    cli_staff(e, "other@example.com", &["support"]).await;
+    e.session(id, "staff").await;
+    let change =
+        |from: &'static str, to: &'static str| mod_auth::change_staff_email(&e.auth, from, to);
+    for (from, to) in [
+        ("nobody@example.com", "new@example.com"),
+        ("owner@example.com", "not-an-email"),
+        ("owner@example.com", "OWNER@example.com"),
+        ("owner@example.com", "other@example.com"),
+    ] {
+        assert!(change(from, to).await.is_err(), "{from} to {to}");
+    }
+    assert_eq!(e.audits("staff.update", id).await, 0);
+
+    assert_eq!(change(" Owner@example.com", "New@example.com").await, Ok(1));
+    assert!(e.login("new@example.com", PASSWORD, &uri).await.is_some());
+    assert!(e.login("owner@example.com", PASSWORD, &uri).await.is_none());
+    assert_eq!(notices(e).await.len(), 1);
+    let rows = cli_audits(e, "staff.update", id).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, mod_auth::CLI_ACTOR);
+    assert_eq!(rows[0].1["via"], "cli");
+    let text = rows[0].1.to_string();
+    assert!(!text.contains("owner@") && !text.contains("new@"), "{text}");
 }

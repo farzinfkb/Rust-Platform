@@ -18,6 +18,7 @@ use crate::{
     admin::{audit, end_sessions, lock_owner_roles},
     normalize_email,
     staff::{clear_throttle, hash_in_slot, new_totp, password_acceptable},
+    staff_email,
 };
 
 type Conn = kit_db::sqlx::PgConnection;
@@ -217,6 +218,42 @@ pub async fn reset_staff_totp(auth: &Auth, email: &str) -> Result<TotpReset, Str
         otpauth_uri,
         sessions_revoked,
     })
+}
+
+/// Gives a staff account another e-mail address, which is its sign-in name: the panel refuses that for one's
+/// own account, so this is the way for an only owner. Ends every session, API token and pending
+/// sign-in, and the old address gets a notice, as after the change in the panel. Returns how many sessions ended.
+///
+/// # Errors
+/// An unknown or invalid e-mail, a deleted account, a new address that it already has or that is in use, or a
+/// database error; nothing is changed then.
+pub async fn change_staff_email(auth: &Auth, email: &str, new_email: &str) -> Result<u64, String> {
+    let new = normalize_email(new_email).ok_or("invalid new e-mail")?;
+    let mut tx = auth.db().pool().begin().await.map_err(db)?;
+    let (old, t) = lock_staff(&mut tx, email).await?;
+    if t.status == "deleted" {
+        return Err("the account is deleted".into());
+    }
+    if new == old {
+        return Err("the account already has that e-mail".into());
+    }
+    let revoked = staff_email::change(auth, &mut tx, t.id, &old, &new)
+        .await
+        .map_err(api)?;
+    audit_cli(
+        &mut tx,
+        "staff.update",
+        t.id,
+        json!({
+            "kind": "email",
+            "from": staff_email::masked(&old),
+            "to": staff_email::masked(&new),
+            "sessions_revoked": revoked,
+        }),
+    )
+    .await?;
+    tx.commit().await.map_err(db)?;
+    Ok(revoked)
 }
 
 /// Gives a staff account an existing staff role. Returns whether anything changed (the account

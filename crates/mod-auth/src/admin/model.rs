@@ -268,6 +268,24 @@ impl std::fmt::Debug for StaffCreate {
     }
 }
 
+/// `PATCH /admin/staff/{id}`. Anything else is a 422.
+#[derive(Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StaffPatch {
+    /// The new sign-in name; no other account may have it. Absent or `null` leaves it unchanged.
+    pub email: Option<String>,
+    /// At most 100 characters, none of them a control or invisible one or one that changes the direction
+    /// of the text. Absent leaves it unchanged, `null` or blank removes it.
+    #[serde(default, deserialize_with = "double_option")]
+    pub display_name: Option<Option<String>>,
+}
+
+impl std::fmt::Debug for StaffPatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaffPatch").finish_non_exhaustive()
+    }
+}
+
 /// Shown once: the new member scans `otpauth_uri` (QR) into an authenticator app. `Debug` hides it
 /// (it holds the TOTP secret).
 #[derive(Clone, Serialize, JsonSchema)]
@@ -429,6 +447,10 @@ fn staff_example_fields() -> Value {
 
 pub(crate) fn staff_page_example() -> Value {
     json!({"results": [staff_example_fields()], "count": 1})
+}
+
+pub(crate) fn staff_example() -> Value {
+    staff_example_fields()
 }
 
 pub(crate) fn enrolment_example() -> Value {

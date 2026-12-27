@@ -42,6 +42,8 @@ mod search;
 mod sender;
 mod session;
 mod staff;
+mod staff_email;
+mod staff_first_factor;
 mod telegram;
 mod webauthn;
 
@@ -63,8 +65,8 @@ pub use deletion::{
 pub use devices::{Revoked, SessionView};
 pub use directory::UserDirectoryService;
 pub use emergency::{
-    CLI_ACTOR, StaffUnlocked, TotpReset, grant_staff_role, reset_staff_totp, revoke_staff_sessions,
-    set_staff_password, unlock_staff,
+    CLI_ACTOR, StaffUnlocked, TotpReset, change_staff_email, grant_staff_role, reset_staff_totp,
+    revoke_staff_sessions, set_staff_password, unlock_staff,
 };
 pub use google::{
     CALLBACK_PATH as GOOGLE_CALLBACK_PATH, EgressGoogleHttp, GoogleConfig, GoogleHttp,
@@ -81,6 +83,7 @@ pub use routes::routes;
 pub use sender::{MemorySender, OtpSender};
 pub use session::{CSRF_COOKIE, SESSION_COOKIE, SessionInfo, csrf_layer, session_layer};
 pub use staff::{SECOND_FACTOR_LOCKED, StaffCreated, create_staff};
+pub use staff_first_factor::open_staff_sign_in;
 pub use telegram::{TelegramConfig, TelegramStarted, TelegramStatus};
 pub use webauthn::WebauthnConfig;
 

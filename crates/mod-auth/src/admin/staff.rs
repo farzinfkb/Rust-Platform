@@ -1,4 +1,4 @@
-//! Staff accounts: list, create, disable / enable, re-enrol the authenticator.
+//! Staff accounts: list, create, disable / enable, re-enrol the authenticator. `staff_edit` changes one.
 //!
 //! Creating an account shares `crate::staff::insert_staff` with the `staff-create` CLI, so the
 //! password rule exists once. The creator supplies the initial password (it is hashed at once,
@@ -40,6 +40,59 @@ type Row = (
     Option<DateTime<Utc>>,
 );
 
+macro_rules! select_staff {
+    () => {
+        "SELECT u.id, c.email, u.display_name, u.status, u.created_at,
+                COALESCE(c.locked_until > now(), false),
+                COALESCE((SELECT array_agg(r.name ORDER BY r.name) FROM auth.user_roles ur
+                           JOIN auth.roles r ON r.id = ur.role_id WHERE ur.user_id = u.id), '{}'),
+                (SELECT max(s.created_at) FROM auth.sessions s WHERE s.user_id = u.id AND s.kind = 'staff')
+           FROM auth.staff_credentials c JOIN auth.users u ON u.id = c.user_id"
+    };
+}
+
+async fn views(auth: &Auth, rows: Vec<Row>) -> Result<Vec<AdminStaff>, ApiError> {
+    let emails: Vec<(Uuid, &str)> = rows.iter().map(|r| (r.0, r.1.as_str())).collect();
+    let refused = crate::staff::refused(auth, &emails).await?;
+    let view =
+        |(id, email, display_name, status, created_at, locked, roles, last_login_at): Row| {
+            AdminStaff {
+                id,
+                email,
+                display_name,
+                roles,
+                totp_enabled: true,
+                status,
+                locked: locked || refused.contains(&id),
+                created_at,
+                last_login_at,
+            }
+        };
+    Ok(rows.into_iter().map(view).collect())
+}
+
+/// One staff account as [`list`] shows it.
+pub(super) async fn view(auth: &Auth, id: Uuid) -> Result<AdminStaff, ApiError> {
+    let row: Vec<Row> = kit_db::sqlx::query_as(concat!(select_staff!(), " WHERE u.id = $1"))
+        .bind(id)
+        .fetch_all(auth.db().pool())
+        .await
+        .map_err(db_err)?;
+    let found = views(auth, row).await?.pop();
+    found.ok_or_else(ApiError::not_found)
+}
+
+/// The name of a staff account, trimmed; `None` for no name or a blank one.
+pub(super) fn staff_name(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(name) = raw.map(str::trim).filter(|n| !crate::me::is_blank(n)) else {
+        return Ok(None);
+    };
+    if name.chars().count() > 100 || name.chars().any(crate::me::unwanted_in_name) {
+        return Err(ApiError::validation().field("display_name", "field_invalid"));
+    }
+    Ok(Some(name.to_owned()))
+}
+
 pub(crate) async fn list<S>(
     State(s): State<S>,
     Query(q): Query<StaffListQuery>,
@@ -60,40 +113,16 @@ where
     if page.is_past_end(count) {
         return Err(ApiError::not_found());
     }
-    let rows: Vec<Row> = kit_db::sqlx::query_as(
-        "SELECT u.id, c.email, u.display_name, u.status, u.created_at,
-                COALESCE(c.locked_until > now(), false),
-                COALESCE((SELECT array_agg(r.name ORDER BY r.name) FROM auth.user_roles ur
-                           JOIN auth.roles r ON r.id = ur.role_id WHERE ur.user_id = u.id), '{}'),
-                (SELECT max(s.created_at) FROM auth.sessions s WHERE s.user_id = u.id AND s.kind = 'staff')
-           FROM auth.staff_credentials c JOIN auth.users u ON u.id = c.user_id
-          ORDER BY c.email, u.id LIMIT $1 OFFSET $2",
-    )
+    let rows: Vec<Row> = kit_db::sqlx::query_as(concat!(
+        select_staff!(),
+        " ORDER BY c.email, u.id LIMIT $1 OFFSET $2"
+    ))
     .bind(page.limit())
     .bind(page.offset())
     .fetch_all(auth.db().pool())
     .await
     .map_err(db_err)?;
-    let emails: Vec<(Uuid, &str)> = rows.iter().map(|r| (r.0, r.1.as_str())).collect();
-    let refused = crate::staff::refused(&auth, &emails).await?;
-    let results = rows
-        .into_iter()
-        .map(
-            |(id, email, display_name, status, created_at, locked, roles, last_login_at)| {
-                AdminStaff {
-                    id,
-                    email,
-                    display_name,
-                    roles,
-                    totp_enabled: true,
-                    status,
-                    locked: locked || refused.contains(&id),
-                    created_at,
-                    last_login_at,
-                }
-            },
-        )
-        .collect();
+    let results = views(&auth, rows).await?;
     Ok(Json(AdminStaffPage { results, count }))
 }
 
@@ -122,14 +151,7 @@ where
     if !password_acceptable(&body.password) {
         return Err(ApiError::validation().field("password", "password_too_short"));
     }
-    let name = body
-        .display_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|n| !n.is_empty());
-    if name.is_some_and(|n| n.chars().count() > 100 || n.chars().any(char::is_control)) {
-        return Err(ApiError::validation().field("display_name", "field_invalid"));
-    }
+    let name = staff_name(body.display_name.as_deref())?;
     let names: BTreeSet<String> = body.roles.iter().map(|r| r.trim().to_owned()).collect();
     if names.len() > 20 {
         return Err(ApiError::validation().field("roles", "field_invalid"));
@@ -146,7 +168,7 @@ where
         caller.must_hold(&roles::effective(&auth, r))?;
     }
     let list: Vec<&str> = names.iter().map(String::as_str).collect();
-    let created = insert_staff(&auth, &mut tx, &email, name, &hash, &list)
+    let created = insert_staff(&auth, &mut tx, &email, name.as_deref(), &hash, &list)
         .await
         .map_err(|e| match e {
             CreateError::EmailTaken => conflict("email_taken", "This e-mail is already in use"),

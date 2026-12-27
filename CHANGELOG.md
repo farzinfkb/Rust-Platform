@@ -3,6 +3,30 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
+## Unreleased
+
+**New:**
+
+- `mod-auth`: `open_staff_sign_in(auth, conn, staff, method)` opens a staff sign-in after a first factor that the host
+  has checked, such as a linked Telegram account. It takes the place of the password only; TOTP or a passkey
+  finishes the sign-in. Audited as `staff.first_factor` with the method.
+- `mod-auth`: `PATCH /api/v1/admin/staff/{id}` (`adminUpdateStaff`, `staff.manage`) changes the name and the e-mail of
+  another staff member. A new e-mail ends the member's sessions, API tokens and open sign-ins, and the old address gets
+  a notice through `auth.contact_changed_by_staff`, which so far told of customers only. `change_staff_email` does
+  the same for a CLI, also for an only owner.
+- `kit-telegram`: `BotClient` reads and sets the bot's name, description and short description per language
+  (`get_my_name`, `set_my_name` and so on), and sets or removes its picture (`set_my_profile_photo`,
+  `remove_my_profile_photo`).
+- `kit-telegram`: `MessageEntity::custom_emoji_id`, and `icon` on both kinds of buttons.
+
+**Changed:**
+
+- `kit-telegram`: `InlineKeyboardButton` and `KeyboardButton` are `#[non_exhaustive]`: use their constructors, not a literal.
+- `mod-auth`: a new staff account's name may not hold invisible characters or ones that change the direction of the
+  text, as in every other name.
+
+**Migrations:** none.
+
 ## v0.4.2 — 2026-12-24
 
 **New:**

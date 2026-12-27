@@ -30,6 +30,8 @@ fn summarize_0(_a: &str, m: &Value) -> String {
             "kind",
             "kyc_level",
             "description_changed",
+            "display_name_changed",
+            "method",
             "via",
         ],
     )

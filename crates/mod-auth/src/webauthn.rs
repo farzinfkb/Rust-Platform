@@ -241,7 +241,11 @@ fn conflict(code: &'static str, message: &'static str) -> ApiError {
 }
 
 /// Whether the account has a passkey and passkeys are on (shown after the password step).
-pub(crate) async fn has_passkeys(auth: &Auth, user: Uuid) -> Result<bool, ApiError> {
+pub(crate) async fn has_passkeys(
+    auth: &Auth,
+    conn: &mut Conn,
+    user: Uuid,
+) -> Result<bool, ApiError> {
     if auth.0.webauthn.is_none() {
         return Ok(false);
     }
@@ -249,7 +253,7 @@ pub(crate) async fn has_passkeys(auth: &Auth, user: Uuid) -> Result<bool, ApiErr
         "SELECT EXISTS (SELECT 1 FROM auth.webauthn_credentials WHERE user_id = $1)",
     )
     .bind(user)
-    .fetch_one(auth.db().pool())
+    .fetch_one(conn)
     .await
     .map_err(session::db_err)
 }

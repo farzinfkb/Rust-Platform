@@ -93,7 +93,7 @@ pub(crate) async fn avatar_urls(
 /// Characters that never belong in a name: controls, everything that changes the direction of the text
 /// (a name could spoof another in staff screens), and what shows as nothing. The zero-width non-joiner
 /// and joiner stay: Persian names and emoji need them.
-fn unwanted_in_name(c: char) -> bool {
+pub(crate) fn unwanted_in_name(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{AD}' | '\u{61C}' | '\u{115F}' | '\u{1160}' | '\u{180E}' | '\u{200B}'
             | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
@@ -103,7 +103,7 @@ fn unwanted_in_name(c: char) -> bool {
 
 /// Whether nothing of `name` can be seen: it is empty or has only joiners and variation selectors, which
 /// change the character before them (emoji need them).
-fn is_blank(name: &str) -> bool {
+pub(crate) fn is_blank(name: &str) -> bool {
     name.chars().all(|c| {
         c.is_whitespace()
             || matches!(c, '\u{34F}' | '\u{200C}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}'
