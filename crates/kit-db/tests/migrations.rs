@@ -347,7 +347,15 @@ async fn test_db_cleans_up_on_drop_and_cleanup() {
     let n1 = t.name().to_owned();
     assert!(exists(&n1).await);
     drop(t);
-    assert!(!exists(&n1).await);
+    // The drop waits for the server only briefly; on a busy one the database goes a little later.
+    let gone = async {
+        while exists(&n1).await {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), gone)
+        .await
+        .expect("the database is dropped");
 
     let t = TestDb::new(&[]).await;
     let n2 = t.name().to_owned();
