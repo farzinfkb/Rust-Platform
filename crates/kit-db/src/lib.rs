@@ -3,6 +3,7 @@
 //!
 //! Money is deliberately not handled here.
 
+mod batches;
 mod db;
 mod error;
 mod id;
@@ -16,6 +17,7 @@ pub mod reseal;
 #[cfg(feature = "testing")]
 pub mod testing;
 
+pub use batches::{Batched, Batches, delete_older_than};
 pub use db::{DEFAULT_DATABASE_URL, Db, SessionTimeouts, database_url};
 pub use error::{Error, Result, is_unique_violation};
 pub use id::new_id;

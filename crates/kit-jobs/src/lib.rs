@@ -11,6 +11,7 @@
 //!   attempt must know.
 //! * [`Job::dedupe_while_active`] and [`Job::coalesce`] keep a key only while the job waits or runs; [`cancel_waiting`]
 //!   takes it back.
+//! * [`DueSweep`] looks for rows of the application that are due and has their jobs enqueued.
 //! * [`requeue_dead`] and [`discard_dead`] settle a dead job, which otherwise holds its dedupe key.
 //! * [`archive_done`] is the retention hook (data is never deleted, only moved).
 //!
@@ -22,6 +23,7 @@ mod ctx;
 mod job;
 mod retention;
 mod scheduler;
+mod sweep;
 mod worker;
 
 pub use ctx::JobCtx;
@@ -31,6 +33,7 @@ pub use job::{
 };
 pub use retention::archive_done;
 pub use scheduler::{ScheduleError, Scheduler};
+pub use sweep::{DueSweep, Swept};
 pub use worker::{Backoff, JobError, Worker, queue_stats, reap_expired};
 
 pub use tokio_util::sync::CancellationToken;

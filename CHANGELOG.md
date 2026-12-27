@@ -17,6 +17,14 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
   no change is missed. Use it once all workers are of this version.
 - `cancel_waiting` takes back the job that waits under such a key and keeps it in the archive.
 - The documentation of `Worker` shows how several workers in one process give a queue or a kind a limit of its own.
+- `DueSweep` asks functions of the application for rows that are due, in batches and side by side, on a tick of the
+  scheduler. A source that fails, panics or is slow does not hold up the others.
+
+**New in `kit-db`:** `Batches` repeats a statement in small transactions until nothing is left or its rounds are used up;
+`delete_older_than` deletes the old rows of a table that way.
+
+**New in `kit-kv`:** `once_per` runs housekeeping once per interval, however many processes ask for it, and sooner after a
+failure.
 
 **Migrations:** `kit-jobs` has two, `MIGRATION_4_SQL` and `MIGRATION_5_SQL`. **A host that registers these files with its own
 runner adds them**; `kit_jobs::migrate` runs them. The fourth replaces the index `jobs_due_idx` with `jobs_next_idx`, the

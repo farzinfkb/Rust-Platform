@@ -73,6 +73,8 @@
 //! `LockExt::lock` (not on `wasm32`) takes a named lock and keeps it alive in a background
 //! task for as long as the guard lives. See `Lock` for what it does and does not guarantee:
 //! in short, it is **advisory** and carries **no fencing token**.
+//!
+//! `once_per` (not on `wasm32`) runs housekeeping once per interval, however many processes ask for it.
 
 mod clock;
 mod error;
@@ -81,6 +83,8 @@ mod limits;
 #[cfg(not(target_arch = "wasm32"))]
 mod lock;
 mod memory;
+#[cfg(not(target_arch = "wasm32"))]
+mod once;
 #[cfg(not(target_arch = "wasm32"))]
 mod pg;
 mod store;
@@ -94,6 +98,8 @@ pub use limits::{MAX_KEY_BYTES, MAX_TTL, MAX_VALUE_BYTES};
 #[cfg(not(target_arch = "wasm32"))]
 pub use lock::{Lock, LockExt, MIN_LOCK_TTL};
 pub use memory::MemoryKeyValue;
+#[cfg(not(target_arch = "wasm32"))]
+pub use once::{AfterError, Once, once_per};
 #[cfg(not(target_arch = "wasm32"))]
 pub use pg::{MIGRATIONS, PgKeyValue};
 pub use store::KeyValue;

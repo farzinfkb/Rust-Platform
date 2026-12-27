@@ -1,13 +1,13 @@
 //! Housekeeping: rows that no request can use any more, some of which hold personal data.
 
 use chrono::{DateTime, Utc};
-use kit_db::Uuid;
 use kit_db::sqlx::{self, AssertSqlSafe};
+use kit_db::{Batches, Uuid};
 
 use crate::Auth;
 
 /// Rows one statement deletes: short locks, small transactions.
-const BATCH: i64 = 1000;
+const BATCH: u32 = 1000;
 /// Statements per table and run, so one run ends even after years without one.
 const MAX_BATCHES: u32 = 500;
 
@@ -81,7 +81,7 @@ pub async fn prune(auth: &Auth) -> Result<Pruned, sqlx::Error> {
 async fn sessions(auth: &Auth) -> Result<u64, sqlx::Error> {
     let mut after = (DateTime::<Utc>::UNIX_EPOCH, Uuid::nil());
     let mut total = 0;
-    while total < u64::from(MAX_BATCHES) * BATCH.unsigned_abs() {
+    while total < u64::from(MAX_BATCHES) * u64::from(BATCH) {
         let (read, deleted, at, id): (i64, i64, Option<DateTime<Utc>>, Option<Uuid>) =
             sqlx::query_as(
                 "WITH page AS (
@@ -102,12 +102,12 @@ async fn sessions(auth: &Auth) -> Result<u64, sqlx::Error> {
             )
             .bind(after.0)
             .bind(after.1)
-            .bind(BATCH)
+            .bind(i64::from(BATCH))
             .fetch_one(auth.db().pool())
             .await?;
         total += deleted.unsigned_abs();
         match (at, id) {
-            (Some(at), Some(id)) if read == BATCH => after = (at, id),
+            (Some(at), Some(id)) if read == i64::from(BATCH) => after = (at, id),
             _ => break,
         }
     }
@@ -128,17 +128,13 @@ async fn delete(auth: &Auth, table: &'static str, dead: &'static str) -> Result<
 }
 
 async fn batches(auth: &Auth, sql: &str) -> Result<u64, sqlx::Error> {
-    let mut total = 0;
-    for _ in 0..MAX_BATCHES {
-        let n = sqlx::query(AssertSqlSafe(sql.to_owned()))
-            .bind(BATCH)
-            .execute(auth.db().pool())
-            .await?
-            .rows_affected();
-        total += n;
-        if n < BATCH.unsigned_abs() {
-            break;
-        }
-    }
-    Ok(total)
+    let done = Batches::new(BATCH, MAX_BATCHES)
+        .run(|limit| {
+            let step = sqlx::query(AssertSqlSafe(sql.to_owned()))
+                .bind(limit)
+                .execute(auth.db().pool());
+            async { Ok::<_, sqlx::Error>(step.await?.rows_affected()) }
+        })
+        .await?;
+    Ok(done.rows)
 }

@@ -387,3 +387,14 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - The attempts of the runs before count as `put_offs`. The number of the attempt never goes back (§32), and the backoff
   starts afresh with the limit of the job that joined.
 - A job has one key. Two of different kinds would need two rules for one conflict.
+
+## 34. Sweeps, batches and work once per interval (2026-12-28)
+
+- The loop over batches is in `kit-db`, not `kit-jobs`: modules without jobs delete old rows too, and three crates had a loop
+  of their own.
+- `once_per` is in `kit-kv`, because it needs only the store. It is a saving, not a lock: the entry is as disposable as the rest.
+- A source of `DueSweep` is a function, like the handler of a worker, and no trait. It gets no time: due is what the clock of
+  the database says.
+- The sources run side by side. One after the other, a source that hangs would keep the later ones from ever running.
+- The job of a sweep succeeds also when a source fails. The next tick is the retry, and a source that is broken for a day
+  must not leave thousands of dead jobs.

@@ -17,8 +17,10 @@ use std::time::Duration;
 
 use sqlx::{PgConnection, PgPool};
 
+use crate::batches::{Batches, is_table};
+
 /// Rows deleted per statement: short locks and a bounded amount of WAL each.
-const PRUNE_BATCH: i64 = 1_000;
+const PRUNE_BATCH: u32 = 1_000;
 
 /// The answer to one hit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,34 +90,26 @@ pub async fn prune(
              SELECT key FROM {table} WHERE window_start < now() - $1 * interval '1 second'
               LIMIT $2 FOR UPDATE SKIP LOCKED))"
     );
-    let mut total = 0;
-    loop {
-        let deleted = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
-            .bind(secs)
-            .bind(PRUNE_BATCH)
-            .execute(pool)
-            .await?
-            .rows_affected();
-        total += deleted;
-        if deleted < PRUNE_BATCH.unsigned_abs() {
-            return Ok(total);
-        }
-    }
+    let done = Batches::new(PRUNE_BATCH, u32::MAX)
+        .run(|limit| {
+            let step = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+                .bind(secs)
+                .bind(limit)
+                .execute(pool);
+            async { Ok::<_, sqlx::Error>(step.await?.rows_affected()) }
+        })
+        .await?;
+    Ok(done.rows)
 }
 
-/// `schema.table`, lower-case identifiers only: the name is put into SQL text.
+/// The name is put into SQL text.
 fn check_table(table: &str) -> Result<(), sqlx::Error> {
-    let ident = |s: &str| {
-        s.len() <= 63
-            && s.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
-            && s.chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-    };
-    match table.split_once('.') {
-        Some((schema, name)) if ident(schema) && ident(name) => Ok(()),
-        _ => Err(sqlx::Error::Protocol(format!(
+    if is_table(table) {
+        Ok(())
+    } else {
+        Err(sqlx::Error::Protocol(format!(
             "rate limit table must be `schema.table` in lower case, got {table:?}"
-        ))),
+        )))
     }
 }
 
