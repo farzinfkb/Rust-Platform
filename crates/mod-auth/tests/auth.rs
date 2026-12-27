@@ -25,6 +25,25 @@ struct Env {
     auth: Auth,
     app: Router,
     sender: Arc<MemorySender>,
+    mails: Arc<Mails>,
+}
+
+/// Keeps the mails with a link for a new staff password.
+#[derive(Default)]
+struct Mails {
+    sent: std::sync::Mutex<Vec<mod_auth::StaffPasswordMail>>,
+    broken: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl mod_auth::StaffPasswordMailer for Mails {
+    async fn send(&self, mail: mod_auth::StaffPasswordMail) -> Result<(), String> {
+        self.sent.lock().expect("sent").push(mail);
+        if self.broken.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("mail server down".into());
+        }
+        Ok(())
+    }
 }
 
 async fn env() -> Env {
@@ -194,6 +213,8 @@ async fn env_on(
     if let Some(m) = media {
         auth = auth.with_media(m);
     }
+    let mails = Arc::new(Mails::default());
+    auth = auth.with_staff_password_reset(mails.clone());
     kit_http::i18n::register(mod_auth::MESSAGES);
     let app = Api::<Auth>::new()
         .module(mod_auth::routes())
@@ -209,6 +230,7 @@ async fn env_on(
         auth,
         app,
         sender,
+        mails,
     }
 }
 
@@ -3914,4 +3936,605 @@ async fn unlocking_an_account_lets_the_host_open_sign_ins_again() {
         .await
         .expect("unlock");
     open_by_host(&e, staff.user_id).await.expect("open");
+}
+
+/// When the host linked its factor, in the tests: before every recovery in them.
+const LINKED_AT: &str = "2026-01-01T00:00:00Z";
+
+/// A second state that lets the host open sessions; it shares the database with `e.auth`.
+fn with_host_sessions(e: &Env) -> Auth {
+    Auth::new(
+        e.auth.db().clone(),
+        e.auth.config().clone(),
+        e.sender.clone(),
+    )
+    .expect("auth")
+    .with_host_staff_sessions()
+}
+
+/// Signs `staff` in the way a host does with a check of its own.
+async fn session_by_host(
+    auth: &Auth,
+    staff: kit_db::Uuid,
+    method: &'static str,
+) -> Result<Client, kit_http::ApiError> {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(header::USER_AGENT, "Firefox".parse().expect("header"));
+    let mut tx = auth.db().pool().begin().await.expect("begin");
+    let linked_at = LINKED_AT.parse().expect("time");
+    let opened =
+        mod_auth::open_staff_session(auth, &mut tx, staff, method, linked_at, &headers).await;
+    tx.commit().await.expect("commit");
+    let opened = opened?;
+    assert_eq!(format!("{opened:?}"), "StaffSession { .. }");
+    let mut c = Client::default();
+    let cookies = opened.into_cookies();
+    let answer = axum::response::IntoResponse::into_response((cookies, Body::empty()));
+    c.absorb("/staff/", &answer);
+    Ok(c)
+}
+
+async fn me_status(e: &Env, c: &mut Client) -> StatusCode {
+    c.call(&e.app, "GET", "/api/v1/me", None).await.0
+}
+
+#[tokio::test]
+async fn a_session_of_the_host_is_a_full_staff_session() {
+    let e = env().await;
+    let (_, staff) = staff_client(&e).await;
+    let auth = with_host_sessions(&e);
+    let mut c = session_by_host(&auth, staff.user_id, "telegram")
+        .await
+        .expect("open");
+    let (st, me, _) = c.call(&e.app, "GET", "/api/v1/me", None).await;
+    assert_eq!((st, &me["roles"]), (StatusCode::OK, &json!(["owner"])));
+    let out = "/api/v1/me/sessions/revoke-others";
+    let (st, v, _) = c.call(&e.app, "POST", out, None).await;
+    assert_eq!(st, StatusCode::OK, "the CSRF cookie works: {v}");
+    let audits: Vec<(kit_db::Uuid, Value)> = kit_db::sqlx::query_as(
+        "SELECT actor_id, detail FROM auth.admin_audit WHERE action = 'staff.host_session'",
+    )
+    .fetch_all(e.auth.db().pool())
+    .await
+    .expect("audits");
+    assert_eq!(audits, [(staff.user_id, json!({"method": "telegram"}))]);
+}
+
+#[tokio::test]
+async fn the_host_opens_no_session_unless_it_is_on_and_the_account_may_sign_in() {
+    let e = env().await;
+    let (_, staff) = staff_client(&e).await;
+    let id = staff.user_id;
+    let refused = async |auth: &Auth, id| {
+        let opened = session_by_host(auth, id, "telegram").await;
+        let err = opened.err().expect("refused");
+        (err.status.as_u16(), err.code)
+    };
+    assert_eq!(refused(&e.auth, id).await.0, 500);
+    let auth = with_host_sessions(&e);
+    let unknown = kit_db::new_id();
+    assert_eq!(refused(&auth, unknown).await, (422, "credentials_invalid"));
+    let set = |status: &'static str| {
+        kit_db::sqlx::query("UPDATE auth.users SET status = $1")
+            .bind(status)
+            .execute(e.auth.db().pool())
+    };
+    set("blocked").await.expect("block");
+    assert_eq!(refused(&auth, id).await, (422, "credentials_invalid"));
+    set("active").await.expect("unblock");
+    let run = |sql: &'static str| kit_db::sqlx::query(sql).execute(e.auth.db().pool());
+    run("UPDATE auth.staff_credentials SET locked_until = now() + interval '1 hour'")
+        .await
+        .expect("lock");
+    assert_eq!(refused(&auth, id).await, (422, "credentials_invalid"));
+    run("UPDATE auth.staff_credentials SET locked_until = NULL")
+        .await
+        .expect("unlock");
+    run("INSERT INTO auth.rate_limits (key, window_start, count)
+         SELECT 'staff-2fa:' || user_id, now(), 20 FROM auth.staff_credentials")
+    .await
+    .expect("spent");
+    assert_eq!(refused(&auth, id).await, (429, "rate_limited"));
+    run("DELETE FROM auth.rate_limits WHERE key LIKE 'staff-2fa:%'")
+        .await
+        .expect("clear");
+    let audits: i64 = kit_db::sqlx::query_scalar(
+        "SELECT count(*) FROM auth.admin_audit WHERE action = 'staff.host_session'",
+    )
+    .fetch_one(e.auth.db().pool())
+    .await
+    .expect("count");
+    assert_eq!(audits, 0);
+    // The limit counts both ways of the host together.
+    for _ in 0..15 {
+        open_by_host(&e, id).await.expect("sign-in");
+        session_by_host(&auth, id, "telegram")
+            .await
+            .expect("session");
+    }
+    assert_eq!(refused(&auth, id).await, (429, "rate_limited"));
+    let open: i64 = kit_db::sqlx::query_scalar("SELECT count(*) FROM auth.sessions")
+        .fetch_one(e.auth.db().pool())
+        .await
+        .expect("count");
+    assert_eq!(open, 15);
+}
+
+#[tokio::test]
+async fn a_link_from_before_a_recovery_opens_no_session() {
+    let e = env().await;
+    let (_, staff) = staff_client(&e).await;
+    let id = staff.user_id;
+    let auth = with_host_sessions(&e);
+    let headers = axum::http::HeaderMap::new();
+    let open = async |linked_at| {
+        let mut conn = auth.db().pool().acquire().await.expect("connection");
+        mod_auth::open_staff_session(&auth, &mut conn, id, "telegram", linked_at, &headers)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.code)
+    };
+    let mut held = session_by_host(&auth, id, "telegram").await.expect("open");
+    let old = LINKED_AT.parse().expect("time");
+    mod_auth::reset_staff_totp(&e.auth, "boss@example.com")
+        .await
+        .expect("reset");
+    assert_eq!(me_status(&e, &mut held).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(open(old).await, Err("credentials_invalid"));
+    let new = chrono::Utc::now() + chrono::Duration::seconds(1);
+    assert_eq!(open(new).await, Ok(()));
+}
+
+#[tokio::test]
+async fn a_change_of_the_email_ends_the_links_of_the_host() {
+    let e = env().await;
+    let (_, staff) = staff_client(&e).await;
+    let auth = with_host_sessions(&e);
+    mod_auth::change_staff_email(&e.auth, "boss@example.com", "new@example.com")
+        .await
+        .expect("e-mail");
+    let err = session_by_host(&auth, staff.user_id, "telegram")
+        .await
+        .err()
+        .expect("refused");
+    assert_eq!(err.code, "credentials_invalid");
+}
+
+#[tokio::test]
+async fn a_session_the_host_rolls_back_does_not_exist() {
+    let e = env().await;
+    let (_, staff) = staff_client(&e).await;
+    let auth = with_host_sessions(&e);
+    let linked_at = LINKED_AT.parse().expect("time");
+    let headers = axum::http::HeaderMap::new();
+    let mut tx = auth.db().pool().begin().await.expect("begin");
+    let id = staff.user_id;
+    let opened =
+        mod_auth::open_staff_session(&auth, &mut tx, id, "telegram", linked_at, &headers).await;
+    tx.rollback().await.expect("rollback");
+    let mut c = Client::default();
+    let cookies = opened.expect("open").into_cookies();
+    let answer = axum::response::IntoResponse::into_response((cookies, Body::empty()));
+    c.absorb("/staff/", &answer);
+    assert_eq!(me_status(&e, &mut c).await, StatusCode::UNAUTHORIZED);
+}
+
+/// An unlink that runs at the same moment as the sign-in ends its session: it waits for the sign-in's lock.
+#[tokio::test]
+async fn an_unlink_waits_for_a_sign_in_on_its_way() {
+    let e = env().await;
+    let (_, staff) = staff_client(&e).await;
+    let auth = with_host_sessions(&e);
+    let id = staff.user_id;
+    let linked_at = LINKED_AT.parse().expect("time");
+    let headers = axum::http::HeaderMap::new();
+    let mut tx = auth.db().pool().begin().await.expect("begin");
+    let opened =
+        mod_auth::open_staff_session(&auth, &mut tx, id, "telegram", linked_at, &headers).await;
+    let pool = e.auth.db().pool().clone();
+    let unlink = tokio::spawn(async move {
+        let mut conn = pool.acquire().await.expect("connection");
+        mod_auth::end_staff_sessions(&mut conn, id, "telegram").await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!unlink.is_finished());
+    tx.commit().await.expect("commit");
+    drop(opened.expect("open"));
+    assert_eq!(unlink.await.expect("task").expect("end"), 1);
+}
+
+#[tokio::test]
+async fn ending_the_sessions_of_one_method_leaves_the_others() {
+    let e = env().await;
+    let (mut own, staff) = staff_client(&e).await;
+    let id = staff.user_id;
+    let auth = with_host_sessions(&e);
+    let mut telegram = session_by_host(&auth, id, "telegram").await.expect("open");
+    let mut other = session_by_host(&auth, id, "other").await.expect("open");
+    // One that the host began and a second factor finished belongs to the method too.
+    let ch = open_by_host(&e, id).await.expect("open");
+    let body = json!({"challenge": ch.challenge, "code": totp_now(&staff.otpauth_uri)});
+    let totp = "/api/v1/auth/staff/totp";
+    let (st, v, _) = own.call(&e.app, "POST", totp, Some(body)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let waiting = open_by_host(&e, id).await.expect("open");
+
+    let end = async || {
+        let mut conn = e.auth.db().pool().acquire().await.expect("connection");
+        mod_auth::end_staff_sessions(&mut conn, id, "telegram").await
+    };
+    assert_eq!(end().await.expect("end"), 2);
+    assert_eq!(end().await.expect("again"), 0);
+    assert_eq!(me_status(&e, &mut telegram).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(me_status(&e, &mut own).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(me_status(&e, &mut other).await, StatusCode::OK);
+    let body = json!({"challenge": waiting.challenge, "code": "000000"});
+    let (_, v, _) = own.call(&e.app, "POST", totp, Some(body)).await;
+    assert_eq!(v["error"]["code"], "challenge_expired");
+}
+
+const FORGOT: &str = "/api/v1/auth/staff/password/forgot";
+const RESET: &str = "/api/v1/auth/staff/password/reset";
+const NEW_PASSWORD: &str = "a brand new password";
+
+async fn forgot(e: &Env, c: &mut Client, email: &str) -> StatusCode {
+    let body = json!({"email": email});
+    c.call(&e.app, "POST", FORGOT, Some(body)).await.0
+}
+
+async fn reset(e: &Env, c: &mut Client, token: &str, password: &str) -> (StatusCode, Value) {
+    let body = json!({"token": token, "new_password": password});
+    let (st, v, _) = c.call(&e.app, "POST", RESET, Some(body)).await;
+    (st, v)
+}
+
+/// The accounts named by the queued events of `kind`.
+async fn queued(e: &Env, kind: &str) -> Vec<Value> {
+    kit_db::sqlx::query_scalar(
+        "SELECT payload FROM kit_jobs.jobs WHERE kind = $1 ORDER BY created_at",
+    )
+    .bind(kind)
+    .fetch_all(e.auth.db().pool())
+    .await
+    .expect("jobs")
+}
+
+/// Sends the mail as the host's handler does and returns its token.
+async fn mailed_token(e: &Env, staff: kit_db::Uuid) -> String {
+    mailed_token_for(e, staff, chrono::Utc::now()).await
+}
+
+async fn mailed_token_for(
+    e: &Env,
+    staff: kit_db::Uuid,
+    requested_at: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let before = e.mails.sent.lock().expect("sent").len();
+    mod_auth::send_staff_password_reset(&e.auth, staff, requested_at)
+        .await
+        .expect("mail");
+    let sent = e.mails.sent.lock().expect("sent");
+    assert_eq!(sent.len(), before + 1);
+    sent.last().expect("one mail").token.clone()
+}
+
+async fn assert_token_refused(e: &Env, c: &mut Client, token: &str) {
+    let (st, v) = reset(e, c, token, NEW_PASSWORD).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(v["error"]["code"], "reset_token_invalid");
+}
+
+#[tokio::test]
+async fn a_forgotten_staff_password_is_set_again_through_the_mail() {
+    let e = env().await;
+    let (mut c, staff) = staff_client(&e).await;
+    let id = staff.user_id;
+    let (_, step) = staff_login(&e, &mut c, "correct horse battery").await;
+    let totp = json!({"challenge": step["challenge"], "code": totp_now(&staff.otpauth_uri)});
+    let (st, _, _) = c
+        .call(&e.app, "POST", "/api/v1/auth/staff/totp", Some(totp))
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, open) = staff_login(&e, &mut c, "correct horse battery").await;
+
+    let mut stranger = Client {
+        ip: Some("203.0.113.7".into()),
+        ..Client::default()
+    };
+    stranger
+        .call(&e.app, "GET", "/api/v1/public/config", None)
+        .await;
+    assert_eq!(
+        forgot(&e, &mut stranger, " Boss@Example.com ").await,
+        StatusCode::NO_CONTENT
+    );
+    let events = queued(&e, mod_auth::STAFF_PASSWORD_RESET_REQUESTED).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["user_id"], json!(id));
+    let asked = events[0]["requested_at"].as_str().expect("time");
+    let asked: chrono::DateTime<chrono::Utc> = asked.parse().expect("RFC 3339");
+    let token = mailed_token_for(&e, id, asked).await;
+    // An older request that runs late leaves the newer link alone.
+    let before = asked - chrono::Duration::seconds(5);
+    mod_auth::send_staff_password_reset(&e.auth, id, before)
+        .await
+        .expect("nothing to do");
+    {
+        let sent = e.mails.sent.lock().expect("sent");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].to, "boss@example.com");
+        let shown = format!("{:?}", sent[0]);
+        assert!(
+            !shown.contains(&token) && !shown.contains("boss@"),
+            "{shown}"
+        );
+    }
+
+    // A short password does not use the token up.
+    let (st, v) = reset(&e, &mut stranger, &token, "short").await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(v["error"]["code"], "validation_failed");
+    assert!(
+        v["error"]["fields"]["new_password"].is_array()
+            || v["error"]["fields"]["new_password"].is_string()
+    );
+    let (st, _) = reset(&e, &mut stranger, &token, NEW_PASSWORD).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert!(!stranger.cookies.contains_key("sessionid"));
+
+    // Everything open has ended, and the token works once.
+    let (st, _, _) = c.call(&e.app, "GET", "/api/v1/me", None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let totp = json!({"challenge": open["challenge"], "code": totp_now(&staff.otpauth_uri)});
+    let (_, v, _) = c
+        .call(&e.app, "POST", "/api/v1/auth/staff/totp", Some(totp))
+        .await;
+    assert_eq!(v["error"]["code"], "challenge_expired");
+    assert_token_refused(&e, &mut stranger, &token).await;
+
+    // The old password is gone; the new one still needs the authenticator.
+    let (st, _) = staff_login(&e, &mut c, "correct horse battery").await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    let (st, v) = staff_login(&e, &mut c, NEW_PASSWORD).await;
+    assert_eq!((st, &v["totp_required"]), (StatusCode::OK, &json!(true)));
+
+    let events = queued(&e, mod_auth::STAFF_PASSWORD_CHANGED).await;
+    assert_eq!(events, [json!({"user_id": id})]);
+    let audits: Vec<(kit_db::Uuid, Value)> = kit_db::sqlx::query_as(
+        "SELECT actor_id, detail FROM auth.admin_audit WHERE action = 'staff.password_reset'",
+    )
+    .fetch_all(e.auth.db().pool())
+    .await
+    .expect("audits");
+    assert_eq!(audits, [(id, json!({"sessions_revoked": 1}))]);
+}
+
+#[tokio::test]
+async fn a_forgotten_password_tells_nobody_which_accounts_exist() {
+    let e = env().await;
+    let (mut c, staff) = staff_client(&e).await;
+    let mut answers = Vec::new();
+    for (email, blocked, events) in [
+        ("boss@example.com", false, 3),
+        ("nobody@example.com", false, 3),
+        ("boss@example.com", true, 3),
+    ] {
+        if blocked {
+            kit_db::sqlx::query("UPDATE auth.users SET status = 'blocked' WHERE id = $1")
+                .bind(staff.user_id)
+                .execute(e.auth.db().pool())
+                .await
+                .expect("block");
+        }
+        kit_db::sqlx::query("DELETE FROM auth.rate_limits")
+            .execute(e.auth.db().pool())
+            .await
+            .expect("limits");
+        let mut got = Vec::new();
+        for _ in 0..4 {
+            let body = Some(json!({"email": email}));
+            let (st, v, _) = c.call(&e.app, "POST", FORGOT, body).await;
+            got.push((st.as_u16(), v["error"]["code"].clone()));
+        }
+        assert_eq!(got.iter().filter(|g| g.0 == 204).count(), 3);
+        answers.push(got);
+        // Only the active account has any.
+        let kind = mod_auth::STAFF_PASSWORD_RESET_REQUESTED;
+        assert_eq!(queued(&e, kind).await.len(), events, "{email}");
+    }
+    assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");
+    // A request made before the account was disabled sends nothing either.
+    mod_auth::send_staff_password_reset(&e.auth, staff.user_id, chrono::Utc::now())
+        .await
+        .expect("nothing to do");
+    assert!(e.mails.sent.lock().expect("sent").is_empty());
+}
+
+#[tokio::test]
+async fn one_mailbox_gets_few_mails_and_strangers_cannot_keep_its_owner_out() {
+    let e = env().await;
+    let (mut owner, _) = staff_client(&e).await;
+    let mut codes = Vec::new();
+    for n in 1..=12 {
+        let mut c = Client {
+            ip: Some(format!("203.0.{n}.7")),
+            cookies: owner.cookies.clone(),
+        };
+        codes.push(forgot(&e, &mut c, "boss@example.com").await);
+    }
+    let sent = codes
+        .iter()
+        .filter(|c| **c == StatusCode::NO_CONTENT)
+        .count();
+    assert_eq!(sent, 10);
+    // From where the account was used before, the ceiling does not count.
+    kit_db::sqlx::query(
+        "INSERT INTO auth.sessions (id, token_hash, user_id, kind, ip_prefix, expires_at)
+         SELECT gen_random_uuid(), 'x', user_id, 'staff', '10.0.0.0/24', now() FROM auth.staff_credentials",
+    )
+    .execute(e.auth.db().pool())
+    .await
+    .expect("session");
+    assert_eq!(
+        forgot(&e, &mut owner, "boss@example.com").await,
+        StatusCode::NO_CONTENT
+    );
+}
+
+#[tokio::test]
+async fn an_open_password_reset_ends_with_whatever_changes_the_account() {
+    let e = env().await;
+    let (mut c, staff) = staff_client(&e).await;
+    let id = staff.user_id;
+    let first = mailed_token(&e, id).await;
+    let second = mailed_token(&e, id).await;
+    assert_token_refused(&e, &mut c, &first).await;
+
+    mod_auth::change_staff_email(&e.auth, "boss@example.com", "new@example.com")
+        .await
+        .expect("e-mail");
+    assert_token_refused(&e, &mut c, &second).await;
+
+    let third = mailed_token(&e, id).await;
+    mod_auth::set_staff_password(&e.auth, "new@example.com", "correct horse battery")
+        .await
+        .expect("password");
+    assert_token_refused(&e, &mut c, &third).await;
+    assert_eq!(queued(&e, mod_auth::STAFF_PASSWORD_CHANGED).await.len(), 1);
+
+    let fourth = mailed_token(&e, id).await;
+    mod_auth::reset_staff_totp(&e.auth, "new@example.com")
+        .await
+        .expect("totp");
+    assert_token_refused(&e, &mut c, &fourth).await;
+    let events = queued(&e, mod_auth::STAFF_TOTP_RESET).await;
+    assert_eq!(events, [json!({"user_id": id})]);
+
+    let fifth = mailed_token(&e, id).await;
+    kit_db::sqlx::query("UPDATE auth.users SET status = 'blocked' WHERE id = $1")
+        .bind(id)
+        .execute(e.auth.db().pool())
+        .await
+        .expect("block");
+    assert_token_refused(&e, &mut c, &fifth).await;
+}
+
+#[tokio::test]
+async fn an_old_request_or_an_old_token_does_nothing() {
+    let e = env().await;
+    let (mut c, staff) = staff_client(&e).await;
+    let old = chrono::Utc::now() - chrono::Duration::minutes(31);
+    mod_auth::send_staff_password_reset(&e.auth, staff.user_id, old)
+        .await
+        .expect("nothing to do");
+    assert!(e.mails.sent.lock().expect("sent").is_empty());
+
+    let token = mailed_token(&e, staff.user_id).await;
+    kit_db::sqlx::query(
+        "UPDATE auth.staff_credentials SET reset_expires_at = now() - interval '1 second'",
+    )
+    .execute(e.auth.db().pool())
+    .await
+    .expect("expire");
+    assert_token_refused(&e, &mut c, &token).await;
+}
+
+#[tokio::test]
+async fn a_mail_that_failed_is_sent_again_with_a_new_token() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let e = env().await;
+    let (mut c, staff) = staff_client(&e).await;
+    e.mails.broken.store(true, SeqCst);
+    let now = chrono::Utc::now();
+    let err = mod_auth::send_staff_password_reset(&e.auth, staff.user_id, now)
+        .await
+        .expect_err("the server is down");
+    assert_eq!(err, "mail server down");
+    e.mails.broken.store(false, SeqCst);
+    let lost = e.mails.sent.lock().expect("sent")[0].token.clone();
+    let token = mailed_token_for(&e, staff.user_id, now).await;
+    assert_token_refused(&e, &mut c, &lost).await;
+    let (st, _) = reset(&e, &mut c, &token, NEW_PASSWORD).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    // The same request once more, after the password was changed: no new link.
+    let mails = e.mails.sent.lock().expect("sent").len();
+    mod_auth::send_staff_password_reset(&e.auth, staff.user_id, now)
+        .await
+        .expect("nothing to do");
+    assert_eq!(e.mails.sent.lock().expect("sent").len(), mails);
+}
+
+#[tokio::test]
+async fn a_new_password_does_not_lift_the_lock_of_the_second_factor() {
+    let e = env().await;
+    let (mut c, staff) = staff_client(&e).await;
+    kit_db::sqlx::query(
+        "INSERT INTO auth.rate_limits (key, window_start, count) VALUES ('staff-2fa:' || $1::text, now(), 20)",
+    )
+    .bind(staff.user_id)
+    .execute(e.auth.db().pool())
+    .await
+    .expect("lock");
+    let token = mailed_token(&e, staff.user_id).await;
+    let (st, _) = reset(&e, &mut c, &token, NEW_PASSWORD).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (_, step) = staff_login(&e, &mut c, NEW_PASSWORD).await;
+    let totp = json!({"challenge": step["challenge"], "code": totp_now(&staff.otpauth_uri)});
+    let (st, _, _) = c
+        .call(&e.app, "POST", "/api/v1/auth/staff/totp", Some(totp))
+        .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn a_token_used_twice_at_once_sets_one_password() {
+    let e = env().await;
+    let (mut a, staff) = staff_client(&e).await;
+    let mut b = Client {
+        cookies: a.cookies.clone(),
+        ip: None,
+    };
+    let token = mailed_token(&e, staff.user_id).await;
+    let (one, two) = tokio::join!(
+        reset(&e, &mut a, &token, NEW_PASSWORD),
+        reset(&e, &mut b, &token, "another new password"),
+    );
+    let mut codes = [one.0.as_u16(), two.0.as_u16()];
+    codes.sort_unstable();
+    assert_eq!(codes, [204, 422]);
+}
+
+#[tokio::test]
+async fn signing_out_everywhere_else_ends_an_open_password_reset() {
+    let e = env().await;
+    let (mut c, staff) = staff_client(&e).await;
+    let (_, step) = staff_login(&e, &mut c, "correct horse battery").await;
+    let totp = json!({"challenge": step["challenge"], "code": totp_now(&staff.otpauth_uri)});
+    let (st, _, _) = c
+        .call(&e.app, "POST", "/api/v1/auth/staff/totp", Some(totp))
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = mailed_token(&e, staff.user_id).await;
+    let path = "/api/v1/me/sessions/revoke-others";
+    let (st, _, _) = c.call(&e.app, "POST", path, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_token_refused(&e, &mut c, &token).await;
+}
+
+#[tokio::test]
+async fn an_account_is_recovered_even_when_the_queue_is_broken() {
+    let e = env().await;
+    let (mut c, _) = staff_client(&e).await;
+    kit_db::sqlx::query("ALTER TABLE kit_jobs.jobs RENAME TO jobs_away")
+        .execute(e.auth.db().pool())
+        .await
+        .expect("rename");
+    mod_auth::reset_staff_totp(&e.auth, "boss@example.com")
+        .await
+        .expect("totp");
+    mod_auth::set_staff_password(&e.auth, "boss@example.com", NEW_PASSWORD)
+        .await
+        .expect("password");
+    let (st, _) = staff_login(&e, &mut c, NEW_PASSWORD).await;
+    assert_eq!(st, StatusCode::OK);
 }

@@ -231,6 +231,7 @@ where
     let mut tx = auth.db().pool().begin().await.map_err(db_err)?;
     session::lock_open(&auth, &mut tx, me.user_id, me.id).await?;
     let revoked = session::end(&auth, &mut tx, me.user_id, Some(me.id)).await?;
+    crate::staff_password::end_open(&mut tx, me.user_id).await?;
     tx.commit().await.map_err(db_err)?;
     Ok(Json(Revoked { revoked }).into_response())
 }

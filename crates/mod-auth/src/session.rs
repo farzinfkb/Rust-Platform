@@ -34,7 +34,8 @@ pub struct SessionInfo {
     pub id: Uuid,
     /// The signed-in user.
     pub user_id: Uuid,
-    /// `customer` or `staff`. A staff session is one opened with a password and a second factor.
+    /// `customer` or `staff`. A staff session was opened with a password and a second factor,
+    /// or by the host ([`open_staff_session`](crate::open_staff_session)).
     pub kind: String,
 }
 
@@ -102,6 +103,18 @@ pub(crate) async fn create(
     kind: &str,
     headers: &HeaderMap,
 ) -> Result<String, ApiError> {
+    create_by(conn, auth, user_id, kind, None, headers).await
+}
+
+/// [`create`] for a sign-in whose first factor the host checked by `method`.
+pub(crate) async fn create_by(
+    conn: &mut PgConnection,
+    auth: &Auth,
+    user_id: Uuid,
+    kind: &str,
+    method: Option<&str>,
+    headers: &HeaderMap,
+) -> Result<String, ApiError> {
     let token = crypto::new_token();
     let ua: Option<String> = headers
         .get(header::USER_AGENT)
@@ -114,8 +127,8 @@ pub(crate) async fn create(
         .min(auth.0.session_limits.max_days(kind));
     let expires = Utc::now() + Duration::days(days);
     kit_db::sqlx::query(
-        "INSERT INTO auth.sessions (id, token_hash, user_id, kind, user_agent, ip_prefix, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        "INSERT INTO auth.sessions (id, token_hash, user_id, kind, user_agent, ip_prefix, expires_at, method)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(kit_db::new_id())
     .bind(crypto::sha256(token.as_bytes()))
@@ -124,6 +137,7 @@ pub(crate) async fn create(
     .bind(ua)
     .bind(ip_prefix)
     .bind(expires)
+    .bind(method)
     .execute(&mut *conn)
     .await
     .map_err(db_err)?;

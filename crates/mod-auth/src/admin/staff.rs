@@ -22,11 +22,9 @@ use serde_json::json;
 use super::users::{Change, change_status, guard_staff, lock_target};
 use super::{
     AdminStaff, AdminStaffPage, Caller, STAFF_MANAGE, StaffCreate, StaffEnrolment, StaffListQuery,
-    audit, conflict, end_sessions, parse_id, roles, self_denied,
+    audit, conflict, parse_id, roles, self_denied,
 };
-use crate::staff::{
-    CreateError, clear_throttle, hash_in_slot, insert_staff, new_totp, password_acceptable,
-};
+use crate::staff::{CreateError, hash_in_slot, insert_staff, password_acceptable};
 use crate::{Auth, normalize_email, session::db_err};
 
 type Row = (
@@ -258,33 +256,17 @@ where
             .fetch_one(&mut *tx)
             .await
             .map_err(db_err)?;
-    let (sealed, otpauth_uri) = new_totp(&auth, id, &email).map_err(|e| {
-        tracing::error!(error = %e, "cannot seal a TOTP secret");
-        ApiError::internal()
-    })?;
-    kit_db::sqlx::query(
-        "UPDATE auth.staff_credentials SET totp_sealed = $2, totp_last_step = 0,
-                failed_count = 0, locked_until = NULL, updated_at = now() WHERE user_id = $1",
-    )
-    .bind(id)
-    .bind(sealed)
-    .execute(&mut *tx)
-    .await
-    .map_err(db_err)?;
-    let revoked = end_sessions(&auth, &mut tx, id).await?;
-    let passkeys = crate::webauthn::remove_all(&mut tx, id).await?;
-    clear_throttle(&auth, &mut tx, id, &email)
-        .await
-        .map_err(db_err)?;
+    let new = crate::staff_totp::replace(&auth, &mut tx, id, &email).await?;
     audit(
         &mut tx,
         caller.user,
         "staff.totp_reset",
         "staff",
         id,
-        json!({"sessions_revoked": revoked, "passkeys_removed": passkeys}),
+        new.detail,
     )
     .await?;
     tx.commit().await.map_err(db_err)?;
+    let otpauth_uri = new.otpauth_uri;
     Ok(once(StatusCode::OK, &StaffEnrolment { id, otpauth_uri }))
 }

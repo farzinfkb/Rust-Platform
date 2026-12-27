@@ -1,6 +1,14 @@
-//! Staff sign-in whose first factor the host has checked, such as a message from a linked Telegram
-//! account. It takes the place of the password only: the second factor is asked for as always.
+//! Staff sign-in that the host has checked, such as by a message from a linked Telegram account.
+//!
+//! [`open_staff_sign_in`] takes the place of the password only: the second factor is asked for as always.
+//! [`open_staff_session`] opens the session at once. It is off until the host turns it on, because whoever holds
+//! the host's factor then holds the account.
 
+use axum::{
+    http::{HeaderMap, HeaderName, HeaderValue},
+    response::AppendHeaders,
+};
+use chrono::{DateTime, Utc};
 use kit_db::{
     Uuid,
     sqlx::{Connection, PgConnection},
@@ -8,7 +16,13 @@ use kit_db::{
 use kit_http::ApiError;
 use serde_json::json;
 
-use crate::{Auth, StaffChallenge, admin::audit, ratelimit, session::db_err, staff};
+use crate::{
+    Auth, StaffChallenge,
+    admin::audit,
+    ratelimit,
+    session::{self, db_err},
+    staff,
+};
 
 /// Counts the sign-ins the host opened for `user`.
 pub(crate) fn open_key(user: Uuid) -> String {
@@ -17,8 +31,8 @@ pub(crate) fn open_key(user: Uuid) -> String {
 
 /// Sign-ins the host may open for one account in [`OPEN_WINDOW`]. Each writes an audit row that cannot be
 /// deleted, so somebody who holds only the first factor must not be able to write them without end.
-const OPEN_LIMIT: u32 = 30;
-const OPEN_WINDOW: std::time::Duration = std::time::Duration::from_secs(3600);
+pub(crate) const OPEN_LIMIT: u32 = 30;
+pub(crate) const OPEN_WINDOW: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// Opens the sign-in of `staff` as the password step does, after the host has checked another first
 /// factor. The answer is for `POST /auth/staff/totp` or the passkey routes, which finish it.
@@ -58,6 +72,15 @@ async fn open(
     staff: Uuid,
     method: &'static str,
 ) -> Result<StaffChallenge, ApiError> {
+    usable(conn, staff).await?;
+    let challenge = staff::open_challenge(auth, conn, staff, Some(method)).await?;
+    let detail = json!({"method": method});
+    audit(conn, staff, "staff.first_factor", "staff", staff, detail).await?;
+    Ok(challenge)
+}
+
+/// Locks the account, user row first, and refuses one that may not sign in now. Counts the opening.
+async fn usable(conn: &mut PgConnection, staff: Uuid) -> Result<(), ApiError> {
     let usable: Option<bool> = kit_db::sqlx::query_scalar(
         "SELECT u.status = 'active' AND COALESCE(c.locked_until <= now(), true)
            FROM auth.users u JOIN auth.staff_credentials c ON c.user_id = u.id
@@ -71,9 +94,137 @@ async fn open(
         return Err(staff::invalid());
     }
     staff::refuse_spent_factors(conn, staff).await?;
-    ratelimit::hit_in(conn, &open_key(staff), OPEN_WINDOW, OPEN_LIMIT).await?;
-    let challenge = staff::open_challenge(auth, conn, staff).await?;
+    ratelimit::hit_in(conn, &open_key(staff), OPEN_WINDOW, OPEN_LIMIT).await
+}
+
+/// A staff session the host has opened. Its cookies go into the answer to the browser that signs in.
+#[must_use = "without its cookies nobody can use the session"]
+pub struct StaffSession {
+    cookies: AppendHeaders<[(HeaderName, HeaderValue); 2]>,
+}
+
+impl StaffSession {
+    /// The session cookie and a new CSRF cookie, as a part of the response.
+    pub fn into_cookies(self) -> AppendHeaders<[(HeaderName, HeaderValue); 2]> {
+        self.cookies
+    }
+}
+
+/// Hides the cookies: they hold the session token.
+impl std::fmt::Debug for StaffSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaffSession").finish_non_exhaustive()
+    }
+}
+
+/// Signs `staff` in without a password and without a second factor, after the host has checked the person in a
+/// way of its own. A full staff session: whoever can pass the host's check has everything the account may do.
+/// Needs [`Auth::with_host_staff_sessions`].
+///
+/// `method` is kept with the session and in the audit log (`staff.host_session`): a constant such as
+/// `"telegram"`. When the link behind it is gone, end what it opened with [`end_staff_sessions`].
+/// `linked_at` is when the host linked its factor to the account, by the clock of the database. A link from before
+/// the last new authenticator or e-mail of the account is refused: those take the account back from
+/// whoever held it, also while the host has not removed the link yet. When you make a link, lock the row of
+/// the account in `auth.users`, check after that that the session which asks is still open, and take
+/// `clock_timestamp()`: a session that a recovery is ending must not leave a new link behind.
+/// `headers` are those of the browser's request, for the list of devices.
+///
+/// The host answers for what [`open_staff_sign_in`] names, and tells the person about every such sign-in in
+/// another place. Call this in the transaction that uses up the proof, and send the cookies after its commit.
+/// Lock the row of the link in it: a link that is removed at the same moment must not open a session afterwards.
+///
+/// # Errors
+/// Those of [`open_staff_sign_in`], with the same limits; 422 `credentials_invalid` for a link that is too old, and 500 when the host has not turned it on.
+pub async fn open_staff_session(
+    auth: &Auth,
+    conn: &mut PgConnection,
+    staff: Uuid,
+    method: &'static str,
+    linked_at: DateTime<Utc>,
+    headers: &HeaderMap,
+) -> Result<StaffSession, ApiError> {
+    if !auth.0.host_staff_sessions {
+        tracing::error!("open_staff_session needs Auth::with_host_staff_sessions");
+        return Err(ApiError::internal());
+    }
+    let mut tx = conn.begin().await.map_err(db_err)?;
+    let opened = open_session(auth, &mut tx, staff, method, linked_at, headers).await;
+    match opened {
+        Ok(_) => tx.commit().await,
+        Err(_) => tx.rollback().await,
+    }
+    .map_err(db_err)?;
+    opened
+}
+
+async fn open_session(
+    auth: &Auth,
+    conn: &mut PgConnection,
+    staff: Uuid,
+    method: &'static str,
+    linked_at: DateTime<Utc>,
+    headers: &HeaderMap,
+) -> Result<StaffSession, ApiError> {
+    usable(conn, staff).await?;
+    // Read under the lock that `usable` took.
+    let current: bool = kit_db::sqlx::query_scalar(
+        "SELECT COALESCE(recovered_at < $2, true) FROM auth.staff_credentials WHERE user_id = $1",
+    )
+    .bind(staff)
+    .bind(linked_at)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if !current {
+        return Err(staff::invalid());
+    }
+    let token = session::create_by(conn, auth, staff, "staff", Some(method), headers).await?;
     let detail = json!({"method": method});
-    audit(conn, staff, "staff.first_factor", "staff", staff, detail).await?;
-    Ok(challenge)
+    audit(conn, staff, "staff.host_session", "staff", staff, detail).await?;
+    Ok(StaffSession {
+        cookies: session::session_cookies(auth, &token, "staff"),
+    })
+}
+
+/// Ends the sessions of `staff` that began with this `method` of the host, by [`open_staff_session`] or
+/// [`open_staff_sign_in`], and its sign-ins that still wait for a second factor. Returns how many sessions ended. Other
+/// sessions and the API tokens stay. Call it in the transaction that removes the link, after the link's row is
+/// deleted or locked: a sign-in takes the locks in that order too. The host audits it.
+///
+/// Sign-ins from before v0.5.1 carry no method and stay; [`revoke_staff_sessions`](crate::revoke_staff_sessions)
+/// ends all sessions of an account.
+///
+/// # Errors
+/// 500 when the database fails.
+pub async fn end_staff_sessions(
+    conn: &mut PgConnection,
+    staff: Uuid,
+    method: &'static str,
+) -> Result<u64, ApiError> {
+    let mut tx = conn.begin().await.map_err(db_err)?;
+    // A sign-in at the same moment holds this row: it is seen below, or finds the link gone.
+    kit_db::sqlx::query("SELECT 1 FROM auth.users WHERE id = $1 FOR UPDATE")
+        .bind(staff)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    kit_db::sqlx::query("DELETE FROM auth.staff_challenges WHERE user_id = $1 AND method = $2")
+        .bind(staff)
+        .bind(method)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    let ended = kit_db::sqlx::query(
+        "UPDATE auth.sessions SET revoked_at = now()
+          WHERE user_id = $1 AND method = $2 AND revoked_at IS NULL AND expires_at > now()",
+    )
+    .bind(staff)
+    .bind(method)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?
+    .rows_affected();
+    tx.commit().await.map_err(db_err)?;
+    Ok(ended)
 }

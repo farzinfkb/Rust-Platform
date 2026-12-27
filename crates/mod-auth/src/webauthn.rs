@@ -16,7 +16,8 @@
 //!   and the same daily limit per account. The sign-in routes are limited per IP, the step-up per
 //!   account; the other routes need a staff session.
 //! - Resetting TOTP (panel or CLI) also removes every passkey: the reset is the recovery from a
-//!   lost or suspected account, so nothing the old holder registered survives it.
+//!   lost or suspected account, so nothing the old holder registered survives it, and a link of
+//!   the host from before it opens no session.
 //! - Responses and audit rows carry ids and flags only, never a credential id, a public key or
 //!   a nickname.
 

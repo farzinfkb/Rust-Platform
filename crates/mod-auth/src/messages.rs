@@ -226,9 +226,9 @@ pub const MESSAGES: &[Message] = &[
     },
     Message {
         code: "session_required",
-        fa: "این کار فقط با ورود کارمندی (رمز عبور و کد دومرحله‌ای) ممکن است، نه با توکن.",
-        ar: "هذا الإجراء يتطلب جلسة موظف (كلمة مرور ورمز ثنائي)، وليس رمز API.",
-        en: "This needs a signed-in staff session (password and two-factor code), not an API token.",
+        fa: "این کار فقط با ورود کارمندی ممکن است، نه با توکن.",
+        ar: "هذا الإجراء يتطلب جلسة موظف، وليس رمز API.",
+        en: "This needs a signed-in staff session, not an API token.",
     },
     Message {
         code: "token_limit_reached",
@@ -283,6 +283,18 @@ pub const MESSAGES: &[Message] = &[
         fa: "بررسی حذف حساب فعلاً ممکن نیست؛ کمی بعد دوباره تلاش کنید.",
         ar: "تعذر فحص حذف الحساب حالياً؛ حاول مجدداً بعد قليل.",
         en: "The deletion check is not available right now; try again shortly.",
+    },
+    Message {
+        code: "password_reset_unavailable",
+        fa: "بازیابی رمز عبور با ایمیل در دسترس نیست؛ از مدیر سامانه بخواهید رمز تازه بگذارد.",
+        ar: "استعادة كلمة المرور بالبريد الإلكتروني غير متاحة؛ اطلب من المدير تعيين كلمة جديدة.",
+        en: "Resetting the password by e-mail is not available; ask an administrator for a new one.",
+    },
+    Message {
+        code: "reset_token_invalid",
+        fa: "این پیوند دیگر معتبر نیست؛ دوباره درخواست بازیابی رمز عبور بدهید.",
+        ar: "هذا الرابط لم يعد صالحاً؛ اطلب استعادة كلمة المرور من جديد.",
+        en: "This link is not valid any more; ask for a new one.",
     },
     Message {
         code: "webauthn_unavailable",

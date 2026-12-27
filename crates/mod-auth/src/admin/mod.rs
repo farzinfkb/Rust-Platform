@@ -328,8 +328,9 @@ pub(crate) async fn is_owner(conn: &mut Conn, user: Uuid) -> Result<bool, ApiErr
     .map_err(db_err)
 }
 
-/// Ends every live session, API token, pending staff sign-in and Telegram sign-in of `user`; returns how many
-/// sessions (every caller: block, disable, TOTP reset and "sign out everywhere" ends the tokens too).
+/// Ends every live session, API token, pending staff sign-in, password reset and Telegram sign-in of `user`;
+/// returns how many sessions (every caller: block, disable, TOTP reset and "sign out everywhere" ends the
+/// tokens too).
 pub(crate) async fn end_sessions(
     auth: &Auth,
     conn: &mut Conn,
@@ -337,6 +338,7 @@ pub(crate) async fn end_sessions(
 ) -> Result<u64, ApiError> {
     let n = crate::session::end(auth, conn, user, None).await?;
     crate::api_tokens::revoke_all(conn, user).await?;
+    crate::staff_password::end_open(conn, user).await?;
     for sql in [
         "DELETE FROM auth.staff_challenges WHERE user_id = $1",
         "DELETE FROM auth.webauthn_challenges WHERE user_id = $1",

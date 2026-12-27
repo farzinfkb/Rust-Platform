@@ -17,8 +17,8 @@ use crate::{
     Auth,
     admin::{audit, end_sessions, lock_owner_roles},
     normalize_email,
-    staff::{clear_throttle, hash_in_slot, new_totp, password_acceptable},
-    staff_email,
+    staff::{clear_throttle, hash_in_slot, password_acceptable},
+    staff_email, staff_password, staff_totp,
 };
 
 type Conn = kit_db::sqlx::PgConnection;
@@ -189,34 +189,14 @@ pub async fn unlock_staff(
 pub async fn reset_staff_totp(auth: &Auth, email: &str) -> Result<TotpReset, String> {
     let mut tx = auth.db().pool().begin().await.map_err(db)?;
     let (email, t) = lock_staff(&mut tx, email).await?;
-    let (sealed, otpauth_uri) = new_totp(auth, t.id, &email).map_err(|e| e.to_string())?;
-    kit_db::sqlx::query(
-        "UPDATE auth.staff_credentials SET totp_sealed = $2, totp_last_step = 0,
-                failed_count = 0, locked_until = NULL, updated_at = now() WHERE user_id = $1",
-    )
-    .bind(t.id)
-    .bind(sealed)
-    .execute(&mut *tx)
-    .await
-    .map_err(db)?;
-    let sessions_revoked = end_sessions(auth, &mut tx, t.id).await.map_err(api)?;
-    let passkeys = crate::webauthn::remove_all(&mut tx, t.id)
+    let new = staff_totp::replace(auth, &mut tx, t.id, &email)
         .await
         .map_err(api)?;
-    clear_throttle(auth, &mut tx, t.id, &email)
-        .await
-        .map_err(db)?;
-    audit_cli(
-        &mut tx,
-        "staff.totp_reset",
-        t.id,
-        json!({"sessions_revoked": sessions_revoked, "passkeys_removed": passkeys}),
-    )
-    .await?;
+    audit_cli(&mut tx, "staff.totp_reset", t.id, new.detail).await?;
     tx.commit().await.map_err(db)?;
     Ok(TotpReset {
-        otpauth_uri,
-        sessions_revoked,
+        otpauth_uri: new.otpauth_uri,
+        sessions_revoked: new.sessions_revoked,
     })
 }
 
@@ -325,16 +305,9 @@ pub async fn set_staff_password(auth: &Auth, email: &str, password: &str) -> Res
     let hash = hash_in_slot(password).await.map_err(api)?;
     let mut tx = auth.db().pool().begin().await.map_err(db)?;
     let (email, t) = lock_staff(&mut tx, email).await?;
-    kit_db::sqlx::query(
-        "UPDATE auth.staff_credentials SET password_hash = $2, failed_count = 0,
-                locked_until = NULL, updated_at = now() WHERE user_id = $1",
-    )
-    .bind(t.id)
-    .bind(hash)
-    .execute(&mut *tx)
-    .await
-    .map_err(db)?;
-    let sessions_revoked = end_sessions(auth, &mut tx, t.id).await.map_err(api)?;
+    let sessions_revoked = staff_password::replace(auth, &mut tx, t.id, &hash)
+        .await
+        .map_err(api)?;
     // The new password must work at once, whoever filled the limits.
     clear_throttle(auth, &mut tx, t.id, &email)
         .await

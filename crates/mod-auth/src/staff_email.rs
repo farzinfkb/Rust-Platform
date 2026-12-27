@@ -51,7 +51,8 @@ pub(crate) async fn change(
     .await
     .map_err(taken_or)?;
     kit_db::sqlx::query(
-        "UPDATE auth.staff_credentials SET email = $2, updated_at = now() WHERE user_id = $1",
+        "UPDATE auth.staff_credentials SET email = $2, updated_at = now(), recovered_at = clock_timestamp()
+          WHERE user_id = $1",
     )
     .bind(user)
     .bind(new)

@@ -223,13 +223,14 @@ pub(crate) struct AdminStaff {
     pub email: String,
     pub display_name: Option<String>,
     pub roles: Vec<String>,
-    /// Always true: a second factor is mandatory for staff.
+    /// Always true: every staff account has a second factor.
     pub totp_enabled: bool,
     /// `active`, `blocked` (disabled) or `deleted`.
     pub status: String,
     /// Sign-in is refused for now: after 20 failed second factors, for up to a day, or after 100
     /// wrong passwords from many networks, for up to 15 minutes (networks the account was used from
-    /// before are not held up). "Enable" lifts it. Ten wrong passwords from one network stop that
+    /// before are not held up), or after the host has opened 30 sign-ins in an hour (that way in only,
+    /// for up to an hour). "Enable" lifts it. Ten wrong passwords from one network stop that
     /// network only and do not show here.
     pub locked: bool,
     pub created_at: DateTime<Utc>,

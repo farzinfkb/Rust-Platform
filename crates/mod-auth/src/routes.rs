@@ -107,6 +107,36 @@ const STAFF_ERRORS: &[ErrorSpec] = &[
         code: "rate_limited",
     },
 ];
+const PASSWORD_RESET_OFF: ErrorSpec = ErrorSpec {
+    status: 503,
+    code: "password_reset_unavailable",
+};
+const PASSWORD_FORGOT_ERRORS: &[ErrorSpec] = &[
+    ErrorSpec {
+        status: 422,
+        code: "validation_failed",
+    },
+    ErrorSpec {
+        status: 429,
+        code: "rate_limited",
+    },
+    PASSWORD_RESET_OFF,
+];
+const PASSWORD_RESET_ERRORS: &[ErrorSpec] = &[
+    ErrorSpec {
+        status: 422,
+        code: "validation_failed",
+    },
+    ErrorSpec {
+        status: 422,
+        code: "reset_token_invalid",
+    },
+    ErrorSpec {
+        status: 429,
+        code: "rate_limited",
+    },
+    PASSWORD_RESET_OFF,
+];
 const TOTP_ERRORS: &[ErrorSpec] = &[
     ErrorSpec {
         status: 422,
@@ -622,7 +652,7 @@ where
             .no_mcp(),
         Route::new(Method::Post, "/api/v1/me/sessions/revoke-others", "revokeMyOtherSessions", Access::Authenticated, post(devices::revoke_others::<S>))
             .doc("auth", "Sign out every device except this one")
-            .describe("Needs a cookie session: a request with an API token is 403 session_required. Revokes every other session of the caller and answers how many; the current session stays signed in and API tokens are not touched.")
+            .describe("Needs a cookie session: a request with an API token is 403 session_required. Revokes every other session of the caller and answers how many; the current session stays signed in and API tokens are not touched. Also ends an open reset of a staff password.")
             .returns::<Revoked>(200, devices::revoked_example)
             .no_mcp(),
         Route::new(Method::Post, "/api/v1/auth/staff/login", "staffLogin", Access::Public, post(staff::login::<S>))
@@ -635,6 +665,20 @@ where
             .body::<StaffTotp>()
             .returns::<Me>(200, me::me_example)
             .errors(TOTP_ERRORS),
+        Route::new(Method::Post, "/api/v1/auth/staff/password/forgot", "staffPasswordForgot", Access::Public, post(staff_password::forgot::<S>))
+            .doc("auth", "Ask for a mail with a link to set a new staff password; an unknown address gets the answer of a known one")
+            .describe("The mail goes to an active staff account only; its link works once, for 30 minutes, and ends the links before it. Three requests an hour per address and network, ten per address over all networks that the account was not used from before.")
+            .body::<StaffPasswordForgot>()
+            .no_content()
+            .errors(PASSWORD_FORGOT_ERRORS)
+            .no_mcp(),
+        Route::new(Method::Post, "/api/v1/auth/staff/password/reset", "staffPasswordReset", Access::Public, post(staff_password::reset::<S>))
+            .doc("auth", "Set a new staff password with the token of the mail; does not sign in")
+            .describe("Ends every session, API token and open sign-in of the account. The authenticator stays, and the next sign-in asks for it. A token that is unknown, used or expired is 422 reset_token_invalid.")
+            .body::<StaffPasswordReset>()
+            .no_content()
+            .errors(PASSWORD_RESET_ERRORS)
+            .no_mcp(),
         Route::new(Method::Post, "/api/v1/auth/staff/webauthn/begin", "staffWebauthnBegin", Access::Public, post(webauthn::login_begin::<S>))
             .doc("auth", "Staff step 2 with a passkey or security key instead of TOTP: send the password-step `challenge`; answers with the browser options for navigator.credentials.get (single use, 5 minutes)")
             .body::<webauthn::StaffPasskeyBegin>()

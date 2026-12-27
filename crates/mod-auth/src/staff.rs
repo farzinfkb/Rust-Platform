@@ -1,5 +1,6 @@
 //! Staff sign-in: e-mail + password (argon2id), then a mandatory second factor (TOTP here, a
-//! passkey in `webauthn`). `staff_first_factor` lets the host check something else than a password.
+//! passkey in `webauthn`). `staff_first_factor` lets the host check something else than a password,
+//! or open the session itself when it was allowed to.
 //!
 //! What slows guessing down, and whom it can lock out:
 //! - Passwords: [`EMAIL_NET_LIMIT`] tries per e-mail and network, and a far higher ceiling per
@@ -27,10 +28,11 @@ use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 use tokio::sync::Semaphore;
 
+use crate::staff_first_factor::{OPEN_LIMIT, OPEN_WINDOW, open_key};
 use crate::{Auth, StaffChallenge, StaffLogin, StaffTotp, crypto, me, ratelimit, session};
 
-/// user_id, attempts, expires_at, sealed TOTP secret, last used step, account is active.
-type ChallengeRow = (Uuid, i32, DateTime<Utc>, Vec<u8>, i64, bool);
+/// user_id, attempts, expires_at, sealed TOTP secret, last used step, account is active, method of the host.
+type ChallengeRow = (Uuid, i32, DateTime<Utc>, Vec<u8>, i64, bool, Option<String>);
 
 /// Window of the two password limits, seconds.
 const EMAIL_WINDOW: i64 = 900;
@@ -183,7 +185,7 @@ pub(crate) async fn clear_throttle(
     kit_db::sqlx::query(CLEAR_THROTTLE)
         .bind(email_throttle_key(auth, email))
         .bind(factor_key(user))
-        .bind(crate::staff_first_factor::open_key(user))
+        .bind(open_key(user))
         .execute(conn)
         .await
         .map(|r| r.rows_affected() > 0)
@@ -218,7 +220,7 @@ pub(crate) async fn unlock(
 }
 
 /// The staff accounts among `staff` (id, e-mail) that a limit over all networks refuses now: too
-/// many failed second factors, or too many wrong passwords.
+/// many failed second factors, too many wrong passwords, or too many sign-ins opened by the host.
 pub(crate) async fn refused(
     auth: &Auth,
     staff: &[(Uuid, &str)],
@@ -228,12 +230,16 @@ pub(crate) async fn refused(
         .map(|(_, email)| email_throttle_key(auth, email))
         .collect();
     let factors: Vec<String> = staff.iter().map(|(id, _)| factor_key(*id)).collect();
+    let opened: Vec<String> = staff.iter().map(|(id, _)| open_key(*id)).collect();
     let ids: Vec<Uuid> = kit_db::sqlx::query_scalar(
-        "SELECT s.id FROM unnest($1::uuid[], $2::text[], $3::text[]) AS s (id, email_key, factor_key)
+        "SELECT s.id FROM unnest($1::uuid[], $2::text[], $3::text[], $8::text[])
+                AS s (id, email_key, factor_key, open_key)
           WHERE EXISTS (SELECT 1 FROM auth.rate_limits r WHERE r.key = s.email_key AND r.count >= $4
                            AND r.window_start > now() - $5 * interval '1 second')
              OR EXISTS (SELECT 1 FROM auth.rate_limits r WHERE r.key = s.factor_key AND r.count >= $6
-                           AND r.window_start > now() - $7 * interval '1 second')",
+                           AND r.window_start > now() - $7 * interval '1 second')
+             OR EXISTS (SELECT 1 FROM auth.rate_limits r WHERE r.key = s.open_key AND r.count >= $9
+                           AND r.window_start > now() - $10 * interval '1 second')",
     )
     .bind(staff.iter().map(|(id, _)| *id).collect::<Vec<_>>())
     .bind(emails)
@@ -242,6 +248,9 @@ pub(crate) async fn refused(
     .bind(EMAIL_WINDOW)
     .bind(i64::from(FACTOR_LIMIT))
     .bind(i64::try_from(FACTOR_WINDOW.as_secs()).unwrap_or(i64::MAX))
+    .bind(opened)
+    .bind(i64::from(OPEN_LIMIT))
+    .bind(i64::try_from(OPEN_WINDOW.as_secs()).unwrap_or(i64::MAX))
     .fetch_all(auth.db().pool())
     .await
     .map_err(session::db_err)?;
@@ -254,6 +263,8 @@ pub(crate) struct PendingSignIn {
     pub sealed: Vec<u8>,
     pub last_step: i64,
     challenge_hash: Vec<u8>,
+    /// How the host checked the first factor; `None` after a password.
+    method: Option<String>,
 }
 
 /// Finds the sign-in behind `challenge` and locks it: the user row first (as blocking does, so the
@@ -269,7 +280,7 @@ pub(crate) async fn lock_sign_in(
     let challenge_hash = crypto::sha256(challenge.as_bytes());
     let row: Option<ChallengeRow> = kit_db::sqlx::query_as(
         "SELECT ch.user_id, ch.attempts, ch.expires_at, c.totp_sealed, c.totp_last_step,
-                u.status = 'active'
+                u.status = 'active', ch.method
          FROM auth.staff_challenges ch JOIN auth.staff_credentials c ON c.user_id = ch.user_id
          JOIN auth.users u ON u.id = ch.user_id
          WHERE ch.token_hash = $1 FOR SHARE OF u FOR UPDATE OF ch, c",
@@ -278,7 +289,7 @@ pub(crate) async fn lock_sign_in(
     .fetch_optional(&mut *conn)
     .await
     .map_err(session::db_err)?;
-    let Some((user, attempts, expires_at, sealed, last_step, active)) = row else {
+    let Some((user, attempts, expires_at, sealed, last_step, active, method)) = row else {
         return Err(challenge_expired());
     };
     if !active || expires_at <= Utc::now() || attempts >= CHALLENGE_ATTEMPTS {
@@ -290,6 +301,7 @@ pub(crate) async fn lock_sign_in(
         sealed,
         last_step,
         challenge_hash,
+        method,
     })
 }
 
@@ -299,15 +311,17 @@ pub(crate) async fn open_challenge(
     auth: &Auth,
     conn: &mut PgConnection,
     user: Uuid,
+    method: Option<&str>,
 ) -> Result<StaffChallenge, ApiError> {
     let token = crypto::new_token();
     kit_db::sqlx::query(
-        "INSERT INTO auth.staff_challenges (token_hash, user_id, expires_at)
-         VALUES ($1, $2, now() + make_interval(secs => $3))",
+        "INSERT INTO auth.staff_challenges (token_hash, user_id, expires_at, method)
+         VALUES ($1, $2, now() + make_interval(secs => $3), $4)",
     )
     .bind(crypto::sha256(token.as_bytes()))
     .bind(user)
     .bind(CHALLENGE_SECONDS)
+    .bind(method)
     .execute(&mut *conn)
     .await
     .map_err(session::db_err)?;
@@ -348,24 +362,9 @@ impl PendingSignIn {
         .map_err(session::db_err)?;
         // `lock_sign_in` lets nobody past the limit, so exactly one failure reaches it.
         if hit.count == FACTOR_LIMIT {
-            self.queue_locked(conn).await;
+            queue_aside(conn, SECOND_FACTOR_LOCKED, self.user).await;
         }
         Ok(())
-    }
-
-    /// Queues [`SECOND_FACTOR_LOCKED`]. In a savepoint: a queue that fails must not take the counted
-    /// failure back with it, or the limit would never be reached.
-    async fn queue_locked(&self, conn: &mut PgConnection) {
-        let queued = async {
-            let mut savepoint = conn.begin().await?;
-            let payload = json!({"user_id": self.user});
-            let job = kit_jobs::Job::new(SECOND_FACTOR_LOCKED, payload);
-            kit_jobs::enqueue(&mut *savepoint, job).await?;
-            savepoint.commit().await
-        };
-        if let Err(e) = queued.await {
-            tracing::error!(error = %kit_db::Redacted(&e), user_id = %self.user, "cannot queue the lock event of a staff account");
-        }
     }
 
     /// Spends the sign-in and opens the staff session on the same transaction; returns the raw
@@ -381,7 +380,22 @@ impl PendingSignIn {
             .execute(&mut *conn)
             .await
             .map_err(session::db_err)?;
-        session::create(conn, auth, self.user, "staff", headers).await
+        let method = self.method.as_deref();
+        session::create_by(conn, auth, self.user, "staff", method, headers).await
+    }
+}
+
+/// Queues the event `kind` about a staff account, payload `{user_id}`. In a savepoint: a queue that fails must
+/// take back neither a counted failure, or its limit would never be reached, nor the recovery of an account.
+pub(crate) async fn queue_aside(conn: &mut PgConnection, kind: &'static str, user: Uuid) {
+    let queued = async {
+        let mut savepoint = conn.begin().await?;
+        let job = kit_jobs::Job::new(kind, json!({"user_id": user}));
+        kit_jobs::enqueue(&mut *savepoint, job).await?;
+        savepoint.commit().await
+    };
+    if let Err(e) = queued.await {
+        tracing::error!(error = %kit_db::Redacted(&e), user_id = %user, kind, "cannot queue an event of a staff account");
     }
 }
 
@@ -545,7 +559,7 @@ where
     .execute(&mut *tx)
     .await
     .map_err(session::db_err)?;
-    let challenge = open_challenge(&auth, &mut tx, user_id).await?;
+    let challenge = open_challenge(&auth, &mut tx, user_id, None).await?;
     tx.commit().await.map_err(session::db_err)?;
     Ok(Json(challenge))
 }

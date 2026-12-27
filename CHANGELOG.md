@@ -3,6 +3,31 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
+## Unreleased
+
+**New:**
+
+- `mod-auth`: staff who forgot their password set a new one through a mail. `POST /api/v1/auth/staff/password/forgot`
+  (`staffPasswordForgot`) answers 204 for known and unknown addresses alike, and `POST /api/v1/auth/staff/password/reset`
+  (`staffPasswordReset`) takes the token of the mail. Off until the host calls `Auth::with_staff_password_reset` with
+  its `StaffPasswordMailer` and handles the event `auth.staff_password_reset_requested` with
+  `send_staff_password_reset`, passing on both values of its payload. The new password ends every session of the account; the authenticator stays.
+- `mod-auth`: the events `auth.staff_password_changed` and `auth.staff_totp_reset`, each with the `user_id`: the
+  first after a reset by mail or the CLI, the second after one in the panel or the CLI. They wait in the queue until the host handles them, so register a handler for both.
+- `mod-auth`: a host that calls `Auth::with_host_staff_sessions` may open a full staff session after a check of its own, without
+  a second factor: `open_staff_session(auth, conn, staff, method, linked_at, headers)` returns the cookies. Off by default. Read its documentation
+  first, and turn it on after every instance runs this version. `end_staff_sessions(conn, staff, method)` ends what one method of the host opened,
+  except sign-ins from before this version, which carry no method.
+- `mod-notify`: `Smtp::send_transactional` sends a mail that the host has rendered, with the same failover, statistics and
+  sender names as login codes.
+
+**Changed:**
+
+- `mod-auth`: `locked` in the staff list also shows an account that has reached the limit on sign-ins opened by the host.
+
+**Migrations:** `auth` 32 adds an open password reset to `staff_credentials`; `auth` 33 adds the host's method to `sessions`
+and `staff_challenges`, and the time of the last recovery to `staff_credentials`.
+
 ## v0.5.0 — 2026-12-27
 
 **New:**

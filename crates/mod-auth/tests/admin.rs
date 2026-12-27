@@ -1563,6 +1563,28 @@ async fn staff_create_sign_in_disable_enable_and_totp_reset() {
             .is_some()
     );
     assert_eq!(e.audits("staff.totp_reset", id).await, 1);
+    let told = "SELECT count(*) FROM kit_jobs.jobs
+                 WHERE kind = 'auth.staff_totp_reset' AND payload->>'user_id' = $1::text";
+    assert_eq!(e.count(told, id).await, 1);
+
+    // Disabling the account ends an open password reset for good, also when it is enabled again.
+    kit_db::sqlx::query(
+        "UPDATE auth.staff_credentials SET reset_hash = 'x', reset_expires_at = now() + interval '1 hour',
+                reset_requested_at = now()
+          WHERE user_id = $1",
+    )
+    .bind(id)
+    .execute(e.pool())
+    .await
+    .expect("reset");
+    for p in ["disable", "enable"] {
+        let path = format!("/api/v1/admin/staff/{id}/{p}");
+        let (st, _, _) = e.call("POST", &path, None, Some(&bt)).await;
+        assert_eq!(st, StatusCode::NO_CONTENT, "{p}");
+    }
+    let open = "SELECT count(*) FROM auth.staff_credentials
+                 WHERE user_id = $1 AND reset_hash IS NOT NULL";
+    assert_eq!(e.count(open, id).await, 0);
 
     // Self-actions and non-staff targets.
     for p in ["disable", "totp/reset"] {
@@ -3601,6 +3623,20 @@ async fn a_caller_disabled_or_demoted_while_the_request_waits_changes_nothing() 
 }
 
 #[tokio::test]
+async fn without_a_mailer_a_forgotten_password_is_off() {
+    let e = &env().await;
+    for (path, body) in [
+        ("forgot", json!({"email": "boss@example.com"})),
+        ("reset", json!({"token": "x", "new_password": PASSWORD})),
+    ] {
+        let path = format!("/api/v1/auth/staff/password/{path}");
+        let (st, v, _) = e.call("POST", &path, Some(body), None).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(v["error"]["code"], "password_reset_unavailable");
+    }
+}
+
+#[tokio::test]
 async fn the_staff_list_shows_a_refused_sign_in_and_enable_lifts_it() {
     let e = &env().await;
     let (_, t) = owner(e, "boss@example.com").await;
@@ -3668,6 +3704,24 @@ async fn the_staff_list_shows_a_refused_sign_in_and_enable_lifts_it() {
         assert_eq!(try_in().await, StatusCode::UNPROCESSABLE_ENTITY, "{spend}");
     }
     assert!(e.login("s@example.com", PASSWORD, &uri).await.is_some());
+
+    // The limit on sign-ins that the host opens shows too.
+    let open = async || {
+        let mut conn = e.pool().acquire().await.expect("conn");
+        let opened = mod_auth::open_staff_sign_in(&e.auth, &mut conn, id, "telegram").await;
+        opened.map(|_| ()).map_err(|err| err.status)
+    };
+    let mut opened = 0;
+    while open().await.is_ok() {
+        opened += 1;
+        assert!(opened <= 30);
+    }
+    assert_eq!(open().await, Err(StatusCode::TOO_MANY_REQUESTS));
+    assert!(locked().await);
+    let (st, _, _) = e.call("POST", &enable, None, Some(&t)).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert!(!locked().await);
+    assert_eq!(open().await, Ok(()));
 }
 
 #[tokio::test]

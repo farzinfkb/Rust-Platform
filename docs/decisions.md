@@ -280,3 +280,32 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - Whoever changes a colleague's e-mail to a mailbox of their own can sign in to the customer side of that account,
   not to its staff side. Accepted, because the caller must hold every permission of the colleague, the old address gets a
   notice, the change is audited, and it counts towards the hourly limit on customers' contacts.
+
+## 25. A forgotten staff password (2026-12-27)
+
+- The mail replaces the password only. The next sign-in asks for TOTP or a passkey, and the limits on second factors
+  stay, so a mailbox alone never opens a staff account. Setting the password does not sign in.
+- `mod-auth` writes no mail: it queues the request, and the host's handler asks for the token with
+  `send_staff_password_reset`. So the token exists only in the mail, its hash only in the database, and neither is in the
+  queue or a log.
+- An account has one open reset at a time, held in `staff_credentials`. Whatever ends the sessions of the account
+  ends it too, as does signing out everywhere else.
+- An unknown address gets the answer of a known one. The hourly ceiling per address does not hold up a network the
+  account was used from before: strangers can fill it. Accepted: whoever fills it and then asks from such a network
+  learns that the account exists, and an owner on a new network is kept out for as long as it stays filled; the CLI
+  sets a password at any time.
+- The events after a new password or authenticator are queued aside: a broken queue is logged and does not
+  stop the recovery of an account.
+
+## 26. Staff sessions opened by the host (2026-12-27)
+
+- The owner's decision; it replaces the first point of §24 for a host that asks for it. With
+  `Auth::with_host_staff_sessions` the host may also open a full staff session after its own check, without a password and
+  without a second factor. `open_staff_sign_in` stays as it was, and so does the sign-in with a password.
+- Accepted: whoever takes over the host's factor, such as a linked Telegram account, has the staff account and everything
+  its roles allow. So it is off by default, and the host tells the person about every such sign-in elsewhere.
+- A session and a waiting sign-in keep the method of the host. When the link behind it is gone, `end_staff_sessions` ends
+  what it opened and nothing else. Both ways of the host share one hourly limit.
+- A new authenticator or e-mail takes an account back. The host removes its link when it handles the event, which may be
+  late, so `open_staff_session` asks when the link was made and refuses one from before that. A new password
+  leaves links alone: it says nothing about them.

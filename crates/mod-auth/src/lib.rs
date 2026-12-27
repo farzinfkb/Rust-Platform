@@ -1,5 +1,5 @@
 //! Auth module: users and identities, OTP sign-in (first verify creates the account), cookie
-//! sessions with double-submit CSRF, staff password + mandatory TOTP, roles and permissions.
+//! sessions with double-submit CSRF, staff password + second factor, roles and permissions.
 //!
 //! Security notes:
 //! - OTP codes are HMAC'ed with the server key, expire, are attempt-capped and rate limited; the
@@ -9,7 +9,8 @@
 //!   permissions and can never manage tokens.
 //! - Session tokens are stored as SHA-256 only. Customer sessions never carry staff-role
 //!   permissions; staff permissions need a session opened with a password and a
-//!   second factor (TOTP or passkey).
+//!   second factor (TOTP or passkey), or by a host that was allowed to
+//!   ([`Auth::with_host_staff_sessions`]).
 //! - TOTP secrets are sealed (ChaCha20-Poly1305) with a key derived from the server key and bound
 //!   to their account; used steps cannot be replayed.
 //! - A session ends after some days without use and, in any case, at its maximum age
@@ -44,6 +45,8 @@ mod session;
 mod staff;
 mod staff_email;
 mod staff_first_factor;
+mod staff_password;
+mod staff_totp;
 mod telegram;
 mod webauthn;
 
@@ -83,7 +86,14 @@ pub use routes::routes;
 pub use sender::{MemorySender, OtpSender};
 pub use session::{CSRF_COOKIE, SESSION_COOKIE, SessionInfo, csrf_layer, session_layer};
 pub use staff::{SECOND_FACTOR_LOCKED, StaffCreated, create_staff};
-pub use staff_first_factor::open_staff_sign_in;
+pub use staff_first_factor::{
+    StaffSession, end_staff_sessions, open_staff_session, open_staff_sign_in,
+};
+pub use staff_password::{
+    STAFF_PASSWORD_CHANGED, STAFF_PASSWORD_RESET_REQUESTED, StaffPasswordMail, StaffPasswordMailer,
+    send_staff_password_reset,
+};
+pub use staff_totp::STAFF_TOTP_RESET;
 pub use telegram::{TelegramConfig, TelegramStarted, TelegramStatus};
 pub use webauthn::WebauthnConfig;
 
@@ -260,6 +270,16 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             name: "google_logins_user",
             sql: include_str!("../migrations/0031_google_logins_user.sql"),
         },
+        Migration {
+            version: 32,
+            name: "staff_password_reset",
+            sql: include_str!("../migrations/0032_staff_password_reset.sql"),
+        },
+        Migration {
+            version: 33,
+            name: "sign_in_method",
+            sql: include_str!("../migrations/0033_sign_in_method.sql"),
+        },
     ],
     // New databases get today's schema with only the module's own roles (owner, customer).
     baseline: Some(kit_db::Baseline {
@@ -404,6 +424,10 @@ pub(crate) struct Inner {
     pub media: Option<Arc<dyn ports::media::MediaLookupPort>>,
     /// Staff passkeys; off when `None`.
     pub webauthn: Option<webauthn_rs::Webauthn>,
+    /// Sends the link for a new staff password; the routes are off when `None`.
+    pub staff_password_mailer: Option<Arc<dyn StaffPasswordMailer>>,
+    /// The host may open staff sessions without a second factor.
+    pub host_staff_sessions: bool,
     /// The bot is there for support only.
     pub telegram_sign_in_off: bool,
     /// Telegram support channel; off when `None`.
@@ -462,6 +486,8 @@ impl Auth {
             account_data: Vec::new(),
             media: None,
             webauthn: None,
+            staff_password_mailer: None,
+            host_staff_sessions: false,
             support: None,
             permission_descriptions: Vec::new(),
             not_delegable: Vec::new(),
@@ -625,6 +651,38 @@ impl Auth {
             .ok_or("with_webauthn must be called before the state is cloned")?;
         inner.webauthn = Some(wa);
         Ok(self)
+    }
+
+    /// Lets staff ask for a new password by e-mail. Without this call the two routes answer 503
+    /// `password_reset_unavailable`. The host also handles [`STAFF_PASSWORD_RESET_REQUESTED`]. Call while
+    /// building the state, before cloning.
+    ///
+    /// # Panics
+    /// When the state was already cloned (the setting would not reach the clones).
+    #[must_use]
+    pub fn with_staff_password_reset(mut self, mailer: Arc<dyn StaffPasswordMailer>) -> Self {
+        self.building("with_staff_password_reset")
+            .staff_password_mailer = Some(mailer);
+        self
+    }
+
+    /// Lets the host sign staff in without a password and a second factor ([`open_staff_session`]). Off without
+    /// this call. Turn it on only when the host's own check is worth as much: whoever passes it, for example by
+    /// taking over a linked Telegram account, has the staff account. Taking it away again
+    /// does not end open sessions; [`end_staff_sessions`] does.
+    ///
+    /// Turn it on after every instance runs v0.5.1 or later. An older one does not note when an account was recovered, so
+    /// links from before then to an account that was recovered have to be made anew.
+    ///
+    /// Call while building the state, before cloning.
+    ///
+    /// # Panics
+    /// When the state was already cloned (the setting would not reach the clones).
+    #[must_use]
+    pub fn with_host_staff_sessions(mut self) -> Self {
+        self.building("with_host_staff_sessions")
+            .host_staff_sessions = true;
+        self
     }
 
     /// The database the module was built with.

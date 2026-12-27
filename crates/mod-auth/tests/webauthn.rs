@@ -61,6 +61,7 @@ async fn env_with(passkeys: bool) -> Env {
         client_ip_header: "x-real-ip".into(),
         telegram: None,
     };
+    kit_jobs::migrate(db.db().pool()).await.expect("kit_jobs");
     let mut auth =
         Auth::new(db.db().clone(), cfg, Arc::new(MemorySender::default())).expect("auth");
     if passkeys {
@@ -1267,6 +1268,48 @@ async fn totp_reset_removes_every_passkey_and_open_ceremony() {
     .await
     .expect("audit");
     assert_eq!(detail["passkeys_removed"], 1);
+}
+
+#[tokio::test]
+async fn a_sign_in_that_the_host_opened_ends_with_a_passkey() {
+    let e = env().await;
+    let s = e.staff("boss@example.com").await;
+    let mut soft = SoftPasskey::new(true);
+    e.register(&s, &mut soft, "laptop").await;
+    let mut conn = e.pool().acquire().await.expect("conn");
+    let open = mod_auth::open_staff_sign_in(&e.auth, &mut conn, s.id, "telegram")
+        .await
+        .expect("open");
+    drop(conn);
+    assert!(open.webauthn_available);
+    let (st, begin) = e.login_begin(&open.challenge).await;
+    assert_eq!(st, StatusCode::OK, "{begin}");
+    let answer = soft
+        .do_authentication(origin(), request(&begin))
+        .expect("soft authenticate");
+    let answer = serde_json::to_value(&answer).expect("json");
+    let (st, v, _) = e
+        .login_finish(&open.challenge, &begin["challenge_id"], answer)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let marked = "SELECT count(*) FROM auth.sessions WHERE user_id = $1 AND method = 'telegram'";
+    assert_eq!(e.count(marked, s.id).await, 1);
+}
+
+#[tokio::test]
+async fn a_new_e_mail_ends_an_open_passkey_ceremony() {
+    let e = env().await;
+    let s = e.staff("boss@example.com").await;
+    let mut soft = SoftPasskey::new(true);
+    e.register(&s, &mut soft, "laptop").await;
+    let (challenge, id, answer) = e.assertion(&s, &mut soft).await;
+    mod_auth::change_staff_email(&e.auth, "boss@example.com", "new@example.com")
+        .await
+        .expect("e-mail");
+    let (st, v, _) = e.login_finish(&challenge, &id, answer).await;
+    assert!(st.is_client_error(), "{st} {v}");
+    let left = "SELECT count(*) FROM auth.webauthn_challenges WHERE user_id = $1";
+    assert_eq!(e.count(left, s.id).await, 0);
 }
 
 #[tokio::test]

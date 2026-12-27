@@ -37,7 +37,8 @@ use crate::{Auth, Identifier, ratelimit, session::db_err};
 
 /// Outbox event: a staff member changed the contact of a customer, or the e-mail of another staff
 /// member (the host can tell which by the account). Payload `{notice_id, user_id,
-/// kind}` (`kind` is `phone` or `email`; never a value).
+/// kind}` (`kind` is `phone` or `email`; never a value). For a staff account a host that links other sign-ins to
+/// it ends those links and asks for a new one: [`open_staff_session`](crate::open_staff_session) refuses them.
 pub const CONTACT_CHANGED_BY_STAFF: &str = "auth.contact_changed_by_staff";
 /// The permission that allows the change.
 pub(crate) const CONTACT_MANAGE: &str = "users.contact.manage";

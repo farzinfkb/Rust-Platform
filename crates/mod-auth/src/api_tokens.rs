@@ -4,7 +4,7 @@
 //! - The token is `pat_` + 32 random bytes (base64url) from the same CSPRNG as session tokens.
 //!   Only its SHA-256 is stored; the plain value exists in the create answer (`no-store`) and
 //!   nowhere else. [`ApiTokenCreated`] has a hand-written `Debug` that redacts it.
-//! - Creating, listing and revoking tokens needs a **staff cookie session** (password + TOTP):
+//! - Creating, listing and revoking tokens needs a **staff cookie session**:
 //!   [`StaffSession`] refuses Bearer requests, so a token can never mint, list or revoke tokens.
 //!   Creating one also needs a fresh authenticator code: a token outlives the session, so a stolen
 //!   session alone must not get to one.

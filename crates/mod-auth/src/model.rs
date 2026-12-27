@@ -153,6 +153,22 @@ pub struct StaffLogin {
     pub password: String,
 }
 
+/// Asks for a mail with a link to set a new password.
+#[derive(Clone, Deserialize, JsonSchema)]
+pub struct StaffPasswordForgot {
+    /// E-mail address of the staff account.
+    pub email: String,
+}
+
+/// Sets a new password with the token of the mail.
+#[derive(Clone, Deserialize, JsonSchema)]
+pub struct StaffPasswordReset {
+    /// The token of the link; it works once, for 30 minutes.
+    pub token: String,
+    /// The new password: 12 characters or more.
+    pub new_password: String,
+}
+
 /// Password accepted; send the TOTP code with this challenge within 5 minutes.
 #[derive(Clone, Serialize, JsonSchema)]
 pub struct StaffChallenge {
@@ -237,5 +253,7 @@ redacted_debug! {
     StaffLogin {}
     StaffChallenge { totp_required, webauthn_available }
     StaffTotp {}
+    StaffPasswordForgot {}
+    StaffPasswordReset {}
     ProfilePatch { locale }
 }
