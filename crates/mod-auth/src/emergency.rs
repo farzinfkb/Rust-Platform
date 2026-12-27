@@ -230,6 +230,8 @@ pub async fn reset_staff_totp(auth: &Auth, email: &str) -> Result<TotpReset, Str
 pub async fn change_staff_email(auth: &Auth, email: &str, new_email: &str) -> Result<u64, String> {
     let new = normalize_email(new_email).ok_or("invalid new e-mail")?;
     let mut tx = auth.db().pool().begin().await.map_err(db)?;
+    // As in the panel, so that two changes which swap addresses wait for each other.
+    lock_owner_roles(&mut tx).await.map_err(api)?;
     let (old, t) = lock_staff(&mut tx, email).await?;
     if t.status == "deleted" {
         return Err("the account is deleted".into());

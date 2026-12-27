@@ -153,7 +153,7 @@ pub(crate) async fn refuse_spent_factors(
 }
 
 const CLEAR_THROTTLE: &str = "DELETE FROM auth.rate_limits
-      WHERE key COLLATE \"C\" IN ($1, $2)
+      WHERE key COLLATE \"C\" IN ($1, $2, $3)
          OR (key COLLATE \"C\" > $1 || ':' AND key COLLATE \"C\" < $1 || ';')";
 
 /// Clears the password limits of an address that a staff account no longer has.
@@ -164,6 +164,7 @@ pub(crate) async fn clear_email_throttle(
 ) -> Result<(), kit_db::sqlx::Error> {
     let key = email_throttle_key(auth, email);
     kit_db::sqlx::query(CLEAR_THROTTLE)
+        .bind(&key)
         .bind(&key)
         .bind(&key)
         .execute(conn)
@@ -182,6 +183,7 @@ pub(crate) async fn clear_throttle(
     kit_db::sqlx::query(CLEAR_THROTTLE)
         .bind(email_throttle_key(auth, email))
         .bind(factor_key(user))
+        .bind(crate::staff_first_factor::open_key(user))
         .execute(conn)
         .await
         .map(|r| r.rows_affected() > 0)
@@ -519,16 +521,17 @@ where
         }
         return Err(invalid());
     }
-    // The hash took a while: the password may have been replaced or the account blocked since, and
-    // either ends the open sign-ins. Checked again under the lock, so this one is among them.
+    // The hash took a while: the password or the e-mail may have been replaced or the account blocked
+    // since, and each ends the open sign-ins. Checked again under the lock, so this one is among them.
     let mut tx = auth.db().pool().begin().await.map_err(session::db_err)?;
     let current: Option<bool> = kit_db::sqlx::query_scalar(
-        "SELECT u.status = 'active' AND c.password_hash = $2
+        "SELECT u.status = 'active' AND c.password_hash = $2 AND c.email = $3
            FROM auth.users u JOIN auth.staff_credentials c ON c.user_id = u.id
           WHERE u.id = $1 FOR SHARE OF u FOR UPDATE OF c",
     )
     .bind(user_id)
     .bind(&hash)
+    .bind(&email)
     .fetch_optional(&mut *tx)
     .await
     .map_err(session::db_err)?;
@@ -833,7 +836,7 @@ mod tests {
                FROM generate_series(1, 20000) n",
             "INSERT INTO auth.rate_limits (key, window_start, count) VALUES
                ('a', now(), 1), ('a:', now(), 1), ('a:net', now(), 1), ('a:\u{e9}', now(), 1),
-               ('ab', now(), 1), ('a;', now(), 1), ('f', now(), 1)",
+               ('ab', now(), 1), ('a;', now(), 1), ('f', now(), 1), ('o', now(), 1)",
             "ANALYZE auth.rate_limits",
         ] {
             kit_db::sqlx::query(sql).execute(pool).await.expect("rows");
@@ -847,6 +850,7 @@ mod tests {
         let plan: Vec<String> = kit_db::sqlx::query_scalar(kit_db::sqlx::AssertSqlSafe(explain))
             .bind("a")
             .bind("f")
+            .bind("o")
             .fetch_all(&mut *tx)
             .await
             .expect("plan");
@@ -856,6 +860,7 @@ mod tests {
         kit_db::sqlx::query(CLEAR_THROTTLE)
             .bind("a")
             .bind("f")
+            .bind("o")
             .execute(&mut *tx)
             .await
             .expect("delete");

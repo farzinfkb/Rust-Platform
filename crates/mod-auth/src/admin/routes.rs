@@ -263,6 +263,10 @@ const STAFF_UPDATE_ERRORS: &[ErrorSpec] = &[
         status: 422,
         code: "validation_failed",
     },
+    ErrorSpec {
+        status: 429,
+        code: "rate_limited",
+    },
 ];
 const ROLE_ERRORS: &[ErrorSpec] = &[
     ErrorSpec {
@@ -451,7 +455,7 @@ where
             .no_mcp(),
         Route::new(Method::Patch, "/api/v1/admin/staff/{id}", "adminUpdateStaff", Access::Perm(STAFF_MANAGE), patch(staff_edit::update::<S>))
             .doc("admin-staff", "Change the name or the e-mail of a staff account; a new e-mail ends its sessions")
-            .describe("Needs staff.manage, and the caller must hold every permission of the target (403 escalation_denied); yourself is 403 self_action_denied (the own name: updateMe) and a non-staff id is 404 not_found. The e-mail is the sign-in name: one that any account has is 409 email_taken, and a change ends the member's sessions, API tokens and open sign-ins and sends the old address a notice. A deleted account is 409 invalid_state. A change is audited as staff.update with masked addresses; a body that changes nothing answers 200 and writes nothing.")
+            .describe("Needs staff.manage, and the caller must hold every permission of the target (403 escalation_denied); yourself is 403 self_action_denied (the own name: updateMe) and a non-staff id is 404 not_found. The e-mail is the sign-in name: one that any account has is 409 email_taken, and a change ends the member's sessions, API tokens and open sign-ins and sends the old address a notice; at most 5 changes an hour, those of customers' contacts included (429 rate_limited). A deleted account is 409 invalid_state. A change is audited as staff.update with masked addresses; a body that changes nothing answers 200 and writes nothing.")
             .body::<StaffPatch>()
             .returns::<AdminStaff>(200, model::staff_example)
             .errors(STAFF_UPDATE_ERRORS)

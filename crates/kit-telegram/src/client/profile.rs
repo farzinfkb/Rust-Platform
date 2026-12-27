@@ -41,7 +41,8 @@ impl BotClient {
     }
 
     /// Sets the name, at most 64 characters. `language_code` (two letters) `None` sets the default for every
-    /// language without a name of its own; an empty name removes the one of that language.
+    /// language without a name of its own. An empty name removes the one of that language; the default
+    /// name cannot be empty.
     pub async fn set_my_name(
         &self,
         name: &str,
@@ -61,8 +62,8 @@ impl BotClient {
         Ok(answer.description)
     }
 
-    /// Sets the text of an empty chat with the bot, at most 512 characters. Languages and the empty text work
-    /// as in [`BotClient::set_my_name`].
+    /// Sets the text of an empty chat with the bot, at most 512 characters. Languages work as in
+    /// [`BotClient::set_my_name`]; an empty text removes the one of that language, or the default.
     pub async fn set_my_description(
         &self,
         description: &str,
@@ -85,7 +86,7 @@ impl BotClient {
     }
 
     /// Sets the text on the bot's profile page and in shared links to it, at most 120 characters. Languages
-    /// and the empty text work as in [`BotClient::set_my_name`].
+    /// and an empty text work as in [`BotClient::set_my_description`].
     pub async fn set_my_short_description(
         &self,
         short_description: &str,

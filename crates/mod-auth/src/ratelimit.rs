@@ -173,7 +173,17 @@ pub async fn hit(db: &Db, key: &str, window_secs: i64, limit: i64) -> Result<(),
     }
     let limit = u32::try_from(limit.max(0)).unwrap_or(u32::MAX);
     let mut conn = db.pool().acquire().await.map_err(session::db_err)?;
-    let d = kit_db::ratelimit::hit(&mut conn, TABLE, key, window, limit)
+    hit_in(&mut conn, key, window, limit).await
+}
+
+/// [`hit`] on the caller's connection: in a transaction, the hit counts only if that commits.
+pub(crate) async fn hit_in(
+    conn: &mut PgConnection,
+    key: &str,
+    window: Duration,
+    limit: u32,
+) -> Result<(), ApiError> {
+    let d = kit_db::ratelimit::hit(conn, TABLE, key, window, limit)
         .await
         .map_err(session::db_err)?;
     if d.allowed {

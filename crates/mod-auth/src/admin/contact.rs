@@ -35,13 +35,18 @@ use super::{
 };
 use crate::{Auth, Identifier, ratelimit, session::db_err};
 
-/// Outbox event: a staff member changed a customer's contact. Payload `{notice_id, user_id,
+/// Outbox event: a staff member changed the contact of a customer, or the e-mail of another staff
+/// member (the host can tell which by the account). Payload `{notice_id, user_id,
 /// kind}` (`kind` is `phone` or `email`; never a value).
 pub const CONTACT_CHANGED_BY_STAFF: &str = "auth.contact_changed_by_staff";
 /// The permission that allows the change.
 pub(crate) const CONTACT_MANAGE: &str = "users.contact.manage";
-/// Changes one staff member may make per hour.
+/// Changes one staff member may make per hour, the e-mails of other staff included.
 pub(crate) const PER_HOUR: i64 = 5;
+/// Counts the changes of `staff`.
+pub(crate) fn limit_key(staff: Uuid) -> String {
+    format!("staff-contact:{staff}")
+}
 const MAX_REASON: usize = 500;
 
 fn in_use() -> ApiError {
@@ -126,13 +131,7 @@ where
         return Err(self_denied());
     }
     let Valid { new, reason } = validate(body)?;
-    ratelimit::hit(
-        auth.db(),
-        &format!("staff-contact:{}", caller.user),
-        3600,
-        PER_HOUR,
-    )
-    .await?;
+    ratelimit::hit(auth.db(), &limit_key(caller.user), 3600, PER_HOUR).await?;
 
     let (mut tx, caller) = caller.begin(&auth, CONTACT_MANAGE, Some(target)).await?;
     let t = lock_target(&mut tx, target).await?;

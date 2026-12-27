@@ -1,5 +1,7 @@
 //! `PATCH /admin/staff/{id}`: another staff member's name and e-mail.
 
+use std::time::Duration;
+
 use axum::{
     Json,
     extract::{FromRef, State},
@@ -7,10 +9,11 @@ use axum::{
 use kit_http::{ApiError, JsonBody, Path};
 use serde_json::json;
 
+use super::contact::{PER_HOUR, limit_key};
 use super::staff::{staff_name, view};
 use super::users::{guard_staff, lock_target};
 use super::{AdminStaff, Caller, STAFF_MANAGE, StaffPatch, audit, conflict, parse_id, self_denied};
-use crate::{Auth, normalize_email, session::db_err, staff_email};
+use crate::{Auth, normalize_email, ratelimit, session::db_err, staff_email};
 
 /// Nobody edits themselves here: the name is `PATCH /me`, and an e-mail changed from a stolen session
 /// would shut its owner out.
@@ -73,6 +76,11 @@ where
         detail["display_name_changed"] = json!(true);
     }
     if let Some(new) = new_email.filter(|e| *e != email) {
+        // Whoever reads the new mailbox can sign in as this person on the customer side, so it has the
+        // limit of a customer's contact.
+        let limit = u32::try_from(PER_HOUR).unwrap_or(u32::MAX);
+        let hour = Duration::from_secs(3600);
+        ratelimit::hit_in(&mut tx, &limit_key(caller.user), hour, limit).await?;
         let revoked = staff_email::change(&auth, &mut tx, id, &email, &new).await?;
         detail["kind"] = json!("email");
         detail["from"] = json!(staff_email::masked(&email));

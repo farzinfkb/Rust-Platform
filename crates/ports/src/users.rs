@@ -221,7 +221,7 @@ pub struct ContactNotice {
     /// What changed: `phone`, `email` or `google` (a Google account was linked). Never the old or the
     /// new value.
     pub kind: String,
-    /// Where the e-mail goes: the customer's OLD e-mail when the e-mail was changed, otherwise
+    /// Where the e-mail goes: the account's OLD e-mail when the e-mail was changed, otherwise
     /// the e-mail on file (an old phone cannot be reached until SMS exists). `None`: no address.
     pub email: Option<String>,
 }

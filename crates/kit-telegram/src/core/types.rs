@@ -12,6 +12,7 @@ debug_only! {
     MessageEntity { kind, offset, length }
     CallbackQuery { from, message }
     CopyText {}
+    DisabledButton {}
     InlineKeyboardButton { style, disabled }
     KeyboardButton { style }
 }
@@ -398,7 +399,12 @@ pub struct CopyText {
     pub text: String,
 }
 
-/// A button under a message. It needs exactly one action (`callback_data`, `url` or `copy_text`)
+/// What makes a button do nothing. Telegram has given it no content so far.
+#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[non_exhaustive]
+pub struct DisabledButton {}
+
+/// A button under a message. It needs exactly one of `callback_data`, `url`, `copy_text` and `disabled`
 /// unless the constructor left it to be checked by
 /// [`Keyboard::build`](super::keyboard::Keyboard::build).
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -418,9 +424,9 @@ pub struct InlineKeyboardButton {
     /// The colour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<ButtonStyle>,
-    /// `true` shows it greyed out.
+    /// Greyed out and without an action; see [`disabled`](Self::disabled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub disabled: Option<bool>,
+    pub disabled: Option<DisabledButton>,
     /// Id of a custom emoji shown before the label. Telegram shows it only for some bots; see
     /// [`icon`](Self::icon).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -471,16 +477,20 @@ impl InlineKeyboardButton {
         self
     }
 
-    /// Shows the button greyed out; pressing it does nothing (used for sold-out plans).
+    /// Shows the button greyed out; pressing it does nothing (used for sold-out plans). It takes the place
+    /// of the button's action: with both, Telegram shows an ordinary button.
     #[must_use]
     pub fn disabled(mut self) -> Self {
-        self.disabled = Some(true);
+        self.callback_data = None;
+        self.url = None;
+        self.copy_text = None;
+        self.disabled = Some(DisabledButton {});
         self
     }
 
     /// Puts the custom emoji `custom_emoji_id` before the label. It works for a bot that bought additional
-    /// usernames, and in private chats, groups and supergroups for one whose owner has Telegram
-    /// Premium.
+    /// usernames on Fragment, and for one whose owner has Telegram Premium in the messages that the bot
+    /// itself sends to private chats, groups and supergroups.
     #[must_use]
     pub fn icon(mut self, custom_emoji_id: impl Into<String>) -> Self {
         self.icon_custom_emoji_id = Some(custom_emoji_id.into());
@@ -529,8 +539,8 @@ impl KeyboardButton {
     }
 
     /// Puts the custom emoji `custom_emoji_id` before the label. It works for a bot that bought additional
-    /// usernames, and in private chats, groups and supergroups for one whose owner has Telegram
-    /// Premium.
+    /// usernames on Fragment, and for one whose owner has Telegram Premium in the messages that the bot
+    /// itself sends to private chats, groups and supergroups.
     #[must_use]
     pub fn icon(mut self, custom_emoji_id: impl Into<String>) -> Self {
         self.icon_custom_emoji_id = Some(custom_emoji_id.into());
@@ -635,6 +645,23 @@ mod tests {
     }
 
     #[test]
+    fn debug_shows_no_label_and_no_emoji() {
+        let entity: MessageEntity = serde_json::from_value(
+            json!({"type": "custom_emoji", "offset": 0, "length": 2, "custom_emoji_id": "5377"}),
+        )
+        .unwrap();
+        let shown = format!(
+            "{entity:?} {:?} {:?}",
+            InlineKeyboardButton::callback("Label", "a:1").icon("5377"),
+            KeyboardButton::new("Label").icon("5377")
+        );
+        assert!(
+            !shown.contains("5377") && !shown.contains("Label"),
+            "{shown}"
+        );
+    }
+
+    #[test]
     fn both_kinds_of_buttons_take_an_icon() {
         assert_eq!(
             serde_json::to_value(InlineKeyboardButton::callback("x", "a:1").icon("53")).unwrap(),
@@ -683,13 +710,24 @@ mod tests {
 
     #[test]
     fn button_serializes_new_fields_only_when_set() {
-        let b = InlineKeyboardButton::callback("x", "a:1")
-            .style(ButtonStyle::Danger)
-            .disabled();
+        let b = InlineKeyboardButton::callback("x", "a:1").style(ButtonStyle::Danger);
         assert_eq!(
             serde_json::to_value(&b).unwrap(),
-            json!({"text": "x", "callback_data": "a:1", "style": "danger", "disabled": true})
+            json!({"text": "x", "callback_data": "a:1", "style": "danger"})
         );
+        let off = json!({"text": "x", "disabled": {}});
+        for b in [
+            InlineKeyboardButton::callback("x", "a:1"),
+            InlineKeyboardButton::url("x", "https://example.org"),
+            InlineKeyboardButton::copy_text("x", "TXT"),
+        ] {
+            let b = b.disabled();
+            assert_eq!(serde_json::to_value(&b).unwrap(), off);
+            assert_eq!(
+                serde_json::from_value::<InlineKeyboardButton>(off.clone()).unwrap(),
+                b
+            );
+        }
         let c = InlineKeyboardButton::copy_text("c", "TXT");
         assert_eq!(
             serde_json::to_value(&c).unwrap(),

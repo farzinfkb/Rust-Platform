@@ -4040,3 +4040,50 @@ async fn cli_changes_the_email_of_an_only_owner() {
     let text = rows[0].1.to_string();
     assert!(!text.contains("owner@") && !text.contains("new@"), "{text}");
 }
+
+#[tokio::test]
+async fn the_cli_and_the_panel_swapping_two_addresses_do_not_deadlock() {
+    let e = &env().await;
+    let (_, t) = owner(e, "boss@example.com").await;
+    let a = e.staff("a@example.com", &["support"]).await;
+    let b = e.staff("b@example.com", &["support"]).await;
+    for _ in 0..5 {
+        let to_b = json!({"email": "b@example.com"});
+        let path = staff_path(a);
+        let (panel, cli) = tokio::join!(
+            e.call("PATCH", &path, Some(to_b), Some(&t)),
+            mod_auth::change_staff_email(&e.auth, "b@example.com", "a@example.com"),
+        );
+        assert_eq!(
+            (panel.0, code(&panel.1)),
+            (StatusCode::CONFLICT, "email_taken")
+        );
+        let why = cli.expect_err("the address is taken");
+        assert!(!why.contains("deadlock"), "{why}");
+    }
+    assert_eq!(e.audits("staff.update", a).await, 0);
+    assert_eq!(e.audits("staff.update", b).await, 0);
+}
+
+#[tokio::test]
+async fn staff_emails_share_the_hourly_limit_of_customers_contacts() {
+    let e = &env().await;
+    let (boss, t) = owner(e, "boss@example.com").await;
+    let id = e.staff("n0@example.com", &["support"]).await;
+    let edit = async |body: Value| {
+        let (st, _, _) = e.call("PATCH", &staff_path(id), Some(body), Some(&t)).await;
+        st
+    };
+    for n in 1..=5 {
+        let body = json!({"email": format!("n{n}@example.com")});
+        assert_eq!(edit(body).await, StatusCode::OK);
+    }
+    let body = json!({"email": "n6@example.com", "display_name": "Sara"});
+    assert_eq!(edit(body).await, StatusCode::TOO_MANY_REQUESTS);
+    // The name has no limit, also next to the e-mail as it is.
+    let body = json!({"email": "n5@example.com", "display_name": "Sara"});
+    assert_eq!(edit(body).await, StatusCode::OK);
+    let counted = "SELECT count(*) FROM auth.rate_limits
+                    WHERE key = 'staff-contact:' || $1::text AND count = 5";
+    assert_eq!(e.count(counted, boss).await, 1);
+}

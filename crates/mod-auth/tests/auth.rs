@@ -3238,28 +3238,20 @@ async fn housekeeping_deletes_only_dead_rows() {
     assert_eq!(again["user"]["id"], json!(user));
 }
 
-#[tokio::test]
-async fn a_password_replaced_during_the_sign_in_does_not_open_it() {
+/// Signs in while `change` is written but not committed, so the sign-in still reads the old row and
+/// waits for it afterwards; commits then. No sign-in may open.
+async fn refused_after_a_change_during_the_sign_in(change: &'static str) {
     let e = env().await;
     let (mut c, staff) = staff_client(&e).await;
-    // The new password is written but not committed: the sign-in still reads and checks the old one.
     let mut hold = e.auth.db().pool().begin().await.expect("tx");
-    kit_db::sqlx::query("SELECT 1 FROM auth.users WHERE id = $1 FOR UPDATE")
-        .bind(staff.user_id)
-        .execute(&mut *hold)
-        .await
-        .expect("hold");
-    kit_db::sqlx::query(
-        "UPDATE auth.staff_credentials SET password_hash = 'another' WHERE user_id = $1",
-    )
-    .bind(staff.user_id)
-    .execute(&mut *hold)
-    .await
-    .expect("replace");
-    let (mut login, ()) = (
-        Box::pin(staff_login(&e, &mut c, "correct horse battery")),
-        (),
-    );
+    for sql in ["SELECT 1 FROM auth.users WHERE id = $1 FOR UPDATE", change] {
+        kit_db::sqlx::query(sql)
+            .bind(staff.user_id)
+            .execute(&mut *hold)
+            .await
+            .expect("hold");
+    }
+    let mut login = Box::pin(staff_login(&e, &mut c, "correct horse battery"));
     // Released only once the sign-in waits for the row: the hash can take long on a busy machine.
     let waiting = async {
         loop {
@@ -3277,7 +3269,7 @@ async fn a_password_replaced_during_the_sign_in_does_not_open_it() {
         }
     };
     tokio::select! {
-        r = &mut login => panic!("answered before the new password was committed: {r:?}"),
+        r = &mut login => panic!("answered before the change was committed: {r:?}"),
         () = waiting => {}
     }
     hold.commit().await.expect("release");
@@ -3289,6 +3281,22 @@ async fn a_password_replaced_during_the_sign_in_does_not_open_it() {
         .await
         .expect("count");
     assert_eq!(open, 0);
+}
+
+#[tokio::test]
+async fn a_password_replaced_during_the_sign_in_does_not_open_it() {
+    refused_after_a_change_during_the_sign_in(
+        "UPDATE auth.staff_credentials SET password_hash = 'another' WHERE user_id = $1",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_email_replaced_during_the_sign_in_does_not_open_it() {
+    refused_after_a_change_during_the_sign_in(
+        "UPDATE auth.staff_credentials SET email = 'new@example.com' WHERE user_id = $1",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -3869,4 +3877,41 @@ async fn a_sign_in_the_host_rolls_back_does_not_exist() {
         .await
         .expect("count");
     assert_eq!((open, first_factor_audits(&e).await.len()), (0, 0));
+}
+
+#[tokio::test]
+async fn a_refusal_on_a_bare_connection_leaves_no_lock_behind() {
+    let e = env().await;
+    let (_, staff) = staff_client(&e).await;
+    let mut conn = e.auth.db().pool().acquire().await.expect("connection");
+    let open = async |conn: &mut kit_db::sqlx::PgConnection| {
+        mod_auth::open_staff_sign_in(&e.auth, conn, staff.user_id, "telegram").await
+    };
+    open(&mut conn).await.expect("open");
+    let set = |status: &'static str| {
+        kit_db::sqlx::query("UPDATE auth.users SET status = $1")
+            .bind(status)
+            .execute(e.auth.db().pool())
+    };
+    set("blocked").await.expect("block");
+    open(&mut conn).await.expect_err("refused");
+    // `conn` is still held and unused.
+    tokio::time::timeout(std::time::Duration::from_secs(10), set("active"))
+        .await
+        .expect("no lock is left")
+        .expect("unblock");
+}
+
+#[tokio::test]
+async fn unlocking_an_account_lets_the_host_open_sign_ins_again() {
+    let e = env().await;
+    let (_, staff) = staff_client(&e).await;
+    for _ in 0..30 {
+        open_by_host(&e, staff.user_id).await.expect("open");
+    }
+    open_by_host(&e, staff.user_id).await.expect_err("limit");
+    mod_auth::unlock_staff(&e.auth, "boss@example.com", false)
+        .await
+        .expect("unlock");
+    open_by_host(&e, staff.user_id).await.expect("open");
 }

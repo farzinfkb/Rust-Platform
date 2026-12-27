@@ -21,7 +21,7 @@ pub enum KeyboardError {
     #[error("button text is empty")]
     EmptyText,
     /// A button that would do nothing.
-    #[error("button has no action (callback_data, url or copy_text)")]
+    #[error("button has no action (callback_data, url or copy_text) and is not disabled")]
     NoAction,
 }
 
@@ -66,7 +66,7 @@ impl Keyboard {
                     return Err(KeyboardError::CallbackDataTooLong { len: d.len() });
                 }
                 Some(_) => {}
-                None if b.url.is_none() && b.copy_text.is_none() => {
+                None if b.url.is_none() && b.copy_text.is_none() && b.disabled.is_none() => {
                     return Err(KeyboardError::NoAction);
                 }
                 None => {}
@@ -91,9 +91,10 @@ mod tests {
             ])
             .row([])
             .row([InlineKeyboardButton::copy_text("c", "T")])
+            .row([InlineKeyboardButton::callback("d", "x:2").disabled()])
             .build()
             .unwrap();
-        assert_eq!(k.inline_keyboard.len(), 2);
+        assert_eq!(k.inline_keyboard.len(), 3);
         assert_eq!(k.inline_keyboard[0].len(), 2);
     }
 

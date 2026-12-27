@@ -12,16 +12,27 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
   finishes the sign-in. Audited as `staff.first_factor` with the method.
 - `mod-auth`: `PATCH /api/v1/admin/staff/{id}` (`adminUpdateStaff`, `staff.manage`) changes the name and the e-mail of
   another staff member. A new e-mail ends the member's sessions, API tokens and open sign-ins, and the old address gets
-  a notice through `auth.contact_changed_by_staff`, which so far told of customers only. `change_staff_email` does
+  a notice through `auth.contact_changed_by_staff`, which so far told of customers only; the hourly limit on changing
+  contacts applies. `change_staff_email` does
   the same for a CLI, also for an only owner.
 - `kit-telegram`: `BotClient` reads and sets the bot's name, description and short description per language
   (`get_my_name`, `set_my_name` and so on), and sets or removes its picture (`set_my_profile_photo`,
   `remove_my_profile_photo`).
 - `kit-telegram`: `MessageEntity::custom_emoji_id`, and `icon` on both kinds of buttons.
 
+**Breaking:**
+
+- `kit-telegram`: `InlineKeyboardButton` and `KeyboardButton` are `#[non_exhaustive]`: a literal becomes a constructor with
+  setters, and a pattern that names every field ends in `..`.
+- `kit-telegram`: `InlineKeyboardButton::disabled` is an `Option<DisabledButton>`, no longer an `Option<bool>`.
+
+**Fixed:**
+
+- `kit-telegram`: a disabled button reaches Telegram as one. It was sent with its action and shown as an ordinary button.
+  `disabled()` now removes the action, and `Keyboard::build` accepts a button without one.
+
 **Changed:**
 
-- `kit-telegram`: `InlineKeyboardButton` and `KeyboardButton` are `#[non_exhaustive]`: use their constructors, not a literal.
 - `mod-auth`: a new staff account's name may not hold invisible characters or ones that change the direction of the
   text, as in every other name.
 

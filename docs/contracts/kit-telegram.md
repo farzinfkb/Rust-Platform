@@ -36,8 +36,7 @@ the bot shop, which keeps its schema, its stored data and its HTTP API unchanged
    cannot be read, wait out a 429 (a job that takes over does too) and stop within 500 ms. `start` revives a job that gave up.
    The job runs on the queue `bulk`, which the host must give a worker.
 6. **Texts** never fail for the database: the last copy is served, else the default in the code.
-
-7. **What people see of the bot** (since v0.4.3): name, description and short description are read and set per
+7. **What people see of the bot** (since v0.5.0): name, description and short description are read and set per
    language, the picture is a new JPEG upload. Telegram limits these changes strictly and may ask for a wait
    of hours: `RateLimited { retry_after }` arrives at once unless the wait is within `with_max_retry_wait`.
 
@@ -47,9 +46,10 @@ the bot shop, which keeps its schema, its stored data and its HTTP API unchanged
 |---|---|
 | `Debug` of updates, messages, users, flows and outgoing messages shows ids and kinds only | nothing |
 | Database errors are redacted in logs and in `last_error` of a broadcast | do not match on their text |
-| Incoming types (`Update`, `Message`, `User` and those in them), `TelegramError`, `Event`, `Dispatched`, `SendMessage`, `EditMessageText`, `SendMedia`, `InputFile` and `BroadcastSpec` are `#[non_exhaustive]` | a `match` gets a `_` arm; literals become `new`, then fields or setters |
+| Incoming types (`Update`, `Message`, `User` and those in them), `TelegramError`, `Event`, `Dispatched`, `SendMessage`, `EditMessageText`, `SendMedia`, `InputFile`, `BroadcastSpec` and, since v0.5.0, both kinds of buttons are `#[non_exhaustive]` | a `match` gets a `_` arm; literals become `new`, then fields or setters |
 | `dispatch_keeping_unhandled` gives back an `Unhandled`: the message or the button press | match on it |
 | `Lang::from_telegram(code, default)` takes the default language | pass it |
+| Since v0.5.0 `InlineKeyboardButton::disabled` replaces the button's action, as Telegram wants it; the field holds a `DisabledButton` | ask `is_some()` instead of comparing with `Some(true)` |
 | `client::ALLOWED_UPDATES`: the kinds of updates the router knows | use it with `set_webhook` |
 | A broadcast is handed over with `kit_jobs::hand_over` | nothing |
 | Not in the kit, because it is not about Telegram: `persian_digits`, `group_thousands`, `format_toman`, `format_toman_from_rials`, `format_gb`, module `jalali` (`JalaliDate`, `from_unix`, `TEHRAN_OFFSET_SECS`) | keep them in a crate of the app |

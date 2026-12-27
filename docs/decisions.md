@@ -277,3 +277,6 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   a constant of the host's code and goes into the audit log, never something a person typed.
 - The e-mail of a staff account changes in one place for the panel and the CLI. Nobody changes their own in the
   panel: a stolen session could shut its owner out. An only owner uses the CLI.
+- Whoever changes a colleague's e-mail to a mailbox of their own can sign in to the customer side of that account,
+  not to its staff side. Accepted, because the caller must hold every permission of the colleague, the old address gets a
+  notice, the change is audited, and it counts towards the hourly limit on customers' contacts.
