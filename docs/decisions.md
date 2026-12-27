@@ -267,3 +267,13 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - `kit-kv` has no Redis behind it. An `UNLOGGED` table does for caches, flags and locks, and it is one server
   less to run; an app that outgrows it implements the same trait over something else. Its rows may be lost at any time, so backups leave them out.
 - Rate limits stay in `kit_db::ratelimit`; there is no second one in `kit-kv`.
+
+## 24. A first factor of the host for staff (2026-12-27)
+
+- A host may check another first factor than the password, such as a linked Telegram account, and then calls
+  `mod_auth::open_staff_sign_in`. It replaces the password only: every staff sign-in still ends with TOTP or a passkey,
+  and the function has no variant that skips it.
+- `mod-auth` does not know the factor or the link: they stay in the host, which answers for them. The method is
+  a constant of the host's code and goes into the audit log, never something a person typed.
+- The e-mail of a staff account changes in one place for the panel and the CLI. Nobody changes their own in the
+  panel: a stolen session could shut its owner out. An only owner uses the CLI.
