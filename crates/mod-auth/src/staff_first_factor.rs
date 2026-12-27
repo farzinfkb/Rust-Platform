@@ -199,7 +199,8 @@ async fn open_session(
 /// Ask after [`open_staff_session`] or [`open_staff_sign_in`] in the same transaction: the account is locked then, and no
 /// change can slip in between. Roll that transaction back when the link is too old, or the session stays.
 ///
-/// A new authenticator or e-mail counts from v0.5.1 on, and a new password as far back as the audit log goes. While
+/// A new authenticator or e-mail counts from v0.5.1 on, and a new password as far back as the audit log goes, where it
+/// has the start of its transaction. While
 /// a version before this function still runs beside this one, the new passwords it sets have no time.
 ///
 /// # Errors

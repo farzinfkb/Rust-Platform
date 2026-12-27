@@ -4427,11 +4427,14 @@ async fn every_change_of_staff_credentials_has_its_time_also_without_a_queue() {
 #[tokio::test]
 async fn new_passwords_from_before_their_time_was_kept_come_from_the_audit_log() {
     let e = env().await;
-    let (_, staff) = staff_client(&e).await;
+    let (mut c, staff) = staff_client(&e).await;
     let pool = e.auth.db().pool();
     mod_auth::set_staff_password(&e.auth, "boss@example.com", "correct horse battery")
         .await
         .expect("password");
+    let token = mailed_token(&e, staff.user_id).await;
+    let (st, _) = reset(&e, &mut c, &token, NEW_PASSWORD).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
     let mut tx = pool.begin().await.expect("begin");
     for sql in [
         "SET LOCAL search_path TO auth",
@@ -4447,7 +4450,7 @@ async fn new_passwords_from_before_their_time_was_kept_come_from_the_audit_log()
         .await
         .expect("time");
     let audited: chrono::DateTime<chrono::Utc> = kit_db::sqlx::query_scalar(
-        "SELECT created_at FROM auth.admin_audit WHERE action = 'staff.password_set'",
+        "SELECT created_at FROM auth.admin_audit WHERE action = 'staff.password_reset'",
     )
     .fetch_one(&mut *tx)
     .await
