@@ -180,7 +180,7 @@ async fn a_joined_job_runs_again_instead_of_dying() {
                     return Ok(());
                 }
                 ctx.save_state(&1).await?;
-                enqueue(&pool, job().coalesce(name)).await?;
+                enqueue(&pool, job().coalesce(name).max_attempts(7)).await?;
                 Err(if fatal {
                     JobError::fatal("no")
                 } else {
@@ -195,7 +195,7 @@ async fn a_joined_job_runs_again_instead_of_dying() {
         let running = tokio::spawn(w.run(cancel.clone()));
         let done = format!(
             "id = '{id}' AND status = 'done' AND attempts = 2 AND put_offs = 1
-             AND max_attempts = {max_attempts} + 1 AND state IS NULL"
+             AND max_attempts = 8 AND state IS NULL"
         );
         wait_for(name, || async { count(&db.pool, &done).await == 1 }).await;
         cancel.cancel();
@@ -236,6 +236,91 @@ async fn a_retry_is_the_run_that_was_asked_for() {
 }
 
 #[tokio::test]
+async fn a_job_that_was_joined_forgets_how_far_it_got() {
+    let db = TestDb::new().await;
+    for (name, puts_off) in [("fails", false), ("puts off", true)] {
+        let pool = db.pool.clone();
+        let w = fast_worker(&db.pool).register("k", move |ctx, _| {
+            let pool = pool.clone();
+            async move {
+                let state = ctx.state::<i32>().await?;
+                if ctx.attempt > 1 {
+                    return match state {
+                        None => Ok(()),
+                        Some(_) => Err(JobError::fatal("it would miss the change")),
+                    };
+                }
+                ctx.save_state(&500).await?;
+                enqueue(&pool, job().coalesce(name)).await?;
+                if puts_off {
+                    ctx.put_off(Duration::ZERO).await?;
+                    return Ok(());
+                }
+                Err(JobError::retry("no"))
+            }
+        });
+        let id = add(&db, job().coalesce(name)).await.unwrap();
+        let cancel = CancellationToken::new();
+        let running = tokio::spawn(w.run(cancel.clone()));
+        let ended = format!("id = '{id}' AND status IN ('done', 'dead')");
+        wait_for(name, || async { count(&db.pool, &ended).await == 1 }).await;
+        let done = format!("id = '{id}' AND status = 'done' AND attempts = 2");
+        assert_eq!(count(&db.pool, &done).await, 1, "{name}");
+        cancel.cancel();
+        running.await.unwrap();
+    }
+    // One that waits forgets it at once.
+    add(&db, job().coalesce("waits").delay(HOUR)).await.unwrap();
+    set(&db, "state = '500'").await;
+    assert!(add(&db, job().coalesce("waits")).await.is_none());
+    assert_eq!(
+        count(
+            &db.pool,
+            "active_key = 'waits' AND state IS NULL AND run_at > now() AND rerun_at IS NULL"
+        )
+        .await,
+        1
+    );
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_running_job_ends_after_the_change_that_joined_it() {
+    let db = TestDb::new().await;
+    let go = Arc::new(Semaphore::new(0));
+    let w = {
+        let go = Arc::clone(&go);
+        fast_worker(&db.pool).register("k", move |_, _| {
+            let go = Arc::clone(&go);
+            async move {
+                go.acquire().await.unwrap().forget();
+                Ok(())
+            }
+        })
+    };
+    add(&db, job().coalesce("a")).await.unwrap();
+    let cancel = CancellationToken::new();
+    let running = tokio::spawn(w.run(cancel.clone()));
+    wait_for("the start", || async {
+        count(&db.pool, "status = 'running'").await == 1
+    })
+    .await;
+    let mut change = db.pool.begin().await.unwrap();
+    enqueue(&mut *change, job().coalesce("a")).await.unwrap();
+    go.add_permits(2);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(count(&db.pool, "status = 'running'").await, 1);
+    change.commit().await.unwrap();
+    wait_for("both runs", || async {
+        count(&db.pool, "status = 'done' AND attempts = 2").await == 1
+    })
+    .await;
+    cancel.cancel();
+    running.await.unwrap();
+    db.drop_db().await;
+}
+
+#[tokio::test]
 async fn a_joined_job_whose_worker_died_runs_again() {
     let db = TestDb::new().await;
     for (name, attempts) in [("some left", 1), ("none left", 2)] {
@@ -255,7 +340,7 @@ async fn a_joined_job_whose_worker_died_runs_again() {
         let expected = if attempts == 1 {
             "status = 'failed' AND run_at <= now() AND max_attempts = 2 AND put_offs = 0"
         } else {
-            "status = 'queued' AND run_at > now() AND max_attempts = 4 AND put_offs = 2"
+            "status = 'queued' AND run_at > now() AND max_attempts = 7 AND put_offs = 2"
         };
         assert_eq!(count(&db.pool, expected).await, 1, "{name}");
         assert_eq!(count(&db.pool, "rerun_at IS NOT NULL").await, 0);
@@ -278,9 +363,9 @@ async fn many_jobs_at_once_follow_their_keys() {
         job().dedupe_while_active("b"),
         job().coalesce("c"),
         job().coalesce("c"),
-        // Under one key both ways: it coalesces.
-        job().dedupe_while_active("running"),
-        job().coalesce("running"),
+        // Under one key both ways: it coalesces, at the earliest time.
+        job().dedupe_while_active("running").delay(HOUR),
+        job().coalesce("running").delay(HOUR),
         job().coalesce("running"),
     ];
     assert_eq!(enqueue_many(&db.pool, &jobs).await.unwrap(), 5);
@@ -330,7 +415,7 @@ async fn a_dead_job_does_not_take_its_key_back() {
 async fn the_fifth_migration_is_added_to_the_fourth() {
     let db = TestDb::new().await;
     sqlx::raw_sql(
-        "ALTER TABLE kit_jobs.jobs DROP active_key, DROP rerun_at;
+        "ALTER TABLE kit_jobs.jobs DROP active_key, DROP rerun_at, DROP rerun_max_attempts;
          ALTER TABLE kit_jobs.jobs_archive DROP active_key",
     )
     .execute(&db.pool)
@@ -339,6 +424,21 @@ async fn the_fifth_migration_is_added_to_the_fourth() {
     for _ in 0..2 {
         kit_jobs::migrate(&db.pool).await.unwrap();
     }
+    // What a failed `CREATE INDEX CONCURRENTLY` leaves is built again.
+    sqlx::raw_sql(
+        "UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'kit_jobs.jobs_active_key_uq'::regclass",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    kit_jobs::migrate(&db.pool).await.unwrap();
+    let valid: bool = sqlx::query_scalar(
+        "SELECT indisvalid FROM pg_index WHERE indexrelid = 'kit_jobs.jobs_active_key_uq'::regclass",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(valid);
     assert!(add(&db, job().coalesce("a")).await.is_some());
     assert!(add(&db, job().coalesce("a")).await.is_none());
     db.drop_db().await;

@@ -381,7 +381,9 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   one that waits.
 - An enqueue that joins a waiting job locks its row until the caller commits. The job can thus not start between the change
   and its commit and miss it. For a running job the same lock holds back its end, hence the advice on short transactions.
+- A join drops the saved state, of a waiting job at once and of a running one when its attempt ends. Otherwise the next
+  attempt could go on behind the place that has just changed.
 - A joined job whose attempts are exhausted runs again instead of dying: the change that came last has not been handled.
-- The attempts of the runs before count as `put_offs`. The number of the attempt never goes back (§32), and the backoff and
-  the limit start afresh.
+- The attempts of the runs before count as `put_offs`. The number of the attempt never goes back (§32), and the backoff
+  starts afresh with the limit of the job that joined.
 - A job has one key. Two of different kinds would need two rules for one conflict.

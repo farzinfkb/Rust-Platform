@@ -11,15 +11,17 @@ use crate::worker::JobError;
 /// Context handed to a handler.
 #[derive(Clone)]
 pub struct JobCtx {
-    /// The job's id, stable across retries, so usable as an idempotency key.
+    /// The job's id, stable across retries, so usable as an idempotency key; not for a job that others
+    /// [join](crate::Job::coalesce), whose later runs have the same id.
     pub id: Uuid,
     /// Queue the job was claimed from.
     pub queue: String,
     /// Kind the handler was registered under.
     pub kind: String,
-    /// 1-based number of the current attempt. It goes on counting when a job is [put off](JobCtx::put_off).
+    /// 1-based number of the current attempt. It goes on counting when a job is [put off](JobCtx::put_off)
+    /// or runs once more because another [joined](crate::Job::coalesce) it.
     pub attempt: i32,
-    /// When `attempt` reaches it, a failure makes the job `dead`. Each time the job is put off, it grows by one.
+    /// When `attempt` reaches it, a failure makes the job `dead`. It grows with the attempts that do not count.
     pub max_attempts: i32,
     /// The worker's own pool.
     pub pool: PgPool,

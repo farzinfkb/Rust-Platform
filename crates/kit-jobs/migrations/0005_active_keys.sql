@@ -3,9 +3,10 @@
 ALTER TABLE kit_jobs.jobs
     -- Unique among the jobs that wait or run.
     ADD COLUMN IF NOT EXISTS active_key text,
-    -- Set while the job runs, by an enqueue that joined it: when the attempt has ended, the job runs again from then on, with
-    -- all its attempts. The attempts before that count as `put_offs`.
-    ADD COLUMN IF NOT EXISTS rerun_at timestamptz;
+    -- Set while the job runs, by an enqueue that joined it: when the attempt has ended, the job runs again from then on. The attempts before that count as `put_offs`.
+    ADD COLUMN IF NOT EXISTS rerun_at timestamptz,
+    -- The attempts of that run, from the enqueue that joined last. Set together with `rerun_at`.
+    ADD COLUMN IF NOT EXISTS rerun_max_attempts integer;
 
 ALTER TABLE kit_jobs.jobs_archive ADD COLUMN IF NOT EXISTS active_key text;
 

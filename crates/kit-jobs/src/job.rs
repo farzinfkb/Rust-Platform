@@ -127,7 +127,7 @@ impl Job {
     /// After that the key is free at once.
     ///
     /// A job has one key: this setter, [`dedupe_key`](Self::dedupe_key) and [`coalesce`](Self::coalesce) replace
-    /// each other. This one and `coalesce` share their keys.
+    /// each other. This one and `coalesce` share their keys; use the same one for a key everywhere.
     pub fn dedupe_while_active(mut self, key: impl Into<String>) -> Self {
         self.active_key = Some(key.into());
         self.coalesce = false;
@@ -139,14 +139,18 @@ impl Job {
     /// runs, and none of the changes is missed.
     ///
     /// * While a job with this key waits, also for a retry, the enqueue joins it: it starts when it would have.
-    /// * While one runs, it runs once more after that, at the time this job asks for and with all its attempts.
-    ///   An attempt that fails and is retried is that run already.
+    /// * While one runs, it runs once more after that, at the time and with the number of attempts this job asks
+    ///   for. If the running attempt fails and is retried, or is put off, that next attempt is the run.
     ///
-    /// The job that is there keeps its payload and settings, so put into the payload what the key says and have the
-    /// handler read the rest. It runs again under the same id, and [`JobCtx::attempt`](crate::JobCtx) goes on counting.
+    /// The job that is there keeps its payload and other settings, so put into the payload what the key says and have
+    /// the handler read the rest. What it has [saved](crate::JobCtx::save_state) is dropped, because it no longer
+    /// holds after a change. It runs again under the same id, and [`JobCtx::attempt`](crate::JobCtx) goes on counting:
+    /// a handler must not take the id for a sign that the work is done already.
     ///
     /// Enqueue in the transaction that makes the change: the job then starts or ends only after the commit. Keep that
-    /// transaction shorter than the lease of the [`Worker`](crate::Worker), because it holds up a running job.
+    /// transaction short, and shorter than the lease of the [`Worker`](crate::Worker): it holds up the job and other
+    /// enqueues of the same key. A key that some open transaction holds at every moment never gets its turn. In
+    /// `REPEATABLE READ` the enqueue can fail with a serialization error.
     ///
     /// All workers must be of a version that has this method: an earlier one does not run the job again.
     pub fn coalesce(mut self, key: impl Into<String>) -> Self {
@@ -155,6 +159,19 @@ impl Job {
         self.dedupe_key = None;
         self
     }
+}
+
+/// What an enqueue with a coalesced key does to the job that is there: a running one runs again, a waiting one
+/// forgets its state. A waiting one without a state is locked all the same.
+macro_rules! on_active_key_join {
+    () => {
+        "ON CONFLICT (active_key) WHERE active_key IS NOT NULL AND status IN ('queued', 'running', 'failed')
+         DO UPDATE SET
+             rerun_at = CASE WHEN jobs.status = 'running' THEN LEAST(jobs.rerun_at, EXCLUDED.run_at) END,
+             rerun_max_attempts = CASE WHEN jobs.status = 'running' THEN EXCLUDED.max_attempts END,
+             state = CASE WHEN jobs.status = 'running' THEN jobs.state END
+         WHERE jobs.status = 'running' OR jobs.state IS NOT NULL"
+    };
 }
 
 /// Inserts a job. Pass `&mut *tx` (or `&mut PgConnection`) to make it part of a transaction;
@@ -168,14 +185,17 @@ pub async fn enqueue<'e, E: PgExecutor<'e>>(
 ) -> Result<Option<Uuid>, sqlx::Error> {
     let id = Uuid::now_v7();
     let insert = if job.coalesce {
-        // While the job waits, this changes nothing but locks its row: it does not start before the caller commits,
-        // and so reads what the caller has written.
+        // While the job waits, this drops its state and locks its row, even with nothing to change: it does not start
+        // before the caller commits, and so reads what the caller has written.
+        concat!(
         "INSERT INTO kit_jobs.jobs
              (id, queue, kind, payload, run_at, max_attempts, dedupe_key, priority, active_key)
          VALUES ($1, $2, $3, $4, COALESCE($5, now() + $6::float8 * interval '1 second', now()), $7, $8, $9, $10)
-         ON CONFLICT (active_key) WHERE active_key IS NOT NULL AND status IN ('queued', 'running', 'failed')
-         DO UPDATE SET rerun_at = LEAST(jobs.rerun_at, EXCLUDED.run_at) WHERE jobs.status = 'running'
+         ",
+            on_active_key_join!(),
+            "
          RETURNING id"
+        )
     } else {
         "INSERT INTO kit_jobs.jobs
              (id, queue, kind, payload, run_at, max_attempts, dedupe_key, priority, active_key)
@@ -201,7 +221,8 @@ pub async fn enqueue<'e, E: PgExecutor<'e>>(
 }
 
 /// Inserts many jobs with one statement; otherwise like [`enqueue`]. Returns how many were new: a
-/// job whose key is taken, also by an earlier one of `jobs`, is left out.
+/// job whose key is taken, also by an earlier one of `jobs`, is left out. Of those with one
+/// [coalesced](Job::coalesce) key the first is inserted, due at the earliest time of them all.
 ///
 /// The keys are inserted in sorted order, so two calls with the same keys wait for each other instead
 /// of deadlocking. Several calls in one transaction need an order of their own.
@@ -217,14 +238,17 @@ pub async fn enqueue_many<'e, E: PgExecutor<'e>>(
     }
     let new: i64 = sqlx::query_scalar(
         // A statement may touch a row once: of the jobs with a coalesced key only the first is inserted.
+        concat!(
         "WITH job AS (
-             SELECT j.*, COALESCE(j.at, now() + j.delay * interval '1 second', now()) AS run_at,
-                    bool_or(j.coalesce) OVER same AS joins, row_number() OVER (same ORDER BY j.nth) AS turn
-             FROM unnest($1::uuid[], $2::text[], $3::text[], $4::jsonb[], $5::timestamptz[],
+             SELECT j.*, min(j.run_at) FILTER (WHERE j.joining) OVER same AS earliest,
+                    bool_or(j.joining) OVER same AS joins,
+                    row_number() OVER (same ORDER BY NOT j.joining, j.nth) AS turn
+             FROM (SELECT given.*, COALESCE(at, now() + delay * interval '1 second', now()) AS run_at
+                     FROM unnest($1::uuid[], $2::text[], $3::text[], $4::jsonb[], $5::timestamptz[],
                          $6::float8[], $7::int4[], $8::text[], $9::int2[], $10::text[], $11::bool[])
-                  WITH ORDINALITY
-                  AS j (id, queue, kind, payload, at, delay, max_attempts, dedupe_key, priority,
-                        active_key, coalesce, nth)
+                          WITH ORDINALITY
+                          AS given (id, queue, kind, payload, at, delay, max_attempts, dedupe_key, priority,
+                                    active_key, joining, nth)) j
              WINDOW same AS (PARTITION BY j.active_key)
          ), plain AS (
              INSERT INTO kit_jobs.jobs
@@ -237,14 +261,16 @@ pub async fn enqueue_many<'e, E: PgExecutor<'e>>(
          ), joined AS (
              INSERT INTO kit_jobs.jobs
                  (id, queue, kind, payload, run_at, max_attempts, dedupe_key, priority, active_key)
-             SELECT id, queue, kind, payload, run_at, max_attempts, dedupe_key, priority, active_key
+             SELECT id, queue, kind, payload, earliest, max_attempts, dedupe_key, priority, active_key
              FROM job WHERE active_key IS NOT NULL AND joins AND turn = 1
              ORDER BY active_key
-             ON CONFLICT (active_key) WHERE active_key IS NOT NULL AND status IN ('queued', 'running', 'failed')
-             DO UPDATE SET rerun_at = LEAST(jobs.rerun_at, EXCLUDED.run_at) WHERE jobs.status = 'running'
+         ",
+            on_active_key_join!(),
+            "
              RETURNING id
          )
-         SELECT (SELECT count(*) FROM plain) + (SELECT count(*) FROM joined WHERE id = ANY ($1))",
+         SELECT (SELECT count(*) FROM plain) + (SELECT count(*) FROM joined WHERE id = ANY ($1))"
+        ),
     )
     .bind(column(jobs, |_| Uuid::now_v7()))
     .bind(column(jobs, |j| j.queue.as_str()))
@@ -285,7 +311,8 @@ pub async fn cancel_waiting<'e, E: PgExecutor<'e>>(
 /// over, because a worker that lost the job's lease is told apart by it; `max_attempts` grows to
 /// match, and the backoff continues where it was.
 ///
-/// Also `false` if another job has taken its key in the meantime (see [`Job::dedupe_while_active`]).
+/// Also `false` if another job has taken its key in the meantime (see [`Job::dedupe_while_active`]). If one takes it
+/// at this very moment, the database refuses with a unique violation.
 pub async fn requeue_dead<'e, E: PgExecutor<'e>>(
     executor: E,
     id: Uuid,
@@ -445,7 +472,7 @@ pub struct JobRecord {
     pub payload: Value,
     /// Earliest time of the next attempt; after a failure, the end of the backoff.
     pub run_at: DateTime<Utc>,
-    /// Attempts started so far, counted when a worker claims the job.
+    /// Attempts started so far, also those of earlier runs (see [`Job::coalesce`]), counted when a worker claims the job.
     pub attempts: i32,
     /// Limit on `attempts`, at least 1.
     pub max_attempts: i32,
