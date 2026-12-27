@@ -20,6 +20,41 @@ pub(crate) fn normalize_host(host: &str) -> String {
     host.trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// A host, or everything below one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HostPattern {
+    /// `example.com`
+    Exact(String),
+    /// `*.example.com`, held as `.example.com`: any depth below, not the host itself.
+    Under(String),
+}
+
+impl HostPattern {
+    pub(crate) fn parse(pattern: &str) -> Result<Self, ConfigError> {
+        let host = normalize_host(pattern);
+        let name = host.strip_prefix("*.");
+        if !valid_name(name.unwrap_or(&host)) {
+            return Err(ConfigError::InvalidHostPattern(pattern.to_owned()));
+        }
+        Ok(match name {
+            Some(name) => Self::Under(format!(".{name}")),
+            None => Self::Exact(host),
+        })
+    }
+
+    /// `host` in lower case.
+    pub(crate) fn matches(&self, host: &str) -> bool {
+        match self {
+            Self::Exact(h) => host == h,
+            Self::Under(suffix) => is_under(host, suffix),
+        }
+    }
+}
+
+fn is_under(host: &str, suffix: &str) -> bool {
+    host.len() > suffix.len() && host.ends_with(suffix)
+}
+
 #[derive(Debug)]
 pub(crate) struct RuleSet {
     exact: HashMap<String, usize>,
@@ -54,23 +89,16 @@ impl RuleSet {
                 route_index,
             )?);
             for pattern in &rule.hosts {
-                let p = normalize_host(pattern);
-                if let Some(rest) = p.strip_prefix("*.") {
-                    if !valid_name(rest) {
-                        return Err(ConfigError::InvalidHostPattern(pattern.clone()));
+                let taken = match HostPattern::parse(pattern)? {
+                    HostPattern::Under(suffix) => {
+                        let taken = wildcards.iter().any(|(s, _)| *s == suffix);
+                        wildcards.push((suffix, i));
+                        taken
                     }
-                    let suffix = format!(".{rest}");
-                    if wildcards.iter().any(|(s, _)| *s == suffix) {
-                        return Err(ConfigError::DuplicatePattern(pattern.clone()));
-                    }
-                    wildcards.push((suffix, i));
-                } else {
-                    if !valid_name(&p) {
-                        return Err(ConfigError::InvalidHostPattern(pattern.clone()));
-                    }
-                    if exact.insert(p, i).is_some() {
-                        return Err(ConfigError::DuplicatePattern(pattern.clone()));
-                    }
+                    HostPattern::Exact(host) => exact.insert(host, i).is_some(),
+                };
+                if taken {
+                    return Err(ConfigError::DuplicatePattern(pattern.clone()));
                 }
             }
         }
@@ -92,7 +120,7 @@ impl RuleSet {
             return &self.policies[i];
         }
         for (suffix, i) in &self.wildcards {
-            if host.len() > suffix.len() && host.ends_with(suffix.as_str()) {
+            if is_under(host, suffix) {
                 return &self.policies[*i];
             }
         }

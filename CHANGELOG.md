@@ -3,6 +3,14 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
+## Unreleased
+
+**New in `kit-egress`:**
+
+- `Guard` asks for a URL that a user or a third party chose: `https` only, a list of hosts or any public one, every address of
+  the name public, redirects checked one by one, one limit for the time and one for the body. `Guard::check` tells whether an
+  address may be stored. `Egress` and `public_only` are unchanged.
+
 ## v0.7.0 — 2026-12-28
 
 **New in `kit-telegram`:**

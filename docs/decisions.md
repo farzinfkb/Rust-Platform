@@ -341,3 +341,13 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - The kit has no table for the secret of a webhook: hosts keep it with their channel, encrypted or hashed, and lock it in their
   own way. `heal_webhook` asks for it through a trait and holds the order of the steps, which is what is easy to get wrong.
 - The content of a contact or a place is now kept in the types, because hosts need it. `Debug` still shows none of it.
+
+## 30. Addresses that others choose (2026-12-28)
+
+- `kit_egress::Guard` stands beside `Egress` and always connects directly. A relay resolves names itself, so a guard behind one
+  would promise a check it cannot make. A host that must use a relay keeps `public_only`, and the relay refuses private addresses.
+- The guard refuses a name if one of its addresses is not public; `public_only` drops that address and uses the others.
+  Changing `public_only` would refuse hosts that work today.
+- What a caller sends belongs to the first origin. A redirect to another one gets no header and no body, and the way back
+  does not bring them back. A host that needs a key on the second origin asks for it itself.
+- An error status is an answer. What counts as media, or as a delivered webhook, is a question for the host.
