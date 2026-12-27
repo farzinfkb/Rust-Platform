@@ -112,9 +112,9 @@ async fn what_comes_while_a_job_runs_makes_it_run_once_more() {
         }
     };
     wait_for("the first run", runs(1)).await;
-    // Three while it runs are one more run.
-    for _ in 0..3 {
-        assert!(add(&db, keyed()).await.is_none());
+    // Three while it runs are one more run, with the attempts of the last.
+    for attempts in [9, 1, 3] {
+        assert!(add(&db, keyed().max_attempts(attempts)).await.is_none());
     }
     go.add_permits(1);
     wait_for("the second run", runs(2)).await;

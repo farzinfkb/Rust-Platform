@@ -395,6 +395,7 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - `once_per` is in `kit-kv`, because it needs only the store. It is a saving, not a lock: the entry is as disposable as the rest.
 - A source of `DueSweep` is a function, like the handler of a worker, and no trait. It gets no time: due is what the clock of
   the database says.
-- The sources run side by side. One after the other, a source that hangs would keep the later ones from ever running.
+- The sources run side by side, each within a time limit. One that hangs would otherwise keep the later ones, or the next
+  sweep, from ever running.
 - The job of a sweep succeeds also when a source fails. The next tick is the retry, and a source that is broken for a day
   must not leave thousands of dead jobs.

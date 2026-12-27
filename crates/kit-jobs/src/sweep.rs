@@ -1,6 +1,7 @@
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use kit_db::Batches;
 use tokio::task::JoinSet;
@@ -14,14 +15,14 @@ type Claim =
 /// not the job: a delivery to try again, a post to publish, an offer that ends.
 ///
 /// Each source is a function that takes up to `limit` due rows and returns how many it took. In one transaction it
-/// locks them, moves their time ahead, so that no other sweep takes them while they are worked on, and enqueues their
-/// jobs. If a job is lost, its row is due again after that time.
+/// locks them, moves their time ahead and enqueues their jobs. If a job is lost, its row is due again after that time.
+/// A job that is only late is due again as well: a key such as below keeps the sweep from adding a second one.
 ///
 /// ```no_run
 /// # async fn demo(pool: sqlx::PgPool, shutdown: kit_jobs::CancellationToken)
 /// # -> Result<(), kit_jobs::ScheduleError> {
 /// use std::time::Duration;
-/// use kit_jobs::{DueSweep, Job, JobError, Scheduler, Worker, enqueue_many};
+/// use kit_jobs::{DueSweep, Job, Scheduler, Worker, enqueue_many};
 ///
 /// async fn deliveries(pool: &sqlx::PgPool, limit: i64) -> Result<u64, sqlx::Error> {
 ///     let mut tx = pool.begin().await?;
@@ -35,7 +36,8 @@ type Claim =
 ///     .bind(limit)
 ///     .fetch_all(&mut *tx)
 ///     .await?;
-///     let jobs: Vec<Job> = due.iter().map(|id| Job::new("deliver", (*id).into())).collect();
+///     let job = |id: &i64| Job::new("deliver", (*id).into()).dedupe_while_active(format!("deliver:{id}"));
+///     let jobs: Vec<Job> = due.iter().map(job).collect();
 ///     enqueue_many(&mut *tx, &jobs).await?;
 ///     tx.commit().await?;
 ///     Ok(due.len() as u64)
@@ -44,9 +46,9 @@ type Claim =
 /// let db = pool.clone();
 /// let sweep = DueSweep::new().source("deliveries", move |limit| {
 ///     let db = db.clone();
-///     async move { deliveries(&db, limit).await.map_err(|e| JobError::retry(e.to_string())) }
+///     async move { Ok(deliveries(&db, limit).await?) }
 /// });
-/// // A worker of its own: one sweep at a time, and never behind other jobs.
+/// // A worker of its own: one sweep at a time in this process, and never behind other jobs.
 /// let sweeper = sweep.register("sweep", Worker::new(pool.clone()).concurrency(1));
 /// let ticks = Scheduler::new(pool).every("sweep", Duration::from_secs(30))?;
 /// tokio::join!(sweeper.run(shutdown.clone()), ticks.run(shutdown));
@@ -57,6 +59,7 @@ pub struct DueSweep {
     sources: Vec<(String, Claim)>,
     limit: u32,
     rounds: u32,
+    time_limit: Duration,
 }
 
 /// What a sweep did with one source.
@@ -80,13 +83,14 @@ impl Default for DueSweep {
 }
 
 impl DueSweep {
-    /// No sources yet; 100 rows per claim and at most 5 claims per source and sweep.
+    /// No sources yet; 100 rows per claim, and at most 5 claims and 20 seconds per source and sweep.
     #[must_use]
     pub fn new() -> Self {
         Self {
             sources: Vec::new(),
             limit: 100,
             rounds: 5,
+            time_limit: Duration::from_secs(20),
         }
     }
 
@@ -119,13 +123,23 @@ impl DueSweep {
         self
     }
 
-    /// One sweep over all sources, in the order they were added. An error or a panic of a source ends that source only,
-    /// and is logged. If the future is dropped, the sources stop too.
+    /// Most time per source and sweep. A source that is not done by then is stopped, which rolls its open transaction
+    /// back, and counts as failed. A sweep lasts as long as its slowest source: keep this below the time between two ticks,
+    /// or one source that hangs makes all of them late.
+    #[must_use]
+    pub fn time_limit(mut self, limit: Duration) -> Self {
+        self.time_limit = limit;
+        self
+    }
+
+    /// One sweep over all sources; the result is in the order they were added. An error or a panic of a source ends that
+    /// source only, and is logged. If the future is dropped, the sources stop too.
     pub async fn run_once(&self) -> Vec<Swept> {
         let mut running = JoinSet::new();
         for (at, (source, claim)) in self.sources.iter().enumerate() {
             let batches = Batches::new(self.limit, self.rounds);
-            running.spawn(one_source(at, source.clone(), Arc::clone(claim), batches));
+            let (source, claim) = (source.clone(), Arc::clone(claim));
+            running.spawn(one_source(at, source, claim, batches, self.time_limit));
         }
         let mut done = running.join_all().await;
         done.sort_by_key(|(at, _)| *at);
@@ -147,24 +161,31 @@ impl DueSweep {
     }
 }
 
-async fn one_source(at: usize, source: String, claim: Claim, batches: Batches) -> (usize, Swept) {
+async fn one_source(
+    at: usize,
+    source: String,
+    claim: Claim,
+    batches: Batches,
+    time_limit: Duration,
+) -> (usize, Swept) {
     let claimed = AtomicU64::new(0);
-    let done = batches
-        .run(|limit| {
-            let (claim, claimed) = (Arc::clone(&claim), &claimed);
-            async move {
-                // In a task, which turns a panic into an error; the set stops it when the sweep is dropped.
-                let mut round = JoinSet::new();
-                round.spawn(async move { claim(limit).await });
-                let n = match round.join_next().await {
-                    Some(Ok(result)) => result?,
-                    Some(Err(_)) | None => return Err(JobError::fatal("the source panicked")),
-                };
-                claimed.fetch_add(n, Ordering::Relaxed);
-                Ok(n)
-            }
-        })
-        .await;
+    let work = batches.run(|limit| {
+        let (claim, claimed) = (Arc::clone(&claim), &claimed);
+        async move {
+            // In a task, which turns a panic into an error; the set stops it when the sweep is dropped.
+            let mut round = JoinSet::new();
+            round.spawn(async move { claim(limit).await });
+            let n = match round.join_next().await {
+                Some(Ok(result)) => result?,
+                Some(Err(_)) | None => return Err(JobError::fatal("the source panicked")),
+            };
+            claimed.fetch_add(n, Ordering::Relaxed);
+            Ok(n)
+        }
+    });
+    let done = tokio::time::timeout(time_limit, work)
+        .await
+        .unwrap_or_else(|_| Err(JobError::retry("the source took too long")));
     let (more, error) = match done {
         Ok(done) => (done.more, None),
         Err(e) => {

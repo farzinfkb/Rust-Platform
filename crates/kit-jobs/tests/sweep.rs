@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use common::{TestDb, count, fast_worker, wait_for};
-use kit_jobs::{CancellationToken, DueSweep, Job, JobError, Scheduler, Swept, enqueue_many};
+use kit_jobs::{
+    CancellationToken, DueSweep, Job, JobError, Scheduler, Swept, enqueue, enqueue_many,
+};
 use serde_json::json;
 use sqlx::PgPool;
 
@@ -96,22 +98,19 @@ async fn a_slow_source_holds_up_no_other_and_stops_with_the_sweep() {
 
 /// Claims as the documentation shows.
 async fn claim(pool: PgPool, limit: i64) -> Result<u64, JobError> {
-    let run = async {
-        let mut tx = pool.begin().await?;
-        let due: Vec<i32> = sqlx::query_scalar(
-            "UPDATE items SET due_at = now() + interval '1 hour' WHERE id = ANY (ARRAY(
+    let mut tx = pool.begin().await?;
+    let due: Vec<i32> = sqlx::query_scalar(
+        "UPDATE items SET due_at = now() + interval '1 hour' WHERE id = ANY (ARRAY(
                  SELECT id FROM items WHERE due_at <= now() ORDER BY due_at LIMIT $1
                  FOR UPDATE SKIP LOCKED)) RETURNING id",
-        )
-        .bind(limit)
-        .fetch_all(&mut *tx)
-        .await?;
-        let jobs: Vec<Job> = due.iter().map(|id| Job::new("item", json!(id))).collect();
-        enqueue_many(&mut *tx, &jobs).await?;
-        tx.commit().await?;
-        Ok::<_, sqlx::Error>(due.len() as u64)
-    };
-    run.await.map_err(|e| JobError::retry(e.to_string()))
+    )
+    .bind(limit)
+    .fetch_all(&mut *tx)
+    .await?;
+    let jobs: Vec<Job> = due.iter().map(|id| Job::new("item", json!(id))).collect();
+    enqueue_many(&mut *tx, &jobs).await?;
+    tx.commit().await?;
+    Ok(due.len() as u64)
 }
 
 #[tokio::test]
@@ -141,6 +140,50 @@ async fn sweeps_at_the_same_time_take_each_row_once() {
         .await
         .unwrap();
     assert_eq!(distinct, 300);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_source_that_hangs_does_not_stop_the_next_sweep() {
+    let db = TestDb::new().await;
+    let quick = Arc::new(AtomicI64::new(0));
+    let seen = Arc::clone(&quick);
+    let sweep = DueSweep::new()
+        .time_limit(Duration::from_millis(100))
+        .source("hangs", {
+            let first = AtomicI64::new(0);
+            move |_| {
+                let first = first.fetch_add(1, Ordering::SeqCst) == 0;
+                async move {
+                    if first {
+                        return Ok(100);
+                    }
+                    std::future::pending().await
+                }
+            }
+        })
+        .source("quick", move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async { Ok(0) }
+        });
+    // What it took before it hung is reported.
+    let done = sweep.run_once().await;
+    assert_eq!(brief(&done)[0], ("hangs", 100, false, true));
+    let worker = sweep.register("sweep", fast_worker(&db.pool).concurrency(1));
+    for _tick in 0..2 {
+        enqueue(&db.pool, Job::new("sweep", json!({})))
+            .await
+            .unwrap();
+    }
+    let cancel = CancellationToken::new();
+    let running = tokio::spawn(worker.run(cancel.clone()));
+    wait_for("both sweeps", || async {
+        count(&db.pool, "status = 'done'").await == 2
+    })
+    .await;
+    cancel.cancel();
+    running.await.unwrap();
+    assert_eq!(quick.load(Ordering::SeqCst), 3);
     db.drop_db().await;
 }
 
@@ -177,4 +220,24 @@ async fn a_tick_sweeps_once_and_a_failing_source_leaves_no_dead_job() {
     assert_eq!(count(&db.pool, "true").await, 1);
     assert_eq!(sweeps.load(Ordering::SeqCst), 1);
     db.drop_db().await;
+}
+
+/// They can run in the handler of a job.
+#[tokio::test]
+async fn sweeps_and_retention_are_send() {
+    fn send<T: Send>(_: T) {}
+    let pool = PgPool::connect_lazy("postgres://localhost/none").unwrap();
+    let kept = pool.clone();
+    send(async move { kit_jobs::archive_done(&kept, Duration::ZERO).await });
+    send(async move { DueSweep::new().run_once().await });
+    // As the documentation of `Batches` shows it.
+    send(async move {
+        let pool = &pool;
+        kit_db::Batches::new(1, 1)
+            .run(|limit| async move {
+                let done = sqlx::query("SELECT $1").bind(limit).execute(pool).await?;
+                Ok::<_, sqlx::Error>(done.rows_affected())
+            })
+            .await
+    });
 }

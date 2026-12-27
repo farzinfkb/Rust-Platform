@@ -18,7 +18,7 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 - `cancel_waiting` takes back the job that waits under such a key and keeps it in the archive.
 - The documentation of `Worker` shows how several workers in one process give a queue or a kind a limit of its own.
 - `DueSweep` asks functions of the application for rows that are due, in batches and side by side, on a tick of the
-  scheduler. A source that fails, panics or is slow does not hold up the others.
+  scheduler. A source that fails or panics does not stop the others, and one that hangs is stopped after a time limit.
 
 **New in `kit-db`:** `Batches` repeats a statement in small transactions until nothing is left or its rounds are used up;
 `delete_older_than` deletes the old rows of a table that way.

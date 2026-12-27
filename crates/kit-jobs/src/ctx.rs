@@ -35,7 +35,7 @@ impl JobCtx {
     ///
     /// It takes effect when the handler ends, so nothing else runs the job meanwhile. If the handler returns an error or
     /// its process dies, that counts instead. A later call replaces an earlier one. The job keeps its id, dedupe key and
-    /// [state](JobCtx::state).
+    /// [state](JobCtx::state); the state only if no other job [joined](crate::Job::coalesce) it meanwhile.
     ///
     /// Until the handler has ended, [`run_next`](crate::run_next) does not see that the job waits. Where another job wakes
     /// this one, do not count on it alone: put off for no longer than the work may be late.
@@ -82,7 +82,8 @@ impl JobCtx {
     /// attempt then fails or its process dies.
     ///
     /// For steps that must not be done twice: save that a message is about to be sent, send it, save its id. A next
-    /// attempt that finds the first but not the second knows that the message may have arrived.
+    /// attempt that finds the first but not the second knows that the message may have arrived. Not in a job that
+    /// others [join](crate::Job::coalesce): joining drops the state, and with it this knowledge.
     ///
     /// Like the payload it is stored as it is and archived with the job, so it is no place for secrets.
     ///

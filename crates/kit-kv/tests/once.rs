@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use kit_db::testing::TestDb;
 use kit_kv::{
     AfterError, KeyValue, KvError, MIGRATIONS, ManualClock, MemoryKeyValue, Once, PgKeyValue,
@@ -73,6 +74,71 @@ async fn a_run_that_outlasts_its_interval_leaves_the_next_one_alone() {
         assert_eq!(slow, Once::Failed("late"));
         assert_eq!(store.ttl(KEY).await.expect("ttl"), Some(HOUR));
     }
+}
+
+#[tokio::test]
+async fn work_that_fails_after_its_interval_still_pauses() {
+    let clock = ManualClock::new();
+    let store = MemoryKeyValue::with_clock(clock.clone());
+    let pause = AfterError::RetryAfter(2 * HOUR);
+    let slow = once_per(&store, KEY, HOUR, pause, || async {
+        clock.advance(2 * HOUR);
+        Err::<(), _>("late")
+    })
+    .await
+    .expect("store");
+    assert_eq!(slow, Once::Failed("late"));
+    assert_eq!(store.ttl(KEY).await.expect("ttl"), Some(2 * HOUR));
+    assert_eq!(attempt(&store, pause, Ok("a")).await, Once::Skipped);
+}
+
+/// Stores the entry, but the answer is lost.
+struct LostAnswer(MemoryKeyValue);
+
+#[async_trait]
+impl KeyValue for LostAnswer {
+    async fn get(&self, key: &str) -> kit_kv::Result<Option<Vec<u8>>> {
+        self.0.get(key).await
+    }
+    async fn set_for(&self, key: &str, value: &[u8], ttl: Duration) -> kit_kv::Result<()> {
+        self.0.set_for(key, value, ttl).await
+    }
+    async fn set_if_absent(&self, key: &str, value: &[u8], ttl: Duration) -> kit_kv::Result<bool> {
+        self.0.set_if_absent(key, value, ttl).await?;
+        Err(KvError::Backend("cut off".into()))
+    }
+    async fn delete(&self, key: &str) -> kit_kv::Result<bool> {
+        self.0.delete(key).await
+    }
+    async fn delete_if(&self, key: &str, expected: &[u8]) -> kit_kv::Result<bool> {
+        self.0.delete_if(key, expected).await
+    }
+    async fn expire(&self, key: &str, ttl: Duration) -> kit_kv::Result<bool> {
+        self.0.expire(key, ttl).await
+    }
+    async fn expire_if(&self, key: &str, expected: &[u8], ttl: Duration) -> kit_kv::Result<bool> {
+        self.0.expire_if(key, expected, ttl).await
+    }
+    async fn ttl(&self, key: &str) -> kit_kv::Result<Option<Duration>> {
+        self.0.ttl(key).await
+    }
+    async fn incr(&self, key: &str, by: i64, ttl: Duration) -> kit_kv::Result<i64> {
+        self.0.incr(key, by, ttl).await
+    }
+    async fn sweep(&self, limit: u32) -> kit_kv::Result<u64> {
+        self.0.sweep(limit).await
+    }
+}
+
+#[tokio::test]
+async fn an_answer_that_is_lost_does_not_use_up_the_interval() {
+    let store = LostAnswer(MemoryKeyValue::new());
+    let refused = once_per(&store, KEY, HOUR, AfterError::RetryAtOnce, || async {
+        Ok::<_, ()>(())
+    })
+    .await;
+    assert!(matches!(refused, Err(KvError::Backend(_))));
+    assert_eq!(store.get(KEY).await.expect("get"), None);
 }
 
 #[tokio::test]

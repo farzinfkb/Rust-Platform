@@ -41,7 +41,8 @@ pub struct Batches {
 pub struct Batched {
     /// Rows of all rounds together.
     pub rows: u64,
-    /// It stopped because its rounds were used up, with the last batch still full.
+    /// It stopped because its rounds were used up, with the last batch still full. `false` is no proof that nothing is
+    /// left: rows that others hold or change at that moment wait for the next run.
     pub more: bool,
 }
 
@@ -80,7 +81,8 @@ impl Batches {
 }
 
 /// Deletes the rows of `table` (`schema.table`) whose `column`, a `timestamptz`, is more than `older_than` ago by the
-/// clock of the database, the oldest first. A row that somebody else holds is left for the next run. Each batch is its
+/// clock of the database, the oldest first. A row that somebody else holds is left for the next run, and one that is
+/// changed at that very moment can end the run early. Each batch is its
 /// own transaction; an index on `column` spares it a scan of the table.
 ///
 /// For any other condition write the statement and give it to [`Batches::run`]. Not for a partitioned table: drop its

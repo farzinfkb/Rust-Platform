@@ -20,7 +20,7 @@ pub enum Once<T, E> {
 pub enum AfterError {
     /// At the next call.
     RetryAtOnce,
-    /// This long after the failure, in place of the interval.
+    /// This long after the failure, whatever is left of the interval.
     RetryAfter(Duration),
 }
 
@@ -36,6 +36,7 @@ pub enum AfterError {
 ///
 /// # Errors
 /// The key, `interval` or the time of `after_error` is out of limits, or the backend failed; the work has not run then.
+/// If the backend failed only after it had stored the entry, the next run can be as late as after `interval`.
 /// A backend that fails after the work is only logged: the next run is then after `interval`.
 ///
 /// # Example
@@ -74,8 +75,14 @@ where
     }
     // Tells this run from a later one, which may have begun before this one ends.
     let token = Uuid::new_v4().into_bytes();
-    if !store.set_if_absent(key, &token, interval).await? {
-        return Ok(Once::Skipped);
+    match store.set_if_absent(key, &token, interval).await {
+        Ok(true) => {}
+        Ok(false) => return Ok(Once::Skipped),
+        Err(e) => {
+            // The answer may be lost and the entry stored. Best effort: it would hold up everybody for nothing.
+            let _ = store.delete_if(key, &token).await;
+            return Err(e);
+        }
     }
     let error = match work().await {
         Ok(done) => return Ok(Once::Ran(done)),
@@ -83,7 +90,11 @@ where
     };
     let freed = match after_error {
         AfterError::RetryAtOnce => store.delete_if(key, &token).await,
-        AfterError::RetryAfter(pause) => store.expire_if(key, &token, pause).await,
+        AfterError::RetryAfter(pause) => match store.expire_if(key, &token, pause).await {
+            // The interval ended before the work did, and perhaps the next run has begun: then this does nothing.
+            Ok(false) => store.set_if_absent(key, &token, pause).await,
+            kept => kept,
+        },
     };
     if let Err(e) = freed {
         tracing::warn!(key, error = %e, "the work failed and is not tried again before its next interval");
