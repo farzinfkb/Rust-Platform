@@ -219,11 +219,23 @@ pub async fn requeue_dead<'e, E: PgExecutor<'e>>(
 /// later, and the one that ends calls this.
 pub async fn run_next<'e, E: PgExecutor<'e>>(executor: E, kind: &str) -> Result<bool, sqlx::Error> {
     let res = sqlx::query(
-        "UPDATE kit_jobs.jobs SET run_at = now(), updated_at = now()
-         WHERE id = (SELECT id FROM kit_jobs.jobs
-                      WHERE status IN ('queued', 'failed') AND status = 'queued'
-                        AND kind = $1 AND run_at > now()
-                      ORDER BY run_at, id LIMIT 1 FOR UPDATE SKIP LOCKED)",
+        // The first of each priority, as the index has them, and of these the first.
+        "WITH RECURSIVE level (priority) AS (
+             SELECT min(priority) FROM kit_jobs.jobs WHERE status IN ('queued', 'failed')
+             UNION ALL
+             SELECT (SELECT min(j.priority) FROM kit_jobs.jobs j
+                      WHERE j.status IN ('queued', 'failed') AND j.priority > level.priority)
+             FROM level WHERE level.priority IS NOT NULL
+         )
+         UPDATE kit_jobs.jobs SET run_at = now(), updated_at = now()
+         WHERE id = (SELECT first.id FROM level CROSS JOIN LATERAL (
+                         SELECT id, run_at FROM kit_jobs.jobs
+                          WHERE status IN ('queued', 'failed') AND status = 'queued'
+                            AND priority = level.priority AND kind = $1 AND run_at > now()
+                          ORDER BY run_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
+                     ) first
+                     WHERE level.priority IS NOT NULL
+                     ORDER BY first.run_at, first.id LIMIT 1)",
     )
     .bind(kind)
     .execute(executor)
@@ -241,7 +253,7 @@ pub async fn run_next<'e, E: PgExecutor<'e>>(executor: E, kind: &str) -> Result<
 pub async fn hand_over(ctx: &JobCtx, job: Job) -> Result<bool, sqlx::Error> {
     let mut tx = ctx.pool.begin().await?;
     let given_up = sqlx::query(
-        "UPDATE kit_jobs.jobs SET dedupe_key = NULL, max_attempts = attempts, put_off_until = NULL,
+        "UPDATE kit_jobs.jobs SET dedupe_key = NULL, max_attempts = attempts, put_off_until = '-infinity',
                 updated_at = now()
           WHERE id = $1 AND attempts = $2 AND status = 'running' AND dedupe_key = $3",
     )
@@ -308,7 +320,7 @@ pub async fn discard_dead<'e, E: PgExecutor<'e>>(
 /// Lifecycle state of a job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobStatus {
-    /// Waiting for its first attempt. Also what an unrecognised stored status reads as.
+    /// Waiting for its first attempt, or put off by one. Also what an unrecognised stored status reads as.
     Queued,
     /// Claimed by a worker and leased to it.
     Running,

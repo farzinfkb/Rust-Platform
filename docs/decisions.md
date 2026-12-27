@@ -368,3 +368,8 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - There is no setting for a limit per queue or kind: a worker of its own is that limit, and several run in one process.
 - A claim visits each priority that waiting jobs have. That is cheap for a few fixed numbers, and it never reads through
   jobs that wait for a later time.
+- The price of priorities is about 0.1 to 0.2 ms for each claim, which takes up to a batch of jobs. With one job per claim
+  and 900,000 waiting, three of four paired runs had 23 to 27 % fewer jobs per second than before, and one had 9 % more.
+- The index by time alone is dropped, not kept beside the new one: with both, the planner took the wrong one and a claim
+  read thousands of jobs. `run_next` therefore looks at the first job of each priority too.
+- `hand_over` marks the job with `-infinity` in `put_off_until`, so that a job with a successor cannot be put off as well.

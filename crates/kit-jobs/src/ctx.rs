@@ -35,7 +35,11 @@ impl JobCtx {
     /// its process dies, that counts instead. A later call replaces an earlier one. The job keeps its id, dedupe key and
     /// [state](JobCtx::state).
     ///
-    /// Returns `false` and changes nothing if this attempt has lost the job to another worker.
+    /// Until the handler has ended, [`run_next`](crate::run_next) does not see that the job waits. Where another job wakes
+    /// this one, do not count on it alone: put off for no longer than the work may be late.
+    ///
+    /// Returns `false` and changes nothing if this attempt has lost the job to another worker or
+    /// [handed it over](crate::hand_over).
     ///
     /// # Errors
     ///
@@ -44,7 +48,8 @@ impl JobCtx {
         let res = sqlx::query(
             "UPDATE kit_jobs.jobs
              SET put_off_until = now() + $3::float8 * interval '1 second', updated_at = now()
-             WHERE id = $1 AND status = 'running' AND attempts = $2",
+             WHERE id = $1 AND status = 'running' AND attempts = $2
+               AND put_off_until IS DISTINCT FROM '-infinity'",
         )
         .bind(self.id)
         .bind(self.attempt)

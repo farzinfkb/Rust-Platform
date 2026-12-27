@@ -14,7 +14,7 @@ use std::time::Duration;
 use common::{TestDb, count, fast_worker, wait_for};
 use kit_jobs::{
     Backoff, CancellationToken, Job, JobCtx, JobError, JobStatus, Worker, archive_done,
-    discard_dead, enqueue, enqueue_many, get_job, hand_over, reap_expired,
+    discard_dead, enqueue, enqueue_many, get_job, hand_over, reap_expired, requeue_dead, run_next,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -287,21 +287,108 @@ async fn putting_off_does_not_lengthen_the_backoff() {
 #[tokio::test]
 async fn a_job_that_is_handed_over_is_not_put_off_too() {
     let db = TestDb::new().await;
-    enqueue(&db.pool, Job::new("k", json!(1)).dedupe_key("one"))
+    for put_off_first in [true, false] {
+        let job =
+            move |part: i32| Job::new("k", json!(part)).dedupe_key(format!("{put_off_first}"));
+        enqueue(&db.pool, job(1)).await.unwrap();
+        let w = fast_worker(&db.pool).register("k", move |ctx, part: Value| async move {
+            if part == 1 {
+                assert_eq!(
+                    put_off_first,
+                    put_off_first && ctx.put_off(Duration::ZERO).await?
+                );
+                assert!(hand_over(&ctx, job(2)).await?);
+                assert!(!ctx.put_off(Duration::ZERO).await?);
+            }
+            Ok(())
+        });
+        let done = if put_off_first { 2 } else { 4 };
+        run_until(w, "both", || async {
+            count(&db.pool, "status = 'done'").await == done
+        })
+        .await;
+    }
+    assert_eq!(count(&db.pool, "attempts = 1 AND put_offs = 0").await, 4);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_job_that_was_put_off_is_woken_and_requeued_like_others() {
+    let db = TestDb::new().await;
+    let id = enqueue(&db.pool, Job::new("k", json!({})).max_attempts(1))
         .await
+        .unwrap()
         .unwrap();
-    let w = fast_worker(&db.pool).register("k", |ctx, part: Value| async move {
-        if part == 1 {
-            assert!(ctx.put_off(Duration::ZERO).await?);
-            assert!(hand_over(&ctx, Job::new("k", json!(2)).dedupe_key("one")).await?);
+    let w = fast_worker(&db.pool).register("k", |ctx, _| async move {
+        match ctx.attempt {
+            1 => {
+                ctx.put_off(Duration::from_secs(3600)).await?;
+                Ok(())
+            }
+            2 => Err(JobError::retry("no")),
+            _ => Ok(()),
         }
-        Ok(())
     });
-    run_until(w, "both", || async {
-        count(&db.pool, "status = 'done'").await == 2
+    let cancel = CancellationToken::new();
+    let running = tokio::spawn(w.run(cancel.clone()));
+    wait_for("the first attempt", || async {
+        count(&db.pool, "put_offs = 1").await == 1
     })
     .await;
-    assert_eq!(count(&db.pool, "attempts = 1").await, 2);
+    assert!(run_next(&db.pool, "k").await.unwrap());
+    wait_for("the second", || async {
+        count(&db.pool, "status = 'dead'").await == 1
+    })
+    .await;
+    assert!(requeue_dead(&db.pool, id, 1).await.unwrap());
+    wait_for("the third", || async {
+        count(&db.pool, "status = 'done'").await == 1
+    })
+    .await;
+    assert_eq!(
+        count(
+            &db.pool,
+            "attempts = 3 AND max_attempts = 3 AND put_offs = 1"
+        )
+        .await,
+        1
+    );
+    cancel.cancel();
+    running.await.unwrap();
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn many_workers_run_each_job_of_every_priority_once() {
+    let db = TestDb::new().await;
+    let jobs: Vec<Job> = (0..300)
+        .map(|n| Job::new("k", json!({})).priority(n % 5))
+        .collect();
+    enqueue_many(&db.pool, &jobs).await.unwrap();
+    let runs = Arc::new(Mutex::new(0));
+    let cancel = CancellationToken::new();
+    let workers: Vec<_> = (0..4)
+        .map(|_| {
+            let runs = Arc::clone(&runs);
+            let w = fast_worker(&db.pool)
+                .concurrency(8)
+                .register("k", move |_, _| {
+                    *runs.lock().unwrap() += 1;
+                    async { Ok(()) }
+                });
+            tokio::spawn(w.run(cancel.clone()))
+        })
+        .collect();
+    wait_for("all jobs", || async {
+        count(&db.pool, "status = 'done'").await == 300
+    })
+    .await;
+    cancel.cancel();
+    for w in workers {
+        w.await.unwrap();
+    }
+    assert_eq!(*runs.lock().unwrap(), 300);
+    assert_eq!(count(&db.pool, "attempts = 1").await, 300);
     db.drop_db().await;
 }
 
@@ -412,14 +499,24 @@ async fn the_fourth_migration_keeps_the_jobs_that_wait() {
     .unwrap();
     kit_jobs::migrate(&db.pool).await.unwrap();
     assert_eq!(count(&db.pool, "priority = 100 AND put_offs = 0").await, 1);
-    let indexes: (bool, bool, bool) = sqlx::query_as(
-        "SELECT to_regclass('kit_jobs.jobs_claim_idx') IS NULL, to_regclass('kit_jobs.jobs_due_idx') IS NULL,
-                to_regclass('kit_jobs.jobs_next_idx') IS NOT NULL",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    assert_eq!(indexes, (true, true, true));
+    let indexes = async || -> (bool, bool, bool) {
+        sqlx::query_as(
+            "SELECT to_regclass('kit_jobs.jobs_claim_idx') IS NOT NULL,
+                    to_regclass('kit_jobs.jobs_due_idx') IS NOT NULL,
+                    to_regclass('kit_jobs.jobs_next_idx') IS NOT NULL",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(indexes().await, (false, false, true));
+    // An earlier version that starts beside this one misses its index and builds the old ones.
+    for sql in [kit_jobs::MIGRATION_SQL, kit_jobs::MIGRATION_2_SQL] {
+        sqlx::raw_sql(sql).execute(&db.pool).await.unwrap();
+    }
+    assert!(indexes().await.1);
+    kit_jobs::migrate(&db.pool).await.unwrap();
+    assert_eq!(indexes().await, (false, false, true));
     let w = fast_worker(&db.pool).register("k", |_, _| async { Ok(()) });
     run_until(w, "the job", || async {
         count(&db.pool, "status = 'done'").await == 1

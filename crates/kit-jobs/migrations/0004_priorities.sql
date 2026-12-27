@@ -5,6 +5,7 @@ ALTER TABLE kit_jobs.jobs
     -- What the handler saved for its next attempt.
     ADD COLUMN IF NOT EXISTS state         jsonb,
     -- Set by the running attempt: when it ends well, the job waits until then instead of being done.
+    -- '-infinity': it was handed over and cannot be put off.
     ADD COLUMN IF NOT EXISTS put_off_until timestamptz,
     -- Attempts that ended this way; they count neither towards the limit nor for the backoff.
     ADD COLUMN IF NOT EXISTS put_offs      integer NOT NULL DEFAULT 0;
@@ -18,5 +19,6 @@ ALTER TABLE kit_jobs.jobs_archive
 CREATE INDEX IF NOT EXISTS jobs_next_idx
     ON kit_jobs.jobs (priority, run_at, id, queue, kind) WHERE status IN ('queued', 'failed');
 
--- `jobs_next_idx` has replaced it.
+-- `jobs_next_idx` has replaced it. With both, every change of a job costs one more entry, and the planner may take the
+-- wrong one for a claim.
 DROP INDEX IF EXISTS kit_jobs.jobs_due_idx;

@@ -465,10 +465,10 @@ impl Worker {
     async fn complete(&self, id: Uuid, attempt: i32) -> Result<(), sqlx::Error> {
         let res = sqlx::query(
             "UPDATE kit_jobs.jobs
-             SET status = CASE WHEN put_off_until IS NULL THEN 'done' ELSE 'queued' END,
-                 run_at = COALESCE(put_off_until, run_at),
-                 put_offs = put_offs + (put_off_until IS NOT NULL)::int,
-                 max_attempts = LEAST(max_attempts::bigint + (put_off_until IS NOT NULL)::int,
+             SET status = CASE WHEN put_off_until > '-infinity' THEN 'queued' ELSE 'done' END,
+                 run_at = CASE WHEN put_off_until > '-infinity' THEN put_off_until ELSE run_at END,
+                 put_offs = put_offs + (put_off_until > '-infinity' IS TRUE)::int,
+                 max_attempts = LEAST(max_attempts::bigint + (put_off_until > '-infinity' IS TRUE)::int,
                                       2147483647)::int,
                  put_off_until = NULL, locked_until = NULL, last_error = NULL, updated_at = now()
              WHERE id = $1 AND status = 'running' AND attempts = $2",

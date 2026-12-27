@@ -271,6 +271,41 @@ async fn a_claim_does_not_read_the_whole_backlog() {
 }
 
 #[tokio::test]
+async fn waking_the_next_job_does_not_read_the_whole_backlog() {
+    let db = TestDb::new().await;
+    for sql in [
+        "INSERT INTO kit_jobs.jobs (id, kind, priority, run_at)
+         SELECT gen_random_uuid(), 'k', n % 3,
+                now() + (CASE WHEN n % 2 = 0 THEN -1 ELSE 1 END) * n * interval '1 minute'
+           FROM generate_series(1, 20000) n",
+        "VACUUM ANALYZE kit_jobs.jobs",
+    ] {
+        sqlx::query(sql).execute(&db.pool).await.unwrap();
+    }
+    for mode in ["force_custom_plan", "force_generic_plan"] {
+        let options = (*db.pool.connect_options()).clone();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.options([("plan_cache_mode", mode)]))
+            .await
+            .unwrap();
+        let first = "SELECT id FROM kit_jobs.jobs WHERE run_at > now() ORDER BY run_at LIMIT 1";
+        let first: uuid::Uuid = sqlx::query_scalar(first).fetch_one(&pool).await.unwrap();
+        let before = read_so_far(&pool).await;
+        assert!(kit_jobs::run_next(&pool, "k").await.unwrap());
+        let read = read_so_far(&pool).await - before;
+        assert!(read < 50, "{mode}: {read} of 20000 jobs read");
+        let job = kit_jobs::get_job(&pool, first).await.unwrap().unwrap();
+        assert!(
+            job.run_at <= chrono::Utc::now(),
+            "{mode}: the first of all priorities"
+        );
+        pool.close().await;
+    }
+    db.drop_db().await;
+}
+
+#[tokio::test]
 async fn archiving_does_not_read_the_whole_table_per_batch() {
     let db = TestDb::new().await;
     for sql in [
