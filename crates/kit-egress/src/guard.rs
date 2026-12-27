@@ -15,7 +15,7 @@ use reqwest::{
     header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, LOCATION, PROXY_AUTHORIZATION},
     redirect,
 };
-use tokio::time::timeout;
+use tokio::{sync::Semaphore, time::timeout};
 use tracing::{Instrument, Span, field, info_span, warn};
 
 use crate::{
@@ -28,6 +28,9 @@ use crate::{
 
 /// Longest URL that is asked for, in bytes. Signed media addresses are long, so it is above the usual 2048.
 const MAX_URL: usize = 8192;
+
+/// Longest name that DNS knows.
+const MAX_HOST: usize = 253;
 
 /// What a [`Guard`] lets through. One request can only lower the limits.
 #[derive(Debug, Clone)]
@@ -244,14 +247,32 @@ const INTERNET: Net = Net {
     public: is_public,
 };
 
-impl Net {
+/// Names that one guard looks up at the same time. The system's resolver cannot be stopped, so without a limit names
+/// that never answer would take every blocking thread of the process.
+const LOOKUPS: usize = 64;
+
+/// The resolver of one guard. Its places are its own: slow names in one guard hold up no other.
+#[derive(Clone)]
+struct Names {
+    net: Net,
+    places: Arc<Semaphore>,
+}
+
+impl Names {
     /// All addresses of a name, if every one is public: which of them is connected to is not ours to choose.
     async fn resolve(self, name: String) -> Result<Vec<SocketAddr>, Box<dyn Error + Send + Sync>> {
-        let found = (self.lookup)(name).await?;
+        let place = self.places.acquire_owned().await?;
+        let lookup = (self.net.lookup)(name);
+        // A task of its own: the place is taken until the thread is free, also when nobody waits any more.
+        let found = tokio::spawn(async move {
+            let _place = place;
+            lookup.await
+        })
+        .await??;
         if found.is_empty() {
             return Err("the host has no address".into());
         }
-        if !found.iter().all(|a| (self.public)(a.ip())) {
+        if !found.iter().all(|a| (self.net.public)(a.ip())) {
             return Err(NotPublic.into());
         }
         Ok(found)
@@ -259,9 +280,9 @@ impl Net {
 }
 
 /// The connection gets the very addresses that were checked, so a name cannot answer differently a second time.
-impl Resolve for Net {
+impl Resolve for Names {
     fn resolve(&self, name: Name) -> Resolving {
-        let found = Net::resolve(*self, name.as_str().to_owned());
+        let found = Names::resolve(self.clone(), name.as_str().to_owned());
         Box::pin(async move { Ok(Box::new(found.await?.into_iter()) as Addrs) })
     }
 }
@@ -290,7 +311,7 @@ impl Resolve for Net {
 pub struct Guard {
     policy: Arc<GuardPolicy>,
     client: Client,
-    net: Net,
+    names: Names,
 }
 
 impl fmt::Debug for Guard {
@@ -312,6 +333,10 @@ impl Guard {
     }
 
     fn on(net: Net, policy: GuardPolicy) -> Result<Self, EgressError> {
+        let names = Names {
+            net,
+            places: Arc::new(Semaphore::new(LOOKUPS)),
+        };
         let client = Client::builder()
             .use_rustls_tls()
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
@@ -325,7 +350,7 @@ impl Guard {
             // The hosts are not ours, so there may be any number of them.
             .pool_idle_timeout(Duration::from_secs(10))
             .pool_max_idle_per_host(2)
-            .dns_resolver(Arc::new(net))
+            .dns_resolver(Arc::new(names.clone()))
             .build()
             .map_err(|source| EgressError::ClientBuild {
                 route: DIRECT.to_owned(),
@@ -334,7 +359,7 @@ impl Guard {
         Ok(Self {
             policy: Arc::new(policy),
             client,
-            net,
+            names,
         })
     }
 
@@ -378,7 +403,7 @@ impl Guard {
         if name.trim_matches(['[', ']']).parse::<IpAddr>().is_ok() {
             return Ok(url);
         }
-        let kind = match timeout(self.policy.timeout, self.net.resolve(name)).await {
+        let kind = match timeout(self.policy.timeout, self.names.clone().resolve(name)).await {
             Ok(Ok(_)) => return Ok(url),
             Ok(Err(e)) if is_not_public(&*e) => GuardErrorKind::NotPublic,
             Ok(Err(_)) => GuardErrorKind::Network,
@@ -390,12 +415,12 @@ impl Guard {
     /// Everything that can be told from the text of a URL.
     fn checked<E>(&self, url: Result<Url, E>) -> Result<Url, GuardError> {
         let url = url.map_err(|_| GuardError::new(GuardErrorKind::InvalidUrl, ""))?;
-        if url.as_str().len() > MAX_URL {
+        if url.as_str().len() > MAX_URL || host(&url).len() > MAX_HOST {
             return Err(GuardError::new(GuardErrorKind::InvalidUrl, ""));
         }
         let name = host(&url);
         let port = url.port_or_known_default().unwrap_or_default();
-        let kind = if url.scheme() != self.net.scheme {
+        let kind = if url.scheme() != self.names.net.scheme {
             GuardErrorKind::NotHttps
         } else if !url.username().is_empty() || url.password().is_some() {
             GuardErrorKind::InvalidUrl
@@ -715,6 +740,8 @@ mod tests {
         assert_eq!(kind(&long), Some(InvalidUrl));
         let long = Url::parse(&format!("https://{}example/", "a.".repeat(MAX_URL)));
         assert_eq!(g.checked(long).unwrap_err().host, "");
+        let long = format!("https://{}example/", "a.".repeat(130));
+        assert_eq!(kind(&long), Some(InvalidUrl));
     }
 
     #[test]
@@ -906,6 +933,26 @@ mod tests {
         assert_eq!(r.send().await.unwrap_err().kind, TooLarge);
         let r = g.request(Method::GET, "http://a.example/");
         assert_eq!(r.timeout(Duration::MAX).timeout, Duration::from_millis(300));
+    }
+
+    #[tokio::test]
+    async fn slow_names_keep_their_places_in_their_own_guard_only() {
+        let g = local(GuardPolicy::any_public().timeout(Duration::from_millis(100)));
+        let slow = (0..LOOKUPS).map(|_| {
+            let g = g.clone();
+            tokio::spawn(async move { g.check("http://slow.example/").await })
+        });
+        for asked in slow.collect::<Vec<_>>() {
+            let e = asked.await.unwrap().unwrap_err();
+            assert_eq!(e.kind, GuardErrorKind::Timeout);
+        }
+        // Nobody waits for them any more, but their lookups still run.
+        assert_eq!(g.names.places.available_permits(), 0);
+        let e = g.check("http://a.example/").await.unwrap_err();
+        assert_eq!(e.kind, GuardErrorKind::Timeout);
+        let other = local(GuardPolicy::any_public());
+        other.check("http://a.example/").await.unwrap();
+        assert_eq!(other.names.places.available_permits(), LOOKUPS);
     }
 
     #[tokio::test]
