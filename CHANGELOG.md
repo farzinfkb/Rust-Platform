@@ -3,7 +3,7 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
-## Unreleased
+## v0.8.0 — 2026-12-28
 
 **New in `kit-egress`:**
 
@@ -20,7 +20,7 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 
 - `mod-wallet`: the export of every wallet bounds the transactions by the range too, and its count does not read them. For one
   day out of a thousand in a ledger of a million movements, the rows take 3.6 ms instead of 15 and the count 1.2 ms instead of 7.4.
-- `kit-egress`: at most 64 names are looked up at the same time behind `public_only`.
+- `mod-wallet`: the integrity check has one more code, `entry_time_mismatch`: an entry without the time of its transaction.
 
 **Migrations:** `auth` 34; it takes the time of earlier new passwords from the audit log.
 
