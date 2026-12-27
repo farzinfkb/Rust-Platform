@@ -373,3 +373,15 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - The index by time alone is dropped, not kept beside the new one: with both, the planner took the wrong one and a claim
   read thousands of jobs. `run_next` therefore looks at the first job of each priority too.
 - `hand_over` marks the job with `-infinity` in `put_off_until`, so that a job with a successor cannot be put off as well.
+
+## 33. Jobs that share a key are one row (2026-12-28)
+
+- A coalesced job that is asked for again while it runs is not a second row that waits behind it, but a mark (`rerun_at`) on
+  the one that runs. Two rows would need a claim that looks for the running one, and a job that fails would collide with the
+  one that waits.
+- An enqueue that joins a waiting job locks its row until the caller commits. The job can thus not start between the change
+  and its commit and miss it. For a running job the same lock holds back its end, hence the advice on short transactions.
+- A joined job whose attempts are exhausted runs again instead of dying: the change that came last has not been handled.
+- The attempts of the runs before count as `put_offs`. The number of the attempt never goes back (§32), and the backoff and
+  the limit start afresh.
+- A job has one key. Two of different kinds would need two rules for one conflict.

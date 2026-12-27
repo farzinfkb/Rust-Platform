@@ -6,6 +6,7 @@ use sqlx::{FromRow, PgExecutor};
 use uuid::Uuid;
 
 use crate::ctx::JobCtx;
+use crate::retention::archive_where;
 
 /// Default attempts before a job becomes `dead`.
 pub(crate) const DEFAULT_MAX_ATTEMPTS: i32 = 5;
@@ -39,6 +40,8 @@ pub struct Job {
     pub(crate) max_attempts: i32,
     pub(crate) dedupe_key: Option<String>,
     pub(crate) priority: i16,
+    pub(crate) active_key: Option<String>,
+    pub(crate) coalesce: bool,
 }
 
 impl Job {
@@ -54,6 +57,8 @@ impl Job {
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             dedupe_key: None,
             priority: DEFAULT_PRIORITY,
+            active_key: None,
+            coalesce: false,
         }
     }
 
@@ -114,6 +119,40 @@ impl Job {
     ///   [`discard_dead`] archives it and frees the key.
     pub fn dedupe_key(mut self, key: impl Into<String>) -> Self {
         self.dedupe_key = Some(key.into());
+        self.active_key = None;
+        self
+    }
+
+    /// No other job with this key waits or runs: until this one is done or dead, a duplicate enqueue is a no-op.
+    /// After that the key is free at once.
+    ///
+    /// A job has one key: this setter, [`dedupe_key`](Self::dedupe_key) and [`coalesce`](Self::coalesce) replace
+    /// each other. This one and `coalesce` share their keys.
+    pub fn dedupe_while_active(mut self, key: impl Into<String>) -> Self {
+        self.active_key = Some(key.into());
+        self.coalesce = false;
+        self.dedupe_key = None;
+        self
+    }
+
+    /// For a job that brings something up to date, such as an index after an edit: many enqueues become few
+    /// runs, and none of the changes is missed.
+    ///
+    /// * While a job with this key waits, also for a retry, the enqueue joins it: it starts when it would have.
+    /// * While one runs, it runs once more after that, at the time this job asks for and with all its attempts.
+    ///   An attempt that fails and is retried is that run already.
+    ///
+    /// The job that is there keeps its payload and settings, so put into the payload what the key says and have the
+    /// handler read the rest. It runs again under the same id, and [`JobCtx::attempt`](crate::JobCtx) goes on counting.
+    ///
+    /// Enqueue in the transaction that makes the change: the job then starts or ends only after the commit. Keep that
+    /// transaction shorter than the lease of the [`Worker`](crate::Worker), because it holds up a running job.
+    ///
+    /// All workers must be of a version that has this method: an earlier one does not run the job again.
+    pub fn coalesce(mut self, key: impl Into<String>) -> Self {
+        self.active_key = Some(key.into());
+        self.coalesce = true;
+        self.dedupe_key = None;
         self
     }
 }
@@ -121,34 +160,48 @@ impl Job {
 /// Inserts a job. Pass `&mut *tx` (or `&mut PgConnection`) to make it part of a transaction;
 /// rolling back the transaction then also drops the job (outbox).
 ///
-/// Returns `Some(id)` for a new job, `None` when `dedupe_key` collided with an existing job.
+/// Returns `Some(id)` for a new job, `None` when its key belongs to an existing job, which it may have joined
+/// (see [`Job::coalesce`]).
 pub async fn enqueue<'e, E: PgExecutor<'e>>(
     executor: E,
     job: Job,
 ) -> Result<Option<Uuid>, sqlx::Error> {
     let id = Uuid::now_v7();
-    let row: Option<(Uuid,)> = sqlx::query_as(
-        "INSERT INTO kit_jobs.jobs (id, queue, kind, payload, run_at, max_attempts, dedupe_key, priority)
-         VALUES ($1, $2, $3, $4, COALESCE($5, now() + $6::float8 * interval '1 second', now()), $7, $8, $9)
-         ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
-         RETURNING id",
-    )
-    .bind(id)
-    .bind(&job.queue)
-    .bind(&job.kind)
-    .bind(&job.payload)
-    .bind(job.run_at)
-    .bind(job.delay.map(|d| d.as_secs_f64()))
-    .bind(job.max_attempts)
-    .bind(&job.dedupe_key)
-    .bind(job.priority)
-    .fetch_optional(executor)
-    .await?;
-    Ok(row.map(|(id,)| id))
+    let insert = if job.coalesce {
+        // While the job waits, this changes nothing but locks its row: it does not start before the caller commits,
+        // and so reads what the caller has written.
+        "INSERT INTO kit_jobs.jobs
+             (id, queue, kind, payload, run_at, max_attempts, dedupe_key, priority, active_key)
+         VALUES ($1, $2, $3, $4, COALESCE($5, now() + $6::float8 * interval '1 second', now()), $7, $8, $9, $10)
+         ON CONFLICT (active_key) WHERE active_key IS NOT NULL AND status IN ('queued', 'running', 'failed')
+         DO UPDATE SET rerun_at = LEAST(jobs.rerun_at, EXCLUDED.run_at) WHERE jobs.status = 'running'
+         RETURNING id"
+    } else {
+        "INSERT INTO kit_jobs.jobs
+             (id, queue, kind, payload, run_at, max_attempts, dedupe_key, priority, active_key)
+         VALUES ($1, $2, $3, $4, COALESCE($5, now() + $6::float8 * interval '1 second', now()), $7, $8, $9, $10)
+         ON CONFLICT DO NOTHING
+         RETURNING id"
+    };
+    let row: Option<(Uuid,)> = sqlx::query_as(insert)
+        .bind(id)
+        .bind(&job.queue)
+        .bind(&job.kind)
+        .bind(&job.payload)
+        .bind(job.run_at)
+        .bind(job.delay.map(|d| d.as_secs_f64()))
+        .bind(job.max_attempts)
+        .bind(&job.dedupe_key)
+        .bind(job.priority)
+        .bind(&job.active_key)
+        .fetch_optional(executor)
+        .await?;
+    // Another id is that of the running job this one has joined.
+    Ok(row.map(|(stored,)| stored).filter(|stored| *stored == id))
 }
 
 /// Inserts many jobs with one statement; otherwise like [`enqueue`]. Returns how many were new: a
-/// job whose `dedupe_key` is taken, also by an earlier one of `jobs`, is left out.
+/// job whose key is taken, also by an earlier one of `jobs`, is left out.
 ///
 /// The keys are inserted in sorted order, so two calls with the same keys wait for each other instead
 /// of deadlocking. Several calls in one transaction need an order of their own.
@@ -162,17 +215,36 @@ pub async fn enqueue_many<'e, E: PgExecutor<'e>>(
     fn column<'a, T>(jobs: &'a [Job], f: impl Fn(&'a Job) -> T) -> Vec<T> {
         jobs.iter().map(f).collect()
     }
-    let res = sqlx::query(
-        "INSERT INTO kit_jobs.jobs (id, queue, kind, payload, run_at, max_attempts, dedupe_key, priority)
-         SELECT j.id, j.queue, j.kind, j.payload,
-                COALESCE(j.run_at, now() + j.delay * interval '1 second', now()),
-                j.max_attempts, j.dedupe_key, j.priority
-         FROM unnest($1::uuid[], $2::text[], $3::text[], $4::jsonb[], $5::timestamptz[],
-                     $6::float8[], $7::int4[], $8::text[], $9::int2[]) WITH ORDINALITY
-              AS j (id, queue, kind, payload, run_at, delay, max_attempts, dedupe_key,
-                    priority, nth)
-         ORDER BY j.dedupe_key, j.nth
-         ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING",
+    let new: i64 = sqlx::query_scalar(
+        // A statement may touch a row once: of the jobs with a coalesced key only the first is inserted.
+        "WITH job AS (
+             SELECT j.*, COALESCE(j.at, now() + j.delay * interval '1 second', now()) AS run_at,
+                    bool_or(j.coalesce) OVER same AS joins, row_number() OVER (same ORDER BY j.nth) AS turn
+             FROM unnest($1::uuid[], $2::text[], $3::text[], $4::jsonb[], $5::timestamptz[],
+                         $6::float8[], $7::int4[], $8::text[], $9::int2[], $10::text[], $11::bool[])
+                  WITH ORDINALITY
+                  AS j (id, queue, kind, payload, at, delay, max_attempts, dedupe_key, priority,
+                        active_key, coalesce, nth)
+             WINDOW same AS (PARTITION BY j.active_key)
+         ), plain AS (
+             INSERT INTO kit_jobs.jobs
+                 (id, queue, kind, payload, run_at, max_attempts, dedupe_key, priority, active_key)
+             SELECT id, queue, kind, payload, run_at, max_attempts, dedupe_key, priority, active_key
+             FROM job WHERE active_key IS NULL OR NOT joins
+             ORDER BY dedupe_key, active_key, nth
+             ON CONFLICT DO NOTHING
+             RETURNING id
+         ), joined AS (
+             INSERT INTO kit_jobs.jobs
+                 (id, queue, kind, payload, run_at, max_attempts, dedupe_key, priority, active_key)
+             SELECT id, queue, kind, payload, run_at, max_attempts, dedupe_key, priority, active_key
+             FROM job WHERE active_key IS NOT NULL AND joins AND turn = 1
+             ORDER BY active_key
+             ON CONFLICT (active_key) WHERE active_key IS NOT NULL AND status IN ('queued', 'running', 'failed')
+             DO UPDATE SET rerun_at = LEAST(jobs.rerun_at, EXCLUDED.run_at) WHERE jobs.status = 'running'
+             RETURNING id
+         )
+         SELECT (SELECT count(*) FROM plain) + (SELECT count(*) FROM joined WHERE id = ANY ($1))",
     )
     .bind(column(jobs, |_| Uuid::now_v7()))
     .bind(column(jobs, |j| j.queue.as_str()))
@@ -183,9 +255,27 @@ pub async fn enqueue_many<'e, E: PgExecutor<'e>>(
     .bind(column(jobs, |j| j.max_attempts))
     .bind(column(jobs, |j| j.dedupe_key.as_deref()))
     .bind(column(jobs, |j| j.priority))
+    .bind(column(jobs, |j| j.active_key.as_deref()))
+    .bind(column(jobs, |j| j.coalesce))
+    .fetch_one(executor)
+    .await?;
+    Ok(new.unsigned_abs())
+}
+
+/// Takes back the job that waits under `key`, which it was given with [`Job::dedupe_while_active`] or
+/// [`Job::coalesce`]: moves it to `kit_jobs.jobs_archive`, with the status it had. Returns `false` and changes nothing
+/// if there is none or it is running.
+pub async fn cancel_waiting<'e, E: PgExecutor<'e>>(
+    executor: E,
+    key: &str,
+) -> Result<bool, sqlx::Error> {
+    let res = sqlx::query(archive_where!(
+        "active_key = $1 AND status IN ('queued', 'failed')"
+    ))
+    .bind(key)
     .execute(executor)
     .await?;
-    Ok(res.rows_affected())
+    Ok(res.rows_affected() > 0)
 }
 
 /// Gives a dead job `extra_attempts` more attempts (below 1 counts as 1), the first due now.
@@ -194,6 +284,8 @@ pub async fn enqueue_many<'e, E: PgExecutor<'e>>(
 /// The job keeps its id, payload and dedupe key. Its attempt count goes on instead of starting
 /// over, because a worker that lost the job's lease is told apart by it; `max_attempts` grows to
 /// match, and the backoff continues where it was.
+///
+/// Also `false` if another job has taken its key in the meantime (see [`Job::dedupe_while_active`]).
 pub async fn requeue_dead<'e, E: PgExecutor<'e>>(
     executor: E,
     id: Uuid,
@@ -203,7 +295,10 @@ pub async fn requeue_dead<'e, E: PgExecutor<'e>>(
         "UPDATE kit_jobs.jobs
          SET status = 'queued', run_at = now(), locked_until = NULL, updated_at = now(),
              max_attempts = LEAST(attempts::bigint + $2, 2147483647)::int
-         WHERE id = $1 AND status = 'dead'",
+         WHERE id = $1 AND status = 'dead'
+           AND NOT EXISTS (SELECT 1 FROM kit_jobs.jobs other
+                            WHERE other.active_key = jobs.active_key
+                              AND other.status IN ('queued', 'running', 'failed'))",
     )
     .bind(id)
     .bind(extra_attempts.max(1))
@@ -302,23 +397,10 @@ pub async fn discard_dead<'e, E: PgExecutor<'e>>(
     executor: E,
     id: Uuid,
 ) -> Result<bool, sqlx::Error> {
-    let res = sqlx::query(
-        "WITH moved AS (
-             DELETE FROM kit_jobs.jobs WHERE id = $1 AND status = 'dead'
-             RETURNING id, queue, kind, payload, run_at, attempts, max_attempts, last_error,
-                       status, locked_until, dedupe_key, created_at, updated_at,
-                       priority, state, put_offs
-         )
-         INSERT INTO kit_jobs.jobs_archive
-             (id, queue, kind, payload, run_at, attempts, max_attempts, last_error,
-              status, locked_until, dedupe_key, created_at, updated_at, priority, state, put_offs)
-         SELECT id, queue, kind, payload, run_at, attempts, max_attempts, last_error,
-                status, locked_until, dedupe_key, created_at, updated_at, priority, state, put_offs
-         FROM moved",
-    )
-    .bind(id)
-    .execute(executor)
-    .await?;
+    let res = sqlx::query(archive_where!("id = $1 AND status = 'dead'"))
+        .bind(id)
+        .execute(executor)
+        .await?;
     Ok(res.rows_affected() > 0)
 }
 

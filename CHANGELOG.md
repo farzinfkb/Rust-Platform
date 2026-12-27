@@ -12,11 +12,16 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
   was asked to wait.
   It returns `false` for a job that was handed over.
 - `JobCtx::save_state` and `JobCtx::state` keep what the next attempt must know, such as that a message is already sent.
+- `Job::dedupe_while_active`: a key that is free again as soon as the job is done or dead.
+- `Job::coalesce`: many enqueues under one key become few runs. What comes while the job runs makes it run once more, so
+  no change is missed. Use it once all workers are of this version.
+- `cancel_waiting` takes back the job that waits under such a key and keeps it in the archive.
 - The documentation of `Worker` shows how several workers in one process give a queue or a kind a limit of its own.
 
-**Migrations:** `kit-jobs` has a fourth one, `MIGRATION_4_SQL`. **A host that registers these files with its own runner adds
-it**; `kit_jobs::migrate` runs it. It replaces the index `jobs_due_idx` with `jobs_next_idx` and locks the job table, also for reading, while it
-builds that. Workers of earlier versions go on beside it, but their claims are slower with many jobs waiting.
+**Migrations:** `kit-jobs` has two, `MIGRATION_4_SQL` and `MIGRATION_5_SQL`. **A host that registers these files with its own
+runner adds them**; `kit_jobs::migrate` runs them. The fourth replaces the index `jobs_due_idx` with `jobs_next_idx`, the
+fifth adds `jobs_active_key_uq`, and each locks the job table, also for reading, while it builds its index. Workers of
+earlier versions go on beside them, but their claims are slower with many jobs waiting.
 
 ## v0.8.0 — 2026-12-28
 

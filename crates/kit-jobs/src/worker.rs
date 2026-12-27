@@ -461,16 +461,25 @@ impl Worker {
         Ok(res.rows_affected() > 0)
     }
 
-    /// Marks the job done, or has it wait again if its handler put it off.
+    /// Marks the job done, or has it wait again if its handler put it off or an enqueue joined it.
     async fn complete(&self, id: Uuid, attempt: i32) -> Result<(), sqlx::Error> {
         let res = sqlx::query(
+            // Put off: one more attempt. Joined: as many as at first, without the state of the run that ended.
             "UPDATE kit_jobs.jobs
-             SET status = CASE WHEN put_off_until > '-infinity' THEN 'queued' ELSE 'done' END,
-                 run_at = CASE WHEN put_off_until > '-infinity' THEN put_off_until ELSE run_at END,
-                 put_offs = put_offs + (put_off_until > '-infinity' IS TRUE)::int,
-                 max_attempts = LEAST(max_attempts::bigint + (put_off_until > '-infinity' IS TRUE)::int,
-                                      2147483647)::int,
-                 put_off_until = NULL, locked_until = NULL, last_error = NULL, updated_at = now()
+             SET status = CASE WHEN put_off_until > '-infinity' OR rerun_at IS NOT NULL
+                               THEN 'queued' ELSE 'done' END,
+                 run_at = CASE WHEN put_off_until > '-infinity' THEN put_off_until
+                               ELSE COALESCE(rerun_at, run_at) END,
+                 put_offs = CASE WHEN put_off_until > '-infinity' THEN put_offs + 1
+                                 WHEN rerun_at IS NOT NULL THEN attempts ELSE put_offs END,
+                 max_attempts = CASE WHEN put_off_until > '-infinity'
+                                     THEN LEAST(max_attempts::bigint + 1, 2147483647)::int
+                                     WHEN rerun_at IS NOT NULL
+                                     THEN LEAST(attempts::bigint + max_attempts - put_offs, 2147483647)::int
+                                     ELSE max_attempts END,
+                 state = CASE WHEN put_off_until > '-infinity' OR rerun_at IS NULL THEN state END,
+                 put_off_until = NULL, rerun_at = NULL, locked_until = NULL, last_error = NULL,
+                 updated_at = now()
              WHERE id = $1 AND status = 'running' AND attempts = $2",
         )
         .bind(id)
@@ -483,26 +492,36 @@ impl Worker {
         Ok(())
     }
 
-    /// Records a failure. `tries` are the attempts so far without those that put the job off.
+    /// Records a failure. A job that an enqueue joined does not die: it runs again for that. `tries` are the attempts so far without those that put the job off.
     async fn fail(&self, job: &JobCtx, tries: i32, err: &JobError) -> Result<(), sqlx::Error> {
         let fatal = matches!(err, JobError::Fatal(_));
         let delay = self.backoff.delay(tries);
-        let res = sqlx::query(
+        let status: Option<String> = sqlx::query_scalar(
             "UPDATE kit_jobs.jobs
-             SET status = CASE WHEN $3 OR attempts >= max_attempts THEN 'dead' ELSE 'failed' END,
+             SET status = CASE WHEN NOT $3 AND attempts < max_attempts THEN 'failed'
+                               WHEN rerun_at IS NULL THEN 'dead' ELSE 'queued' END,
                  last_error = $4, locked_until = NULL,
-                 run_at = now() + $5::float8 * interval '1 second', updated_at = now()
-             WHERE id = $1 AND status = 'running' AND attempts = $2",
+                 run_at = CASE WHEN $3 OR attempts >= max_attempts THEN COALESCE(rerun_at, now())
+                               ELSE now() + $5::float8 * interval '1 second' END,
+                 put_offs = CASE WHEN rerun_at IS NOT NULL AND ($3 OR attempts >= max_attempts)
+                                 THEN attempts ELSE put_offs END,
+                 max_attempts = CASE WHEN rerun_at IS NOT NULL AND ($3 OR attempts >= max_attempts)
+                                     THEN LEAST(attempts::bigint + max_attempts - put_offs, 2147483647)::int
+                                     ELSE max_attempts END,
+                 state = CASE WHEN rerun_at IS NULL OR (NOT $3 AND attempts < max_attempts) THEN state END,
+                 rerun_at = NULL, updated_at = now()
+             WHERE id = $1 AND status = 'running' AND attempts = $2
+             RETURNING status",
         )
         .bind(job.id)
         .bind(job.attempt)
         .bind(fatal)
         .bind(storable_error(err))
         .bind(delay.as_secs_f64())
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await?;
-        if res.rows_affected() > 0 {
-            let dead = fatal || job.attempt >= job.max_attempts;
+        if let Some(status) = status {
+            let dead = status == "dead";
             tracing::warn!(job = %job.id, kind = job.kind, attempt = job.attempt, dead, "kit-jobs job failed");
         }
         Ok(())
@@ -534,7 +553,7 @@ impl Drop for AbortOnDrop {
 }
 
 /// Reclaims jobs whose lease expired (worker crashed or stalled): back to `failed` (retry now), or
-/// `dead` when attempts are exhausted. Workers call this periodically; exposed for tests/admin.
+/// `dead` when attempts are exhausted (a job that others [joined](crate::Job::coalesce) runs again instead). Workers call this periodically; exposed for tests/admin.
 ///
 /// Works in batches of 1,000, each its own transaction, and leaves a row another worker is reclaiming at that
 /// moment to it: after an outage every worker finds the same expired jobs.
@@ -554,8 +573,16 @@ const REAP_BATCH: i64 = 1_000;
 async fn reap_batch(pool: &PgPool) -> Result<u64, sqlx::Error> {
     let reclaimed: Vec<(Uuid, String, String)> = sqlx::query_as(
         "UPDATE kit_jobs.jobs
-         SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'failed' END,
-             last_error = 'lease expired', locked_until = NULL, run_at = now(), updated_at = now()
+         SET status = CASE WHEN attempts < max_attempts THEN 'failed'
+                           WHEN rerun_at IS NULL THEN 'dead' ELSE 'queued' END,
+             run_at = CASE WHEN attempts < max_attempts THEN now() ELSE COALESCE(rerun_at, now()) END,
+             put_offs = CASE WHEN rerun_at IS NOT NULL AND attempts >= max_attempts
+                             THEN attempts ELSE put_offs END,
+             max_attempts = CASE WHEN rerun_at IS NOT NULL AND attempts >= max_attempts
+                                 THEN LEAST(attempts::bigint + max_attempts - put_offs, 2147483647)::int
+                                 ELSE max_attempts END,
+             state = CASE WHEN rerun_at IS NULL OR attempts < max_attempts THEN state END,
+             rerun_at = NULL, last_error = 'lease expired', locked_until = NULL, updated_at = now()
          WHERE id = ANY (ARRAY(
              SELECT id FROM kit_jobs.jobs WHERE status = 'running' AND locked_until < now()
               LIMIT $1 FOR UPDATE SKIP LOCKED))
