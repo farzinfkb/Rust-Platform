@@ -698,6 +698,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
+name = "core_detect"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
+
+[[package]]
 name = "cpubits"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2209,7 +2215,7 @@ dependencies = [
 
 [[package]]
 name = "kit-api"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "allocation-counter",
  "axum",
@@ -2228,7 +2234,7 @@ dependencies = [
 
 [[package]]
 name = "kit-crypto"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305 0.11.0",
@@ -2243,7 +2249,7 @@ dependencies = [
 
 [[package]]
 name = "kit-db"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "serde",
@@ -2258,7 +2264,7 @@ dependencies = [
 
 [[package]]
 name = "kit-egress"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "bytes",
  "reqwest",
@@ -2274,7 +2280,7 @@ dependencies = [
 
 [[package]]
 name = "kit-http"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -2282,6 +2288,7 @@ dependencies = [
  "mime",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tokio",
  "tower",
  "tracing",
@@ -2289,7 +2296,7 @@ dependencies = [
 
 [[package]]
 name = "kit-jobs"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "croner",
@@ -2307,7 +2314,7 @@ dependencies = [
 
 [[package]]
 name = "kit-kv"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "kit-db",
@@ -2321,7 +2328,7 @@ dependencies = [
 
 [[package]]
 name = "kit-llm"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "kit-egress",
@@ -2334,7 +2341,7 @@ dependencies = [
 
 [[package]]
 name = "kit-metrics"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "axum",
  "http-body-util",
@@ -2345,7 +2352,7 @@ dependencies = [
 
 [[package]]
 name = "kit-money"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -2354,7 +2361,7 @@ dependencies = [
 
 [[package]]
 name = "kit-telegram"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "axum",
  "chrono",
@@ -2378,7 +2385,7 @@ dependencies = [
 
 [[package]]
 name = "kit-tenant"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "kit-db",
  "serde",
@@ -2390,7 +2397,7 @@ dependencies = [
 
 [[package]]
 name = "kit-tsgen"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "serde_json",
 ]
@@ -2607,7 +2614,7 @@ dependencies = [
 
 [[package]]
 name = "mod-audit"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2628,7 +2635,7 @@ dependencies = [
 
 [[package]]
 name = "mod-auth"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "argon2",
  "async-trait",
@@ -2663,7 +2670,7 @@ dependencies = [
 
 [[package]]
 name = "mod-backup"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "age",
  "async-trait",
@@ -2689,8 +2696,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "mod-cms"
+version = "0.6.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "http-body-util",
+ "kit-api",
+ "kit-db",
+ "kit-http",
+ "kit-jobs",
+ "ports",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tower",
+ "tracing",
+]
+
+[[package]]
 name = "mod-inbox"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2713,7 +2742,7 @@ dependencies = [
 
 [[package]]
 name = "mod-media"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2741,7 +2770,7 @@ dependencies = [
 
 [[package]]
 name = "mod-notify"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2770,7 +2799,7 @@ dependencies = [
 
 [[package]]
 name = "mod-settings"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2785,6 +2814,29 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "tokio",
+ "tower",
+ "tracing",
+]
+
+[[package]]
+name = "mod-wallet"
+version = "0.6.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "futures-util",
+ "http-body-util",
+ "kit-api",
+ "kit-db",
+ "kit-http",
+ "kit-money",
+ "ports",
+ "proptest",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
  "tokio",
  "tower",
  "tracing",
@@ -3206,7 +3258,7 @@ dependencies = [
 
 [[package]]
 name = "ports"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3317,6 +3369,22 @@ checksum = "4488a4a36b9a4ba6b9334a32a39971f77c1436ec82c38707bce707699cc3bbcb"
 dependencies = [
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "proptest"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8530004ccb15eae51c7e40009fbe317f341f804db54dc033eec1c50be28cfa0"
+dependencies = [
+ "bitflags 2.13.2",
+ "chacha20 0.10.2",
+ "core_detect",
+ "num-traits",
+ "rand 0.10.5",
+ "rand_xorshift",
+ "regex-syntax",
+ "unarray",
 ]
 
 [[package]]
@@ -3505,6 +3573,15 @@ name = "rand_pcg"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb95882a1e14462c69aea9984bb261293ccfe6022ef8de0eda18bd5afb0052df"
+dependencies = [
+ "rand_core 0.10.1",
+]
+
+[[package]]
+name = "rand_xorshift"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
 dependencies = [
  "rand_core 0.10.1",
 ]
@@ -4872,6 +4949,12 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
+name = "unarray"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
 
 [[package]]
 name = "unic-langid"

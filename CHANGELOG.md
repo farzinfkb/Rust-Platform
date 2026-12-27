@@ -3,6 +3,36 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
+## v0.6.0 — 2026-12-27
+
+**New:**
+
+- `mod-wallet`: customer balances in rials and dollars on a double-entry ledger. A movement locks the wallet, is
+  idempotent by key and never changes afterwards; staff adjustments, credit lines, reports, CSV exports and an integrity
+  check come with it. It implements `WalletPort` and `CreditLinePort`.
+- `mod-cms`: articles, pages and FAQ groups with revisions, translations and scheduling, plus authors, banners,
+  redirects and sitemap data. Its public answers are cacheable.
+- `mod-auth`: `confirm_staff_password` checks the password of a signed-in staff member again, and `lock_open_staff_session`
+  locks the account, checks the session and gives the time of a new link. A host uses both before it links a sign-in
+  method for `open_staff_session`.
+- `kit-api`: `Caller::require` checks a permission that only the request body makes necessary.
+- `kit-http`: `cached_json` answers with an `ETag` and honours `If-None-Match`; `created` answers 201 with a `Location`.
+
+**For an app that already runs these two modules:** the public API and the earlier migrations are the same, `cms` 6 is new,
+and these answers differ:
+
+- `mod-wallet`: at most three CSV exports of the staff and three of account owners run at a time, the next one is 429. A
+  currency the wallet does not know is 422 `currency_unsupported`. Freezing works before the first movement, and an entry carries the time it was booked.
+- `mod-cms`: a new slug for an entry that has been public, and a change to an author of live entries, need `cms.publish`.
+  A redirect gives way to a page when the page goes public, not when its draft is saved, and one that leads to an entry
+  that is not public answers 404. The paths of redirects are stored decoded.
+- `mod-cms`: authors, status changes and automatic redirects are in the audit trail, as object kinds `cms_author` and
+  `cms_entry` besides the known ones. Revisions say whether they were only `proposed`.
+- `mod-cms`: the payload of `cms.published` has `version`, and `previous_slug` when a public entry moved. A scheduled entry
+  queues the event again after every change, so a handler asks `Cms::is_public` first.
+
+**Migrations:** `wallet` 1 to 10 and `cms` 1 to 6.
+
 ## v0.5.1 — 2026-12-27
 
 **New:**

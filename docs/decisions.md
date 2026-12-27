@@ -309,3 +309,21 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - A new authenticator or e-mail takes an account back. The host removes its link when it handles the event, which may be
   late, so `open_staff_session` asks when the link was made and refuses one from before that. A new password
   leaves links alone: it says nothing about them.
+
+## 27. mod-wallet and mod-cms (2026-12-27)
+
+- The owner agreed to publish both here; until now they lived in the web shop. They move on the schedule of this repo, not
+  on that of a consumer: an app keeps its own copy until it takes the tag.
+- The migrations moved byte for byte, with the same versions and names, so an app that ran them has nothing to run again.
+  `cms` 6 was added here. References in the comments of `wallet` 4 and 5 point to earlier documents that are not public.
+  The public API is the same. What both took from the web shop's helper crate comes from `kit-api` and `kit-http`.
+- `mod-wallet` moves money only through `ledger::post` and `post_on_credit`, inside the caller's transaction: a payment and what it
+  pays for commit together. The integrity check reports and never repairs; a person decides about a difference.
+- `mod-cms` implements `ports::proposals`, so a host may let an assistant propose texts that a person approves. The module that
+  stores proposals stays in the host.
+- `mod-cms` returns Markdown and never renders it. The site that shows it renders and sanitizes.
+- An address that has been public belongs to the site, not to the draft: `mod-cms` lets only `cms.publish` move it, leaves a
+  redirect, and writes both to the trail. A page that is public wins over a redirect from its path; until then the
+  redirect stays. A redirect to an entry that is not public answers 404, so it never tells the address of a draft.
+- A queued `cms.published` is never taken back. Each version of a scheduled entry queues its own, and the handler asks
+  `Cms::is_public` when it runs.

@@ -30,6 +30,7 @@ flowchart TB
         direction LR
         auth[mod-auth] ~~~ notify[mod-notify] ~~~ media[mod-media] ~~~ inbox[mod-inbox]
         audit[mod-audit] ~~~ settings[mod-settings] ~~~ backup[mod-backup]
+        wallet[mod-wallet] ~~~ cms[mod-cms]
     end
     ports["ports<br/>traits and DTOs between modules"]
     subgraph kits["Infrastructure kits"]
@@ -83,10 +84,12 @@ This one declaration mounts the handler, enforces its access rule, documents it 
 | [`mod-auth`](crates/mod-auth) | Accounts, OTP, TOTP and passkey sign-in, sessions, roles, API tokens, account deletion |
 | [`mod-audit`](crates/mod-audit) | One staff audit trail over pluggable sources |
 | [`mod-backup`](crates/mod-backup) | Encrypted database backups sent to a Telegram chat; restoring is a [manual procedure](crates/mod-backup/README.md) |
+| [`mod-cms`](crates/mod-cms) | Articles, pages and FAQs with revisions and scheduling, authors, banners, redirects, sitemap data |
 | [`mod-inbox`](crates/mod-inbox) | In-app notifications and broadcasts with a live unread count |
 | [`mod-media`](crates/mod-media) | Uploads to S3-compatible storage, image renditions |
 | [`mod-notify`](crates/mod-notify) | E-mail, SMS and Telegram: templates, preferences, campaigns with one-click unsubscribe |
 | [`mod-settings`](crates/mod-settings) | Versioned settings over an app-supplied catalog, saved filters |
+| [`mod-wallet`](crates/mod-wallet) | Customer balances on a double-entry ledger: idempotent movements, credit lines, integrity check, exports |
 
 ## Quick start
 
@@ -103,8 +106,8 @@ A project pins all crates to the same tag, and publishes its own source ([Licens
 
 ```toml
 [dependencies]
-kit-api = { git = "https://github.com/farzinfkb/Rust-Platform", tag = "v0.5.1" }
-kit-db  = { git = "https://github.com/farzinfkb/Rust-Platform", tag = "v0.5.1" }
+kit-api = { git = "https://github.com/farzinfkb/Rust-Platform", tag = "v0.6.0" }
+kit-db  = { git = "https://github.com/farzinfkb/Rust-Platform", tag = "v0.6.0" }
 ```
 
 ## Development
