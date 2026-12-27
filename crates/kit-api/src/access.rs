@@ -104,6 +104,20 @@ impl Caller {
         self.permissions.contains(perm)
     }
 
+    /// Refuses a caller who does not hold exactly `perm`: for a permission that depends on the input,
+    /// beyond the route's [`Access`].
+    ///
+    /// # Errors
+    ///
+    /// 403 `permission_denied`, the same answer as the route's own check.
+    pub fn require(&self, perm: &str) -> Result<(), ApiError> {
+        if self.has(perm) {
+            Ok(())
+        } else {
+            Err(permission_denied())
+        }
+    }
+
     /// Every permission the caller holds.
     pub fn permissions(&self) -> &BTreeSet<String> {
         &self.permissions
@@ -126,6 +140,10 @@ impl<S: Send + Sync> FromRequestParts<S> for Caller {
         let principal = parts.extensions.get::<Principal>();
         Ok(principal.map(Self::from).unwrap_or_default())
     }
+}
+
+fn permission_denied() -> ApiError {
+    ApiError::new(StatusCode::FORBIDDEN, "permission_denied", "Not allowed")
 }
 
 pub(crate) async fn check(
@@ -164,11 +182,7 @@ pub(crate) async fn check(
     if access != Access::Authenticated
         && !p.is_some_and(|p| access.permissions().iter().any(|perm| p.has(perm)))
     {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "permission_denied",
-            "Not allowed",
-        ));
+        return Err(permission_denied());
     }
     Ok(next.run(req).await)
 }
@@ -204,6 +218,12 @@ mod tests {
         assert_eq!(signed_in.user().expect("signed in"), id);
         assert!(signed_in.has("orders.edit") && !signed_in.has("orders"));
         assert_eq!(signed_in.permissions().len(), 1);
+        signed_in.require("orders.edit").expect("held");
+        let e = signed_in.require("orders").expect_err("not held");
+        assert_eq!(
+            (e.status, e.code),
+            (StatusCode::FORBIDDEN, "permission_denied")
+        );
         let no_uuid = Principal {
             user_id: Some("7".to_owned()),
             ..Principal::default()

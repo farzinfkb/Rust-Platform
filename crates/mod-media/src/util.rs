@@ -1,12 +1,7 @@
 //! Helpers shared by the handlers.
 
-use axum::{
-    Json,
-    http::{HeaderValue, StatusCode, header},
-    response::{IntoResponse, Response},
-};
+use axum::http::StatusCode;
 use kit_http::ApiError;
-use serde::Serialize;
 
 /// Longest stored file name, in characters.
 pub(crate) const MAX_FILENAME_CHARS: usize = 255;
@@ -62,13 +57,4 @@ pub(crate) fn unavailable() -> ApiError {
 
 pub(crate) fn unprocessable(code: &'static str) -> ApiError {
     ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, code, code)
-}
-
-/// 201 with `Location`.
-pub(crate) fn created<T: Serialize>(location: &str, body: T) -> Response {
-    let mut resp = (StatusCode::CREATED, Json(body)).into_response();
-    if let Ok(v) = HeaderValue::from_str(location) {
-        resp.headers_mut().insert(header::LOCATION, v);
-    }
-    resp
 }

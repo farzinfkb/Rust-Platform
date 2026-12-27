@@ -17,13 +17,12 @@ use std::sync::Arc;
 use axum::{
     Json,
     extract::{FromRef, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::{IntoResponse, Response},
+    http::{HeaderMap, StatusCode},
+    response::Response,
 };
 use chrono::{DateTime, Utc};
 use kit_db::Uuid;
-use kit_http::{ApiError, Path};
-use sha2::{Digest, Sha256};
+use kit_http::{ApiError, Path, cached_json};
 use sqlx::PgConnection;
 
 use crate::config::MediaConfig;
@@ -782,48 +781,7 @@ where
         height: row.height.and_then(|h| u32::try_from(h).ok()),
         variants,
     };
-    cached_json(&headers, &body)
-}
-
-fn cached_json<T: serde::Serialize>(headers: &HeaderMap, body: &T) -> Result<Response, ApiError> {
-    let bytes = serde_json::to_vec(body).map_err(|e| {
-        tracing::error!(error = %e, "media response serialization");
-        ApiError::internal()
-    })?;
-    let digest = Sha256::digest(&bytes);
-    let tag = format!(
-        "\"{}\"",
-        digest[..12]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    );
-    let matches = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.trim() == "*"
-                || v.split(',')
-                    .any(|t| t.trim().trim_start_matches("W/") == tag)
-        });
-    let mut resp = if matches {
-        StatusCode::NOT_MODIFIED.into_response()
-    } else {
-        let mut r = (StatusCode::OK, bytes).into_response();
-        r.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-        r
-    };
-    if let Ok(v) = HeaderValue::from_str(&tag) {
-        resp.headers_mut().insert(header::ETAG, v);
-    }
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static(PUBLIC_CACHE),
-    );
-    Ok(resp)
+    cached_json(&headers, &body, PUBLIC_CACHE)
 }
 
 /// `POST /admin/media/{id}/variants`: forgets what was made and queues a rebuild. For images

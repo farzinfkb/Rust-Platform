@@ -7,10 +7,10 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use kit_http::ApiError;
+use kit_http::{ApiError, none_match};
 
 use crate::core::load_all;
-use crate::util::{db_err, none_match};
+use crate::util::db_err;
 use crate::{Settings, SettingsCatalog};
 
 /// Short shared caching; a change shows up within a minute (maintenance flips included), so no
