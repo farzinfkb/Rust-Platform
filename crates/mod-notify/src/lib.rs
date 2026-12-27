@@ -1,7 +1,7 @@
 //! Outbound notifications and their editable message templates. Provider errors never carry
 //! recipients, codes or API keys: callers may log them as they are.
 //!
-//! * Adapters: Kavenegar SMS, Telegram, SMTP e-mail (login codes).
+//! * Adapters: Kavenegar SMS, Telegram, SMTP e-mail (login codes, and mails the host renders).
 //! * Templates: the code owns the default text of every customisable message (event x channel x
 //!   locale): the module's login-code mail ([`OWN_ENTRIES`]) and the app's messages in its
 //!   [`NotifyCatalog`], with its preference categories. Staff may store an override in
@@ -42,6 +42,7 @@ mod render;
 mod smtp;
 mod smtp_transport;
 mod telegram;
+mod transactional;
 mod unsubscribe;
 mod util;
 
@@ -85,6 +86,7 @@ pub use smtp::{
     render_otp, render_otp_with,
 };
 pub use telegram::{DEFAULT_TELEGRAM_BASE_URL, Telegram, TelegramConfig};
+pub use transactional::TransactionalMail;
 pub use unsubscribe::{SignerLabels, UnsubscribeResult, UnsubscribeSigner};
 
 /// Outbox event after a template was created, changed or deleted: `{event, channel, locale,

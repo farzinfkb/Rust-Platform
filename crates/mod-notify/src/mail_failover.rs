@@ -638,6 +638,41 @@ mod tests {
     // ---- end to end through lettre ----
 
     #[tokio::test]
+    async fn a_mail_of_the_host_goes_out_marked_and_falls_over() {
+        let (p, f) = (fake(Mode::Greeting(421)).await, fake(Mode::Accept).await);
+        let s = pair(&p, &f, None);
+        let mail = |to: &str, subject: &str| {
+            crate::TransactionalMail::new(to, subject, "plain words", "<p>rich words</p>")
+        };
+        let ok = mail("user@example.org", "Your link");
+        s.send_transactional(&ok, "en").await.unwrap();
+        assert_eq!(f.delivered(), 1);
+        let sent = f.data.lock().unwrap().concat();
+        for part in [
+            "Auto-Submitted: auto-generated",
+            "Subject: Your link",
+            "Message-ID: <",
+            "plain words",
+            "<p>rich words</p>",
+        ] {
+            assert!(sent.contains(part), "{part} is missing in {sent}");
+        }
+        assert!(!format!("{ok:?}").contains("user@"));
+
+        let connections = p.connections() + f.connections();
+        for (bad, want) in [
+            (mail("no address", "Hi"), NotifyError::BadRecipient),
+            (
+                mail("user@example.org", "Hi\r\nBcc: x@example.org"),
+                NotifyError::BadResponse,
+            ),
+        ] {
+            assert_eq!(s.send_transactional(&bad, "en").await, Err(want));
+        }
+        assert_eq!(p.connections() + f.connections(), connections);
+    }
+
+    #[tokio::test]
     async fn primary_ok_never_touches_the_fallback() {
         let (p, f) = (fake(Mode::Accept).await, fake(Mode::Accept).await);
         let s = pair(&p, &f, None);

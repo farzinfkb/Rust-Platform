@@ -115,7 +115,7 @@ impl std::fmt::Debug for SmtpConfig {
 
 /// What a second copy of a message would mean.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Copies {
+pub(crate) enum Copies {
     /// Harmless: try the other transport whenever the outcome is unknown.
     Allowed,
     /// Not wanted: stop when the message may already have been delivered.
@@ -215,7 +215,11 @@ impl Smtp {
     }
 
     /// [`Smtp::try_lanes`]; an unknown outcome is only told apart when a copy would matter.
-    async fn dispatch(&self, message: Message, copies: Copies) -> Result<Lane, NotifyError> {
+    pub(crate) async fn dispatch(
+        &self,
+        message: Message,
+        copies: Copies,
+    ) -> Result<Lane, NotifyError> {
         match self.try_lanes(message, copies).await {
             Err(NotifyError::Uncertain) if copies == Copies::Allowed => {
                 Err(NotifyError::Unreachable)
@@ -392,7 +396,7 @@ impl Smtp {
 
     /// Replaces the `From` header of a built message (the envelope sender is unchanged: same
     /// address).
-    fn set_from(message: &mut Message, from: Mailbox) {
+    pub(crate) fn set_from(message: &mut Message, from: Mailbox) {
         message
             .headers_mut()
             .set(lettre::message::header::From::from(
@@ -669,7 +673,7 @@ fn build_transport(
 
 /// The address alone: the `name<address>` form would let a caller write one mailbox in many ways,
 /// past every limit that counts per address, and choose the name the mail shows.
-fn recipient(to_email: &str) -> Result<Mailbox, NotifyError> {
+pub(crate) fn recipient(to_email: &str) -> Result<Mailbox, NotifyError> {
     let address: lettre::Address = to_email.parse().map_err(|_| NotifyError::BadRecipient)?;
     Ok(Mailbox::new(None, address))
 }
