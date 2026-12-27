@@ -2,7 +2,7 @@
 
 Status: **locked** (owner approval 2026-12-20). Append-only: new decisions go at the end;
 the text of an older one stays, and the later entry names what it supersedes (§16 on §6, §18 on §1 and §15,
-§19 on §17).
+§19 on §17, §28 on §2).
 
 Technical names (crates, schemas, tables, routes, env vars) never contain a brand.
 
@@ -327,3 +327,9 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   redirect stays. A redirect to an entry that is not public answers 404, so it never tells the address of a draft.
 - A queued `cms.published` is never taken back. Each version of a scheduled entry queues its own, and the handler asks
   `Cms::is_public` when it runs.
+
+## 28. Requests of private projects stay private (2026-12-27)
+
+- Replaces the point of §2 about issues labelled `platform`. A project that is not public asks the maintainer directly;
+  its names, code and internals never go into an issue, a pull request or a comment here.
+- Issues are for what anyone may read: a defect or a wish that is described in terms of this repo alone.
