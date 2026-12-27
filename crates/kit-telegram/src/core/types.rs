@@ -176,7 +176,7 @@ pub struct Voice {
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct MessageEntity {
-    /// Such as `bot_command`, `url` or `mention`.
+    /// Such as `bot_command`, `url`, `mention` or `custom_emoji`.
     #[serde(rename = "type")]
     pub kind: String,
     /// Where it starts.
@@ -186,6 +186,9 @@ pub struct MessageEntity {
     /// The address behind a `text_link`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// Which emoji a `custom_emoji` is; the text holds an ordinary one in its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_emoji_id: Option<String>,
 }
 
 /// Content that is there but not read; its fields (a phone number, a place) are not kept.
@@ -399,6 +402,7 @@ pub struct CopyText {
 /// unless the constructor left it to be checked by
 /// [`Keyboard::build`](super::keyboard::Keyboard::build).
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[non_exhaustive]
 pub struct InlineKeyboardButton {
     /// The label.
     pub text: String,
@@ -417,6 +421,10 @@ pub struct InlineKeyboardButton {
     /// `true` shows it greyed out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled: Option<bool>,
+    /// Id of a custom emoji shown before the label. Telegram shows it only for some bots; see
+    /// [`icon`](Self::icon).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_custom_emoji_id: Option<String>,
 }
 
 impl InlineKeyboardButton {
@@ -428,6 +436,7 @@ impl InlineKeyboardButton {
             copy_text: None,
             style: None,
             disabled: None,
+            icon_custom_emoji_id: None,
         }
     }
 
@@ -468,6 +477,15 @@ impl InlineKeyboardButton {
         self.disabled = Some(true);
         self
     }
+
+    /// Puts the custom emoji `custom_emoji_id` before the label. It works for a bot that bought additional
+    /// usernames, and in private chats, groups and supergroups for one whose owner has Telegram
+    /// Premium.
+    #[must_use]
+    pub fn icon(mut self, custom_emoji_id: impl Into<String>) -> Self {
+        self.icon_custom_emoji_id = Some(custom_emoji_id.into());
+        self
+    }
 }
 
 /// The buttons under one message, row by row.
@@ -480,12 +498,17 @@ pub struct InlineKeyboardMarkup {
 /// A key of the reply keyboard: pressing it sends `text` as an ordinary message, so the bot
 /// recognises it by its label.
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[non_exhaustive]
 pub struct KeyboardButton {
     /// The label, and what is sent.
     pub text: String,
     /// The colour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<ButtonStyle>,
+    /// Id of a custom emoji shown before the label. Telegram shows it only for some bots; see
+    /// [`icon`](Self::icon).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_custom_emoji_id: Option<String>,
 }
 
 impl KeyboardButton {
@@ -494,6 +517,7 @@ impl KeyboardButton {
         Self {
             text: text.into(),
             style: None,
+            icon_custom_emoji_id: None,
         }
     }
 
@@ -501,6 +525,15 @@ impl KeyboardButton {
     #[must_use]
     pub fn style(mut self, style: ButtonStyle) -> Self {
         self.style = Some(style);
+        self
+    }
+
+    /// Puts the custom emoji `custom_emoji_id` before the label. It works for a bot that bought additional
+    /// usernames, and in private chats, groups and supergroups for one whose owner has Telegram
+    /// Premium.
+    #[must_use]
+    pub fn icon(mut self, custom_emoji_id: impl Into<String>) -> Self {
+        self.icon_custom_emoji_id = Some(custom_emoji_id.into());
         self
     }
 }
@@ -582,6 +615,35 @@ mod tests {
         let m = u.message.unwrap();
         assert_eq!(m.chat.kind, ChatKind::Private);
         assert_eq!(m.entities[0].kind, "bot_command");
+    }
+
+    #[test]
+    fn a_custom_emoji_keeps_its_id_in_text_and_caption() {
+        let m: Message = serde_json::from_value(json!({
+            "message_id": 1, "chat": {"id": 1, "type": "private"}, "text": "🙂",
+            "entities": [{"type": "custom_emoji", "offset": 0, "length": 2, "custom_emoji_id": "53"}],
+            "caption_entities": [
+                {"type": "custom_emoji", "offset": 0, "length": 2, "custom_emoji_id": "54"},
+                {"type": "bold", "offset": 0, "length": 2}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(m.entities[0].kind, "custom_emoji");
+        assert_eq!(m.entities[0].custom_emoji_id.as_deref(), Some("53"));
+        assert_eq!(m.caption_entities[0].custom_emoji_id.as_deref(), Some("54"));
+        assert_eq!(m.caption_entities[1].custom_emoji_id, None);
+    }
+
+    #[test]
+    fn both_kinds_of_buttons_take_an_icon() {
+        assert_eq!(
+            serde_json::to_value(InlineKeyboardButton::callback("x", "a:1").icon("53")).unwrap(),
+            json!({"text": "x", "callback_data": "a:1", "icon_custom_emoji_id": "53"})
+        );
+        assert_eq!(
+            serde_json::to_value(KeyboardButton::new("x").icon("53")).unwrap(),
+            json!({"text": "x", "icon_custom_emoji_id": "53"})
+        );
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! Bot API client over `kit-egress`. Never logs the bot token or message contents.
 
+mod profile;
+
 use std::{sync::Arc, time::Duration};
 
 use kit_egress::{BodyError, Egress, ResponseExt, Secret, header};

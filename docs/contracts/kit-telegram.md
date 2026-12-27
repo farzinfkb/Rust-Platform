@@ -37,6 +37,10 @@ the bot shop, which keeps its schema, its stored data and its HTTP API unchanged
    The job runs on the queue `bulk`, which the host must give a worker.
 6. **Texts** never fail for the database: the last copy is served, else the default in the code.
 
+7. **What people see of the bot** (since v0.4.3): name, description and short description are read and set per
+   language, the picture is a new JPEG upload. Telegram limits these changes strictly and may ask for a wait
+   of hours: `RateLimited { retry_after }` arrives at once unless the wait is within `with_max_retry_wait`.
+
 ## Different from the bot shop's crate
 
 | Change | What an app does |
