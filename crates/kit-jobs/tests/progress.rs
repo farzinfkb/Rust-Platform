@@ -359,6 +359,27 @@ async fn a_job_that_was_put_off_is_woken_and_requeued_like_others() {
 }
 
 #[tokio::test]
+async fn calls_at_the_same_time_wake_a_job_each() {
+    let db = TestDb::new().await;
+    for priority in [1, 2] {
+        let job = Job::new("k", json!({}))
+            .priority(priority)
+            .delay(Duration::from_secs(3600));
+        enqueue(&db.pool, job).await.unwrap();
+    }
+    let mut first = db.pool.begin().await.unwrap();
+    assert!(run_next(&mut *first, "k").await.unwrap());
+    assert!(
+        run_next(&db.pool, "k").await.unwrap(),
+        "the first call holds only its own job"
+    );
+    assert!(!run_next(&db.pool, "k").await.unwrap());
+    first.commit().await.unwrap();
+    assert_eq!(count(&db.pool, "run_at <= now()").await, 2);
+    db.drop_db().await;
+}
+
+#[tokio::test]
 async fn many_workers_run_each_job_of_every_priority_once() {
     let db = TestDb::new().await;
     let jobs: Vec<Job> = (0..300)
@@ -517,6 +538,22 @@ async fn the_fourth_migration_keeps_the_jobs_that_wait() {
     assert!(indexes().await.1);
     kit_jobs::migrate(&db.pool).await.unwrap();
     assert_eq!(indexes().await, (false, false, true));
+    // What a failed `CREATE INDEX CONCURRENTLY` leaves is built again.
+    let valid = "indexrelid = 'kit_jobs.jobs_next_idx'::regclass";
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "UPDATE pg_index SET indisvalid = false WHERE {valid}"
+    )))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    kit_jobs::migrate(&db.pool).await.unwrap();
+    let valid: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT indisvalid FROM pg_index WHERE {valid}"
+    )))
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(valid);
     let w = fast_worker(&db.pool).register("k", |_, _| async { Ok(()) });
     run_until(w, "the job", || async {
         count(&db.pool, "status = 'done'").await == 1

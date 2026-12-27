@@ -16,6 +16,14 @@ ALTER TABLE kit_jobs.jobs_archive
     ADD COLUMN IF NOT EXISTS put_offs integer;
 
 -- The claim reads the priorities one after the other, and in each the jobs that are due, oldest first.
+-- One that a failed `CREATE INDEX CONCURRENTLY` has left serves nobody.
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_index
+                WHERE indexrelid = to_regclass('kit_jobs.jobs_next_idx') AND NOT indisvalid) THEN
+        DROP INDEX kit_jobs.jobs_next_idx;
+    END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS jobs_next_idx
     ON kit_jobs.jobs (priority, run_at, id, queue, kind) WHERE status IN ('queued', 'failed');
 

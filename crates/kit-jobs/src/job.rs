@@ -219,7 +219,8 @@ pub async fn requeue_dead<'e, E: PgExecutor<'e>>(
 /// later, and the one that ends calls this.
 pub async fn run_next<'e, E: PgExecutor<'e>>(executor: E, kind: &str) -> Result<bool, sqlx::Error> {
     let res = sqlx::query(
-        // The first of each priority, as the index has them, and of these the first.
+        // The first of each priority, as the index has them, and of all these the first that no other call has locked.
+        // Only that one is locked, so that calls at the same time wake a job each (up to 32 of them).
         "WITH RECURSIVE level (priority) AS (
              SELECT min(priority) FROM kit_jobs.jobs WHERE status IN ('queued', 'failed')
              UNION ALL
@@ -228,14 +229,18 @@ pub async fn run_next<'e, E: PgExecutor<'e>>(executor: E, kind: &str) -> Result<
              FROM level WHERE level.priority IS NOT NULL
          )
          UPDATE kit_jobs.jobs SET run_at = now(), updated_at = now()
-         WHERE id = (SELECT first.id FROM level CROSS JOIN LATERAL (
-                         SELECT id, run_at FROM kit_jobs.jobs
-                          WHERE status IN ('queued', 'failed') AND status = 'queued'
-                            AND priority = level.priority AND kind = $1 AND run_at > now()
-                          ORDER BY run_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
-                     ) first
-                     WHERE level.priority IS NOT NULL
-                     ORDER BY first.run_at, first.id LIMIT 1)",
+         WHERE id = (SELECT j.id FROM (
+                         SELECT first.id, first.run_at FROM level CROSS JOIN LATERAL (
+                             SELECT id, run_at FROM kit_jobs.jobs
+                              WHERE status IN ('queued', 'failed') AND status = 'queued'
+                                AND priority = level.priority AND kind = $1 AND run_at > now()
+                              ORDER BY run_at, id LIMIT 32
+                         ) first
+                         WHERE level.priority IS NOT NULL
+                         ORDER BY first.run_at, first.id LIMIT 32
+                     ) next JOIN kit_jobs.jobs j ON j.id = next.id
+                     WHERE j.status = 'queued' AND j.run_at > now()
+                     ORDER BY next.run_at, next.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED)",
     )
     .bind(kind)
     .execute(executor)

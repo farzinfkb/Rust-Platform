@@ -294,7 +294,7 @@ async fn waking_the_next_job_does_not_read_the_whole_backlog() {
         let before = read_so_far(&pool).await;
         assert!(kit_jobs::run_next(&pool, "k").await.unwrap());
         let read = read_so_far(&pool).await - before;
-        assert!(read < 50, "{mode}: {read} of 20000 jobs read");
+        assert!(read < 200, "{mode}: {read} of 20000 jobs read");
         let job = kit_jobs::get_job(&pool, first).await.unwrap().unwrap();
         assert!(
             job.run_at <= chrono::Utc::now(),

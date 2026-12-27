@@ -52,11 +52,12 @@ pub const MIGRATION_3_SQL: &str = include_str!("../migrations/0003_claim_upkeep.
 /// Fourth migration (idempotent): priorities, jobs that are put off and saved states. The worker and [`enqueue`] of this
 /// version need it. A worker of an earlier version goes on working beside it, but without the order of priorities,
 /// each of its claims reads all jobs that are due, and what it archives has no priority and no state there. If it calls its
-/// own `migrate` at start, that builds the old indexes again; the next start of this version drops them.
+/// own `migrate` at start, that builds the old indexes again, which can slow the claims of this version too; its next start
+/// drops them.
 ///
 /// It locks `kit_jobs.jobs`, also for reading, while it builds one index, which reads the table once. If the table is
 /// too large for that, first run its `ALTER TABLE` statements by hand and create the index with the same name and
-/// `CREATE INDEX CONCURRENTLY`; make sure that it is valid.
+/// `CREATE INDEX CONCURRENTLY`. An index that such a build left invalid is built again.
 pub const MIGRATION_4_SQL: &str = include_str!("../migrations/0004_priorities.sql");
 
 /// Applies the migrations that are missing, in order; with none missing it locks nothing, so an app can
@@ -70,7 +71,8 @@ pub async fn migrate(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
                              WHERE oid = to_regclass('kit_jobs.jobs')
                                AND 'autovacuum_vacuum_threshold=1000' = ANY (reloptions)),
                 to_regclass('kit_jobs.jobs_due_idx') IS NULL
-                AND to_regclass('kit_jobs.jobs_next_idx') IS NOT NULL
+                AND EXISTS (SELECT 1 FROM pg_index
+                             WHERE indexrelid = to_regclass('kit_jobs.jobs_next_idx') AND indisvalid)
                 AND EXISTS (SELECT 1 FROM pg_attribute
                              WHERE attrelid = to_regclass('kit_jobs.jobs_archive')
                                AND attname = 'put_offs')",
