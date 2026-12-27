@@ -20,6 +20,7 @@
 //! * `transaction_unbalanced`: the entries of a transaction sum to zero per currency;
 //! * `transaction_without_entries`: every transaction has entries;
 //! * `entry_currency_mismatch`: an entry's currency is its account's currency;
+//! * `entry_time_mismatch`: an entry has the time of its transaction, which the exports rely on;
 //! * `idempotency_key_invalid`: keys are 1-200 characters (uniqueness is a database constraint).
 
 use std::time::Duration;
@@ -172,6 +173,12 @@ const CHECKS: &[(&str, IdKind, &str)] = &[
         IdKind::Transaction,
         "SELECT DISTINCT e.transaction_id AS id FROM wallet.entries e
            JOIN wallet.accounts a ON a.id = e.account_id WHERE e.currency <> a.currency",
+    ),
+    (
+        "entry_time_mismatch",
+        IdKind::Transaction,
+        "SELECT DISTINCT e.transaction_id AS id FROM wallet.entries e
+           JOIN wallet.transactions t ON t.id = e.transaction_id WHERE e.created_at <> t.created_at",
     ),
     (
         "idempotency_key_invalid",

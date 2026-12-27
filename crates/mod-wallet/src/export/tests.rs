@@ -69,25 +69,30 @@ async fn a_short_range_of_every_wallet_reads_no_table_from_end_to_end() {
             .await
             .expect("analyze");
     }
-    let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN {ALL_ROWS}")))
-        .bind(None::<Uuid>)
-        .bind(
-            "2026-02-01T00:00:00Z"
-                .parse::<super::DateTime<super::Utc>>()
-                .expect("from"),
-        )
-        .bind(
-            "2026-02-02T00:00:00Z"
-                .parse::<super::DateTime<super::Utc>>()
-                .expect("to"),
-        )
-        .bind(50_001_i64)
-        .fetch_all(t.db().pool())
-        .await
-        .expect("plan");
-    let plan = plan.join("\n");
-    for table in ["transactions", "entries"] {
-        assert!(!plan.contains(&format!("Seq Scan on {table}")), "{plan}");
+    // With the values and, as after a few runs of a prepared statement, without them.
+    for mode in ["force_custom_plan", "force_generic_plan"] {
+        let mut tx = t.db().pool().begin().await.expect("begin");
+        let prepare = format!(
+            "SET LOCAL plan_cache_mode = {mode};
+             PREPARE {mode} (uuid, timestamptz, timestamptz, bigint) AS {ALL_ROWS}"
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(prepare))
+            .execute(&mut *tx)
+            .await
+            .expect("prepare");
+        let explain = format!("EXPLAIN EXECUTE {mode} (NULL, '2026-02-01Z', '2026-02-02Z', 50001)");
+        let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(explain))
+            .fetch_all(&mut *tx)
+            .await
+            .expect("plan");
+        let plan = plan.join("\n");
+        assert!(!plan.contains("Seq Scan on transactions"), "{plan}");
+        assert!(!plan.contains("Seq Scan on entries"), "{plan}");
+        assert_eq!(
+            plan.matches("Index Cond: ((created_at >=").count(),
+            2,
+            "{mode}: {plan}"
+        );
     }
     t.cleanup().await;
 }

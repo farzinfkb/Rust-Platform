@@ -292,6 +292,11 @@ async fn other_invariants_are_reported() {
         ids(&json, "entry_currency_mismatch"),
         vec![unbalanced.to_string()]
     );
+    // The entries were not written in one transaction with it.
+    assert_eq!(
+        ids(&json, "entry_time_mismatch"),
+        vec![unbalanced.to_string()]
+    );
     assert_eq!(
         ids(&json, "idempotency_key_invalid"),
         vec![blank_key.to_string()]
