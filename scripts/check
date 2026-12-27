@@ -269,12 +269,20 @@ for entry in $CONSUMERS; do
     fi
   done
   if [[ $rewired == 1 ]]; then
-    # The consumer's lock still pins platform crates from this repo's git source (pulled in by an
-    # interim source); a [patch] with a newer version is ignored until those entries are updated.
+    # A module that moved here may still have its old copy in the consumer: ours takes its place.
+    for c in $(cd "$ROOT" && platform_crates); do
+      [[ -d "crates/$c" ]] || continue
+      rm -rf "crates/$c"
+      perl -pi -e 's{^(\s*'"$c"'\s*=\s*\{.*?path\s*=\s*")crates/'"$c"'"}{$1'"$ROOT"'/crates/'"$c"'"}' Cargo.toml
+      echo "   replaced its own copy of $c"
+    done
+    # The consumer's lock still pins platform crates from a git source (this repo's, pulled in by an
+    # interim source, or the interim source itself); a [patch] with a newer version is ignored until
+    # those entries are updated.
     if [[ -f Cargo.lock ]]; then
       for c in $(cd "$ROOT" && platform_crates); do
         awk -v n="$c" '$0 == "name = \"" n "\"" {f=1; next} f && /^source = / {print; f=0} /^$/ {f=0}' Cargo.lock \
-          | sed -n 's/^source = "\(git+'"${REPO_URL//\//\\/}"'[^#]*\)#.*"$/\1/p' | sort -u \
+          | sed -n 's/^source = "\(git+[^#]*\)#.*"$/\1/p' | sort -u \
           | while IFS= read -r src; do cargo update -q -p "$src#$c" 2>/dev/null || true; done
       done
     fi
