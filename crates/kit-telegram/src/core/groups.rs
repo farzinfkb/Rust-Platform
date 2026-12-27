@@ -140,14 +140,11 @@ impl BotIdentity {
             .is_some_and(|t| t.trim_start().starts_with('/'));
         // A post of a channel the bot is in reaches it in any mode.
         let person = m.sender_chat.is_none() && m.from.as_ref().is_some_and(|u| !u.is_bot);
+        // In a topic the bot opened, any message may count as an answer to it.
+        let by_us = |r: &Message| r.from.as_ref().is_some_and(|u| u.id == self.id);
+        let answers = answered(m).is_some() || m.reply_to_message.as_deref().is_some_and(by_us);
         let group = matches!(m.chat.kind, ChatKind::Group | ChatKind::Supergroup);
-        group
-            && written
-            && person
-            && !via_us
-            && !command
-            && answered(m).is_none()
-            && !self.is_addressed_by(m)
+        group && written && person && !via_us && !command && !answers && !self.is_addressed_by(m)
     }
 }
 
@@ -273,6 +270,9 @@ mod tests {
                 "message_thread_id": thread, "is_topic_message": topic})))
         };
         assert!(!spoken(true, 3));
+        let written = message(json!({"text": "x", "reply_to_message": first,
+            "message_thread_id": 3, "is_topic_message": true}));
+        assert!(!bot().shows_full_access(&written));
         assert!(spoken(true, 2));
         // Outside of topics the thread is named after the answered message.
         assert!(spoken(false, 3));

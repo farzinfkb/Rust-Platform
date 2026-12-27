@@ -399,7 +399,8 @@ pub struct TgFile {
     /// Size in bytes, when Telegram knows it.
     #[serde(default)]
     pub file_size: Option<u64>,
-    /// Where to download it; absent for a file over Telegram's download limit.
+    /// Where to download it; [`BotClient::get_file`] answers `TooLarge` for a file
+    /// over Telegram's download limit.
     #[serde(default)]
     pub file_path: Option<String>,
 }
