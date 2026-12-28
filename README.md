@@ -38,7 +38,7 @@ flowchart TB
     subgraph kits["Infrastructure kits"]
         direction LR
         api[kit-api] ~~~ db[kit-db] ~~~ http[kit-http] ~~~ jobs[kit-jobs] ~~~ egress[kit-egress]
-        crypto[kit-crypto] ~~~ metrics[kit-metrics] ~~~ money[kit-money] ~~~ llm[kit-llm] ~~~ tsgen[kit-tsgen] ~~~ telegram[kit-telegram]
+        crypto[kit-crypto] ~~~ metrics[kit-metrics] ~~~ money[kit-money] ~~~ decimal[kit-decimal] ~~~ llm[kit-llm] ~~~ tsgen[kit-tsgen] ~~~ telegram[kit-telegram]
         tenant[kit-tenant] ~~~ kv[kit-kv] ~~~ files[kit-files] ~~~ av[kit-av] ~~~ realtime[kit-realtime] ~~~ webhookin[kit-webhook-in] ~~~ rules[kit-rules] ~~~ agent[kit-ai-agent] ~~~ idem[kit-idempotency] ~~~ mcp[kit-mcp]
     end
     pg[(PostgreSQL)]
@@ -79,6 +79,7 @@ This one declaration mounts the handler, enforces its access rule, documents it 
 | [`kit-mcp`](crates/kit-mcp) | A server for agents over HTTP: tools with permissions, limits, a record, and a preview before what cannot be undone |
 | [`kit-metrics`](crates/kit-metrics) | Prometheus text metrics, request layer, scrape endpoint |
 | [`kit-money`](crates/kit-money) | Money in integer minor units, with its currency |
+| [`kit-decimal`](crates/kit-decimal) | Exact decimal numbers for prices and quantities, without floats or silent rounding |
 | [`kit-realtime`](crates/kit-realtime) | Live events for pages: rooms the server chooses, sent with the change, rights that end while a stream is open |
 | [`kit-rules`](crates/kit-rules) | Rules that people write: named conditions over facts, the first that matches, words compared as Persian and Arabic writers vary them |
 | [`kit-telegram`](crates/kit-telegram) | Telegram bots: client, webhook, router with stored flows, editable texts, broadcasts |

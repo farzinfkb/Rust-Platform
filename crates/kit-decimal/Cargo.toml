@@ -1,0 +1,33 @@
+[package]
+name = "kit-decimal"
+description = "Exact decimal numbers for prices and quantities: no floats, no silent rounding. No I/O (wasm32)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# `Decimal` as a NUMERIC column of Postgres.
+sqlx = ["dep:sqlx"]
+
+[dependencies]
+serde.workspace = true
+schemars = "1.2"
+thiserror = "2"
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres"], optional = true }
+
+[dev-dependencies]
+kit-db = { path = "../kit-db", features = ["testing"] }
+serde_json.workspace = true
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[[test]]
+name = "postgres"
+required-features = ["sqlx"]
+
+[lints]
+workspace = true
