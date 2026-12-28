@@ -3,6 +3,7 @@
 use std::convert::Infallible;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -24,13 +25,16 @@ use crate::line::Line;
 use crate::registry::{Refused, Registry, Seat, spread};
 use crate::send::CHANNEL;
 
-/// How long the [`Gate`] may take to look at a member again.
+/// How long the [`Gate`] may take to look at a member.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+/// The shortest and the longest time a setting can ask for.
+const PERIOD: [Duration; 2] = [Duration::from_millis(10), Duration::from_secs(24 * 60 * 60)];
 /// When the browser connects again after a stream ended (sent as `retry:`), in seconds.
 const CLIENT_RETRY: u64 = 5;
 
 /// Why a [`Gate`] is asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Visit {
     /// A client opens a stream.
     Open,
@@ -46,16 +50,18 @@ pub trait Gate: Send + Sync {
     ///
     /// # Errors
     ///
-    /// When it cannot be told, for example without the database. No stream is opened then; one that is open stays, up to
-    /// [`HubConfig::unchecked`].
+    /// When it cannot be told, for example without the database, or not within ten seconds. No stream is opened then; one that
+    /// is open stays, up to [`HubConfig::unchecked`].
     async fn member(&self, headers: &HeaderMap, visit: Visit) -> Result<Option<Member>, PortError>;
 }
 
-/// The settings of a [`Hub`].
+/// The settings of a [`Hub`]. Make one with [`HubConfig::new`] and change what should differ. Times below 10 milliseconds or
+/// above a day count as these.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct HubConfig {
     /// The origins of the pages that may open streams, such as `https://app.example.com`. A request without an `Origin` is
-    /// let in: browsers leave it out for pages of the same origin, and the session decides anyway. None by default.
+    /// let in unless the browser says that another site sent it: browsers leave it out for pages of the same origin.
     pub origins: Vec<String>,
     /// The most streams one user may hold in one process. 20 by default.
     pub streams_per_user: usize,
@@ -71,10 +77,11 @@ pub struct HubConfig {
     pub queue: usize,
 }
 
-impl Default for HubConfig {
-    fn default() -> Self {
+impl HubConfig {
+    /// The defaults, for pages of these origins.
+    pub fn new<O: Into<String>>(origins: impl IntoIterator<Item = O>) -> Self {
         HubConfig {
-            origins: Vec::new(),
+            origins: origins.into_iter().map(Into::into).collect(),
             streams_per_user: 20,
             recheck: Duration::from_secs(60),
             rechecks_at_once: 4,
@@ -82,6 +89,22 @@ impl Default for HubConfig {
             heartbeat: Duration::from_secs(25),
             queue: 64,
         }
+    }
+
+    /// Without the times that would have a stream turn without a pause, or that the clock cannot add up.
+    fn within_reason(mut self) -> Self {
+        let [least, most] = PERIOD;
+        for time in [&mut self.recheck, &mut self.unchecked, &mut self.heartbeat] {
+            *time = (*time).clamp(least, most);
+        }
+        self
+    }
+}
+
+/// For pages of the same origin only.
+impl Default for HubConfig {
+    fn default() -> Self {
+        Self::new::<String>([])
     }
 }
 
@@ -96,26 +119,33 @@ struct Shared {
     config: HubConfig,
     registry: Arc<Registry>,
     rechecks: Semaphore,
+    listening: AtomicBool,
 }
 
 impl Hub {
     /// A hub without streams. It hears nothing before [`Hub::listen`].
     pub fn new(gate: Arc<dyn Gate>, config: HubConfig) -> Self {
-        let rechecks = Semaphore::new(config.rechecks_at_once.max(1));
+        let config = config.within_reason();
+        // More permits than a semaphore can hold would panic.
+        let turns = config.rechecks_at_once.clamp(1, Semaphore::MAX_PERMITS);
+        let rechecks = Semaphore::new(turns);
         Hub {
             shared: Arc::new(Shared {
                 gate,
                 config,
                 registry: Arc::new(Registry::new()),
                 rechecks,
+                listening: AtomicBool::new(false),
             }),
         }
     }
 
-    /// Starts to hear what [`send`](crate::send) announces, in any process; once per process. When this returns, nothing
-    /// sent from now on is missed. After a lost connection every client is told to read everything again.
+    /// Starts to hear what [`send`](crate::send) announces, in any process. When this returns, nothing sent from now on is
+    /// missed. After a lost connection every client is told to read everything again. A hub does this once: another call is
+    /// logged and does nothing.
     ///
-    /// When `shutdown` completes, all streams end and no new one opens, so that the server can stop.
+    /// When `shutdown` completes, all streams end and no new one opens, so that the server can stop. A client that does not
+    /// read keeps its connection all the same: let the server give up on those after some seconds.
     ///
     /// It opens one connection of its own beside the pool, for as long as it runs: count it in the connections the server
     /// allows.
@@ -123,6 +153,10 @@ impl Hub {
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        if self.shared.listening.swap(true, Ordering::Relaxed) {
+            tracing::error!("the hub of live streams listens already");
+            return tokio::spawn(async {});
+        }
         let listener = Listener::connect(db, CHANNEL).await;
         let registry = Arc::clone(&self.shared.registry);
         tokio::spawn(async move {
@@ -160,9 +194,7 @@ impl Hub {
     /// - 500 `internal_error` when the gate cannot tell who it is.
     pub async fn open(&self, headers: &HeaderMap) -> Result<Response, ApiError> {
         let shared = &self.shared;
-        if let Some(origin) = headers.get(header::ORIGIN)
-            && !shared.config.origins.iter().any(|known| known == origin)
-        {
+        if !from_own_page(headers, &shared.config.origins) {
             let text = "This page may not open a stream";
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
@@ -173,8 +205,10 @@ impl Hub {
         // Both before the gate looks: what is taken away while it does must count.
         let doubts = shared.registry.doubts();
         let closings = shared.registry.closings();
-        let member = shared.gate.member(headers, Visit::Open).await;
+        let member = shared.gate.member(headers, Visit::Open);
+        let member = tokio::time::timeout(CHECK_TIMEOUT, member).await;
         let member = member
+            .unwrap_or_else(|_| Err(PortError("no answer in time".into())))
             .map_err(|e| ApiError::logged("live stream", e))?
             .ok_or_else(|| {
                 let text = "Sign in required";
@@ -211,10 +245,13 @@ impl Hub {
             doubtful,
         };
         // On a task of its own: a client that does not read must neither keep the stream nor hold up the others' turns.
-        let line = Arc::clone(&seat.line);
+        let seat = Arc::new(seat);
+        let watched = Arc::clone(&seat);
         let watching = tokio::spawn(async move {
-            let farewell = watch.run().await;
-            line.close(farewell);
+            tokio::select! {
+                farewell = watch.run() => watched.end(farewell),
+                () = watched.line.ended() => {}
+            }
         });
         let stream = Stream {
             seat,
@@ -222,6 +259,17 @@ impl Hub {
             heartbeat: shared.config.heartbeat,
         };
         Ok(respond(stream))
+    }
+}
+
+/// Whether a page of one of these origins sent the request, or one of the same origin.
+fn from_own_page(headers: &HeaderMap, origins: &[String]) -> bool {
+    match headers.get(header::ORIGIN) {
+        Some(origin) => origins.iter().any(|known| known == origin),
+        // Browsers send no origin with a request for an image, for example, but say this. `none` is one that a person made.
+        None => headers
+            .get("sec-fetch-site")
+            .is_none_or(|site| site == "same-origin" || site == "none"),
     }
 }
 
@@ -247,7 +295,7 @@ fn respond(stream: Stream) -> Response {
 
 /// One open stream.
 struct Stream {
-    seat: Seat,
+    seat: Arc<Seat>,
     /// Ends the stream when its member may not hold it any more.
     watching: AbortHandle,
     heartbeat: Duration,
@@ -255,6 +303,8 @@ struct Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
+        // The watch holds the place too, until its task is gone.
+        self.seat.end(None);
         self.watching.abort();
     }
 }

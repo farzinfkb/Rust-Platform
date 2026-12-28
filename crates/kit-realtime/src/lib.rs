@@ -43,10 +43,7 @@ use kit_realtime::{Gate, Hub, HubConfig, core::{Message, Room}, send};
 use serde_json::json;
 
 # async fn example(db: Db, gate: Arc<dyn Gate>, scope: Uuid, order: Uuid) -> Result<(), Box<dyn std::error::Error>> {
-let config = HubConfig {
-    origins: vec!["https://app.example.com".into()],
-    ..HubConfig::default()
-};
+let config = HubConfig::new(["https://app.example.com"]);
 let hub = Hub::new(gate, config);
 let listener = hub.listen(&db, async { /* the server's shutdown */ }).await;
 let app: Router = Router::new().route(

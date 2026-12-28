@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use axum::http::{HeaderMap, StatusCode};
@@ -34,19 +34,18 @@ struct App {
     subjects: Mutex<HashMap<String, Subject>>,
     asked: AtomicUsize,
     broken: Mutex<bool>,
+    /// How long it takes to answer.
+    slow: Mutex<Duration>,
 }
 
 impl App {
     fn put(&self, name: &str, scope: ScopeId, secret: &str, then: Then) {
-        let subject = Subject {
-            scope,
-            verify: Verify::BodyHmac {
-                header: "x-signature",
-                prefix: "",
-                secrets: Secrets::new([secret]),
-            },
-            then,
+        let verify = Verify::BodyHmac {
+            header: "x-signature",
+            prefix: "",
+            secrets: Secrets::new([secret]),
         };
+        let subject = Subject::new(scope, verify, then);
         self.subjects
             .lock()
             .unwrap()
@@ -62,6 +61,8 @@ impl App {
 impl Source for App {
     async fn subject(&self, name: &str) -> Result<Option<Subject>, PortError> {
         self.asked.fetch_add(1, Ordering::SeqCst);
+        let slow = *self.slow.lock().unwrap();
+        tokio::time::sleep(slow).await;
         if *self.broken.lock().unwrap() {
             return Err(PortError("no answer".into()));
         }
@@ -215,6 +216,13 @@ impl World {
         self.work().await;
     }
 
+    /// Runs its jobs as its last attempt.
+    async fn last_attempt(&self) {
+        let last = format!("UPDATE webhook_in.events SET attempts = {MAX_ATTEMPTS} - 1");
+        self.exec(&last).await;
+        self.later().await;
+    }
+
     async fn failed(&self) -> Vec<(String, String)> {
         let mut conn = self.pool().acquire().await.unwrap();
         let failed = self.inbox.failed(&mut conn, self.scope, None, 100).await;
@@ -259,6 +267,33 @@ async fn an_event_is_stored_once_and_handled_once() {
     w.app.put("bot-2", w.scope, "key", Then::Store);
     assert_eq!(w.send("bot-2", "key", &body).await, Ok((2, 1)));
     assert_eq!(w.send(BOT, "key", "[]").await, Ok((0, 0)));
+    w.test.cleanup().await;
+}
+
+#[tokio::test]
+async fn an_event_that_comes_several_times_at_once_is_one() {
+    let w = World::new(Limits::default()).await;
+    let (body, turned) = (
+        json!([["1", "a", 0], ["2", "a", 0]]).to_string(),
+        json!([["2", "a", 0], ["1", "a", 0]]).to_string(),
+    );
+    let (stored, again) = tokio::join!(
+        futures_util::future::join_all((0..5).map(|_| w.send(BOT, "key", &body))),
+        futures_util::future::join_all((0..5).map(|_| w.send(BOT, "key", &turned))),
+    );
+    let all = stored.into_iter().chain(again).map(Result::unwrap);
+    let (stored, known) = all.fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
+    assert_eq!((stored, known), (2, 18));
+
+    // A second job for one of them, as after a lost lease, and two workers.
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM webhook_in.events LIMIT 1")
+        .fetch_one(w.pool())
+        .await
+        .unwrap();
+    let twin = kit_jobs::Job::new(kit_webhook_in::PROCESS_JOB, id.to_string().into()).queue(QUEUE);
+    kit_jobs::enqueue(w.pool(), twin).await.unwrap();
+    tokio::join!(w.work(), w.work());
+    assert_eq!(w.count("public.wrote").await, 2);
     w.test.cleanup().await;
 }
 
@@ -316,11 +351,13 @@ async fn a_forger_costs_nothing_and_blocks_nobody() {
     let w = World::new(Limits::default()).await;
     assert_eq!(w.send(BOT, "key", "[]").await, Ok((0, 0)));
     assert_eq!(w.app.asked(), 1);
+    let start = Instant::now();
     for _ in 0..60 {
         assert_eq!(w.send(BOT, "guess", "[]").await, Err(401));
     }
     assert_eq!(w.send(BOT, "guess", "[]").await, Err(429));
-    assert!(w.app.asked() <= 2 + 60 / 20, "not for each");
+    let seconds = usize::try_from(start.elapsed().as_secs()).unwrap();
+    assert!(w.app.asked() <= 1 + seconds, "not for each");
     // The service itself, from the same network.
     assert_eq!(w.send(BOT, "key", "[]").await, Ok((0, 0)));
     let elsewhere = w.from("198.51.100.1", BOT, "guess", "[]").await;
@@ -350,6 +387,53 @@ async fn invented_names_end_soon() {
     w.test.cleanup().await;
 }
 
+/// Those who ask at the same time are no way around the limits.
+#[tokio::test]
+async fn names_that_are_asked_for_at_once() {
+    let w = World::new(Limits::default()).await;
+    *w.app.slow.lock().unwrap() = Duration::from_millis(5);
+    let same = (0..50).map(|_| w.send(BOT, "key", "[]"));
+    let same = futures_util::future::join_all(same).await;
+    assert!(same.into_iter().all(|one| one == Ok((0, 0))));
+    assert_eq!(w.app.asked(), 1);
+
+    let names: Vec<String> = (0..200).map(|n| format!("x{n}")).collect();
+    let sent = names.iter().map(|name| w.send(name, "key", "[]"));
+    let sent = futures_util::future::join_all(sent).await;
+    let of = |status| sent.iter().filter(|one| **one == Err(status)).count();
+    assert_eq!((of(404), of(429)), (60, 140));
+    assert_eq!(w.app.asked(), 60);
+    w.test.cleanup().await;
+}
+
+/// All accounts of a service come from the same few addresses.
+#[tokio::test]
+async fn names_that_somebody_has_cost_nothing() {
+    let w = World::new(Limits::default()).await;
+    let names: Vec<String> = (0..100).map(|n| format!("bot-{n}")).collect();
+    for name in &names {
+        w.app.put(name, w.scope, "key", Then::Store);
+    }
+    let sent = names.iter().map(|name| w.send(name, "key", "[]"));
+    let sent = futures_util::future::join_all(sent).await;
+    assert!(sent.into_iter().all(|one| one == Ok((0, 0))));
+    w.test.cleanup().await;
+}
+
+#[tokio::test]
+async fn an_application_that_does_not_answer() {
+    let w = World::new(Limits::default()).await;
+    *w.app.slow.lock().unwrap() = Duration::from_secs(3_600);
+    tokio::time::pause();
+    let waiting = ["x1", "x2", "x3", "x4", "x5", BOT, BOT].map(|name| w.send(name, "key", "[]"));
+    let waiting = futures_util::future::join_all(waiting).await;
+    assert!(waiting.into_iter().all(|one| one == Err(500)));
+    *w.app.slow.lock().unwrap() = Duration::ZERO;
+    assert_eq!(w.send(BOT, "key", "[]").await, Ok((0, 0)));
+    tokio::time::resume();
+    w.test.cleanup().await;
+}
+
 #[tokio::test]
 async fn a_new_secret_counts_soon() {
     let w = World::new(Limits::default()).await;
@@ -369,13 +453,13 @@ async fn a_failure_is_tried_again_and_then_kept() {
     w.event("1", "paid").await;
     w.work().await;
     let first = w.wait().await;
-    assert!(first > 1.0 && first <= 3.0, "{first}");
+    assert!(first > 0.0 && first <= 3.0, "{first}");
     assert_eq!(w.count("public.wrote").await, 0, "undone");
     for _ in 2..MAX_ATTEMPTS {
         w.later().await;
     }
     let last = w.wait().await;
-    assert!(last > 180.0 && last <= 192.0, "{last}");
+    assert!(last > 96.0 && last <= 192.0, "{last}");
     assert!(w.failed().await.is_empty());
     w.later().await;
     assert_eq!(w.failed().await, [("1".to_owned(), "no luck".to_owned())]);
@@ -411,6 +495,36 @@ async fn a_failure_is_tried_again_and_then_kept() {
     assert!(w.failed().await.is_empty());
     assert_eq!(w.count("public.wrote").await, 1);
     drop(conn);
+    w.test.cleanup().await;
+}
+
+/// Somebody tries it again when it has failed, but the job that had it fail has not ended.
+#[tokio::test]
+async fn an_event_is_tried_again_at_once() {
+    let w = World::new(Limits::default()).await;
+    w.exec(
+        "CREATE FUNCTION public.wait() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+             IF EXISTS (SELECT FROM webhook_in.events WHERE state = 'failed') THEN PERFORM pg_sleep(0.5); END IF;
+             RETURN NULL;
+         END $$;
+         CREATE TRIGGER wait BEFORE UPDATE ON kit_jobs.jobs FOR EACH STATEMENT EXECUTE FUNCTION public.wait()",
+    )
+    .await;
+    w.answer(&Err("no luck"), 1);
+    w.event("1", "paid").await;
+    let retry = async {
+        let mut conn = w.pool().acquire().await.unwrap();
+        let sql = "SELECT id FROM webhook_in.events";
+        let id: Uuid = sqlx::query_scalar(sql).fetch_one(&mut *conn).await.unwrap();
+        while !w.inbox.retry(&mut conn, w.scope, id).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        w.count("kit_jobs.jobs WHERE status = 'running'").await
+    };
+    let retry = tokio::time::timeout(LONG, retry);
+    let ((), running) = tokio::join!(w.last_attempt(), retry);
+    assert_eq!(running.unwrap(), 1);
+    assert_eq!(w.count("public.wrote").await, 1);
     w.test.cleanup().await;
 }
 
@@ -452,7 +566,7 @@ async fn waiting_costs_no_attempt() {
     w.event("1", "paid").await;
     w.work().await;
     let left = w.wait().await;
-    assert!(left > 290.0 && left <= 300.0, "{left}");
+    assert!(left > 150.0 && left <= 300.0, "{left}");
     for _ in 1..12 {
         w.later().await;
     }
@@ -463,12 +577,42 @@ async fn waiting_costs_no_attempt() {
         w.later().await;
     }
     let left = w.wait().await;
-    assert!(left > 1.0 && left <= 30.0, "{left}");
+    assert!(left > 0.0 && left <= 60.0, "{left}");
     w.exec("UPDATE webhook_in.events SET unready_since = now() - interval '10 minutes'")
         .await;
     w.answer(&Ok(Handled::NotReady), 1);
     w.later().await;
     assert_eq!(w.failed().await, [("1".to_owned(), "not_ready".to_owned())]);
+    w.test.cleanup().await;
+}
+
+/// The time counts from when the handler last began to say so.
+#[tokio::test]
+async fn not_ready_begins_anew_after_another_answer() {
+    let w = World::new(Limits::default()).await;
+    w.answer(&Ok(Handled::NotReady), 1);
+    w.event("1", "paid").await;
+    w.work().await;
+    let long = "UPDATE webhook_in.events SET unready_since = now() - interval '10 minutes'";
+    let since = "webhook_in.events WHERE unready_since IS NOT NULL";
+    for other in [Ok(Handled::Later(Duration::MAX)), Err("no luck")] {
+        w.exec(long).await;
+        w.answer(&other, 1);
+        w.later().await;
+        assert_eq!(w.count(since).await, 0);
+        w.answer(&Ok(Handled::NotReady), 1);
+        w.later().await;
+        assert_eq!(w.count(since).await, 1);
+    }
+    assert!(w.failed().await.is_empty());
+
+    w.answer(&Ok(Handled::Later(Duration::MAX)), 1);
+    w.later().await;
+    let left = w.wait().await;
+    assert!(left > 80_000.0 && left <= 86_400.0, "{left}");
+    w.answer(&Ok(Handled::Later(Duration::ZERO)), 1);
+    w.later().await;
+    assert!(w.wait().await <= 1.0);
     w.test.cleanup().await;
 }
 
@@ -492,6 +636,30 @@ async fn an_event_without_a_job_is_found() {
     let failed = [("1".to_owned(), "interrupted".to_owned())];
     assert_eq!(w.failed().await, failed);
     assert!(w.hand.seen.lock().unwrap().is_empty());
+    w.test.cleanup().await;
+}
+
+/// Events whose jobs are only late do not hide the ones without a job.
+#[tokio::test]
+async fn the_sweep_gets_past_a_backlog() {
+    let w = World::new(Limits::default()).await;
+    for id in ["1", "2", "3"] {
+        w.event(id, "paid").await;
+    }
+    w.exec(
+        "DELETE FROM kit_jobs.jobs WHERE payload #>> '{}' =
+             (SELECT id::text FROM webhook_in.events WHERE external_id = '3');
+         UPDATE webhook_in.events SET next_at = now() - make_interval(mins => 10 - external_id::int)",
+    )
+    .await;
+    let waiting = "kit_jobs.jobs WHERE status = 'queued'";
+    assert_eq!(w.inbox.sweep_due(w.pool(), 2).await.unwrap(), 2);
+    assert_eq!(w.count(waiting).await, 2);
+    assert_eq!(w.inbox.sweep_due(w.pool(), 2).await.unwrap(), 1);
+    assert_eq!(w.count(waiting).await, 3);
+    assert_eq!(w.inbox.sweep_due(w.pool(), 2).await.unwrap(), 0);
+    w.work().await;
+    assert_eq!(w.count("public.wrote").await, 3);
     w.test.cleanup().await;
 }
 
@@ -549,7 +717,14 @@ async fn nothing_reads_the_whole_table() {
         format!(
             "SELECT id FROM webhook_in.events WHERE scope_id = {scope} AND state = 'failed' ORDER BY id DESC LIMIT 100"
         ),
-        format!("SELECT id FROM webhook_in.events WHERE scope_id = {scope} LIMIT 100"),
+        format!(
+            "SELECT id FROM webhook_in.events WHERE scope_id = {scope}
+              ORDER BY provider, subject, external_id LIMIT 100"
+        ),
+        format!(
+            "SELECT id FROM webhook_in.events WHERE scope_id = {scope} AND provider = 'shop' AND subject = 'bot'
+              ORDER BY external_id LIMIT 100"
+        ),
         format!(
             "SELECT id FROM webhook_in.events WHERE scope_id = {scope} AND provider = 'shop' AND subject = 'bot'
                 AND external_id = ANY (ARRAY['1', '2']) AND state = 'failed' ORDER BY external_id LIMIT 2"

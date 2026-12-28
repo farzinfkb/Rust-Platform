@@ -1,6 +1,7 @@
 //! Streams over a real database. Two hubs stand for two processes.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,6 +28,9 @@ struct Door {
     /// While set, an opening waits after it was answered.
     held: Mutex<Option<Arc<Notify>>>,
     asked: Notify,
+    /// How many looks at an open stream go on, and the most there were.
+    looks: AtomicUsize,
+    most: AtomicUsize,
 }
 
 impl Door {
@@ -59,6 +63,12 @@ impl Gate for Door {
         if let (Some(held), Visit::Open) = (held, visit) {
             self.asked.notify_one();
             held.notified().await;
+        }
+        if visit == Visit::Recheck {
+            let looks = self.looks.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(looks, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            self.looks.fetch_sub(1, Ordering::SeqCst);
         }
         if *self.broken.lock().unwrap() {
             return Err(PortError("no answer".into()));
@@ -116,7 +126,10 @@ struct Events {
 
 impl Events {
     async fn open(hub: &Hub) -> Self {
-        let response = hub.open(&HeaderMap::new()).await.unwrap();
+        Self::read(hub.open(&HeaderMap::new()).await.unwrap()).await
+    }
+
+    async fn read(response: axum::response::Response) -> Self {
         assert_eq!(response.headers()["content-type"], "text/event-stream");
         assert_eq!(response.headers()["cache-control"], "no-cache");
         let mut events = Events {
@@ -155,12 +168,13 @@ fn message(room: Room, event: &str) -> Message {
     Message::new([room], event, &json!({})).unwrap()
 }
 
-fn quick() -> HubConfig {
-    HubConfig {
-        recheck: Duration::from_millis(50),
-        ..HubConfig::default()
-    }
+fn config(change: impl FnOnce(&mut HubConfig)) -> HubConfig {
+    let mut config = HubConfig::default();
+    change(&mut config);
+    config
 }
+
+const QUICK: Duration = Duration::from_millis(50);
 
 #[tokio::test]
 async fn a_message_reaches_its_rooms_in_every_process() {
@@ -238,11 +252,10 @@ async fn only_what_is_committed_is_told() {
 
 #[tokio::test]
 async fn who_may_open_a_stream() {
-    let world = World::new(HubConfig {
-        origins: vec!["https://app.example.com".into()],
-        streams_per_user: 2,
-        ..HubConfig::default()
-    })
+    let world = World::new(config(|c| {
+        c.origins = vec!["https://app.example.com".into()];
+        c.streams_per_user = 2;
+    }))
     .await;
     let mut headers = HeaderMap::new();
     assert_eq!(world.status(&headers).await, StatusCode::UNAUTHORIZED);
@@ -253,8 +266,19 @@ async fn who_may_open_a_stream() {
         assert_eq!(world.status(&headers).await, StatusCode::FORBIDDEN);
         assert_eq!(world.door.visits.lock().unwrap().len(), asked);
     }
+    headers.insert("sec-fetch-site", "cross-site".parse().unwrap());
     headers.insert("origin", "https://app.example.com".parse().unwrap());
     assert_eq!(world.status(&headers).await, StatusCode::OK);
+    headers.remove("origin");
+    for (site, status) in [
+        ("cross-site", StatusCode::FORBIDDEN),
+        ("same-site", StatusCode::FORBIDDEN),
+        ("same-origin", StatusCode::OK),
+        ("none", StatusCode::OK),
+    ] {
+        headers.insert("sec-fetch-site", site.parse().unwrap());
+        assert_eq!(world.status(&headers).await, status, "{site}");
+    }
     *world.door.broken.lock().unwrap() = true;
     let failed = world.status(&headers).await;
     assert_eq!(failed, StatusCode::INTERNAL_SERVER_ERROR);
@@ -274,7 +298,7 @@ async fn who_may_open_a_stream() {
 
 #[tokio::test]
 async fn a_member_who_lost_a_right_loses_the_stream() {
-    let world = World::new(quick()).await;
+    let world = World::new(config(|c| c.recheck = QUICK)).await;
     let member = anna();
     let (old, new) = (new_id(), new_id());
     let inbox = member.clone().in_scope(old, ["inbox", "staff"]);
@@ -310,10 +334,10 @@ async fn a_member_who_lost_a_right_loses_the_stream() {
 
 #[tokio::test]
 async fn a_gate_that_cannot_tell_keeps_the_stream_for_a_while() {
-    let world = World::new(HubConfig {
-        unchecked: Duration::from_millis(1500),
-        ..quick()
-    })
+    let world = World::new(config(|c| {
+        c.recheck = QUICK;
+        c.unchecked = Duration::from_secs(4);
+    }))
     .await;
     let member = anna();
     let room = Room::user(member.user);
@@ -382,11 +406,7 @@ async fn a_session_that_ends_while_a_stream_opens_ends_it_too() {
 
 #[tokio::test]
 async fn a_client_that_reads_too_slowly_is_told_to_read_again() {
-    let world = World::new(HubConfig {
-        queue: 3,
-        ..HubConfig::default()
-    })
-    .await;
+    let world = World::new(config(|c| c.queue = 3)).await;
     let member = anna();
     let room = Room::user(member.user);
     world.door.set(Some(member));
@@ -404,6 +424,98 @@ async fn a_client_that_reads_too_slowly_is_told_to_read_again() {
     slow.expect("resync", "{}").await;
     world.send(&[message(room, "after")]).await;
     slow.expect("after", "{}").await;
+    world.test.cleanup().await;
+}
+
+/// The client was not even told that the stream is open when it lost the first events.
+#[tokio::test]
+async fn ready_comes_first() {
+    let world = World::new(config(|c| c.queue = 1)).await;
+    let member = anna();
+    let room = Room::user(member.user);
+    world.door.set(Some(member));
+    let response = world.hub.open(&HeaderMap::new()).await.unwrap();
+    let mut other = world.open().await;
+    for event in ["one", "two"] {
+        world.send(&[message(room.clone(), event)]).await;
+        other.expect(event, "{}").await;
+    }
+    let mut events = Events::read(response).await;
+    events.expect("resync", "{}").await;
+    world.test.cleanup().await;
+}
+
+/// A client that does not read keeps its connection, but neither its place nor the looks at its member.
+#[tokio::test]
+async fn a_stream_that_ended_is_gone_before_it_is_read() {
+    let world = World::new(config(|c| {
+        c.recheck = QUICK;
+        c.streams_per_user = 1;
+    }))
+    .await;
+    let member = anna();
+    world.door.set(Some(member.clone()));
+    let mut stalled = world.open().await;
+    let gone = async {
+        while world.hub.open_streams() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    world.send(&[Message::close_user(member.user)]).await;
+    tokio::time::timeout(LONG, gone).await.unwrap();
+    tokio::time::sleep(QUICK).await;
+    let looked = world.door.asked_for(Visit::Recheck);
+    tokio::time::sleep(QUICK * 6).await;
+    assert_eq!(world.door.asked_for(Visit::Recheck), looked);
+    let _next = world.open().await;
+    assert_eq!(stalled.next().await, None);
+    assert_eq!(world.hub.open_streams(), 1);
+    world.test.cleanup().await;
+}
+
+#[tokio::test]
+async fn members_are_looked_at_in_turn() {
+    let world = World::new(config(|c| {
+        c.recheck = Duration::ZERO;
+        c.rechecks_at_once = 2;
+    }))
+    .await;
+    world.door.set(Some(anna()));
+    let mut streams = Vec::new();
+    for _ in 0..6 {
+        streams.push(world.open().await);
+    }
+    world.door.rechecked(30).await;
+    assert_eq!(world.door.most.load(Ordering::SeqCst), 2);
+    world.test.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_gate_that_does_not_answer_opens_nothing() {
+    let world = World::new(HubConfig::default()).await;
+    world.door.set(Some(anna()));
+    *world.door.held.lock().unwrap() = Some(Arc::default());
+    tokio::time::pause();
+    let failed = world.status(&HeaderMap::new()).await;
+    tokio::time::resume();
+    assert_eq!(failed, StatusCode::INTERNAL_SERVER_ERROR);
+    world.test.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_hub_that_is_told_to_listen_twice_hears_once() {
+    let world = World::new(HubConfig::default()).await;
+    let again = world.hub.listen(world.test.db(), std::future::pending());
+    let again = tokio::time::timeout(LONG, again.await).await;
+    again.unwrap().unwrap();
+    let member = anna();
+    let room = Room::user(member.user);
+    world.door.set(Some(member));
+    let mut events = world.open().await;
+    for event in ["one", "two"] {
+        world.send(&[message(room.clone(), event)]).await;
+        events.expect(event, "{}").await;
+    }
     world.test.cleanup().await;
 }
 
@@ -437,11 +549,7 @@ impl World {
 
 #[tokio::test]
 async fn a_quiet_stream_is_kept_alive_and_ends_with_the_server() {
-    let mut world = World::new(HubConfig {
-        heartbeat: Duration::from_millis(100),
-        ..HubConfig::default()
-    })
-    .await;
+    let mut world = World::new(config(|c| c.heartbeat = Duration::from_millis(100))).await;
     world.door.set(Some(anna()));
     let mut events = world.open().await;
     assert_eq!(events.next().await.unwrap(), ": ping");

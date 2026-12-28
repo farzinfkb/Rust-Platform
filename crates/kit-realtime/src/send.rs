@@ -35,7 +35,10 @@ pub async fn send(conn: &mut PgConnection, messages: &[Message]) -> Result<(), s
 }
 
 /// Sends messages about something that is committed, on a task of its own: the caller does not wait for a second
-/// connection. If it fails, or the process ends first, nobody hears of it but the log.
+/// connection. If it fails, or the process ends first, nobody hears of it but the log. Those of one call keep their order;
+/// those of two calls may not.
+///
+/// While the pool has no connection to spare, each call waits for one, as long as the pool lets it.
 ///
 /// Not for [`Message::close_user`] and [`Message::close_session`]: those belong into the transaction that takes the right
 /// away.

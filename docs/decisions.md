@@ -647,3 +647,46 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - Tests and repeats are limited by workspace, for an endpoint is quickly deleted and made anew.
 - The body is stored as it is signed. Every attempt sends the same bytes with the same id.
 - The answer of a receiver is kept only as a short excerpt, for the team that set the endpoint up.
+
+## 48. Live events (2026-12-28)
+
+- `kit-realtime` tells a page that something changed; the page reads it again. Nothing is stored or replayed, so there are no
+  ids to continue from and no table. After a loss the client hears `resync`.
+- The rooms of a client come from the application's `Gate`. A client never names one, so there is nothing to check later.
+- A message goes out with `NOTIFY` in the transaction of the change. One that is too long for a notification travels in
+  several of them, instead of through a table that would need cleaning.
+- A stream whose rights changed ends, and the client connects again. Changing the rooms of an open stream would leave it
+  unclear which events it missed.
+- The rights are checked again by a task of their own, so a slow answer holds up no event. If they cannot be told for ten
+  minutes, the stream ends.
+- A client that does not read keeps its connection, but not its place: a stream that has to end leaves its rooms at once.
+- The order to end the streams of a user or a session is a message like any other, so it belongs into the transaction that
+  takes the right away.
+- The limit of streams for a user holds for each process.
+- It has a handler that the application mounts, and no route of `kit-api`, whose routes answer once and are documented so.
+
+## 49. Webhooks of other services (2026-12-28)
+
+- `kit-webhook-in` stores an event before the service hears 200, and handles it in a job. Whatever the handler writes is in
+  the transaction that marks the event as done.
+- The application says what to do in each state of a subject: store, drop or refuse. The kit does not know the states.
+- The limits are counted in the process, without a query. So they hold for each process and not for all together, but a
+  flood of forged requests costs the database nothing.
+- Names that nobody has are counted for each network before the application is asked, and four at a time are looked for. A
+  name that somebody has, or that was asked for before, does not count: a service sends for all accounts from few addresses.
+- The limit for signatures that do not match never refuses one that does. Otherwise whoever knows an address could shut out
+  its service.
+- The limit for genuine requests is counted after the check, for the same reason. Where a service signs no time, a request
+  that was recorded can use this limit up. Only the service could change that.
+- The ways to sign are a closed list in the kit. A service with another one is an addition here, not a hook for the
+  application, where a mistake would let anybody in.
+- A subject is remembered for ten seconds. After a signature that does not match it is asked for again once it is a second
+  old, so that a new secret counts at once.
+- Events are handled in any order and at the same time. A handler that needs another event first says so and is asked again,
+  for ten minutes at most.
+- An event that is due and whose job is lost is found by a sweep, which moves its time on. A long queue therefore hides
+  nobody.
+- What a subject was is known for ten seconds, so an event can still arrive after its removal. Deleting the events is
+  repeated a little later, instead of a query for each request.
+- The content of an event is deleted when it is done; its id stays for 30 days, to know it again.
+- The content is `json` and not `jsonb`, which refuses a NUL in a text that people can send.

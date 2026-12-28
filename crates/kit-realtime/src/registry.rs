@@ -24,13 +24,29 @@ pub(crate) struct Registry {
 #[derive(Default)]
 struct Rooms {
     rooms: HashMap<Room, HashMap<u64, Arc<Line>>>,
-    /// All streams, by their number.
-    lines: HashMap<u64, Arc<Line>>,
+    /// All streams, by their number, with their rooms.
+    lines: HashMap<u64, (Arc<Line>, Vec<Room>)>,
     /// Numbers for streams and messages.
     count: u64,
     /// How often streams were told to end.
     closings: u64,
     shut: bool,
+}
+
+impl Rooms {
+    /// Takes a stream out of its rooms, if it is still there.
+    fn leave(&mut self, number: u64) -> Option<Arc<Line>> {
+        let (line, rooms) = self.lines.remove(&number)?;
+        for room in rooms {
+            if let Entry::Occupied(mut lines) = self.rooms.entry(room) {
+                lines.get_mut().remove(&number);
+                if lines.get().is_empty() {
+                    lines.remove();
+                }
+            }
+        }
+        Some(line)
+    }
 }
 
 /// Why nobody can join.
@@ -92,12 +108,11 @@ impl Registry {
             let room = state.rooms.entry(room.clone()).or_default();
             room.insert(number, Arc::clone(&line));
         }
-        state.lines.insert(number, Arc::clone(&line));
+        state.lines.insert(number, (Arc::clone(&line), rooms));
         drop(state);
         Ok(Seat {
             registry: Arc::clone(self),
             number,
-            rooms,
             line,
         })
     }
@@ -116,9 +131,11 @@ impl Registry {
             Arrived::Close(room) => {
                 state.closings += 1;
                 let lines = state.rooms.get(&room).into_iter();
-                lines
-                    .flat_map(HashMap::values)
-                    .for_each(|line| line.close(None));
+                let numbers: Vec<u64> = lines.flat_map(HashMap::keys).copied().collect();
+                // Out at once: a client that does not read may keep its connection for long.
+                for line in numbers.into_iter().filter_map(|number| state.leave(number)) {
+                    line.close(None);
+                }
             }
         }
     }
@@ -127,7 +144,7 @@ impl Registry {
     pub(crate) fn missed(&self) {
         let now = Instant::now();
         let state = self.rooms();
-        for line in state.lines.values() {
+        for (line, _) in state.lines.values() {
             line.resync(now + spread(SPREAD));
         }
         drop(state);
@@ -138,30 +155,31 @@ impl Registry {
     pub(crate) fn shut(&self) {
         let mut state = self.rooms();
         state.shut = true;
-        state.lines.values().for_each(|line| line.close(None));
+        state.rooms.clear();
+        for (_, (line, _)) in state.lines.drain() {
+            line.close(None);
+        }
     }
 }
 
-/// A place in the rooms, given back when the stream is dropped.
+/// A place in the rooms, given back when the stream ends or is dropped.
 pub(crate) struct Seat {
     registry: Arc<Registry>,
     number: u64,
-    rooms: Vec<Room>,
     pub(crate) line: Arc<Line>,
+}
+
+impl Seat {
+    /// Leaves the rooms and ends the stream, with a last frame if there is one.
+    pub(crate) fn end(&self, farewell: Option<Bytes>) {
+        self.registry.rooms().leave(self.number);
+        self.line.close(farewell);
+    }
 }
 
 impl Drop for Seat {
     fn drop(&mut self) {
-        let mut state = self.registry.rooms();
-        state.lines.remove(&self.number);
-        for room in self.rooms.drain(..) {
-            if let Entry::Occupied(mut lines) = state.rooms.entry(room) {
-                lines.get_mut().remove(&self.number);
-                if lines.get().is_empty() {
-                    lines.remove();
-                }
-            }
-        }
+        self.registry.rooms().leave(self.number);
     }
 }
 

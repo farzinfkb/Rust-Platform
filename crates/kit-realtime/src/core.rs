@@ -51,6 +51,7 @@ impl Room {
 
 /// Who holds a stream open, and which rooms they may hear.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Member {
     /// The signed-in user.
     pub user: Uuid,
@@ -155,7 +156,7 @@ impl Message {
         let data = serde_json::to_string(data).map_err(MessageError::Data)?;
         let mut message = Self::with_head(&head);
         message.text.push('\n');
-        message.text.push_str(&data);
+        message.text.push_str(&one_line(data));
         if message.text.len() > MAX_MESSAGE {
             return Err(MessageError::TooLong);
         }
@@ -195,8 +196,18 @@ impl Message {
     }
 }
 
+/// JSON without line breaks. Those of a text are escaped, so the ones that are left stand between its parts. They come from
+/// raw JSON that a type passes on as it is, and would end the event or start another.
+fn one_line(json: String) -> String {
+    if json.contains(['\n', '\r']) {
+        json.replace(['\n', '\r'], " ")
+    } else {
+        json
+    }
+}
+
 /// A message that arrived.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Arrived {
     /// For all streams in `rooms`: the text to write to each.
@@ -208,6 +219,21 @@ pub enum Arrived {
     },
     /// All streams in this room end.
     Close(Room),
+}
+
+/// Shows no data: it may be personal.
+impl fmt::Debug for Arrived {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Event { rooms, frame } => {
+                let event = frame.lines().next().unwrap_or_default();
+                let mut shown = f.debug_struct("Event");
+                shown.field("rooms", rooms).field("event", &event);
+                shown.finish_non_exhaustive()
+            }
+            Self::Close(room) => f.debug_tuple("Close").field(room).finish(),
+        }
+    }
 }
 
 /// Puts the parts of messages together again. Postgres delivers what one transaction announced in order and with nothing
@@ -375,6 +401,20 @@ mod tests {
             shown.contains("note") && !shown.contains("private"),
             "{shown}"
         );
+        let shown = format!("{:?}", arrive(&message));
+        assert!(
+            shown.contains("note") && !shown.contains("private"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn data_stays_on_one_line() {
+        assert_eq!(
+            one_line("{\r\n\"a\": \"\\n\"}".into()),
+            "{  \"a\": \"\\n\"}"
+        );
+        assert_eq!(one_line("{}".into()), "{}");
     }
 
     #[test]

@@ -13,7 +13,7 @@ use crate::{Db, Redacted};
 /// without a word (failover, power loss, a firewall that forgets idle flows) never reports an error to somebody who only
 /// reads.
 const CHECK_AFTER: Duration = Duration::from_secs(60);
-/// How long the server may take to answer that.
+/// How long the server may take to answer that, and the `LISTEN` before.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pause before a new connection; doubled after each further failure, up to [`RETRY_MAX`].
 const RETRY: Duration = Duration::from_secs(1);
@@ -140,7 +140,11 @@ async fn connect(pool: &sqlx::PgPool, channel: &str) -> Result<PgListener, sqlx:
     // [`Listener::run`] replaces a lost connection itself. sqlx would do it inside the wait, where the
     // time limit can cut it off and nobody learns that notifications were lost.
     listener.eager_reconnect(false);
-    listener.listen(channel).await?;
+    // Here nobody else notices when the server stops to answer.
+    match tokio::time::timeout(CHECK_TIMEOUT, listener.listen(channel)).await {
+        Ok(done) => done?,
+        Err(_) => return Err(sqlx::Error::Io(std::io::ErrorKind::TimedOut.into())),
+    }
     Ok(listener)
 }
 
@@ -158,6 +162,8 @@ mod tests {
         Silent,
         /// Open connections are cut, new ones wait.
         Held,
+        /// Every connection is cut.
+        Away,
     }
 
     /// Forwards to Postgres.
@@ -170,7 +176,10 @@ mod tests {
                 let (mut client, _) = front.accept().await.unwrap();
                 let (host, mut seen) = (host.clone(), seen.clone());
                 tokio::spawn(async move {
-                    seen.wait_for(|n| *n != Net::Held).await.unwrap();
+                    let now = *seen.wait_for(|n| *n != Net::Held).await.unwrap();
+                    if now == Net::Away {
+                        return;
+                    }
                     let mut server = tokio::net::TcpStream::connect((host.as_str(), port))
                         .await
                         .unwrap();
@@ -229,7 +238,7 @@ mod tests {
             .connect_with(direct.host("127.0.0.1").port(port))
             .await
             .unwrap();
-        let (after, answer) = (Duration::from_millis(200), Duration::from_millis(300));
+        let (after, answer) = (Duration::from_millis(200), Duration::from_secs(3));
         let (mut heard, task) = listening(Db::from_pool(pool.clone()), after, answer).await;
         // Quiet but alive: several checks pass and nothing is said.
         tokio::time::sleep(Duration::from_millis(900)).await;
@@ -238,7 +247,7 @@ mod tests {
         assert_eq!(next(&mut heard).await, "one");
 
         net.send(Net::Silent).unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
         net.send(Net::Up).unwrap();
         assert_eq!(next(&mut heard).await, "reconnected");
         announce(&t, "two").await;
@@ -274,28 +283,16 @@ mod tests {
     async fn a_database_that_is_away_at_the_start_is_found_later() {
         let t = TestDb::new(&[]).await;
         let direct = (*t.db().pool().connect_options()).clone();
-        let away = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = away.local_addr().unwrap().port();
-        drop(away);
-        let pool = PgPoolOptions::new()
-            .acquire_timeout(Duration::from_secs(1))
-            .connect_lazy_with(direct.clone().host("127.0.0.1").port(port));
+        let (port, net) = proxy(direct.get_host().to_owned(), direct.get_port()).await;
+        net.send(Net::Away).unwrap();
+        let pool = PgPoolOptions::new().connect_lazy_with(direct.host("127.0.0.1").port(port));
         let wait = Duration::from_secs(5);
         let (mut heard, task) = listening(Db::from_pool(pool), wait, wait).await;
-        let front = tokio::net::TcpListener::bind(("127.0.0.1", port))
-            .await
-            .unwrap();
-        let (host, real) = (direct.get_host().to_owned(), direct.get_port());
-        let forward = tokio::spawn(async move {
-            let (mut client, _) = front.accept().await.unwrap();
-            let server = tokio::net::TcpStream::connect((host.as_str(), real)).await;
-            let _ = tokio::io::copy_bidirectional(&mut client, &mut server.unwrap()).await;
-        });
+        net.send(Net::Up).unwrap();
         assert_eq!(next(&mut heard).await, "reconnected");
         announce(&t, "one").await;
         assert_eq!(next(&mut heard).await, "one");
         task.abort();
-        forward.abort();
         t.cleanup().await;
     }
 }

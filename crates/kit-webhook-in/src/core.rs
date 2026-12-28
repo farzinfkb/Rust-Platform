@@ -44,7 +44,8 @@ pub enum Verify {
     /// A header has the hex HMAC-SHA256 of the body, in most services after a prefix such as `sha256=`.
     ///
     /// There is no time in it, so whoever has seen a request can send it again. The id of the event stops that for as long
-    /// as it is remembered: [`KEEP_DAYS`](crate::KEEP_DAYS).
+    /// as it is remembered: [`KEEP_DAYS`](crate::KEEP_DAYS). It still counts among the genuine requests of the subject, and may
+    /// use up their [limit](crate::Limits::genuine).
     BodyHmac {
         /// The header, in lower case.
         header: &'static str,

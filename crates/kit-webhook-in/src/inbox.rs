@@ -15,7 +15,7 @@ use serde_json::Value;
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool};
 
-use crate::store::process_job;
+use crate::store::{lost_job, new_job};
 
 /// The kind of the job that handles one event.
 pub const PROCESS_JOB: &str = "webhook_in.process";
@@ -34,6 +34,9 @@ pub const MAX_PAGE: u32 = 100;
 
 /// The pause after the first failure. It doubles with each.
 const FIRST_PAUSE: Duration = Duration::from_secs(3);
+
+/// The shortest and the longest pause a handler can ask for.
+const LATER: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(24 * 60 * 60)];
 
 /// Longest text of an error that is kept, in characters.
 const MAX_ERROR: usize = 500;
@@ -73,14 +76,15 @@ impl fmt::Debug for RawEvent {
 
 /// What a handler did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Handled {
     /// The event is done with, also when there was nothing to do. Its content is deleted.
     Done,
     /// Something it needs is not there yet, such as a message it is about. It comes again soon, for up to
     /// [`UNREADY_FOR`]; then it has failed.
     NotReady,
-    /// Not now, for instance while the workspace is suspended. It comes again after this time, as often as it takes, until
-    /// it is forgotten after [`KEEP_DAYS`].
+    /// Not now, for instance while the workspace is suspended. It comes again after this time, at least a second and at most a
+    /// day, as often as it takes, until it is forgotten after [`KEEP_DAYS`].
     Later(Duration),
 }
 
@@ -94,6 +98,9 @@ pub trait Handler: Send + Sync {
     /// of your own with `conn`.
     ///
     /// Events of a subject are handled at the same time and in any order.
+    ///
+    /// `conn` has the rights of the worker's pool and no workspace set, as in any job. Give each statement the
+    /// [scope](RawEvent::scope) of the event.
     ///
     /// # Errors
     ///
@@ -179,22 +186,28 @@ impl Inbox {
         })
     }
 
-    /// Enqueues jobs for events that are due and have none, because a process died. Returns how many were new. A source for a
-    /// `kit_jobs::DueSweep`, every 30 seconds.
+    /// Enqueues jobs for events that are due for a minute and have none, because a process died. Takes at most `limit` and
+    /// returns how many it took, also those whose job is only late. A source for a `kit_jobs::DueSweep`, every 30 seconds.
     ///
     /// # Errors
     ///
     /// A database error.
     pub async fn sweep_due(&self, pool: &PgPool, limit: i64) -> Result<u64, sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        // Their time moves on, or those whose jobs are late would keep the others from being seen.
         let due: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM webhook_in.events WHERE state = 'waiting' AND next_at <= now() - interval '1 minute'
-              ORDER BY next_at LIMIT $1",
+            "UPDATE webhook_in.events SET next_at = now() + interval '1 minute' WHERE id = ANY (ARRAY(
+                 SELECT id FROM webhook_in.events WHERE state = 'waiting' AND next_at <= now() - interval '1 minute'
+                  ORDER BY next_at LIMIT $1 FOR UPDATE SKIP LOCKED))
+              RETURNING id",
         )
         .bind(limit)
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await?;
-        let jobs: Vec<Job> = due.into_iter().map(process_job).collect();
-        enqueue_many(pool, &jobs).await
+        let jobs: Vec<Job> = due.iter().copied().map(lost_job).collect();
+        enqueue_many(&mut *tx, &jobs).await?;
+        tx.commit().await?;
+        Ok(due.len() as u64)
     }
 
     /// Deletes at most `limit` events that are older than [`KEEP_DAYS`]. Returns how many there were. A source for a
@@ -265,7 +278,7 @@ impl Inbox {
         if found.rows_affected() == 0 {
             return Ok(false);
         }
-        enqueue(conn, process_job(event)).await?;
+        enqueue(conn, new_job(event)).await?;
         Ok(true)
     }
 
@@ -294,6 +307,9 @@ impl Inbox {
     /// Deletes at most `limit` events of a subject, for when its connection is removed. Returns how many there were: call it
     /// until there are none.
     ///
+    /// Each process may store events for ten seconds more, by what the [`Source`](crate::Source) said before. So first have it
+    /// say that nobody has the name, and delete again later, for instance with a job after a minute.
+    ///
     /// # Errors
     ///
     /// A database error.
@@ -308,7 +324,7 @@ impl Inbox {
         let gone = sqlx::query(
             "DELETE FROM webhook_in.events WHERE id = ANY (ARRAY(
                  SELECT id FROM webhook_in.events WHERE scope_id = $1 AND provider = $2 AND subject = $3
-                  LIMIT $4 FOR UPDATE))",
+                  ORDER BY external_id LIMIT $4 FOR UPDATE))",
         )
         .bind(scope.as_uuid())
         .bind(provider)
@@ -320,7 +336,7 @@ impl Inbox {
     }
 
     /// Deletes at most `limit` events of a workspace that is deleted. Returns how many there were: call it until there are
-    /// none.
+    /// none, and again later as for [`delete_subject`](Self::delete_subject).
     ///
     /// # Errors
     ///
@@ -333,7 +349,8 @@ impl Inbox {
     ) -> Result<u64, sqlx::Error> {
         let gone = sqlx::query(
             "DELETE FROM webhook_in.events WHERE id = ANY (ARRAY(
-                 SELECT id FROM webhook_in.events WHERE scope_id = $1 LIMIT $2 FOR UPDATE))",
+                 SELECT id FROM webhook_in.events WHERE scope_id = $1
+                  ORDER BY provider, subject, external_id LIMIT $2 FOR UPDATE))",
         )
         .bind(scope.as_uuid())
         .bind(limit)
@@ -363,8 +380,11 @@ impl Inbox {
             Ok(Handled::Done) => Ok(None),
             Ok(Handled::NotReady) => unready(pool, id).await,
             Ok(Handled::Later(after)) => {
+                let [least, most] = LATER;
+                let after = after.clamp(least, most);
                 sqlx::query(
-                    "UPDATE webhook_in.events SET attempts = attempts - 1, next_at = now() + make_interval(secs => $2)
+                    "UPDATE webhook_in.events
+                        SET attempts = attempts - 1, unready_since = NULL, next_at = now() + make_interval(secs => $2)
                       WHERE id = $1 AND state = 'waiting' AND attempts > 0",
                 )
                 .bind(id)
@@ -379,7 +399,16 @@ impl Inbox {
             }
             Err(error) => {
                 let pause = FIRST_PAUSE * 2_u32.pow(attempt - 1);
-                put_off(pool, id, pause, &error).await?;
+                sqlx::query(
+                    "UPDATE webhook_in.events
+                        SET next_at = now() + make_interval(secs => $2), unready_since = NULL, error = $3
+                      WHERE id = $1 AND state = 'waiting'",
+                )
+                .bind(id)
+                .bind(pause.as_secs_f64())
+                .bind(short(&error))
+                .execute(pool)
+                .await?;
                 Ok(Some(pause))
             }
         }
@@ -449,21 +478,15 @@ async fn unready(pool: &PgPool, id: Uuid) -> Result<Option<Duration>, sqlx::Erro
     }
     // Soon at first, then less and less often.
     let pause = Duration::from_secs_f64((waited / 2.0).clamp(3.0, 60.0));
-    put_off(pool, id, pause, "not_ready").await?;
-    Ok(Some(pause))
-}
-
-async fn put_off(pool: &PgPool, id: Uuid, pause: Duration, error: &str) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE webhook_in.events SET next_at = now() + make_interval(secs => $2), error = $3
+        "UPDATE webhook_in.events SET next_at = now() + make_interval(secs => $2), error = 'not_ready'
           WHERE id = $1 AND state = 'waiting'",
     )
     .bind(id)
     .bind(pause.as_secs_f64())
-    .bind(short(error))
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(Some(pause))
 }
 
 async fn fail(pool: &PgPool, id: Uuid, error: &str) -> Result<(), sqlx::Error> {

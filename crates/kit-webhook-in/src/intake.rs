@@ -12,9 +12,10 @@ use kit_tenant::ScopeId;
 use ports::PortError;
 use serde_json::Value;
 use sqlx::PgPool;
+use tokio::sync::Semaphore;
 
 use crate::core::Verify;
-use crate::front::{Counts, Known, Seen, Wait};
+use crate::front::{Counts, Known, Turns, Wait};
 use crate::store::{Accepted, store};
 
 /// How long what the application said about a subject is used without asking again.
@@ -23,6 +24,11 @@ const FRESH: Duration = Duration::from_secs(10);
 const DOUBTED: Duration = Duration::from_secs(1);
 /// The same for a name that nobody has.
 const NOBODY: Duration = Duration::from_secs(30);
+/// How long an answer of the application may take, with the wait for the ones before.
+const ASKING: Duration = Duration::from_secs(10);
+/// How many names that were not found before are asked for at the same time, so that invented ones leave the database to
+/// others.
+const STRANGERS: usize = 4;
 /// Longest name of a subject, in bytes.
 const MAX_SUBJECT: usize = 200;
 /// Longest id and kind of an event, in bytes.
@@ -32,6 +38,7 @@ const MAX_EVENTS: usize = 1_000;
 
 /// Whom webhooks of one service are for: a bot, a connected account.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Subject {
     /// The workspace that has it.
     pub scope: ScopeId,
@@ -41,8 +48,21 @@ pub struct Subject {
     pub then: Then,
 }
 
+impl Subject {
+    /// One whose requests are signed so.
+    #[must_use]
+    pub fn new(scope: ScopeId, verify: Verify, then: Then) -> Self {
+        Self {
+            scope,
+            verify,
+            then,
+        }
+    }
+}
+
 /// What happens to a genuine request, by the state its subject is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Then {
     /// Its events are stored and handled.
     Store,
@@ -83,11 +103,12 @@ pub struct Malformed;
 #[async_trait]
 pub trait Source: Send + Sync {
     /// Whom the name in the address belongs to; `None` when nobody has it, or not any more. The answer is used for ten
-    /// seconds, so a pause or a new secret can take that long; after a signature that does not match, a second.
+    /// seconds, so a pause or a new secret can take that long; after a signature that does not match, a second. That nobody
+    /// has a name is used for half a minute.
     ///
     /// # Errors
     ///
-    /// When it cannot be told. The service hears 500 and sends the event again.
+    /// When it cannot be told, or not within ten seconds. The service hears 500 and sends the event again.
     async fn subject(&self, name: &str) -> Result<Option<Subject>, PortError>;
 
     /// The events in the body of a genuine request. None is a good answer too, for a body that only says hello.
@@ -105,7 +126,8 @@ pub struct Limits {
     /// Requests with a signature that does not match, from one network for one subject. Beyond it they are refused as before,
     /// but the application is not asked whether the secret has changed. 60 by default.
     pub forged: u32,
-    /// Names that nobody has, from one network. Beyond it only names that were found before are looked for. 60 by default.
+    /// Different names that nobody has, from one network. Beyond it only names that it asked for before are looked for. 60 by
+    /// default.
     pub unknown: u32,
     /// Genuine requests for one subject. 600 by default.
     pub genuine: u32,
@@ -213,6 +235,8 @@ struct Shared {
     source: Arc<dyn Source>,
     limits: Limits,
     subjects: Known<Subject>,
+    asking: Turns,
+    strangers: Semaphore,
     forged: Counts,
     unknown: Counts,
     genuine: Counts,
@@ -243,6 +267,8 @@ impl Intake {
                 source,
                 limits,
                 subjects: Known::default(),
+                asking: Turns::default(),
+                strangers: Semaphore::new(STRANGERS),
                 forged: Counts::default(),
                 unknown: Counts::default(),
                 genuine: Counts::default(),
@@ -253,7 +279,7 @@ impl Intake {
     /// Checks a request and stores its events. When this returns, they are safe and the service can hear 200.
     ///
     /// `name` is the one in the address, `client` the address the request comes from, and `body` what was sent, byte for byte:
-    /// a body that was parsed and written again has another signature.
+    /// a body that was parsed and written again has another signature. Those whose address is not known share one limit.
     ///
     /// # Errors
     ///
@@ -327,29 +353,57 @@ impl Shared {
         client: &str,
         fresh: Duration,
     ) -> Result<Arc<Subject>, IntakeError> {
-        let now = Instant::now();
+        if let Some(answer) = self.remembered(name, fresh) {
+            return answer;
+        }
+        let turn = self.asking.of(name);
+        let answer = async {
+            let _turn = turn.come().await;
+            // Whoever had the turn before may have the answer.
+            match self.remembered(name, fresh) {
+                Some(answer) => answer,
+                None => self.ask(name, client).await,
+            }
+        };
+        let answer = tokio::time::timeout(ASKING, answer).await;
+        answer.unwrap_or_else(|_| Err(IntakeError::Source(PortError("no answer in time".into()))))
+    }
+
+    fn remembered(&self, name: &str, fresh: Duration) -> Option<Result<Arc<Subject>, IntakeError>> {
+        let seen = self.subjects.get(name)?;
+        let age = seen.at.elapsed();
+        match seen.found {
+            Some(found) => (age < fresh).then_some(Ok(found)),
+            None => (age < NOBODY).then_some(Err(IntakeError::NotFound)),
+        }
+    }
+
+    /// Asks the application. Only one at a time does so for a name.
+    async fn ask(&self, name: &str, client: &str) -> Result<Arc<Subject>, IntakeError> {
         let seen = self.subjects.get(name);
-        let young = |seen: &Seen<Subject>, limit| now.saturating_duration_since(seen.at) < limit;
-        match &seen {
-            Some(Seen {
-                found: Some(found), ..
-            }) if seen.as_ref().is_some_and(|seen| young(seen, fresh)) => {
-                return Ok(Arc::clone(found));
+        let limit = self.limits.unknown;
+        let (mut place, mut hit) = (None, None);
+        if seen.as_ref().is_none_or(|seen| seen.found.is_none()) {
+            if seen.is_none() {
+                self.unknown.full(client, limit, Instant::now())?;
             }
-            Some(seen @ Seen { found: None, .. }) if young(seen, NOBODY) => {
-                return Err(IntakeError::NotFound);
+            // Never closed, so this always waits for its place.
+            place = self.strangers.acquire().await.ok();
+            // Counted before the answer: those who ask at the same time must not all find room. A name that is asked for
+            // again, such as that of a removed account, counts once.
+            if seen.is_none() {
+                hit = Some(self.unknown.reserve(client, limit, Instant::now())?);
             }
-            _ => {}
         }
-        if seen.is_none_or(|seen| seen.found.is_none()) {
-            self.unknown.full(client, self.limits.unknown, now)?;
-        }
+        let now = Instant::now();
         let found = self.source.subject(name).await;
         let found = found.map_err(IntakeError::Source)?.map(Arc::new);
+        drop(place);
         self.subjects.put(name, found.clone(), now);
         found.ok_or_else(|| {
-            // The answer is the same, also for the last one that is counted.
-            let _ = self.unknown.hit(client, self.limits.unknown, now);
+            if let Some(hit) = hit {
+                hit.keep();
+            }
             IntakeError::NotFound
         })
     }

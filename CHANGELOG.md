@@ -69,6 +69,29 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 - It has methods and no routes, and works for the deletion and export of accounts through `AccountDataPort`.
 - Its `core` module builds for wasm32.
 
+**New crate `kit-realtime`:**
+
+- Live events for the pages of an application, as server-sent events. A message is sent in the transaction of the change and
+  reaches the streams of every process.
+- The application's `Gate` says who a client is and which rooms they hear. It is asked again while a stream is open, and the
+  streams of a user or a session can be ended at once.
+- A client that lost events is told so with `resync`.
+- Its `core` module builds for wasm32.
+
+**New crate `kit-webhook-in`:**
+
+- Takes in the webhooks of other services: signed by an HMAC of the body, by a signature with a time, as Standard Webhooks,
+  or with a secret token.
+- An event is stored once, by the id its service gave it, before the service hears 200. A job hands it to the application's
+  `Handler` in the transaction that marks it as done.
+- Failures are tried again, up to eight times. An event can wait for something that is not there yet, or for a workspace that
+  is suspended. Those that failed are listed, and can be tried again or dismissed.
+- Its `core` module builds for wasm32.
+
+**New in `kit-crypto`:** `webhook::sign_body` and `webhook::verify_body`, a hex HMAC of the body alone.
+
+**New in `kit-db`:** `listen::Listener`, which hears `NOTIFY` and notices a lost connection.
+
 **New in `kit-egress`:** `GuardRequest::start_of_body`, for whoever needs the status and at most a sample of the body. One
 that is too long, slow or broken is cut there instead of an error, two seconds after the headers at the latest.
 

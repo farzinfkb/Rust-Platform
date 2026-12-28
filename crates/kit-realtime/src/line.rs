@@ -13,11 +13,15 @@ use crate::core::{RESYNC, frame};
 pub(crate) struct Line {
     state: Mutex<State>,
     wake: Notify,
+    /// For the one who waits for the end.
+    ended: Notify,
     /// The most frames that wait.
     max: usize,
 }
 
 struct State {
+    /// Written before anything else, whatever is lost.
+    first: Option<Bytes>,
     queue: VecDeque<Bytes>,
     /// The number of the last message, so that one for two rooms of this stream is queued once.
     last: u64,
@@ -39,13 +43,15 @@ impl Line {
     pub(crate) fn new(first: Bytes, max: usize) -> Self {
         Line {
             state: Mutex::new(State {
-                queue: VecDeque::from([first]),
+                first: Some(first),
+                queue: VecDeque::new(),
                 last: 0,
                 resync: None,
                 closed: false,
                 farewell: None,
             }),
             wake: Notify::new(),
+            ended: Notify::new(),
             max: max.max(1),
         }
     }
@@ -89,12 +95,21 @@ impl Line {
         }
         drop(state);
         self.wake.notify_one();
+        self.ended.notify_one();
+    }
+
+    /// Completes when the stream was told to end. For one caller.
+    pub(crate) async fn ended(&self) {
+        self.ended.notified().await;
     }
 
     fn take(&self) -> Next {
         let mut state = self.state();
         if state.closed {
             return state.farewell.take().map_or(Next::End, Next::Frame);
+        }
+        if let Some(first) = state.first.take() {
+            return Next::Frame(first);
         }
         match state.resync {
             Some(at) if at <= Instant::now() => {

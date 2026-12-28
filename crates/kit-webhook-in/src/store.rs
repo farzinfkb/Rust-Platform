@@ -19,11 +19,23 @@ pub struct Accepted {
     pub known: usize,
 }
 
-/// The job that handles an event.
-pub(crate) fn process_job(event: Uuid) -> Job {
-    Job::new(PROCESS_JOB, event.to_string().into())
-        .queue(QUEUE)
-        .dedupe_while_active(format!("{PROCESS_JOB}:{event}"))
+fn key(event: Uuid) -> String {
+    format!("{PROCESS_JOB}:{event}")
+}
+
+fn job(event: Uuid) -> Job {
+    Job::new(PROCESS_JOB, event.to_string().into()).queue(QUEUE)
+}
+
+/// The job that handles an event which has just become due. The one that had it fail may not have ended yet; then it runs
+/// once more.
+pub(crate) fn new_job(event: Uuid) -> Job {
+    job(event).coalesce(key(event))
+}
+
+/// The same for an event that is due for long: none if it has a job, which is only late.
+pub(crate) fn lost_job(event: Uuid) -> Job {
+    job(event).dedupe_while_active(key(event))
 }
 
 /// Stores the events that are new and enqueues their jobs. One that had failed is tried again: that is why the service
@@ -82,7 +94,7 @@ pub(crate) async fn store(
         .await?;
         due.extend(again);
     }
-    let jobs: Vec<Job> = due.into_iter().map(process_job).collect();
+    let jobs: Vec<Job> = due.into_iter().map(new_job).collect();
     enqueue_many(&mut *tx, &jobs).await?;
     tx.commit().await?;
     Ok(Accepted {
