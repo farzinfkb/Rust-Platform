@@ -100,10 +100,8 @@ impl FakeScript {
 
     /// `post` as it is after a change. Set [`Post::edited_at`].
     pub fn edited(&mut self, post: Post) {
-        let position = self.position(post.channel);
-        let at = post.edited_at.map_or(0, |at| at.timestamp());
-        position.edits_until = position.edits_until.max(at);
-        let position = *position;
+        // The position stays, as for a real edit that was pushed.
+        let position = *self.position(post.channel);
         self.tell(Ok(FeedEvent::Edited { post, position }));
     }
 

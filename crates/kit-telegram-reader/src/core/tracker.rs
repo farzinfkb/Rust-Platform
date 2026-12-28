@@ -99,12 +99,13 @@ impl Tracker {
         }
     }
 
-    /// Whether `post`, which was told before, has changed since.
-    fn changed(&self, post: &Post, position: Position) -> bool {
+    /// Whether `post`, which was told before, has changed since. One that is not remembered has if it was
+    /// edited at `since` or later.
+    fn changed(&self, post: &Post, since: i64) -> bool {
         let now = Seen::of(post);
         match self.recent.get(&post.message_id) {
             Some(seen) => now.edited >= seen.edited && now != *seen,
-            None => post.edited_at.is_some() && now.edited >= position.edits_until,
+            None => post.edited_at.is_some() && now.edited >= since,
         }
     }
 
@@ -122,7 +123,8 @@ impl Tracker {
             self.remember(&post);
             return Live::Tell(Box::new(FeedEvent::Post { post, position }));
         }
-        if !self.changed(&post, position) {
+        // A push can wait while a look moves the position past it, and an old post is in no look.
+        if !self.changed(&post, i64::MIN) {
             return Live::Nothing;
         }
         // The position stays: an earlier edit may have been missed, and the next look finds it.
@@ -178,7 +180,7 @@ impl Tracker {
                 position.message_id = post.message_id;
                 self.remember(&post);
                 events.push(FeedEvent::Post { post, position });
-            } else if self.changed(&post, position) {
+            } else if self.changed(&post, position.edits_until) {
                 edits.push(post);
             } else if !self.recent.contains_key(&post.message_id) {
                 self.remember(&post);
@@ -381,6 +383,15 @@ mod tests {
         let h = history(vec![edit(1, "earlier", 3_500), edit(2, "later", 4_000)]);
         let again = tracker(Some((stored.message_id, stored.edits_until))).look(h);
         assert_eq!(short(&again), ["e1 @2/3500", "e2 @2/4000"]);
+    }
+
+    #[test]
+    fn a_pushed_edit_of_an_old_post_is_told_whatever_was_told_since() {
+        let mut t = tracker(Some((500, 3_000)));
+        assert!(!t.look(history(vec![edit(499, "x", 4_000)])).is_empty());
+        assert_eq!(t.position().unwrap().edits_until, 4_000);
+        assert_eq!(told(t.live(edit(5, "old", 3_900))), ["e5 @500/4000"]);
+        assert_eq!(t.live(edit(5, "old", 3_900)), Live::Nothing);
     }
 
     #[test]

@@ -123,7 +123,8 @@ pub(crate) fn signed_out(error: &InvocationError) -> bool {
 pub(crate) fn rate_limit(error: &InvocationError) -> Option<std::time::Duration> {
     match error {
         InvocationError::Rpc(e) if e.code == 420 => {
-            Some(std::time::Duration::from_secs(e.value.unwrap_or(60).into()))
+            // Without a time it is another refusal, such as that of a frozen account.
+            Some(std::time::Duration::from_secs(e.value?.into()))
         }
         _ => None,
     }
@@ -136,7 +137,19 @@ pub(crate) fn unavailable(error: &InvocationError) -> bool {
         .any(|name| error.is(name))
 }
 
-/// What the feed does about `error`.
+/// What the feed does about `error`, which came for the history of one channel.
+pub(crate) fn history_error(error: &InvocationError) -> SourceError {
+    match source_error(error) {
+        // An answer that is no answer, but others may get one.
+        SourceError::Retry(LostReason::Refused, _) => SourceError::Trouble,
+        SourceError::Retry(..) if matches!(error, InvocationError::Deserialize(_)) => {
+            SourceError::Trouble
+        }
+        other => other,
+    }
+}
+
+/// What the feed does about `error`, which can come for any call.
 pub(crate) fn source_error(error: &InvocationError) -> SourceError {
     if signed_out(error) {
         SourceError::SignedOut

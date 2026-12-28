@@ -1,6 +1,7 @@
 use grammers_client::sender::RpcError;
 
 use super::*;
+use crate::ReaderError;
 use std::time::Duration;
 
 /// A message as Telegram writes it, read back by the library.
@@ -136,10 +137,45 @@ fn errors_say_what_to_do() {
         (rpc(400, "CHANNEL_PRIVATE", None), SourceError::Unavailable),
         (rpc(500, "INTERNAL", None), retry(LostReason::Refused, None)),
         (
+            rpc(420, "FROZEN_METHOD_INVALID", None),
+            retry(LostReason::Refused, None),
+        ),
+        (
             InvocationError::Dropped("closed"),
             retry(LostReason::Connection, None),
         ),
     ] {
         assert_eq!(source_error(&error), expected, "{error}");
     }
+}
+
+#[test]
+fn an_error_for_one_channel_is_not_one_for_all() {
+    let of = |error| history_error(&error);
+    assert_eq!(of(rpc(500, "INTERNAL", None)), SourceError::Trouble);
+    assert_eq!(
+        of(rpc(400, "CHANNEL_PRIVATE", None)),
+        SourceError::Unavailable
+    );
+    assert_eq!(
+        of(rpc(401, "SESSION_REVOKED", None)),
+        SourceError::SignedOut
+    );
+    let flood = SourceError::Retry(LostReason::RateLimited, Some(Duration::from_secs(5)));
+    assert_eq!(of(rpc(420, "FLOOD_WAIT", Some(5))), flood);
+    let gone = SourceError::Retry(LostReason::Connection, None);
+    assert_eq!(of(InvocationError::Dropped("closed")), gone);
+}
+
+#[test]
+fn a_sign_in_error_says_what_to_correct() {
+    let of = |code, name| ReaderError::from(rpc(code, name, None));
+    assert_eq!(of(400, "PHONE_NUMBER_INVALID"), ReaderError::InvalidPhone);
+    assert_eq!(of(400, "PHONE_NUMBER_UNOCCUPIED"), ReaderError::NoAccount);
+    let banned = "PHONE_NUMBER_BANNED";
+    assert_eq!(of(400, banned), ReaderError::Refused(banned.to_owned()));
+    assert_eq!(of(400, "PHONE_CODE_EXPIRED"), ReaderError::ExpiredCode);
+    assert_eq!(of(400, "PHONE_CODE_INVALID"), ReaderError::WrongCode);
+    assert_eq!(of(400, "PASSWORD_HASH_INVALID"), ReaderError::WrongPassword);
+    assert_eq!(of(401, "AUTH_KEY_UNREGISTERED"), ReaderError::SignedOut);
 }

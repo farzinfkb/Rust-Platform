@@ -1,29 +1,28 @@
 use std::{
     collections::VecDeque,
     fmt,
-    num::NonZeroUsize,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
 use async_trait::async_trait;
 use grammers_client::{
-    Client, InvocationError, SenderPool, SignInError,
-    client::{LoginToken, PasswordToken},
+    Client, InvocationError, SignInError,
+    client::PasswordToken,
     peer::Peer,
-    sender::{AutoSleep, ConnectionParams},
-    session::{Session, storages::MemorySession, updates::UpdatesLike},
+    session::{Session, updates::UpdatesLike},
     tl,
 };
 use kit_egress::Secret;
 use tokio::{
     sync::{OwnedMutexGuard, mpsc},
     task::AbortHandle,
-    time::timeout,
+    time::Instant,
 };
 
 use crate::{
     SavedSession,
+    connection::{Connection, Pool},
     core::{Channel, Entry, Position, WINDOW},
     feed::{self, Feed, FeedOptions, Pushed, Source, SourceError},
     wire,
@@ -35,16 +34,17 @@ const CALL: Duration = Duration::from_secs(30);
 const LIST: Duration = Duration::from_secs(120);
 /// Chats of the account that are looked through for channels.
 const CHATS: usize = 1_000;
-/// Pushes that wait for the feed. What does not fit is found in the history.
-const PUSHES: NonZeroUsize = NonZeroUsize::new(1_000).unwrap();
+/// How often Telegram is asked again for pushes. The word that a connection was closed can get lost when too
+/// many pushes wait.
+const SUBSCRIBE: Duration = Duration::from_secs(600);
 
 /// What an application needs to connect. `Debug` shows no secret.
 #[derive(Debug, Clone)]
 pub struct ReaderConfig {
-    api_id: i32,
+    pub(crate) api_id: i32,
     api_hash: Secret,
-    device: String,
-    version: String,
+    pub(crate) device: String,
+    pub(crate) version: String,
 }
 
 impl ReaderConfig {
@@ -116,7 +116,8 @@ impl From<InvocationError> for ReaderError {
             return Self::NoChannel;
         }
         match error {
-            InvocationError::Rpc(e) if e.is("PHONE_NUMBER_*") => Self::InvalidPhone,
+            InvocationError::Rpc(e) if e.is("PHONE_NUMBER_INVALID") => Self::InvalidPhone,
+            InvocationError::Rpc(e) if e.is("PHONE_NUMBER_UNOCCUPIED") => Self::NoAccount,
             InvocationError::Rpc(e) if e.is("PHONE_CODE_EXPIRED") => Self::ExpiredCode,
             InvocationError::Rpc(e) if e.is("PHONE_CODE_*") => Self::WrongCode,
             InvocationError::Rpc(e) if e.is("PASSWORD_HASH_INVALID") => Self::WrongPassword,
@@ -124,23 +125,6 @@ impl From<InvocationError> for ReaderError {
             InvocationError::Deserialize(_) => Self::Unexpected,
             _ => Self::Connection,
         }
-    }
-}
-
-struct Inner {
-    client: Client,
-    session: Arc<MemorySession>,
-    api_hash: Secret,
-    /// The task that holds the connections.
-    connection: AbortHandle,
-    pushes: Arc<tokio::sync::Mutex<mpsc::Receiver<UpdatesLike>>>,
-    /// The task of the current feed.
-    feed: Mutex<Option<AbortHandle>>,
-}
-
-impl Drop for Inner {
-    fn drop(&mut self) {
-        self.connection.abort();
     }
 }
 
@@ -169,25 +153,15 @@ impl Drop for Inner {
 /// ```
 #[derive(Clone)]
 pub struct Reader {
-    inner: Arc<Inner>,
+    connection: Arc<Connection>,
+    /// The task of the current feed.
+    feed: Arc<Mutex<Option<AbortHandle>>>,
 }
 
 impl fmt::Debug for Reader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Reader").finish_non_exhaustive()
     }
-}
-
-/// Runs `call` to its end even when the caller stops waiting, so a sign-in is never left half done. The
-/// library panics on some answers it does not expect; here that is an error.
-async fn run<T: Send + 'static>(
-    longest: Duration,
-    call: impl Future<Output = Result<T, ReaderError>> + Send + 'static,
-) -> Result<T, ReaderError> {
-    tokio::spawn(timeout(longest, call))
-        .await
-        .map_err(|_| ReaderError::Unexpected)?
-        .map_err(|_| ReaderError::Connection)?
 }
 
 impl Reader {
@@ -198,36 +172,10 @@ impl Reader {
     ///
     /// Outside of a Tokio runtime.
     pub fn new(config: ReaderConfig, session: Option<&SavedSession>) -> Self {
-        let session = Arc::new(session.map(SavedSession::restore).unwrap_or_default());
-        let params = ConnectionParams {
-            device_model: config.device,
-            app_version: config.version,
-            system_version: std::env::consts::OS.to_owned(),
-            lang_code: "en".to_owned(),
-            system_lang_code: "en".to_owned(),
-            updates_channel_capacity: PUSHES,
-            // One more try on a connection that was closed in the meantime. Waits that Telegram asks for
-            // go to the caller.
-            retry_policy: Box::new(AutoSleep {
-                threshold: Duration::ZERO,
-                ..AutoSleep::default()
-            }),
-            ..ConnectionParams::default()
-        };
-        let SenderPool {
-            runner,
-            handle,
-            updates,
-        } = SenderPool::with_configuration(Arc::clone(&session), config.api_id, params);
+        let session = session.map(SavedSession::restore).unwrap_or_default();
         Self {
-            inner: Arc::new(Inner {
-                client: Client::new(handle),
-                session,
-                api_hash: config.api_hash,
-                connection: tokio::spawn(runner.run()).abort_handle(),
-                pushes: Arc::new(tokio::sync::Mutex::new(updates)),
-                feed: Mutex::default(),
-            }),
+            connection: Arc::new(Connection::new(config, session)),
+            feed: Arc::default(),
         }
     }
 
@@ -237,8 +185,8 @@ impl Reader {
     ///
     /// [`ReaderError`] when Telegram does not say.
     pub async fn signed_in(&self) -> Result<bool, ReaderError> {
-        let client = self.inner.client.clone();
-        run(CALL, async move { Ok(client.is_authorized().await?) }).await
+        let signed_in = |client: Client| async move { Ok(client.is_authorized().await?) };
+        self.connection.call(CALL, signed_in).await
     }
 
     /// Sends a code to the devices of the account with this number, in the international form.
@@ -248,20 +196,63 @@ impl Reader {
     /// [`ReaderError::InvalidPhone`], [`ReaderError::RateLimited`] after a few codes, and the general
     /// ones.
     pub async fn start_sign_in(&self, phone: &Secret) -> Result<SignIn, ReaderError> {
-        let inner = Arc::clone(&self.inner);
-        let phone = phone.clone();
-        let token = run(CALL, async move {
-            let hash = inner.api_hash.expose();
-            Ok(inner
-                .client
-                .request_login_code(phone.expose(), hash)
-                .await?)
-        })
-        .await?;
-        Ok(SignIn {
-            reader: self.clone(),
-            token: Arc::new(token),
-        })
+        let sent = match self.send_code(phone).await? {
+            Ok(sent) => sent,
+            Err(home) => {
+                let session = &self.connection.session;
+                let moved = session.set_home_dc_id(home).await;
+                moved.map_err(|_| ReaderError::Unexpected)?;
+                self.connection.renew(self.connection.pool().number);
+                let sent = self.send_code(phone).await?;
+                sent.map_err(|_| ReaderError::Unexpected)?
+            }
+        };
+        match sent {
+            tl::enums::auth::SentCode::Code(sent) => Ok(SignIn {
+                reader: self.clone(),
+                phone: phone.clone(),
+                hash: sent.phone_code_hash,
+            }),
+            tl::enums::auth::SentCode::PaymentRequired(_) => {
+                Err(ReaderError::Refused("PAYMENT_REQUIRED".to_owned()))
+            }
+            tl::enums::auth::SentCode::Success(_) => Err(ReaderError::Unexpected),
+        }
+    }
+
+    /// Asks for a code. The inner error is the data center that has the account, if it is another one.
+    async fn send_code(
+        &self,
+        phone: &Secret,
+    ) -> Result<Result<tl::enums::auth::SentCode, i32>, ReaderError> {
+        let config = &self.connection.config;
+        let request = tl::functions::auth::SendCode {
+            phone_number: phone.expose().to_owned(),
+            api_id: config.api_id,
+            api_hash: config.api_hash.expose().to_owned(),
+            settings: tl::types::CodeSettings {
+                allow_flashcall: false,
+                current_number: false,
+                allow_app_hash: false,
+                allow_missed_call: false,
+                allow_firebase: false,
+                logout_tokens: None,
+                token: None,
+                app_sandbox: None,
+                unknown_number: false,
+            }
+            .into(),
+        };
+        let send = |client: Client| async move {
+            match client.invoke(&request).await {
+                Err(InvocationError::Rpc(e)) if e.code == 303 => {
+                    let home = e.value.and_then(|dc| i32::try_from(dc).ok());
+                    Ok(Err(home.ok_or(ReaderError::Unexpected)?))
+                }
+                sent => Ok(Ok(sent?)),
+            }
+        };
+        self.connection.call(CALL, send).await
     }
 
     /// Ends the session at Telegram. A stored [`SavedSession`] is of no use after it.
@@ -270,16 +261,31 @@ impl Reader {
     ///
     /// [`ReaderError`] when Telegram did not confirm it.
     pub async fn sign_out(&self) -> Result<(), ReaderError> {
-        let client = self.inner.client.clone();
-        run(CALL, async move {
+        let sign_out = |client: Client| async move {
             client.sign_out().await?;
             Ok(())
-        })
-        .await
+        };
+        self.connection.call(CALL, sign_out).await
+    }
+
+    /// The session of an account that is signed in, to store it.
+    ///
+    /// A sign-in gives it as well. Ask for it here when the answer to a code or password got lost: the
+    /// account can be signed in all the same, and its code is used up.
+    ///
+    /// # Errors
+    ///
+    /// [`ReaderError::SignedOut`], and the general ones.
+    pub async fn saved_session(&self) -> Result<SavedSession, ReaderError> {
+        if self.signed_in().await? {
+            self.session()
+        } else {
+            Err(ReaderError::SignedOut)
+        }
     }
 
     fn session(&self) -> Result<SavedSession, ReaderError> {
-        let session = &self.inner.session;
+        let session = &self.connection.session;
         session
             .home_dc_id()
             .and_then(|dc| session.dc_option(dc))
@@ -295,8 +301,7 @@ impl Reader {
     ///
     /// [`ReaderError`].
     pub async fn channels(&self) -> Result<Vec<Channel>, ReaderError> {
-        let client = self.inner.client.clone();
-        run(LIST, async move {
+        let list = |client: Client| async move {
             let mut chats = client.iter_dialogs().limit(CHATS);
             let mut channels = Vec::new();
             while let Some(chat) = chats.next().await? {
@@ -305,8 +310,8 @@ impl Reader {
                 }
             }
             Ok(channels)
-        })
-        .await
+        };
+        self.connection.call(LIST, list).await
     }
 
     /// The channel with this public name, with or without `@` in front.
@@ -326,8 +331,7 @@ impl Reader {
             username: username.to_owned(),
             referer: None,
         };
-        let client = self.inner.client.clone();
-        run(CALL, async move {
+        let find = |client: Client| async move {
             let tl::enums::contacts::ResolvedPeer::Peer(found) = match client.invoke(&request).await
             {
                 Err(e) if e.is("USERNAME_*") => return Err(ReaderError::NoChannel),
@@ -342,8 +346,8 @@ impl Reader {
                 .filter_map(wire::channel)
                 .find(|channel| channel.id.get() == peer.channel_id)
                 .ok_or(ReaderError::NoChannel)
-        })
-        .await
+        };
+        self.connection.call(CALL, find).await
     }
 
     /// Makes the account a member of a public channel, as its owner can in the app. Telegram pushes
@@ -361,15 +365,14 @@ impl Reader {
             }
             .into(),
         };
-        let client = self.inner.client.clone();
-        run(CALL, async move {
+        let join = |client: Client| async move {
             match client.invoke(&request).await? {
                 tl::enums::messages::ChatInviteJoinResult::Ok(_) => Ok(()),
                 // The channel wants something that only a person can do.
                 _ => Err(ReaderError::Refused("CONFIRMATION_NEEDED".to_owned())),
             }
-        })
-        .await
+        };
+        self.connection.call(CALL, join).await
     }
 
     /// Reads these channels, each from its position or, without one, from now on. A channel that is
@@ -378,19 +381,16 @@ impl Reader {
     /// It takes the place of an earlier feed of this reader, which stops. So to read other channels, call
     /// it again with the stored positions.
     pub fn watch(&self, channels: Vec<(Channel, Option<Position>)>, options: FeedOptions) -> Feed {
-        let mut current = self
-            .inner
-            .feed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut current = self.feed.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(earlier) = current.take() {
             earlier.abort();
         }
         let source = Telegram {
-            inner: Arc::clone(&self.inner),
+            connection: Arc::clone(&self.connection),
+            used: 0,
             pushes: None,
             waiting: VecDeque::new(),
-            subscribed: false,
+            subscribed: None,
         };
         let (feed, work) = feed::feed(source, channels, options);
         *current = Some(tokio::spawn(work).abort_handle());
@@ -401,7 +401,8 @@ impl Reader {
 /// A sign-in that waits for its code. It lives in memory only.
 pub struct SignIn {
     reader: Reader,
-    token: Arc<LoginToken>,
+    phone: Secret,
+    hash: String,
 }
 
 impl fmt::Debug for SignIn {
@@ -412,6 +413,7 @@ impl fmt::Debug for SignIn {
 
 /// What follows a right code.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum SignInStep {
     /// Signed in. Store this.
     Done(SavedSession),
@@ -420,28 +422,40 @@ pub enum SignInStep {
 }
 
 impl SignIn {
-    /// Checks the code that Telegram sent.
+    /// Checks the code that Telegram sent. After [`ReaderError::Connection`], or when the wait was given up,
+    /// see [`Reader::saved_session`].
     ///
     /// # Errors
     ///
     /// [`ReaderError::WrongCode`], [`ReaderError::ExpiredCode`], [`ReaderError::NoAccount`], and the
     /// general ones.
     pub async fn code(&self, code: &Secret) -> Result<SignInStep, ReaderError> {
-        let inner = Arc::clone(&self.reader.inner);
-        let (token, code) = (Arc::clone(&self.token), code.clone());
-        let hint = run(CALL, async move {
-            match inner.client.sign_in(&token, code.expose().trim()).await {
-                Ok(_) => Ok(None),
-                Err(SignInError::PasswordRequired(password)) => {
-                    Ok(Some(password.hint().map(str::to_owned)))
+        let request = tl::functions::auth::SignIn {
+            phone_number: self.phone.expose().to_owned(),
+            phone_code_hash: self.hash.clone(),
+            phone_code: Some(code.expose().trim().to_owned()),
+            email_verification: None,
+        };
+        let sign_in = |client: Client| async move {
+            match client.invoke(&request).await {
+                Err(e) if e.is("SESSION_PASSWORD_NEEDED") => {
+                    // The code was right and is used up, so a missing hint is no reason to fail.
+                    let question = client.invoke(&tl::functions::account::GetPassword {}).await;
+                    let hint = question
+                        .ok()
+                        .and_then(|tl::enums::account::Password::Password(question)| question.hint);
+                    Ok(Some(hint))
                 }
-                Err(SignInError::InvalidCode) => Err(ReaderError::WrongCode),
-                Err(SignInError::SignUpRequired) => Err(ReaderError::NoAccount),
-                Err(SignInError::Other(e)) => Err(e.into()),
-                Err(SignInError::InvalidPassword(_)) => Err(ReaderError::Unexpected),
+                Ok(tl::enums::auth::Authorization::SignUpRequired(_)) => {
+                    Err(ReaderError::NoAccount)
+                }
+                signed_in => {
+                    signed_in?;
+                    Ok(None)
+                }
             }
-        })
-        .await?;
+        };
+        let hint = self.reader.connection.call(CALL, sign_in).await?;
         Ok(match hint {
             None => SignInStep::Done(self.reader.session()?),
             Some(hint) => SignInStep::Password(PasswordNeeded {
@@ -465,52 +479,43 @@ impl PasswordNeeded {
         self.hint.as_deref()
     }
 
-    /// Checks the password, which is not sent, only a proof of it.
+    /// Checks the password, which is not sent, only a proof of it. After [`ReaderError::Connection`], or when
+    /// the wait was given up, see [`Reader::saved_session`].
     ///
     /// # Errors
     ///
     /// [`ReaderError::WrongPassword`], [`ReaderError::RateLimited`] after a few of those, and the
     /// general ones.
     pub async fn password(&self, password: &Secret) -> Result<SavedSession, ReaderError> {
-        let inner = Arc::clone(&self.reader.inner);
         let password = password.clone();
-        run(CALL, async move {
+        let check = |client: Client| async move {
             // Each question of Telegram is good for one answer.
-            let tl::enums::account::Password::Password(question) = inner
-                .client
+            let tl::enums::account::Password::Password(question) = client
                 .invoke(&tl::functions::account::GetPassword {})
                 .await?;
             let token = PasswordToken::new(question);
-            match inner.client.check_password(token, password.expose()).await {
+            match client.check_password(token, password.expose()).await {
                 Ok(_) => Ok(()),
                 Err(SignInError::InvalidPassword(_)) => Err(ReaderError::WrongPassword),
                 Err(SignInError::Other(e)) => Err(e.into()),
                 Err(_) => Err(ReaderError::Unexpected),
             }
-        })
-        .await?;
+        };
+        self.reader.connection.call(CALL, check).await?;
         self.reader.session()
     }
 }
 
 /// Telegram as the source of a feed.
 struct Telegram {
-    inner: Arc<Inner>,
-    /// Taken with the first use, once an earlier feed has let go of it.
-    pushes: Option<OwnedMutexGuard<mpsc::Receiver<UpdatesLike>>>,
+    connection: Arc<Connection>,
+    /// The pool of the last call.
+    used: u64,
+    /// The pushes of the pool with this number. Taken once an earlier feed has let go of them.
+    pushes: Option<(u64, OwnedMutexGuard<mpsc::Receiver<UpdatesLike>>)>,
     waiting: VecDeque<Pushed>,
-    /// Whether this connection was asked for pushes.
-    subscribed: bool,
-}
-
-impl Telegram {
-    fn error(&self, error: &InvocationError) -> SourceError {
-        if self.inner.connection.is_finished() {
-            SourceError::Broken
-        } else {
-            wire::source_error(error)
-        }
-    }
+    /// Which pool was asked for pushes, and when.
+    subscribed: Option<(u64, Instant)>,
 }
 
 #[async_trait]
@@ -534,16 +539,23 @@ impl Source for Telegram {
             min_id: 0,
             hash: 0,
         };
-        let client = &self.inner.client;
-        if !self.subscribed {
+        let Pool { client, number, .. } = self.connection.pool();
+        self.used = number;
+        let asked = |(pool, at): (u64, Instant)| pool == number && at.elapsed() < SUBSCRIBE;
+        if !self.subscribed.is_some_and(asked) {
             // Telegram pushes to a connection only after this. It comes before the history, so that
             // nothing falls between the two.
             let state = client.invoke(&tl::functions::updates::GetState {}).await;
-            state.map_err(|e| self.error(&e))?;
-            self.subscribed = true;
+            state.map_err(|e| wire::source_error(&e))?;
+            self.subscribed = Some((number, Instant::now()));
         }
-        let messages = client.invoke(&request).await.map_err(|e| self.error(&e))?;
+        let messages = client.invoke(&request).await;
+        let messages = messages.map_err(|e| wire::history_error(&e))?;
         Ok(wire::entries(messages))
+    }
+
+    fn reset(&mut self) {
+        self.connection.renew(self.used);
     }
 
     async fn pushed(&mut self) -> Pushed {
@@ -551,18 +563,23 @@ impl Source for Telegram {
             if let Some(pushed) = self.waiting.pop_front() {
                 return pushed;
             }
-            let pushes = match &mut self.pushes {
-                Some(pushes) => pushes,
-                none => none.insert(Arc::clone(&self.inner.pushes).lock_owned().await),
+            let Pool { pushes, number, .. } = self.connection.pool();
+            if self.pushes.as_ref().is_none_or(|(pool, _)| *pool != number) {
+                self.pushes = None;
+                self.pushes = Some((number, pushes.lock_owned().await));
+            }
+            let Some((_, pushes)) = &mut self.pushes else {
+                continue;
             };
-            match pushes.recv().await {
-                Some(updates) => {
-                    if matches!(updates, UpdatesLike::ConnectionClosed) {
-                        self.subscribed = false;
-                    }
-                    self.waiting.extend(wire::pushed(updates));
+            if let Some(updates) = pushes.recv().await {
+                if matches!(updates, UpdatesLike::ConnectionClosed) {
+                    self.subscribed = None;
                 }
-                None => return Pushed::Ended,
+                self.waiting.extend(wire::pushed(updates));
+            } else {
+                // This pool has ended, and what it would have pushed is in the history.
+                self.connection.renew(number);
+                self.waiting.push_back(Pushed::Look(None));
             }
         }
     }
@@ -570,6 +587,8 @@ impl Source for Telegram {
 
 #[cfg(test)]
 mod tests {
+    use tokio::time::timeout;
+
     use super::*;
 
     fn reader() -> Reader {
@@ -590,9 +609,26 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_call_without_an_answer_makes_the_connection_anew() {
+        let reader = reader();
+        let first = reader.connection.pool();
+        let hang = |_| std::future::pending::<Result<(), _>>();
+        let result = reader.connection.call(CALL, hang).await;
+        assert_eq!(result, Err(ReaderError::Connection));
+        let second = reader.connection.pool();
+        assert_eq!(second.number, first.number + 1);
+        // Who waited for the same one is late, and changes nothing.
+        reader.connection.renew(first.number);
+        assert_eq!(reader.connection.pool().number, second.number);
+        // The pushes of the first have ended, so a feed moves on to the second.
+        assert!(first.pushes.lock().await.recv().await.is_none());
+    }
+
     #[tokio::test]
     async fn a_panic_of_the_library_is_an_error() {
-        let result: Result<(), _> = run(CALL, async { panic!("unexpected answer") }).await;
+        let panics = |_| async { panic!("unexpected answer") };
+        let result: Result<(), _> = reader().connection.call(CALL, panics).await;
         assert_eq!(result, Err(ReaderError::Unexpected));
     }
 
@@ -609,12 +645,12 @@ mod tests {
         let mut second = reader.watch(Vec::new(), FeedOptions::default());
         assert_eq!(first.next().await, Err(FeedError::Stopped));
         // The connection ends only once neither the reader nor a feed is left.
-        let connection = reader.inner.connection.clone();
+        let connection = Arc::downgrade(&reader.connection);
         drop(reader);
         let waiting = timeout(Duration::from_millis(50), second.next()).await;
-        assert!(waiting.is_err() && !connection.is_finished());
+        assert!(waiting.is_err() && connection.upgrade().is_some());
         drop(second);
-        while !connection.is_finished() {
+        while connection.upgrade().is_some() {
             tokio::task::yield_now().await;
         }
     }

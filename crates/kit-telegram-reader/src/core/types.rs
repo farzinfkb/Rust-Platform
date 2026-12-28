@@ -50,12 +50,24 @@ impl Channel {
 /// How far a channel was read. Store it with what an event caused, in one transaction, and give it back
 /// when reading starts again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Position {
     /// The newest message that was read. Every post up to it was told, or was part of a
     /// [`FeedEvent::Gap`].
     pub message_id: i32,
     /// Edits before this second (Unix time) were told.
     pub edits_until: i64,
+}
+
+impl Position {
+    /// A position that was stored in parts. With 0 for `edits_until`, all edits of the newest messages
+    /// are told.
+    pub const fn new(message_id: i32, edits_until: i64) -> Self {
+        Self {
+            message_id,
+            edits_until,
+        }
+    }
 }
 
 /// A post as it is now.
@@ -143,8 +155,8 @@ pub enum FeedEvent {
         /// Why.
         reason: LostReason,
     },
-    /// The account cannot read this channel: it is not a member, or the channel is gone. The feed
-    /// looks again now and then.
+    /// The account cannot read this channel: it is not a member, the channel is gone, or Telegram keeps
+    /// failing for this one. The feed looks again now and then, and at once when the account joins.
     Unavailable {
         /// The channel.
         channel: ChannelId,
@@ -187,7 +199,8 @@ pub enum FeedError {
     /// The account was signed out, for example from its list of devices. Somebody has to sign in again.
     #[error("the account is signed out")]
     SignedOut,
-    /// The feed was replaced by another one, or it failed. Start again from the stored positions.
+    /// The feed was replaced by another one of the same reader, or it failed. Unless it was replaced, start again
+    /// from the stored positions.
     #[error("the feed has stopped")]
     Stopped,
 }

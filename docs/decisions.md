@@ -822,8 +822,12 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   as well, but when too many were missed it goes on without a word about it.
 - Message numbers have holes of their own, from deleted posts. So a hole is a `Gap` only when the history does not reach
   back to the last known post, never because a number is missing.
-- The position holds a message number and the time of the last edit. A crash can make an edit come twice, never not at all.
-- Edits made during a pause are found for the newest 100 messages. Finding all would mean reading the whole channel.
+- The position holds a message number and the time of the last edit. A crash can make an edit come twice.
+- Edits that were not pushed, such as those made during a pause, are found for the newest 100 messages. Finding all would mean
+  reading the whole channel.
+- An error that comes for one channel makes only that channel wait. One that comes for the connection makes all wait.
+- The library notices neither a dead connection nor one that hangs while it opens. A call without an answer in 30 seconds
+  replaces all connections of the account.
 - The stored session has the address of the server and the key, and none of the names and hashes that the library collects.
   It is only ever given out sealed.
 - Nothing sends, so an application that reads cannot write by accident.

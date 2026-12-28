@@ -22,6 +22,10 @@ const ANSWER: Duration = Duration::from_secs(30);
 const RETRY: (Duration, Duration) = (Duration::from_secs(2), Duration::from_secs(120));
 /// When a channel the account cannot read is tried again.
 const UNAVAILABLE: Duration = Duration::from_secs(600);
+/// Shortest time between two looks at all channels that Telegram asks for.
+const LOOK_AT_ALL: Duration = Duration::from_secs(10);
+/// Pushes that are taken before a look that is due.
+const BURST: u32 = 100;
 /// When the history is read again because it did not have a post yet that was pushed.
 const LAG: Duration = Duration::from_secs(2);
 
@@ -33,8 +37,8 @@ pub struct FeedOptions {
     /// 5. This is how long a post can take that Telegram did not push, and how posts arrive of a channel
     /// the account did not join.
     pub look_every: Duration,
-    /// How many missed messages of a channel are fetched after a pause; default 1000, at least 100.
-    /// Older ones become a [`FeedEvent::Gap`].
+    /// How many missed messages of a channel are fetched after a pause; default 1000, at least 100 and at
+    /// most 10,000. Older ones become a [`FeedEvent::Gap`].
     pub catch_up: usize,
 }
 
@@ -73,8 +77,6 @@ pub(crate) enum Pushed {
     Post(Box<Post>),
     /// Something may have been missed: in one channel, or in all.
     Look(Option<ChannelId>),
-    /// Nothing will be pushed any more.
-    Ended,
 }
 
 /// Why the history could not be read.
@@ -82,11 +84,11 @@ pub(crate) enum Pushed {
 pub(crate) enum SourceError {
     /// Try again, after this time if one is given.
     Retry(LostReason, Option<Duration>),
-    /// Only this channel cannot be read.
+    /// The account cannot read this channel.
     Unavailable,
+    /// This channel gave an error that others may not give.
+    Trouble,
     SignedOut,
-    /// The connection cannot be used any more.
-    Broken,
 }
 
 /// Where posts come from: Telegram, or a script in the tests.
@@ -102,11 +104,51 @@ pub(crate) trait Source: Send + 'static {
 
     /// The next push. Dropping it while it waits loses nothing.
     async fn pushed(&mut self) -> Pushed;
+
+    /// The last call got no answer in time: connect anew.
+    fn reset(&mut self);
+}
+
+/// The pages of the history that were read so far.
+#[derive(Default)]
+struct Pages {
+    history: History,
+    before: Option<i32>,
+    /// Whether there was a pause between them, in which more can have happened.
+    interrupted: bool,
+}
+
+impl Pages {
+    /// Marks a pause. Before the first page there is nothing that it could come between.
+    fn interrupt(&mut self) {
+        self.interrupted = self.before.is_some();
+    }
+
+    /// Adds a page, and says whether another one is needed: until `last`, the last message that was read,
+    /// or until there are `most` of them.
+    fn add(&mut self, page: Vec<Entry>, last: Option<i32>, most: usize) -> bool {
+        let oldest = page.iter().map(|e| e.id).min();
+        self.history.entries.extend(page);
+        // Without a position there is nothing to go back to.
+        let wanted = last.map_or(i32::MAX, |last| last.saturating_add(1));
+        self.history.complete = oldest.is_none_or(|oldest| oldest <= wanted);
+        // A page that does not go further back would be asked for forever.
+        let stuck = oldest >= self.before.or(Some(i32::MAX));
+        self.before = oldest;
+        !self.history.complete && !stuck && self.history.entries.len() < most
+    }
 }
 
 struct Watched {
     tracker: Tracker,
     due: Instant,
+    /// Its turn when it was last read. Among channels that are due the one that waits longest is next.
+    turn: u64,
+    pages: Pages,
+    /// The newest post that was pushed and not found in the history yet.
+    expected: Option<i32>,
+    /// Errors of this channel in a row.
+    failures: u32,
     /// Whether [`FeedEvent::CaughtUp`] was told since the start or the last loss.
     caught_up: bool,
     unavailable: bool,
@@ -119,8 +161,13 @@ struct Driver<S> {
     places: HashMap<ChannelId, usize>,
     options: FeedOptions,
     out: mpsc::Sender<Result<FeedEvent, FeedError>>,
-    /// Failed attempts in a row.
+    /// Attempts in a row that did not reach Telegram.
     failures: u32,
+    turn: u64,
+    /// Pushes since the last look.
+    burst: u32,
+    /// When all channels are looked at, or were.
+    all_at: Option<Instant>,
 }
 
 /// The application dropped the feed, or it ended with an error that was told.
@@ -144,6 +191,10 @@ pub(crate) fn feed<S: Source>(
         watched.push(Watched {
             tracker: Tracker::new(channel, position),
             due: now,
+            turn: 0,
+            pages: Pages::default(),
+            expected: None,
+            failures: 0,
             caught_up: false,
             unavailable: false,
         });
@@ -154,10 +205,13 @@ pub(crate) fn feed<S: Source>(
         places,
         options: FeedOptions {
             look_every: options.look_every.max(Duration::from_secs(5)),
-            catch_up: options.catch_up.max(WINDOW),
+            catch_up: options.catch_up.clamp(WINDOW, 10_000),
         },
         out,
         failures: 0,
+        turn: 0,
+        burst: 0,
+        all_at: None,
     };
     let feed = Feed {
         events,
@@ -182,9 +236,12 @@ impl<S: Source> Driver<S> {
     }
 
     async fn step(&mut self) -> Result<(), Done> {
-        let next = (0..self.channels.len()).min_by_key(|&i| self.channels[i].due);
+        let place = |i: &usize| (self.channels[*i].due, self.channels[*i].turn);
+        let next = (0..self.channels.len()).min_by_key(place);
         let due = next.map(|i| self.channels[i].due);
+        // Pushes come first, for they do not wait for ever. But not all of them.
         if let Some(i) = next
+            && self.burst >= BURST
             && self.channels[i].due <= Instant::now()
         {
             return self.look(i).await;
@@ -192,36 +249,48 @@ impl<S: Source> Driver<S> {
         let pushed = tokio::select! {
             biased;
             () = self.out.closed() => return Err(Done),
+            pushed = self.source.pushed() => pushed,
             () = async {
                 match due {
                     Some(due) => sleep_until(due).await,
                     None => std::future::pending().await,
                 }
-            } => return Ok(()),
-            pushed = self.source.pushed() => pushed,
+            } => {
+                return match next {
+                    Some(i) => self.look(i).await,
+                    None => Ok(()),
+                };
+            }
         };
+        self.burst = self.burst.saturating_add(1);
         match pushed {
             Pushed::Post(post) => self.pushed(*post).await,
             Pushed::Look(Some(channel)) => {
-                if let Some(&i) = self.places.get(&channel) {
-                    self.look_now(i);
+                // Also for one that could not be read: the account may have joined it.
+                if let Some(&i) = self.places.get(&channel)
+                    && self.failures == 0
+                {
+                    self.channels[i].due = Instant::now();
                 }
                 Ok(())
             }
             Pushed::Look(None) => {
-                for i in 0..self.channels.len() {
-                    self.look_now(i);
-                }
+                self.look_at_all();
                 Ok(())
             }
-            Pushed::Ended => Err(self.end(FeedError::Stopped).await),
         }
     }
 
-    /// Looks at a channel next, unless Telegram asked for a pause or cannot be reached.
-    fn look_now(&mut self, i: usize) {
-        if self.failures == 0 && !self.channels[i].unavailable {
-            self.channels[i].due = Instant::now();
+    /// Has all channels looked at soon, unless Telegram asked for a pause or cannot be reached.
+    fn look_at_all(&mut self) {
+        let now = Instant::now();
+        if self.failures > 0 || self.all_at.is_some_and(|at| at > now) {
+            return;
+        }
+        let at = self.all_at.map_or(now, |at| now.max(at + LOOK_AT_ALL));
+        self.all_at = Some(at);
+        for watched in self.channels.iter_mut().filter(|w| !w.unavailable) {
+            watched.due = watched.due.min(at);
         }
     }
 
@@ -229,78 +298,127 @@ impl<S: Source> Driver<S> {
         let Some(&i) = self.places.get(&post.channel) else {
             return Ok(());
         };
+        let watched = &mut self.channels[i];
         let message = post.message_id;
-        match self.channels[i].tracker.live(post) {
+        match watched.tracker.live(post) {
             Live::Tell(event) => self.tell(*event).await,
             Live::Nothing => Ok(()),
-            Live::Look if self.failures > 0 || self.channels[i].unavailable => Ok(()),
             Live::Look => {
-                self.look(i).await?;
-                let watched = &mut self.channels[i];
-                if self.failures == 0
-                    && !watched.unavailable
-                    && watched.tracker.last().is_some_and(|last| last < message)
-                {
-                    watched.due = Instant::now() + LAG;
+                watched.expected = watched.expected.max(Some(message));
+                if self.failures == 0 && !watched.unavailable {
+                    watched.due = Instant::now();
                 }
                 Ok(())
             }
         }
     }
 
-    /// Reads the history of a channel and tells what is new.
+    /// Reads a page of the history of a channel, and tells what is new once there are enough of them.
     async fn look(&mut self, i: usize) -> Result<(), Done> {
-        let history = tokio::select! {
+        self.burst = 0;
+        self.turn += 1;
+        let watched = &mut self.channels[i];
+        watched.turn = self.turn;
+        let page = tokio::select! {
             biased;
             () = self.out.closed() => return Err(Done),
-            history = read(&mut self.source, &self.channels[i].tracker, self.options.catch_up) => history,
+            page = timeout(ANSWER, self.source.history(&watched.tracker.channel, watched.pages.before)) => page,
         };
-        match history {
-            Ok(history) => {
+        let page = page.unwrap_or_else(|_| {
+            self.source.reset();
+            Err(SourceError::Retry(LostReason::Connection, None))
+        });
+        match page {
+            Ok(page) => {
                 self.failures = 0;
-                let watched = &mut self.channels[i];
-                watched.due = Instant::now() + self.options.look_every;
-                watched.unavailable = false;
-                let mut events = watched.tracker.look(history);
-                if !watched.caught_up
-                    && let Some(position) = watched.tracker.position()
-                {
-                    watched.caught_up = true;
-                    let channel = watched.tracker.channel.id;
-                    events.push(FeedEvent::CaughtUp { channel, position });
-                }
-                for event in events {
-                    self.tell(event).await?;
-                }
-                Ok(())
+                self.read(i, page).await
             }
             Err(SourceError::Retry(reason, wait)) => self.lost(reason, wait).await,
             Err(SourceError::Unavailable) => {
-                let watched = &mut self.channels[i];
+                self.failures = 0;
+                watched.failures = 0;
+                watched.pages = Pages::default();
                 watched.due = Instant::now() + UNAVAILABLE;
-                watched.caught_up = false;
-                if std::mem::replace(&mut watched.unavailable, true) {
+                self.unavailable(i).await
+            }
+            Err(SourceError::Trouble) => {
+                self.failures = 0;
+                watched.due = Instant::now() + pause(watched.failures);
+                watched.failures = watched.failures.saturating_add(1);
+                watched.pages.interrupt();
+                // One such error is nothing special.
+                if watched.failures < 2 {
                     return Ok(());
                 }
-                let channel = watched.tracker.channel.id;
-                warn!(channel = channel.get(), "the account cannot read a channel");
-                self.tell(FeedEvent::Unavailable { channel }).await
+                self.unavailable(i).await
             }
             Err(SourceError::SignedOut) => Err(self.end(FeedError::SignedOut).await),
-            Err(SourceError::Broken) => Err(self.end(FeedError::Stopped).await),
         }
+    }
+
+    async fn read(&mut self, i: usize, page: Vec<Entry>) -> Result<(), Done> {
+        let watched = &mut self.channels[i];
+        watched.failures = 0;
+        watched.unavailable = false;
+        let last = watched.tracker.last();
+        if watched.pages.add(page, last, self.options.catch_up) {
+            watched.due = Instant::now();
+            return Ok(());
+        }
+        let Pages {
+            history,
+            interrupted,
+            ..
+        } = std::mem::take(&mut watched.pages);
+        let mut events = watched.tracker.look(history);
+        let last = watched.tracker.last();
+        let lags = watched.expected.take() > last;
+        watched.due = Instant::now()
+            + match (interrupted, lags) {
+                (true, _) => Duration::ZERO,
+                (false, true) => LAG,
+                (false, false) => self.options.look_every,
+            };
+        // One at all channels that was asked for just before this one.
+        if let Some(at) = self.all_at.filter(|at| *at > Instant::now()) {
+            watched.due = watched.due.min(at);
+        }
+        if !watched.caught_up
+            && !interrupted
+            && let Some(position) = watched.tracker.position()
+        {
+            watched.caught_up = true;
+            let channel = watched.tracker.channel.id;
+            events.push(FeedEvent::CaughtUp { channel, position });
+        }
+        for event in events {
+            self.tell(event).await?;
+        }
+        Ok(())
+    }
+
+    /// Tells once that a channel cannot be read.
+    async fn unavailable(&mut self, i: usize) -> Result<(), Done> {
+        let watched = &mut self.channels[i];
+        watched.caught_up = false;
+        if std::mem::replace(&mut watched.unavailable, true) {
+            return Ok(());
+        }
+        let channel = watched.tracker.channel.id;
+        warn!(channel = channel.get(), "a channel cannot be read");
+        self.tell(FeedEvent::Unavailable { channel }).await
     }
 
     /// All channels wait: they share the connection and the limits of the account.
     async fn lost(&mut self, reason: LostReason, wait: Option<Duration>) -> Result<(), Done> {
-        let doubled = RETRY.0 * 2_u32.saturating_pow(self.failures.min(10));
-        let wait = wait.unwrap_or_default().max(doubled.min(RETRY.1));
+        let wait = wait.unwrap_or_default().max(pause(self.failures));
         self.failures = self.failures.saturating_add(1);
         debug!(?reason, ?wait, "the channel feed waits");
         let again = Instant::now() + wait;
         for watched in &mut self.channels {
             watched.due = watched.due.max(again);
             watched.caught_up = false;
+            watched.pages.interrupt();
         }
         if self.failures > 1 {
             return Ok(());
@@ -310,32 +428,10 @@ impl<S: Source> Driver<S> {
     }
 }
 
-/// The newest messages, and further back until the last one that was read or `most` of them.
-async fn read<S: Source>(
-    source: &mut S,
-    tracker: &Tracker,
-    most: usize,
-) -> Result<History, SourceError> {
-    let mut history = History::default();
-    let mut before = None;
-    loop {
-        let page = timeout(ANSWER, source.history(&tracker.channel, before))
-            .await
-            .unwrap_or(Err(SourceError::Retry(LostReason::Connection, None)))?;
-        let oldest = page.iter().map(|e| e.id).min();
-        history.entries.extend(page);
-        // Without a position there is nothing to go back to.
-        let wanted = tracker
-            .last()
-            .map_or(i32::MAX, |last| last.saturating_add(1));
-        history.complete = oldest.is_none_or(|oldest| oldest <= wanted);
-        // A page that does not go further back would be asked for forever.
-        if history.complete || oldest >= before.or(Some(i32::MAX)) || history.entries.len() >= most
-        {
-            return Ok(history);
-        }
-        before = oldest;
-    }
+/// The wait after an error that follows on `failures` others.
+fn pause(failures: u32) -> Duration {
+    let doubled = RETRY.0 * 2_u32.saturating_pow(failures.min(10));
+    doubled.min(RETRY.1)
 }
 
 #[cfg(test)]

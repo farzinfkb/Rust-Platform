@@ -16,10 +16,15 @@ struct World {
     messages: BTreeMap<(i64, i32), Post>,
     /// Errors that the next reads get, before any answer.
     errors: VecDeque<SourceError>,
+    /// The error that comes after this many reads.
+    fail_after: Option<(usize, SourceError)>,
     /// Pages are not longer than this.
     page: Option<usize>,
     reads: usize,
+    resets: usize,
     hang: bool,
+    /// The channel whose history always gives an error.
+    broken: Option<ChannelId>,
 }
 
 struct Script {
@@ -39,6 +44,13 @@ impl Source for Script {
         }
         let mut world = self.world.lock().unwrap();
         world.reads += 1;
+        let reads = world.reads;
+        if let Some((_, error)) = world.fail_after.take_if(|(after, _)| *after < reads) {
+            return Err(error);
+        }
+        if world.broken == Some(channel.id) {
+            return Err(SourceError::Trouble);
+        }
         if let Some(error) = world.errors.pop_front() {
             return Err(error);
         }
@@ -56,7 +68,14 @@ impl Source for Script {
     }
 
     async fn pushed(&mut self) -> Pushed {
-        self.pushes.recv().await.unwrap_or(Pushed::Ended)
+        match self.pushes.recv().await {
+            Some(pushed) => pushed,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.world.lock().unwrap().resets += 1;
     }
 }
 
@@ -71,10 +90,7 @@ fn post(channel: ChannelId, id: i32) -> Post {
 }
 
 fn at(message_id: i32) -> Option<Position> {
-    Some(Position {
-        message_id,
-        edits_until: 0,
-    })
+    Some(Position::new(message_id, 0))
 }
 
 fn start(channels: &[(ChannelId, Option<Position>)], ids: impl IntoIterator<Item = i32>) -> Test {
@@ -232,7 +248,8 @@ async fn a_loss_is_told_once_and_ends_with_caught_up() {
     t.expect(&["lost Connection"]).await;
     // A push does not cut the wait short.
     t.push(Pushed::Look(None));
-    t.expect(&["post 2", "caught up 1 2", "caught up 2 0"])
+    // The channel that waits longest is next.
+    t.expect(&["caught up 2 0", "post 2", "caught up 1 2"])
         .await;
     assert_eq!(before.elapsed(), Duration::from_secs(2 + 4 + 8));
     t.fail(gone);
@@ -255,6 +272,7 @@ async fn an_answer_that_never_comes_is_a_loss() {
     let mut t = start(&[(A, at(2))], 1..=2);
     t.world.lock().unwrap().hang = true;
     t.expect(&["lost Connection"]).await;
+    assert_eq!(t.world.lock().unwrap().resets, 1);
     t.world.lock().unwrap().hang = false;
     t.expect(&["caught up 1 2"]).await;
 }
@@ -274,19 +292,85 @@ async fn one_channel_that_cannot_be_read_does_not_stop_the_others() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_end_is_told_and_stays() {
-    for (error, told) in [
-        (SourceError::SignedOut, "SignedOut"),
-        (SourceError::Broken, "Stopped"),
-    ] {
-        let mut t = start(&[(A, at(2))], 1..=2);
-        t.fail(error);
-        t.expect(&[told, told]).await;
+async fn a_channel_that_always_fails_does_not_stop_the_others() {
+    let mut t = start(&[(B, at(0)), (A, at(1))], 1..=1);
+    t.world.lock().unwrap().broken = Some(B);
+    t.expect(&["caught up 1 1", "unavailable 2"]).await;
+    for id in 2..=20 {
+        t.publish(id);
+        let before = Instant::now();
+        assert_eq!(t.next().await, format!("post {id}"));
+        assert!(before.elapsed() <= Duration::from_secs(60));
     }
+    t.world.lock().unwrap().broken = None;
+    t.expect(&["caught up 2 0"]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn joining_a_channel_ends_the_wait_for_it() {
+    let mut t = start(&[(A, at(1))], 1..=1);
+    t.fail(SourceError::Unavailable);
+    t.expect(&["unavailable 1"]).await;
+    let before = Instant::now();
+    t.push(Pushed::Look(Some(A)));
+    t.expect(&["caught up 1 1"]).await;
+    assert_eq!(before.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pages_are_kept_over_a_pause() {
+    let mut t = start(&[(A, at(2))], 1..=250);
+    let wait = Some(Duration::from_secs(30));
+    {
+        let mut world = t.world.lock().unwrap();
+        world.fail_after = Some((2, SourceError::Retry(LostReason::RateLimited, wait)));
+    }
+    t.expect(&["lost RateLimited"]).await;
+    // Published while nobody could read.
+    t.publish(251);
+    for id in 3..=251 {
+        assert_eq!(t.next().await, format!("post {id}"));
+    }
+    t.expect(&["caught up 1 251"]).await;
+    // Two pages, the error, the third page, and a look at what came in between.
+    assert_eq!(t.reads(), 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn many_looks_at_all_channels_are_one() {
+    let mut t = start(&[(A, at(1)), (B, at(0))], 1..=1);
+    t.expect(&["caught up 1 1", "caught up 2 0"]).await;
+    let reads = t.reads();
+    for _ in 0..50 {
+        t.push(Pushed::Look(None));
+        t.silent_for(1).await;
+    }
+    let reads = t.reads() - reads;
+    assert!((8..=12).contains(&reads), "{reads}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn pushes_and_looks_take_turns() {
+    let mut t = start(&[(A, at(0)), (B, at(0))], []);
+    t.expect(&["caught up 1 0", "caught up 2 0"]).await;
+    tokio::time::sleep(Duration::from_secs(59)).await;
+    let reads = t.reads();
+    for id in 1..=1_000 {
+        t.push(Pushed::Post(Box::new(post(A, id))));
+        t.publish(id);
+    }
+    tokio::time::advance(Duration::from_secs(2)).await;
+    for id in 1..=150 {
+        assert_eq!(t.next().await, format!("post {id}"));
+    }
+    assert!(t.reads() > reads);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_end_is_told_and_stays() {
     let mut t = start(&[(A, at(2))], 1..=2);
-    t.expect(&["caught up 1 2"]).await;
-    t.push(Pushed::Ended);
-    t.expect(&["Stopped", "Stopped"]).await;
+    t.fail(SourceError::SignedOut);
+    t.expect(&["SignedOut", "SignedOut"]).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -300,7 +384,7 @@ async fn dropping_the_feed_ends_the_work() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_slow_application_loses_nothing() {
+async fn an_application_can_read_later() {
     let mut t = start(&[(A, at(0))], []);
     t.expect(&["caught up 1 0"]).await;
     for id in 1..=1_000 {
