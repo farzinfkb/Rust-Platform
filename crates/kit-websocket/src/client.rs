@@ -1,6 +1,6 @@
 //! The connection: opens it, keeps it alive, tells what comes, and opens the next one.
 
-use std::{fmt, time::Duration};
+use std::{fmt, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
@@ -10,8 +10,8 @@ use kit_egress::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::mpsc,
-    time::{Instant, sleep, sleep_until, timeout},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+    time::{Instant, sleep, sleep_until, timeout, timeout_at},
 };
 use tokio_tungstenite::{
     WebSocketStream,
@@ -38,26 +38,34 @@ const OUTGOING: usize = 256;
 /// How long a connection has to last until the waits start from the shortest again.
 const STEADY: Duration = Duration::from_secs(60);
 
-/// How a socket works.
+/// Longest time of any option.
+const DAY: Duration = Duration::from_secs(86_400);
+
+/// How a socket works. A value outside of its limits is moved to the nearest one.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct SocketOptions {
-    /// How often the server gets a sign of life; default 20 seconds.
+    /// How often the server gets a sign of life; default 20 seconds, at least 1 second and at most half of
+    /// [`SocketOptions::silence`], as the answer to a ping counts as a sign of the server.
     pub ping_every: Duration,
     /// The sign of life. `None`, the default, is the ping of the protocol. Some services want a message of
     /// their own, such as the text `ping`.
     pub ping: Option<Frame>,
-    /// After how long without anything from the server the connection counts as lost; default 60 seconds.
-    /// It has to be longer than [`SocketOptions::ping_every`], as the answer to a ping counts.
+    /// After how long without anything from the server the connection counts as lost; default 60 seconds, from
+    /// 2 seconds to a day.
     pub silence: Duration,
-    /// Events that wait for the application; default 1024, at least 1.
+    /// Events that wait for the application; default 1024, from 1 to a million.
     pub queue: usize,
-    /// How long the application may leave a full queue; default 5 seconds.
+    /// Bytes of messages that wait for the application; default 64 MiB, at most 4 GiB. A single message that is larger waits
+    /// alone.
+    pub queue_bytes: usize,
+    /// How long the application may take to bring a full queue down to half; default 5 seconds, at most a day.
     pub patience: Duration,
     /// Largest message in bytes; default 4 MiB.
     pub max_message: usize,
-    /// First and longest wait before the next attempt; default 1 second and 1 minute. It doubles in between,
-    /// and a random part of up to a half is taken off, so that many clients do not come back at once.
+    /// First and longest wait before the next attempt; default 1 second and 1 minute, from 100 milliseconds to
+    /// a day. It doubles in between, and a random part of up to a half is taken off, so that many clients do
+    /// not come back at once.
     pub retry: (Duration, Duration),
 }
 
@@ -68,10 +76,25 @@ impl Default for SocketOptions {
             ping: None,
             silence: Duration::from_secs(60),
             queue: 1_024,
+            queue_bytes: 64 * 1_024 * 1_024,
             patience: Duration::from_secs(5),
             max_message: 4 * 1_024 * 1_024,
             retry: (Duration::from_secs(1), Duration::from_secs(60)),
         }
+    }
+}
+
+impl SocketOptions {
+    fn within_limits(mut self) -> Self {
+        let second = Duration::from_secs(1);
+        self.silence = self.silence.clamp(2 * second, DAY);
+        self.ping_every = self.ping_every.clamp(second, self.silence / 2);
+        self.queue = self.queue.clamp(1, 1_000_000);
+        self.patience = self.patience.min(DAY);
+        let (first, longest) = self.retry;
+        let first = first.clamp(Duration::from_millis(100), DAY);
+        self.retry = (first, longest.clamp(first, DAY));
+        self
     }
 }
 
@@ -146,8 +169,8 @@ impl Endpoint for Opening {
     }
 }
 
-/// An event, and the connection it belongs to.
-type Told = (u64, SocketEvent);
+/// An event, the connection it belongs to, and its share of [`SocketOptions::queue_bytes`].
+type Told = (u64, SocketEvent, Option<OwnedSemaphorePermit>);
 
 /// The socket behind [`connect`]. Dropping it closes the connection.
 #[derive(Debug)]
@@ -161,7 +184,7 @@ pub struct Client {
 #[async_trait]
 impl Socket for Client {
     async fn next(&mut self) -> Result<SocketEvent, SocketStopped> {
-        let Some((connection, event)) = self.events.recv().await else {
+        let Some((connection, event, _share)) = self.events.recv().await else {
             self.connection = None;
             return Err(SocketStopped);
         };
@@ -187,6 +210,8 @@ impl Socket for Client {
 /// Opens the connection that `endpoint` names and keeps opening the next one, along the routes that `egress`
 /// has for its host. It returns at once; what happens is told by the [`Client`].
 ///
+/// A wait that the server names with `Retry-After` is kept, up to an hour.
+///
 /// Messages are not compressed: no extension is offered to the server.
 ///
 /// ```no_run
@@ -209,25 +234,18 @@ impl Socket for Client {
 ///
 /// Outside of a Tokio runtime.
 pub fn connect(egress: &Egress, endpoint: impl Endpoint, options: SocketOptions) -> Client {
-    let (events, told) = mpsc::channel(options.queue.max(1));
-    let (sender, outgoing) = mpsc::channel(OUTGOING);
+    let (link, client) = Link::new(options.within_limits());
     let driver = Driver {
         egress: egress.clone(),
         endpoint,
-        link: Link {
-            events,
-            outgoing,
-            options,
-            connection: 0,
+        backoff: Backoff {
+            retry: link.options.retry,
+            failures: 0,
         },
-        failures: 0,
+        link,
     };
     tokio::spawn(driver.run());
-    Client {
-        events: told,
-        outgoing: sender,
-        connection: None,
-    }
+    client
 }
 
 /// The application dropped its socket.
@@ -247,12 +265,35 @@ impl From<Dropped> for End {
     }
 }
 
+/// The waits between two attempts.
+struct Backoff {
+    /// The first and the longest.
+    retry: (Duration, Duration),
+    /// Attempts in a row that led to no steady connection.
+    failures: u32,
+}
+
+impl Backoff {
+    /// The wait after an attempt that led to a connection of this length.
+    fn after(&mut self, lasted: Duration) -> Duration {
+        if lasted >= STEADY {
+            self.failures = 0;
+        }
+        let (first, longest) = self.retry;
+        let doubled = first.saturating_mul(2_u32.saturating_pow(self.failures));
+        self.failures = self.failures.saturating_add(1);
+        // The random part is taken off, so the longest wait is never passed.
+        doubled
+            .min(longest)
+            .mul_f64(1.0 - rand::random::<f64>() / 2.0)
+    }
+}
+
 struct Driver<E> {
     egress: Egress,
     endpoint: E,
+    backoff: Backoff,
     link: Link,
-    /// Attempts in a row that led to no steady connection.
-    failures: u32,
 }
 
 impl<E: Endpoint> Driver<E> {
@@ -267,41 +308,27 @@ impl<E: Endpoint> Driver<E> {
             () = self.link.events.closed() => return Err(Dropped),
             opened = open(&self.egress, &self.endpoint) => opened,
         };
-        let (host, refusal) = match opened {
-            Err((host, refusal)) => (host, refusal),
+        let (host, refusal, lasted) = match opened {
+            Err((host, refusal)) => (host, refusal, Duration::ZERO),
             Ok((opening, stream)) => {
                 let host = handshake::host(&opening.url);
                 let since = Instant::now();
                 let end = self.link.serve(stream, opening.first, &host).await;
-                if since.elapsed() >= STEADY {
-                    self.failures = 0;
-                }
                 match end {
-                    End::Lost(reason) => (host, reason.into()),
+                    End::Lost(reason) => (host, reason.into(), since.elapsed()),
                     End::Dropped => return Err(Dropped),
                 }
             }
         };
-        let retry_in = self.wait().max(refusal.wait.unwrap_or_default());
-        self.failures = self.failures.saturating_add(1);
+        let wait = self.backoff.after(lasted);
+        let retry_in = wait.max(refusal.wait.unwrap_or_default());
         let reason = refusal.reason;
         warn!(host, ?reason, ?retry_in, "a websocket is not connected");
-        self.link
-            .tell(SocketEvent::Lost { reason, retry_in })
-            .await?;
+        self.link.lost(reason, retry_in).await?;
         tokio::select! {
             () = self.link.events.closed() => Err(Dropped),
             () = sleep(retry_in) => Ok(()),
         }
-    }
-
-    fn wait(&self) -> Duration {
-        let (first, longest) = self.link.options.retry;
-        let doubled = first.saturating_mul(2_u32.saturating_pow(self.failures));
-        // The random part is taken off, so the longest wait is never passed.
-        doubled
-            .min(longest)
-            .mul_f64(1.0 - rand::random::<f64>() / 2.0)
     }
 }
 
@@ -331,20 +358,75 @@ struct Link {
     events: mpsc::Sender<Told>,
     outgoing: mpsc::Receiver<(u64, Frame)>,
     options: SocketOptions,
+    /// What is left of [`SocketOptions::queue_bytes`].
+    room: Arc<Semaphore>,
+    /// Since when the queue is full, or was and is not down to half yet.
+    full: Option<Instant>,
     /// Connections so far.
     connection: u64,
+    /// Whether something was lost since the last [`SocketEvent::Resync`].
+    missed: bool,
 }
 
 impl Link {
-    /// Tells `event`, however long the application takes: there is no connection that could be hurt.
-    async fn tell(&self, event: SocketEvent) -> Result<(), Dropped> {
-        let told = self.events.send((self.connection, event)).await;
+    fn new(options: SocketOptions) -> (Self, Client) {
+        let (events, told) = mpsc::channel(options.queue);
+        let (sender, outgoing) = mpsc::channel(OUTGOING);
+        // Shares are counted with 32 bits.
+        let room = options.queue_bytes.clamp(1, u32::MAX as usize);
+        let link = Self {
+            events,
+            outgoing,
+            options: SocketOptions {
+                queue_bytes: room,
+                ..options
+            },
+            room: Arc::new(Semaphore::new(room)),
+            full: None,
+            connection: 0,
+            missed: false,
+        };
+        let client = Client {
+            events: told,
+            outgoing: sender,
+            connection: None,
+        };
+        (link, client)
+    }
+
+    /// Tells of a loss, however long the application takes: there is no connection that could be hurt.
+    async fn lost(&mut self, reason: LostReason, retry_in: Duration) -> Result<(), Dropped> {
+        self.missed = true;
+        let lost = SocketEvent::Lost { reason, retry_in };
+        let told = self.events.send((self.connection, lost, None)).await;
         told.map_err(|_| Dropped)
     }
 
-    /// Tells `event` while a connection is open, which waits meanwhile.
-    async fn tell_soon(&self, event: SocketEvent) -> Result<(), End> {
-        match timeout(self.options.patience, self.tell(event)).await {
+    /// Tells `event` while a connection is open, which waits meanwhile, but not for long.
+    async fn tell(&mut self, event: SocketEvent) -> Result<(), End> {
+        let half = |left: usize, all: usize| left >= all.div_ceil(2);
+        if half(self.events.capacity(), self.events.max_capacity())
+            && half(self.room.available_permits(), self.options.queue_bytes)
+        {
+            self.full = None;
+        }
+        let bytes = match &event {
+            SocketEvent::Message(frame) => frame.as_bytes().len().min(self.options.queue_bytes),
+            _ => 0,
+        };
+        let bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
+        if self.events.capacity() == 0 || self.room.available_permits() < bytes as usize {
+            self.full.get_or_insert_with(Instant::now);
+        }
+        // A queue that is full again and again gets no new time each time: a stream that is always read too
+        // slowly would only grow older.
+        let since = self.full.unwrap_or_else(Instant::now);
+        let told = timeout_at(since + self.options.patience, async {
+            let share = Arc::clone(&self.room).acquire_many_owned(bytes).await;
+            let told = (self.connection, event, share.ok());
+            self.events.send(told).await.map_err(|_| Dropped)
+        });
+        match told.await {
             Ok(told) => Ok(told?),
             Err(_) => Err(End::Lost(LostReason::TooSlow)),
         }
@@ -360,17 +442,20 @@ impl Link {
             .max_frame_size(Some(self.options.max_message));
         let mut stream = WebSocketStream::from_raw_socket(stream, Role::Client, Some(config)).await;
         self.connection += 1;
+        self.full = None;
+        // All of it was meant for an earlier connection, for nobody knows of this one yet.
+        while self.outgoing.try_recv().is_ok() {}
         let end = match self.start(&mut stream, first, host).await {
             Ok(()) => self.listen(&mut stream).await,
             Err(end) => end,
         };
         // Best effort: the server may be gone.
-        let _ = timeout(FAREWELL, stream.close(None)).await;
+        let _ = timeout(FAREWELL, SinkExt::close(&mut stream)).await;
         end
     }
 
     async fn start<S>(
-        &self,
+        &mut self,
         stream: &mut WebSocketStream<S>,
         first: Vec<Frame>,
         host: &str,
@@ -382,9 +467,10 @@ impl Link {
             write(stream, message(frame)).await?;
         }
         info!(host, "a websocket is connected");
-        self.tell_soon(SocketEvent::Connected).await?;
-        if self.connection > 1 {
-            self.tell_soon(SocketEvent::Resync).await?;
+        self.tell(SocketEvent::Connected).await?;
+        if self.missed {
+            self.tell(SocketEvent::Resync).await?;
+            self.missed = false;
         }
         Ok(())
     }
@@ -412,13 +498,10 @@ impl Link {
             if let Err(end) = done {
                 return end;
             }
-            for _ in 0..OUTGOING {
-                let Ok(sent) = self.outgoing.try_recv() else {
-                    break;
-                };
-                if let Err(end) = self.pass_on(stream, sent).await {
-                    return end;
-                }
+            if let Ok(sent) = self.outgoing.try_recv()
+                && let Err(end) = self.pass_on(stream, sent).await
+            {
+                return end;
             }
             if ping <= Instant::now() {
                 ping = Instant::now() + self.options.ping_every;
@@ -448,7 +531,7 @@ impl Link {
     }
 
     /// Deals with what the server sent.
-    async fn came(&self, came: Option<Result<Message, Error>>) -> Result<(), End> {
+    async fn came(&mut self, came: Option<Result<Message, Error>>) -> Result<(), End> {
         let frame = match came {
             Some(Ok(Message::Text(text))) => Frame::Text(text.as_str().to_owned()),
             Some(Ok(Message::Binary(bytes))) => Frame::Binary(bytes.into()),
@@ -461,7 +544,7 @@ impl Link {
             Some(Err(error)) => return Err(End::Lost(reason(&error))),
             None => return Err(End::Lost(LostReason::Broken)),
         };
-        self.tell_soon(SocketEvent::Message(frame)).await
+        self.tell(SocketEvent::Message(frame)).await
     }
 }
 

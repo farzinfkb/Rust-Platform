@@ -13,7 +13,7 @@ repository.workspace = true
 default = ["client"]
 # The connection. Without it only the contract is built, also for wasm32.
 client = [
-    "dep:futures-util", "dep:kit-egress", "dep:rand", "dep:tokio", "dep:tokio-tungstenite", "dep:tracing",
+    "dep:futures-util", "dep:httpdate", "dep:kit-egress", "dep:rand", "dep:tokio", "dep:tokio-tungstenite", "dep:tracing",
 ]
 # The fake socket.
 testing = ["dep:tokio"]
@@ -22,6 +22,7 @@ testing = ["dep:tokio"]
 async-trait = "0.1"
 thiserror = "2"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
+httpdate = { version = "1", optional = true }
 kit-egress = { path = "../kit-egress", optional = true }
 rand = { version = "0.10", optional = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"], optional = true }

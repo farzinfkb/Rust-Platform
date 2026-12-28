@@ -1,6 +1,6 @@
 //! The HTTP request that becomes a WebSocket.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use kit_egress::{
     Egress, EgressError, StatusCode, Url,
@@ -14,7 +14,7 @@ use tokio_tungstenite::tungstenite::handshake::{client::generate_key, derive_acc
 
 use crate::{client::Opening, core::LostReason};
 
-/// Longest wait that a server can ask for.
+/// Longest wait that a server can ask for, as `connect` says.
 const LONGEST_WAIT: Duration = Duration::from_secs(3_600);
 
 /// Why no connection was opened.
@@ -52,6 +52,19 @@ pub(crate) fn host(url: &str) -> String {
         .unwrap_or_default()
 }
 
+/// The wait in a `Retry-After`, which is a number of seconds or a date.
+fn retry_after(value: &str, now: SystemTime) -> Option<Duration> {
+    let value = value.trim();
+    let wait = match value.parse() {
+        Ok(seconds) => Duration::from_secs(seconds),
+        Err(_) => {
+            let at = httpdate::parse_http_date(value).ok()?;
+            at.duration_since(now).unwrap_or_default()
+        }
+    };
+    Some(wait.min(LONGEST_WAIT))
+}
+
 pub(crate) async fn open(egress: &Egress, opening: &Opening) -> Result<Upgraded, Refusal> {
     let url = http_url(&opening.url).ok_or(LostReason::NotOpened)?;
     let key = generate_key();
@@ -76,12 +89,11 @@ pub(crate) async fn open(egress: &Egress, opening: &Opening) -> Result<Upgraded,
         })?;
     if response.status() != StatusCode::SWITCHING_PROTOCOLS {
         let wait = response.headers().get(RETRY_AFTER);
-        let seconds = wait.and_then(|v| v.to_str().ok()?.trim().parse().ok());
         return Err(Refusal {
             reason: LostReason::Refused {
                 status: response.status().as_u16(),
             },
-            wait: seconds.map(|s| Duration::from_secs(s).min(LONGEST_WAIT)),
+            wait: wait.and_then(|wait| retry_after(wait.to_str().ok()?, SystemTime::now())),
         });
     }
     let accepted = response.headers().get(SEC_WEBSOCKET_ACCEPT);
@@ -96,6 +108,17 @@ pub(crate) async fn open(egress: &Egress, opening: &Opening) -> Result<Upgraded,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wait_is_a_number_or_a_date() {
+        let now = httpdate::parse_http_date("Tue, 29 Dec 2026 10:00:00 GMT").unwrap();
+        let wait = |value| retry_after(value, now).map(|wait| wait.as_secs());
+        assert_eq!(wait(" 90 "), Some(90));
+        assert_eq!(wait("999999"), Some(3_600));
+        assert_eq!(wait("Tue, 29 Dec 2026 10:02:00 GMT"), Some(120));
+        assert_eq!(wait("Tue, 29 Dec 2026 09:00:00 GMT"), Some(0));
+        assert_eq!(wait("soon"), None);
+    }
 
     #[test]
     fn only_websocket_urls_are_opened() {

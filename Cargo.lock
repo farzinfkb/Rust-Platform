@@ -2736,6 +2736,7 @@ version = "0.10.0"
 dependencies = [
  "async-trait",
  "futures-util",
+ "httpdate",
  "kit-egress",
  "rand 0.10.5",
  "thiserror 2.0.21",

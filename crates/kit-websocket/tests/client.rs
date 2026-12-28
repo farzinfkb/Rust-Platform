@@ -30,7 +30,7 @@ fn egress() -> Egress {
 
 fn quick() -> SocketOptions {
     let mut options = SocketOptions::default();
-    options.retry = (Duration::from_millis(10), Duration::from_millis(50));
+    options.retry = (Duration::from_millis(100), Duration::from_millis(200));
     options
 }
 
@@ -166,7 +166,7 @@ async fn a_refusal_is_told_and_its_wait_is_kept() {
     .await;
     let (reason, wait) = lost(&mut client).await;
     assert_eq!(reason, LostReason::Refused { status: 401 });
-    assert!(wait <= Duration::from_millis(10));
+    assert!(wait <= Duration::from_millis(100));
 
     let forged = "HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: AAAA\r\n\r\n";
     answer(&listener, forged).await;
@@ -182,9 +182,20 @@ async fn a_refusal_is_told_and_its_wait_is_kept() {
 #[tokio::test]
 async fn a_server_that_is_not_there_is_unreachable() {
     let (listener, url) = server().await;
+    let address = listener.local_addr().unwrap();
     drop(listener);
     let mut client = connect(&egress(), Opening::new(url), quick());
     assert_eq!(lost(&mut client).await.0, LostReason::Unreachable);
+    // It comes up. What happened before is unknown, although this is the first connection.
+    let listener = TcpListener::bind(address).await.unwrap();
+    let _stream = accept(&listener, b"").await;
+    loop {
+        match client.next().await.unwrap() {
+            SocketEvent::Lost { .. } => {}
+            event => break assert_eq!(event, SocketEvent::Connected),
+        }
+    }
+    assert_eq!(client.next().await, Ok(SocketEvent::Resync));
 }
 
 /// Fails at first, as when a token cannot be fetched.
@@ -216,4 +227,26 @@ async fn the_endpoint_is_asked_before_each_attempt() {
     let _stream = accept(&listener, b"").await;
     assert_eq!(client.next().await, Ok(SocketEvent::Connected));
     assert_eq!(asked.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn an_application_that_is_too_slow_is_told() {
+    let (listener, url) = server().await;
+    let mut options = quick();
+    options.queue = 3;
+    options.patience = Duration::from_millis(100);
+    let mut client = connect(&egress(), Opening::new(url), options);
+    let (mut stream, _) = accept(&listener, b"").await;
+    for text in ["1", "2", "3"] {
+        stream.send(Message::text(text)).await.unwrap();
+    }
+    while let Some(Ok(_)) = stream.next().await {}
+    let text = |text| Ok(SocketEvent::Message(Frame::text(text)));
+    assert_eq!(client.next().await, Ok(SocketEvent::Connected));
+    assert_eq!(client.next().await, text("1"));
+    assert_eq!(client.next().await, text("2"));
+    assert_eq!(lost(&mut client).await.0, LostReason::TooSlow);
+    let _stream = accept(&listener, b"").await;
+    assert_eq!(client.next().await, Ok(SocketEvent::Connected));
+    assert_eq!(client.next().await, Ok(SocketEvent::Resync));
 }

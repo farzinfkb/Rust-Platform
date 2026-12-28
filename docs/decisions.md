@@ -837,10 +837,10 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 
 - `kit-websocket` opens the connection with a request of `kit-egress`, so it has the relays, circuit breakers and connect
   timeouts of every other call. `tokio-tungstenite` speaks the protocol after that.
-- A stream has no position to go on from. So each connection after the first starts with `Resync`, and the application reads the
+- A stream has no position to go on from. So each connection after a loss starts with `Resync`, and the application reads the
   present state from elsewhere. Nothing tries to guess what was missed.
-- A full queue ends the connection. Dropping single messages would leave the application with a wrong picture and no word
-  about it.
+- A queue that is full and is not brought down to half in time ends the connection. Dropping single messages would leave the
+  application with a wrong picture and no word about it.
 - What the application sends belongs to the connection it last heard of, and is dropped with it. An order meant for one
   connection must not reach the next one. What every connection needs goes into its `Opening`.
 - The waits start small again only after a connection that lasted a minute. A server that accepts and closes at once would

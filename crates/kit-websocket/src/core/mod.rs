@@ -44,7 +44,7 @@ impl fmt::Debug for Frame {
 pub enum SocketEvent {
     /// A connection is open, and the first messages to the server were sent.
     Connected,
-    /// This is not the first connection: messages between the two are missing. Comes right after
+    /// Messages are missing: there was a [`SocketEvent::Lost`] before. Comes right after
     /// [`SocketEvent::Connected`], before any message.
     Resync,
     /// A message of the server.
