@@ -114,7 +114,7 @@ async fn what_comes_while_a_job_runs_makes_it_run_once_more() {
         }
     };
     wait_for("the first run", runs(1)).await;
-    // Three while it runs are one more run, with the attempts of the last.
+    // Three while it runs are one more run, with the most attempts of them.
     for attempts in [9, 1, 3] {
         assert!(add(&db, keyed().max_attempts(attempts)).await.is_none());
     }
@@ -123,7 +123,7 @@ async fn what_comes_while_a_job_runs_makes_it_run_once_more() {
     assert_eq!(
         count(
             &db.pool,
-            "attempts = 2 AND put_offs = 1 AND max_attempts = 4"
+            "attempts = 2 AND put_offs = 1 AND max_attempts = 10"
         )
         .await,
         1
@@ -427,10 +427,10 @@ async fn many_jobs_at_once_follow_their_keys() {
         job().dedupe_while_active("b"),
         job().coalesce("c"),
         job().coalesce("c"),
-        // Under one key both ways: it coalesces, at the earliest time.
+        // Under one key both ways: it coalesces, at the earliest time and with the most attempts.
         job().dedupe_while_active("running").delay(HOUR),
-        job().coalesce("running").delay(HOUR).max_attempts(8),
-        job().coalesce("running"),
+        job().coalesce("running").delay(HOUR).max_attempts(1),
+        job().coalesce("running").max_attempts(8),
     ];
     assert_eq!(enqueue_many(&db.pool, &jobs).await.unwrap(), 5);
     assert_eq!(count(&db.pool, "status = 'queued'").await, 5);

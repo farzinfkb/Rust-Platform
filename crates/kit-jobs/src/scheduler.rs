@@ -82,8 +82,13 @@ impl Task {
     }
 
     /// Whether the job of the tick `at` may be in the archive, which frees its key: worth a look for a task that catches up.
-    fn may_be_archived(&self, at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
-        self.catch_up.is_some() && now - at > LATE
+    fn may_be_archived(
+        &self,
+        at: DateTime<Utc>,
+        now: DateTime<Utc>,
+        wrong_until: Option<DateTime<Utc>>,
+    ) -> bool {
+        self.catch_up.is_some() && (now - at > LATE || Some(at) <= wrong_until)
     }
 
     /// The latest tick due by `now`, starting from the due tick `at`.
@@ -387,6 +392,8 @@ impl Scheduler {
             .map(|t| Slot::first(t, Utc::now()))
             .collect();
         let mut seen = Utc::now();
+        // How far the clock had come when it was set back: the ticks until then may have run.
+        let mut wrong_until = None;
         loop {
             let Some(due) = next.iter().flatten().map(|s| s.wake).min() else {
                 cancel.cancelled().await;
@@ -400,6 +407,7 @@ impl Scheduler {
             let now = Utc::now();
             if now < seen {
                 tracing::warn!("the clock was set back; planning the ticks again");
+                wrong_until = wrong_until.max(Some(seen));
                 replan(&self.tasks, &mut next, now);
             }
             seen = now;
@@ -410,11 +418,12 @@ impl Scheduler {
                     Some(s) if s.wake <= now => (s.at, s.missed),
                     _ => continue,
                 };
+                seen = seen.max(at);
                 // A database that does not answer must not hold the shutdown up. A tick cut off here may
                 // or may not be stored; the next process that asks for it finds out by its key.
                 let fired = tokio::select! {
                     () = cancel.cancelled() => return,
-                    fired = self.fire_task(task, at, missed || task.may_be_archived(at, now)) => fired,
+                    fired = self.fire_task(task, at, missed || task.may_be_archived(at, now, wrong_until)) => fired,
                 };
                 match fired {
                     Ok(Some(id)) => {
@@ -442,10 +451,7 @@ fn replan(tasks: &[Task], slots: &mut [Option<Slot>], now: DateTime<Utc>) {
     for (task, slot) in tasks.iter().zip(slots) {
         let next = task.next_after(now);
         if next.is_some_and(|n| slot.as_ref().is_none_or(|s| n < s.at)) {
-            *slot = next.map(|at| Slot {
-                missed: task.catch_up.is_some(),
-                ..Slot::new(at)
-            });
+            *slot = next.map(Slot::new);
         }
     }
 }
@@ -516,24 +522,20 @@ mod tests {
         let t = |s| Utc.timestamp_opt(s, 0).single().unwrap_or_default();
         let mut hourly = every(Duration::from_secs(3600));
         assert!(
-            !hourly.may_be_archived(t(3600), t(7000)),
+            !hourly.may_be_archived(t(3600), t(7000), Some(t(3600))),
             "it does not catch up"
         );
         let mut slots = [Some(Slot::new(t(36_000)))];
         replan(std::slice::from_ref(&hourly), &mut slots, t(100));
-        assert_eq!(
-            slots[0].as_ref().map(|s| (s.at, s.missed)),
-            Some((t(3600), false))
-        );
+        assert_eq!(slots[0].as_ref().map(|s| s.at), Some(t(3600)));
         hourly.catch_up = Some(Duration::from_secs(100));
-        assert!(!hourly.may_be_archived(t(3600), t(3630)));
-        assert!(hourly.may_be_archived(t(3600), t(3661)));
-        let mut slots = [Some(Slot::new(t(36_000)))];
-        replan(std::slice::from_ref(&hourly), &mut slots, t(100));
-        assert_eq!(
-            slots[0].as_ref().map(|s| (s.at, s.missed)),
-            Some((t(3600), true))
-        );
+        assert!(!hourly.may_be_archived(t(3600), t(3630), None));
+        assert!(hourly.may_be_archived(t(3600), t(3661), None));
+        // The clock had come to three hours when it was set back: each tick until then may have run.
+        let wrong_until = Some(t(10_800));
+        for (at, archived) in [(3600, true), (7200, true), (10_800, true), (14_400, false)] {
+            assert_eq!(hourly.may_be_archived(t(at), t(at), wrong_until), archived);
+        }
     }
 
     #[test]

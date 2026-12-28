@@ -418,13 +418,16 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - The disk store gives a file its name with a hard link, because that fails if the name is taken; a rename would replace.
 - There is no store on S3 yet: nothing asks for one, and the trait leaves room for it.
 - Only types known as passive keep their type in a download; a list of the dangerous ones would miss some. PDFs are saved, not shown.
-- What a browser shows is sandboxed, except audio and video: tried in Chromium, it does not play them in a sandbox.
+- What a browser shows is sandboxed, except audio and video: tried in Chromium, it does not play them in a sandbox. Only the
+  usual types of them are shown, and no playlist, which names other addresses.
 
 ## 37. Joined jobs, late ticks and `run_next` once more (2026-12-28)
 
 - A change that joins a job (§33) has at least the attempts it asks for, also if the job has a retry left. Otherwise the last
-  attempt could die of a short failure and take the change with it. The backoff goes on, since the failures are real.
+  attempt could die of a short failure and take the change with it. Of several that join, the most attempts count. The backoff
+  goes on, since the failures are real.
 - A task that catches up looks into the archive for each tick that is over a minute late, not only at the start (§35). A
-  process that was cut off or asleep could otherwise run a tick again that another one had run and archived.
+  process that was cut off or asleep could otherwise run a tick again that another one had run and archived. After the clock
+  was set back it does so for every tick up to the time the clock had come to.
 - `run_next` looks at the first job alone and at up to 32 only if that one is locked. With 20 jobs of the kind before 200,000
   others that took 0.9 ms instead of 10. It compares with the clock and not with the start of the transaction.

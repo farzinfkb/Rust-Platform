@@ -163,14 +163,36 @@ fn is_passive(kind: &str, sub: &str) -> bool {
     }
 }
 
-/// Whether a browser may show this type itself: PNG, JPEG, GIF and WebP images, audio and video.
+/// Whether a browser may show this type itself: PNG, JPEG, GIF and WebP images, and the usual audio and video files. A playlist
+/// is none of them, since it names other addresses.
 #[must_use]
 pub fn may_show_inline(content_type: &str) -> bool {
     matches!(
         content_type,
-        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-    ) || content_type.starts_with("audio/")
-        || content_type.starts_with("video/")
+        "image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "audio/mpeg"
+            | "audio/mp3"
+            | "audio/mp4"
+            | "audio/x-m4a"
+            | "audio/aac"
+            | "audio/ogg"
+            | "audio/opus"
+            | "audio/webm"
+            | "audio/wav"
+            | "audio/wave"
+            | "audio/x-wav"
+            | "audio/flac"
+            | "audio/x-flac"
+            | "video/mp4"
+            | "video/webm"
+            | "video/ogg"
+            | "video/quicktime"
+            | "video/x-m4v"
+            | "video/mpeg"
+    )
 }
 
 /// The parameters `filename` and `filename*` (RFC 6266) of a `Content-Disposition` header.
@@ -402,6 +424,7 @@ mod tests {
                 .to_owned()
         };
         let file = |t| DownloadFile::new(3).content_type(t);
+        assert!(!may_show_inline("audio/mpegurl"), "a playlist");
         for played in ["video/mp4", "audio/webm"] {
             assert_eq!(
                 policy(file(played).inline()),

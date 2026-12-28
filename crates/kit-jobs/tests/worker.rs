@@ -203,17 +203,26 @@ async fn stats_count_unfinished_jobs_per_kind_and_status() {
 
 /// Table rows and index entries read by finished statements.
 async fn read_so_far(pool: &sqlx::PgPool) -> i64 {
+    so_far(pool, "tuples_returned").await
+}
+
+async fn blocks_so_far(pool: &sqlx::PgPool) -> i64 {
+    so_far(pool, "blocks_fetched").await
+}
+
+async fn so_far(pool: &sqlx::PgPool, what: &str) -> i64 {
     sqlx::query("SELECT pg_stat_force_next_flush()")
         .execute(pool)
         .await
         .unwrap();
-    sqlx::query_scalar(
-        "SELECT sum(pg_stat_get_tuples_returned(c.oid))::bigint FROM pg_class c
-          WHERE c.relnamespace = 'kit_jobs'::regnamespace AND c.relname LIKE 'jobs%'",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap()
+    let sql = format!(
+        "SELECT sum(pg_stat_get_{what}(c.oid))::bigint FROM pg_class c
+          WHERE c.relnamespace = 'kit_jobs'::regnamespace AND c.relname LIKE 'jobs%'"
+    );
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -300,6 +309,11 @@ async fn waking_the_next_job_does_not_read_the_whole_backlog() {
             job.run_at <= chrono::Utc::now(),
             "{mode}: the first of all priorities"
         );
+        // That none of a kind waits takes one look through the index, as long as the backlog, and not a second one.
+        let before = blocks_so_far(&pool).await;
+        assert!(!kit_jobs::run_next(&pool, "other").await.unwrap());
+        let read = blocks_so_far(&pool).await - before;
+        assert!(read < 270, "{mode}: {read} blocks read");
         pool.close().await;
     }
     db.drop_db().await;

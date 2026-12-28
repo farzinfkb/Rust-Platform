@@ -140,8 +140,8 @@ impl Job {
     /// runs, and none of the changes is missed.
     ///
     /// * While a job with this key waits, also for a retry, the enqueue joins it: it starts when it would have.
-    /// * While one runs, it runs once more after that, at the time and with the number of attempts this job asks
-    ///   for. If the running attempt fails and is retried, or is put off, that next attempt is the run.
+    /// * While one runs, it runs once more after that: at the earliest time and with the most attempts that the jobs
+    ///   that joined ask for. If the running attempt fails and is retried, or is put off, that next attempt is the run.
     /// * Either way the change has at least as many attempts as this job asks for before the job dies.
     ///
     /// It is for changes that the handler sees once they are committed. The time of an enqueue that joins is no promise: a
@@ -173,7 +173,7 @@ macro_rules! on_active_key_join {
         "ON CONFLICT (active_key) WHERE active_key IS NOT NULL AND status IN ('queued', 'running', 'failed')
          DO UPDATE SET
              rerun_at = CASE WHEN jobs.status = 'running' THEN LEAST(jobs.rerun_at, EXCLUDED.run_at) END,
-             rerun_max_attempts = CASE WHEN jobs.status = 'running' THEN EXCLUDED.max_attempts END,
+             rerun_max_attempts = CASE WHEN jobs.status = 'running' THEN GREATEST(jobs.rerun_max_attempts, EXCLUDED.max_attempts) END,
              max_attempts = CASE WHEN jobs.status = 'running' THEN jobs.max_attempts
                                  ELSE GREATEST(jobs.max_attempts,
                                                LEAST(jobs.attempts::bigint + EXCLUDED.max_attempts, 2147483647)::int) END,
@@ -231,7 +231,7 @@ pub async fn enqueue<'e, E: PgExecutor<'e>>(
 
 /// Inserts many jobs with one statement; otherwise like [`enqueue`]. Returns how many were new: a
 /// job whose key is taken, also by an earlier one of `jobs`, is left out. Of those with one
-/// [coalesced](Job::coalesce) key the first is inserted, due at the earliest time of them all.
+/// [coalesced](Job::coalesce) key the first is inserted, due at the earliest time and with the most attempts of them all.
 ///
 /// The keys are inserted in sorted order, so two calls with the same keys wait for each other instead
 /// of deadlocking. Several calls in one transaction need an order of their own.
@@ -250,6 +250,7 @@ pub async fn enqueue_many<'e, E: PgExecutor<'e>>(
         concat!(
         "WITH job AS (
              SELECT j.*, min(j.run_at) FILTER (WHERE j.joining) OVER same AS earliest,
+                    max(j.max_attempts) FILTER (WHERE j.joining) OVER same AS most,
                     bool_or(j.joining) OVER same AS joins,
                     row_number() OVER (same ORDER BY NOT j.joining, j.nth) AS turn
              FROM (SELECT given.*, COALESCE(at, now() + delay * interval '1 second', now()) AS run_at
@@ -270,7 +271,7 @@ pub async fn enqueue_many<'e, E: PgExecutor<'e>>(
          ), joined AS (
              INSERT INTO kit_jobs.jobs
                  (id, queue, kind, payload, run_at, max_attempts, dedupe_key, priority, active_key)
-             SELECT id, queue, kind, payload, earliest, max_attempts, dedupe_key, priority, active_key
+             SELECT id, queue, kind, payload, earliest, most, dedupe_key, priority, active_key
              FROM job WHERE active_key IS NOT NULL AND joins AND turn = 1
              ORDER BY active_key
          ",
@@ -343,26 +344,36 @@ pub async fn requeue_dead<'e, E: PgExecutor<'e>>(
     Ok(res.rows_affected() > 0)
 }
 
-/// Of the first `$limit` jobs of a kind that wait for a later time, in the order of `run_at`, the first that no other call
-/// has locked. The index gives the first of each priority. Only the one that is taken is locked, so that calls at the same
-/// time wake a job each. The time is that of the clock: `now()` would find a job again that was woken since the
+/// The first `$limit` jobs of a kind that wait for a later time, in the order of `run_at`, if `$when` holds. The index gives
+/// the first of each priority. The time is that of the clock: `now()` would find a job again that was woken since the
 /// transaction began.
-macro_rules! first_unlocked {
-    ($limit:literal) => {
+macro_rules! first_waiting {
+    ($limit:literal, $when:literal) => {
         concat!(
-            "(SELECT j.id FROM (
-                  SELECT first.id, first.run_at FROM level CROSS JOIN LATERAL (
+            "SELECT first.id, first.run_at FROM level CROSS JOIN LATERAL (
                       SELECT id, run_at FROM kit_jobs.jobs
                        WHERE status IN ('queued', 'failed') AND status = 'queued'
                          AND priority = level.priority AND kind = $1 AND run_at > (SELECT clock_timestamp())
                        ORDER BY run_at, id LIMIT ",
             $limit,
             ") first
-                  WHERE level.priority IS NOT NULL
-                  ORDER BY first.run_at, first.id LIMIT ",
-            $limit,
+              WHERE level.priority IS NOT NULL AND ",
+            $when,
+            " ORDER BY first.run_at, first.id LIMIT ",
+            $limit
+        )
+    };
+}
+
+/// The first job of `$waiting` that no other call has locked. Only this one is locked, so that calls at the same time wake a
+/// job each. One whose time has changed since it was read was woken by another call.
+macro_rules! first_unlocked {
+    ($waiting:expr) => {
+        concat!(
+            "(SELECT j.id FROM (",
+            $waiting,
             ") next JOIN kit_jobs.jobs j ON j.id = next.id
-              WHERE j.status = 'queued' AND j.run_at > (SELECT clock_timestamp())
+              WHERE j.status = 'queued' AND j.run_at = next.run_at
               ORDER BY next.run_at, next.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED)"
         )
     };
@@ -383,12 +394,14 @@ pub async fn run_next<'e, E: PgExecutor<'e>>(executor: E, kind: &str) -> Result<
              SELECT (SELECT min(j.priority) FROM kit_jobs.jobs j
                       WHERE j.status IN ('queued', 'failed') AND j.priority > level.priority)
              FROM level WHERE level.priority IS NOT NULL
-         )
+         ), head AS MATERIALIZED (",
+        first_waiting!("1", "true"),
+        ")
          UPDATE kit_jobs.jobs SET run_at = clock_timestamp(), updated_at = now()
          WHERE id = COALESCE(",
-        first_unlocked!("1"),
+        first_unlocked!("SELECT id, run_at FROM head"),
         ", ",
-        first_unlocked!("32"),
+        first_unlocked!(first_waiting!("32", "EXISTS (SELECT 1 FROM head)")),
         ")"
     ))
     .bind(kind)

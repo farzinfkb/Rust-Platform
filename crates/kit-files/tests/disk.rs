@@ -170,16 +170,17 @@ async fn leftovers_of_a_crash_are_removed_when_they_are_old() {
 async fn a_put_that_is_dropped_early_leaves_nothing() {
     let folder = Folder::new();
     let store = DiskStore::open(folder.path()).await.unwrap();
-    for polls in 1..40_u32 {
-        let k = key("a");
+    let k = key("a");
+    for round in 0..200_u64 {
         let mut put = store.put(&k, Box::pin(stream::pending()), 10);
-        for _ in 0..polls {
+        // The first step asks whether the key is taken, the second makes the file.
+        for pause in [1000, round * 2] {
             assert!(
                 futures_util::future::poll_immediate(&mut put)
                     .await
                     .is_none()
             );
-            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_micros(pause));
         }
     }
     // What was on its way on another thread needs a moment.
@@ -202,6 +203,9 @@ async fn a_link_in_place_of_the_arriving_files_is_refused() {
     fs::write(outside.path().join("mine"), "x").unwrap();
     assert!(store.remove_leftovers(Duration::ZERO).await.is_err());
     assert!(DiskStore::open(folder.path()).await.is_err());
+    let put = store.put(&key("a"), body_of("x"), 1).await;
+    assert!(matches!(put, Err(StoreError::Backend(_))));
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1);
     assert!(outside.path().join("mine").exists());
 }
 
@@ -218,4 +222,33 @@ async fn put_and_delete_at_the_same_time_leave_a_whole_file_or_none() {
             assert_eq!(body.read(5).await.unwrap(), "whole");
         }
     }
+}
+
+/// A directory that can be written but not read takes the name of a file, and cannot be brought to the disk.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_name_that_may_not_survive_a_power_cut_is_an_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = Folder::new();
+    let store = DiskStore::open(folder.path()).await.unwrap();
+    store.put(&key("d/old"), body_of("x"), 1).await.unwrap();
+    let directory = folder.path().join("d~");
+    let mode = |mode| fs::set_permissions(&directory, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o300);
+    if fs::File::open(&directory).is_ok() {
+        // Nothing is forbidden to root.
+        return;
+    }
+    let put = store.put(&key("d/new"), body_of("x"), 1).await;
+    assert!(matches!(put, Err(StoreError::Backend(_))));
+    assert_eq!(store.size(&key("d/new")).await.unwrap(), None);
+    assert_eq!(arriving(&folder), 0);
+    // The second time the file is gone, but nobody has made sure of it yet.
+    for _ in 0..2 {
+        let deleted = store.delete(&key("d/old")).await;
+        assert!(matches!(deleted, Err(StoreError::Backend(_))));
+    }
+    mode(0o700);
+    store.delete(&key("d/old")).await.unwrap();
+    store.put(&key("d/new"), body_of("x"), 1).await.unwrap();
 }

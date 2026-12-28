@@ -54,6 +54,11 @@ impl DiskStore {
                 sync_directory(parent.unwrap_or(Path::new(".")))?;
             }
             let root = root.canonicalize()?;
+            // A process may have died after it made the directory. Who may not read the parent has not made it.
+            match root.parent().map_or(Ok(()), sync_directory) {
+                Err(e) if e.kind() != ErrorKind::PermissionDenied => return Err(e),
+                _ => {}
+            }
             make_directory(&root.join(ARRIVING))?;
             sync_directory(&root)?;
             is_directory(&root.join(ARRIVING))?;
@@ -140,6 +145,8 @@ impl FileStore for DiskStore {
             .join(Uuid::new_v4().simple().to_string());
         // The guard is made with the file: if this future is dropped meanwhile, the result is, and the file goes with it.
         let (arriving, file) = blocking(move || {
+            // Also if it was replaced by a link since the store was opened.
+            at.parent().map_or(Ok(()), is_directory)?;
             let file = new_file(&at)?;
             Ok((Arriving(at), file))
         })

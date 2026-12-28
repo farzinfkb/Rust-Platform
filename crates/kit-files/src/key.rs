@@ -6,8 +6,8 @@ pub const MAX_KEY_BYTES: usize = 200;
 /// Names a file in a store: parts of ASCII letters, digits, `.`, `_` and `-`, with `/` between them. Each part begins with
 /// a letter, a digit or `_`, so there is no `..`, no hidden file and no absolute path.
 ///
-/// `a` and `a/b` can both be files. Make keys of ids, not of the names people give their files. On a disk that ignores case, keys that differ only in case
-/// are one file.
+/// `a` and `a/b` can both be files. Make keys of ids, not of the names people give their files. On a disk that ignores case,
+/// keys that differ only in case are one file.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FileKey(String);
 
