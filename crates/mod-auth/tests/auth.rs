@@ -4313,6 +4313,66 @@ async fn a_signed_in_staff_member_confirms_the_password() {
 }
 
 #[tokio::test]
+async fn a_signed_in_staff_member_confirms_with_the_authenticator() {
+    let e = env().await;
+    let (mut c, staff) = staff_client(&e).await;
+    let session = session_info(&e, staff.user_id).await;
+    let confirm = async |session: &mod_auth::SessionInfo, code: &str| {
+        mod_auth::confirm_staff_totp(&e.auth, session, code)
+            .await
+            .map_err(|e| e.code)
+    };
+    let run = async |sql: &'static str| {
+        kit_db::sqlx::query(sql)
+            .execute(e.auth.db().pool())
+            .await
+            .expect("sql");
+    };
+    let code = totp_now(&staff.otpauth_uri);
+    assert_eq!(confirm(&session, &code).await, Ok(()));
+    assert_eq!(confirm(&session, &code).await, Err("totp_invalid"), "once");
+
+    // The sign-in and the check share the used codes, in both directions.
+    let sign_in = async |c: &mut Client, code: &str| {
+        let (_, challenge) = staff_login(&e, c, "correct horse battery").await;
+        let body = json!({"challenge": challenge["challenge"], "code": code});
+        let answer = c.call(&e.app, "POST", "/api/v1/auth/staff/totp", Some(body));
+        answer.await.0
+    };
+    let refused = StatusCode::UNPROCESSABLE_ENTITY;
+    assert_eq!(sign_in(&mut c, &code).await, refused);
+    run("UPDATE auth.staff_credentials SET totp_last_step = 0").await;
+    let code = totp_now(&staff.otpauth_uri);
+    assert_eq!(sign_in(&mut c, &code).await, StatusCode::OK);
+    assert_eq!(confirm(&session, &code).await, Err("totp_invalid"));
+
+    // Wrong ones count although they fail, and leave the sign-in alone.
+    for _ in 0..7 {
+        assert_eq!(confirm(&session, "nonsense").await, Err("totp_invalid"));
+    }
+    run("UPDATE auth.staff_credentials SET totp_last_step = 0").await;
+    let code = totp_now(&staff.otpauth_uri);
+    assert_eq!(confirm(&session, &code).await, Err("rate_limited"));
+    assert_eq!(sign_in(&mut c, &code).await, StatusCode::OK);
+
+    // Only an open staff session of an active account asks.
+    run("DELETE FROM auth.rate_limits").await;
+    run("UPDATE auth.staff_credentials SET totp_last_step = 0").await;
+    let code = totp_now(&staff.otpauth_uri);
+    let signed_out = Err("not_authenticated");
+    let other = mod_auth::SessionInfo {
+        id: kit_db::Uuid::now_v7(),
+        ..session.clone()
+    };
+    assert_eq!(confirm(&other, &code).await, signed_out);
+    run("UPDATE auth.users SET status = 'blocked'").await;
+    assert_eq!(confirm(&session, &code).await, signed_out);
+    run("UPDATE auth.users SET status = 'active'").await;
+    run("UPDATE auth.sessions SET revoked_at = now()").await;
+    assert_eq!(confirm(&session, &code).await, signed_out);
+}
+
+#[tokio::test]
 async fn only_an_open_staff_session_makes_a_link() {
     let e = env().await;
     let (_, staff) = staff_client(&e).await;

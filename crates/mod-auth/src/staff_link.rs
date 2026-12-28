@@ -1,5 +1,5 @@
-//! What a host asks before it links a sign-in method of its own to a staff account: the current password, and
-//! that the session which asks is still open at the moment the link is made.
+//! What a host asks before something dangerous, such as linking a sign-in method of its own to a staff account: the
+//! current password or a code of the authenticator app, and that the session which asks is still open at the moment the link is made.
 
 use chrono::{DateTime, Utc};
 use kit_db::{Uuid, sqlx::PgConnection};
@@ -8,7 +8,7 @@ use kit_http::ApiError;
 use crate::{
     Auth, ratelimit,
     session::{self, SessionInfo, db_err},
-    staff,
+    staff, webauthn,
 };
 
 /// Password checks of one account: in 15 minutes, and in a day.
@@ -59,6 +59,36 @@ pub async fn confirm_staff_password(
         "password_invalid",
         "The password is not correct",
     ))
+}
+
+/// Checks a code of the authenticator app of the staff account behind `session`, before something dangerous. Opens
+/// no session and no sign-in.
+///
+/// A code works once: not again here, and not if the sign-in or another check has used it, or a later one, before. So
+/// after a sign-in the person waits for the next code, up to 30 seconds. Right or wrong, each check counts: 10 in 15
+/// minutes and 30 a day for one account, together with the checks that this crate makes before it adds a passkey or an
+/// API token. The limits of the sign-in are apart, for a taken-over session could otherwise lock the person out.
+///
+/// It works on a transaction of its own, which has ended when it returns: in one of the caller, a rollback would make
+/// a used code good again. Do not hold a transaction open during this call.
+///
+/// # Errors
+/// 422 `totp_invalid` for a wrong or used code; 401 `not_authenticated` for a session that has ended or is not a staff
+/// session, and for an account that is not active; 429 `rate_limited` over the limit; 500 when the database fails.
+pub async fn confirm_staff_totp(
+    auth: &Auth,
+    session: &SessionInfo,
+    code: &str,
+) -> Result<(), ApiError> {
+    let user = session.user_id;
+    let mut conn = auth.db().pool().acquire().await.map_err(db_err)?;
+    require_staff(auth, &mut conn, user, session.id).await?;
+    drop(conn);
+    webauthn::step_up_limit(auth, user).await?;
+    let mut tx = auth.db().pool().begin().await.map_err(db_err)?;
+    lock_open_staff_session(auth, &mut tx, user, session.id).await?;
+    webauthn::step_up(auth, &mut tx, user, code).await?;
+    tx.commit().await.map_err(db_err)
 }
 
 /// A staff session that is open, as [`lock_open_staff_session`] found it.

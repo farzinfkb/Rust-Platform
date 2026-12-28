@@ -28,6 +28,8 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
   `StaffCodeMailer`. The code is in the mail only, never in the queue.
 - Migration 37 replaces a check on `auth.otp_challenges`, which locks that table for a moment. Update all instances before
   turning it on.
+- `confirm_staff_totp` checks a code of the authenticator app before a dangerous action of a signed-in staff member, beside
+  `confirm_staff_password`. Each code works once, here or at the sign-in.
 
 ## v0.10.0 — 2026-12-28
 

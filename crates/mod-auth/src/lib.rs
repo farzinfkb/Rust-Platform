@@ -99,7 +99,9 @@ pub use staff_first_factor::{
     StaffSession, end_staff_sessions, open_staff_session, open_staff_sign_in,
     staff_credentials_changed_at,
 };
-pub use staff_link::{OpenStaffSession, confirm_staff_password, lock_open_staff_session};
+pub use staff_link::{
+    OpenStaffSession, confirm_staff_password, confirm_staff_totp, lock_open_staff_session,
+};
 pub use staff_password::{
     STAFF_PASSWORD_CHANGED, STAFF_PASSWORD_RESET_REQUESTED, StaffPasswordMail, StaffPasswordMailer,
     send_staff_password_reset,
