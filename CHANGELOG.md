@@ -3,14 +3,13 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
-## Unreleased
+## v0.9.0 — 2026-12-28
 
 **New in `kit-jobs`:**
 
 - `Job::priority`: among the jobs that are due, the lowest number runs first. The default is 100.
 - `JobCtx::put_off` has the job run again later without spending an attempt, for a handler that finds something busy or
-  was asked to wait.
-  It returns `false` for a job that was handed over.
+  was asked to wait. It returns `false` for a job that was handed over.
 - `JobCtx::save_state` and `JobCtx::state` keep what the next attempt must know, such as that a message is already sent.
 - `Job::dedupe_while_active`: a key that is free again as soon as the job is done or dead.
 - `Job::coalesce`: many enqueues under one key become few runs. What comes while the job runs makes it run once more, so
@@ -37,8 +36,8 @@ failure.
 
 **New crate `kit-av`:** audio and video that people send, with the programs `ffmpeg` and `ffprobe` of the host.
 
-- `probe` tells what there is to hear and to see, the size of a picture and the length of a recording. `convert` makes voice messages, round video messages
-  and speech for a model, without the metadata of the original.
+- `probe` tells what there is to hear and to see, the size of a picture and the length of a recording.
+  `convert` makes voice messages, round video messages and speech for a model, without the metadata of the original.
 - A file cannot make the programs open another one. Every run has a limit of time, of pixels and, on Linux, of memory, and
   only a few run at once.
 - An error tells whether the file is bad (`Unreadable`) or the host lacks something (`Failed`), which a job tries again.
@@ -60,7 +59,7 @@ failure.
 
 **Migrations:** `mod-media` has two, `0014_server_files` and `0015_delete_previews`, and `mod-auth` has one,
 `0035_users_avatar`. They run by themselves. The first reads the whole table `media.media` and locks it meanwhile; the one
-of `mod-auth` builds an index without a lock.
+of `mod-auth` builds an index without blocking reads or writes.
 
 `kit-jobs` has two, `MIGRATION_4_SQL` and `MIGRATION_5_SQL`. **A host that registers the files of `kit-jobs` with its own
 runner adds them**; `kit_jobs::migrate` runs them. The fourth replaces the index `jobs_due_idx` with `jobs_next_idx`, the
