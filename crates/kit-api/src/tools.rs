@@ -257,8 +257,9 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
     /// They reach the handlers behind their access checks and none of the layers that the application puts around
     /// [`Api::router`]. Give them those that belong to the work with [`RouteTools::layered`].
     ///
-    /// An answer with an `ETag` has it as the field `etag` too. That of a version, as from [`OperationCx::version`] and
-    /// [`with_etag`](kit_http::etag::with_etag), is what `if_match` of another tool asks for.
+    /// An answer with an `ETag` has it as the field `etag` too. That of a version, as from
+    /// [`OperationCx::version`](crate::OperationCx::version) and [`with_etag`](kit_http::etag::with_etag), is what
+    /// `if_match` of another tool asks for.
     ///
     /// A call that the [`RateLimiter`](crate::RateLimiter) of the rules refuses keeps its confirm token. Any other error, a
     /// 429 of the work or of a layer too, may come after a change, and the call needs a new preview. With an
