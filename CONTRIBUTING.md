@@ -4,7 +4,7 @@ Read [`docs/decisions.md`](docs/decisions.md) first: it records why things are t
 
 ## Set up
 
-You need the Rust toolchain in `rust-toolchain.toml` (rustup installs it) and PostgreSQL 18.
+You need the Rust toolchain in `rust-toolchain.toml` (rustup installs it), PostgreSQL 18 and `ffmpeg`.
 
 ```bash
 scripts/dev-db                    # create the local dev database

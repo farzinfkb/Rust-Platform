@@ -50,7 +50,7 @@ jobs:
       # The restore test needs the client tools of the server's major version.
       - run: |
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-          sudo apt-get install -y --no-install-recommends postgresql-client-18
+          sudo apt-get install -y --no-install-recommends postgresql-client-18 ffmpeg
           echo /usr/lib/postgresql/18/bin >> "$GITHUB_PATH"
       # The gate type-checks the generated TypeScript with it.
       - run: npm install --global --ignore-scripts typescript@6.0.3

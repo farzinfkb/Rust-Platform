@@ -35,6 +35,13 @@ failure.
   stored whole or not at all, and never overwritten. `DiskStore` keeps them in a directory, `MemoryStore` is for tests.
 - `download` decides how a file is sent to a browser: status, headers and the part that a `Range` header asks for.
 
+**New crate `kit-av`:** audio and video that people send, with the programs `ffmpeg` and `ffprobe` of the host.
+
+- `probe` tells the size of a picture and the length of a recording. `convert` makes voice messages, round video messages
+  and speech for a model, without the metadata of the original.
+- A file cannot make the programs open another one. Every run has a time limit, and only a few run at once.
+- Its tests need `ffmpeg`.
+
 **New in `mod-media`:** files that the server receives itself, beside the presigned uploads, which are unchanged.
 
 - `Media::with_files` gives the module a store of `kit-files`. `put_file` stores a file from a stream, `file` and `read_file`

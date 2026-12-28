@@ -1,0 +1,102 @@
+//! How programs are run, with scripts in the place of `ffmpeg`.
+
+#![cfg(unix)]
+#![allow(clippy::unwrap_used, reason = "a failed test should panic")]
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use kit_av::{Ffmpeg, MediaTools, Profile, ToolError};
+use tempfile::TempDir;
+use tokio::sync::Mutex;
+
+/// A script cannot be started while a process that another test has just forked still has it open for writing.
+static ALONE: Mutex<()> = Mutex::const_new(());
+
+/// A program of the test in the place of `ffmpeg`.
+fn script(dir: &TempDir, name: &str, body: &str) -> PathBuf {
+    let path = dir.path().join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[tokio::test]
+async fn a_program_that_hangs_is_killed() {
+    let _alone = ALONE.lock().await;
+    let dir = TempDir::new().unwrap();
+    let pid = dir.path().join("pid");
+    let slow = script(
+        &dir,
+        "slow",
+        &format!("echo $$ > '{}'; exec sleep 60", pid.display()),
+    );
+    let limit = Duration::from_millis(1500);
+    let tools = Ffmpeg::new().programs(&slow, &slow).timeouts(limit, limit);
+    let began = Instant::now();
+    let refused = tools.convert(Path::new("x"), Profile::VoiceOgg).await;
+    assert!(matches!(refused, Err(ToolError::Timeout)), "{refused:?}");
+    assert!(began.elapsed() < Duration::from_secs(20));
+    let pid = std::fs::read_to_string(pid).unwrap();
+    let alive = || {
+        let ps = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output();
+        let stat = String::from_utf8(ps.unwrap().stdout).unwrap();
+        !stat.trim().is_empty() && !stat.starts_with('Z')
+    };
+    for _ in 0..100 {
+        if !alive() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("still running");
+}
+
+#[tokio::test]
+async fn a_program_that_talks_too_much_does_not_get_stuck() {
+    let _alone = ALONE.lock().await;
+    let dir = TempDir::new().unwrap();
+    let loud = script(
+        &dir,
+        "loud",
+        "head -c 3000000 /dev/zero | tr '\\0' x >&2; head -c 3000000 /dev/zero; exit 3",
+    );
+    let tools = Ffmpeg::new().programs(&loud, &loud);
+    match tools.probe(Path::new("x")).await {
+        Err(ToolError::Unreadable(said)) => assert_eq!(said, "x".repeat(2000)),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_programs_do_not_see_the_environment_and_take_turns() {
+    let _alone = ALONE.lock().await;
+    let dir = TempDir::new().unwrap();
+    let env = script(&dir, "env", "env >&2; exit 1");
+    let tools = Ffmpeg::new().programs(&env, &env);
+    // Cargo sets it for every test.
+    assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+    match tools.probe(Path::new("x")).await {
+        Err(ToolError::Unreadable(said)) => {
+            assert!(said.contains("PATH=") && !said.contains("CARGO_MANIFEST_DIR"));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // Fails if another one runs.
+    let lock = dir.path().join("lock");
+    let alone = format!(
+        "mkdir '{0}' || exit 1; sleep 0.2; rmdir '{0}'; echo '{{\"streams\":[{{\"codec_type\":\"audio\"}}]}}'",
+        lock.display()
+    );
+    let alone = script(&dir, "alone", &alone);
+    let tools = Ffmpeg::new().programs(&alone, &alone).at_once(0);
+    let other = tools.clone();
+    let (a, b) = tokio::join!(tools.probe(Path::new("x")), other.probe(Path::new("x")));
+    a.unwrap();
+    b.unwrap();
+}

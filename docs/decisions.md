@@ -453,3 +453,12 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - With nothing registered to ask, a deletion is refused instead of finding every file free.
 - Rules such as "delete after 90 days" stay in the app: they select by its own data (channel, conversation, tags). It runs
   them as a schedule of `kit-jobs` and passes the files it found to `delete_unused`.
+
+## 40. Audio and video (2026-12-28)
+
+- `kit-av` is a crate of its own. It has no rows and no owners, and an app that converts recordings does not need the media
+  library for it. The library does not probe on its own: the app looks at a file when it needs to know, usually in a job.
+- `ffmpeg` runs as a process and is not linked. A crash or an endless decode then costs one conversion and not the server,
+  and the host updates it with its system.
+- What a channel accepts is a named profile and not a list of arguments from the caller, so nothing from outside gets into a
+  command line.
