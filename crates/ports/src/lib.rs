@@ -7,6 +7,7 @@ pub mod account;
 pub mod activity;
 pub mod audit;
 pub mod catalog;
+pub mod contacts;
 pub mod dashboard;
 pub mod fx;
 pub mod kyc;

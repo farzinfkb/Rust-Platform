@@ -18,6 +18,20 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
   modules are off until `with_events`.
 - Its `core` module builds for wasm32.
 
+**New crate `mod-conversations`:**
+
+- Conversations with one person at a time, and comments under posts, on any channel. An application turns what a platform
+  tells it into events; each counts once, in whatever order they come.
+- What the team writes is stored and then sent by a job, once and in order. When nobody knows whether a message arrived,
+  the platform is asked, or drops the second copy, or the message ends as `unconfirmed` for somebody to look at.
+- A key of the caller makes repeated requests one message. Failed messages are sent again on request, and sent ones changed
+  or taken back within the limits of the platform.
+- Reply windows, limits of texts and a provider per channel (`Channel`, `ChannelProvider`).
+- Lists in pages by time or priority, with filters and search; assignment, status and priority of a conversation.
+- It has methods and no routes, and works for the deletion and export of accounts through `AccountDataPort`.
+- Its `core` module builds for wasm32.
+- `ports::contacts::ContactsPort` finds or makes the contact of a new sender.
+
 **New in `ports` and `mod-auth`:**
 
 - `ports::tenancy`: `WorkspaceReadPort` and `MembershipHooks`.

@@ -546,3 +546,38 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - No streaming. No module shows an answer while it is written, and half an answer cannot be checked.
 - A model is looked up in the catalog under the name at the gateway, without the date of a release. When several fit, none is
   taken.
+
+## 45. Conversations of all channels (2026-12-28)
+
+- `mod-conversations` knows no platform. The application turns webhooks into events and gives a provider per channel. An
+  account whose channel has none is still read; it only cannot be written to.
+- An event that comes too early is an error (`NotReady`) and not stored aside. The application has the event and a queue
+  already, and a second store would need rules of its own for how long to keep it.
+- Methods run in the transaction of the caller and return what changed. The delivery has no caller, so it tells a `ChangeSink`
+  inside its own transaction. An outbox works with both.
+- The row of a message is the truth and the job only a reminder. A sweep finds rows whose job is lost.
+- An attempt writes down that it begins before it talks to the platform. A beginning without an end therefore means that the
+  message may have arrived. Sending twice is worse than not sending: a customer sees the first and nobody can undo it. So
+  each provider says what can be done then, and the default is to stop and let a person look.
+- A retry uses the same key while it is open whether the first one arrived, and a new one when it certainly did not. The same
+  key would be dropped as a copy, a new one would hide a real copy.
+- That a message was sent is written down whoever holds the claim by then; that it failed, only by who holds it.
+- When a provider cannot look for a message, a copy that an event told of can still settle the doubt: it has the same words
+  and kinds of files and was sent while the attempt ran. Without words there is nothing to compare, so a person decides.
+- A message that came back keeps the ids of its earlier copies. News of those copies count no more, and none becomes ours again.
+- Two people can edit one message, one of them in the app of the platform. The later one stays, by the time of the platform.
+  Many keep whole seconds, so ours counts from the beginning of its second. More room for clocks that are behind would let
+  an earlier edit win whose event is late, and events are late more often than clocks.
+- The platform reports our own messages too, sometimes before it answers. That copy is removed when the answer comes, and
+  what it knew by then, such as `read`, is carried over.
+- The messages of a conversation go out one after the other, one with an open end first. That keeps the order, and only one
+  message at a time can have an unknown copy. A failed one lets the next go: what was written after it can still be right.
+- Before a closed window refuses a message, the platform is asked once when the contact last wrote: we may have missed it.
+- A wait that the platform asks for costs no attempt during the first day, or a busy platform would fail every message.
+- An answer to a comment that is not here is too early as well. Only the application knows when a comment will never come, so
+  it applies the event again without its parent then.
+- What a platform sends is cut to a limit and not refused: a refused event would come again for ever.
+- An account with years of messages is deleted in batches over several runs, from the leaves up.
+- Contacts are another module behind `ContactsPort`. The locks of senders have public names and an order, so that contacts can
+  be merged and split while messages come in.
+- Answers to comments through this module come later. They need rules of their own per platform.
