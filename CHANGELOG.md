@@ -29,6 +29,12 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 **New in `kit-kv`:** `once_per` runs housekeeping once per interval, however many processes ask for it, and sooner after a
 failure.
 
+**New crate `kit-files`:** files that pass through the server instead of an object storage.
+
+- `FileStore` takes and gives files as streams, with a limit on their size and the SHA-256 computed on the way. A file is
+  stored whole or not at all, and never overwritten. `DiskStore` keeps them in a directory, `MemoryStore` is for tests.
+- `download` decides how a file is sent to a browser: status, headers and the part that a `Range` header asks for.
+
 **Migrations:** `kit-jobs` has two, `MIGRATION_4_SQL` and `MIGRATION_5_SQL`. **A host that registers these files with its own
 runner adds them**; `kit_jobs::migrate` runs them. The fourth replaces the index `jobs_due_idx` with `jobs_next_idx`, the
 fifth adds `jobs_active_key_uq`, and each locks the job table, also for reading, while it builds its index. Workers of

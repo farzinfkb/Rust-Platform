@@ -2279,6 +2279,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "kit-files"
+version = "0.8.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures-util",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "kit-http"
 version = "0.8.0"
 dependencies = [

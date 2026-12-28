@@ -407,3 +407,13 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - A module offers its tasks as a function that takes the `Scheduler` and returns it, so there is no trait for that.
 - `catch_up` looks into the archive as well, since archiving a job frees its key. Only a start pays for that.
 - A tick that becomes due while the one before is enqueued is no longer skipped; of several, the latest is enqueued.
+
+## 36. Files that pass through the server are a kit (2026-12-28)
+
+- `kit-files` is a crate of its own and not a part of `mod-media`. That module gives browsers presigned URLs to an object
+  storage and keeps rows on it; a host that takes files itself needs neither.
+- The crate has no table. Owners, quotas, retention and references need rows, so they belong to a module.
+- A store never overwrites. A key names the same bytes for as long as it exists, so that a stored size or hash stays true.
+- The disk store gives a file its name with a hard link, because that fails if the name is taken; a rename would replace.
+- There is no store on S3 yet: nothing asks for one, and the trait leaves room for it.
+- Types that a browser could run are sent as `application/octet-stream`, whatever the host asks for. PDFs are saved, not shown.

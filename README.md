@@ -37,7 +37,7 @@ flowchart TB
         direction LR
         api[kit-api] ~~~ db[kit-db] ~~~ http[kit-http] ~~~ jobs[kit-jobs] ~~~ egress[kit-egress]
         crypto[kit-crypto] ~~~ metrics[kit-metrics] ~~~ money[kit-money] ~~~ llm[kit-llm] ~~~ tsgen[kit-tsgen] ~~~ telegram[kit-telegram]
-        tenant[kit-tenant] ~~~ kv[kit-kv]
+        tenant[kit-tenant] ~~~ kv[kit-kv] ~~~ files[kit-files]
     end
     pg[(PostgreSQL)]
     app --> modules --> ports --> kits --> pg
@@ -66,6 +66,7 @@ This one declaration mounts the handler, enforces its access rule, documents it 
 | [`kit-crypto`](crates/kit-crypto) | Keys, sealing (ChaCha20-Poly1305), HKDF/HMAC derivation, webhook signatures |
 | [`kit-db`](crates/kit-db) | Postgres pool, per-module forward-only migrations, UUIDv7, key rotation, test databases |
 | [`kit-egress`](crates/kit-egress) | Outbound HTTP through configurable relays and proxies, with circuit breakers |
+| [`kit-files`](crates/kit-files) | Files the server keeps itself: streaming store on a disk or in memory, safe download headers and ranges |
 | [`kit-http`](crates/kit-http) | Error envelope, localized messages, JSON body, query and path extractors, CSV export |
 | [`kit-jobs`](crates/kit-jobs) | Durable Postgres jobs: worker, scheduler, retention |
 | [`kit-kv`](crates/kit-kv) | Disposable values with a time to live, and a distributed lock, on Postgres or in memory |
