@@ -34,15 +34,15 @@ impl Door {
         *self.member.lock().unwrap() = member;
     }
 
-    fn rechecks(&self) -> usize {
+    fn asked_for(&self, visit: Visit) -> usize {
         let visits = self.visits.lock().unwrap();
-        visits.iter().filter(|v| **v == Visit::Recheck).count()
+        visits.iter().filter(|v| **v == visit).count()
     }
 
     /// Until streams were looked at again `times` times in all.
     async fn rechecked(&self, times: usize) {
         let looked = async {
-            while self.rechecks() < times {
+            while self.asked_for(Visit::Recheck) < times {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
@@ -304,9 +304,7 @@ async fn a_member_who_lost_a_right_loses_the_stream() {
     assert_eq!(events.next().await, None);
     drop(events);
     assert_eq!(world.hub.open_streams(), 0);
-    let opened = world.door.visits.lock().unwrap();
-    assert_eq!(opened.iter().filter(|v| **v == Visit::Open).count(), 3);
-    drop(opened);
+    assert_eq!(world.door.asked_for(Visit::Open), 3);
     world.test.cleanup().await;
 }
 
@@ -321,7 +319,7 @@ async fn a_gate_that_cannot_tell_keeps_the_stream_for_a_while() {
     let room = Room::user(member.user);
     world.door.set(Some(member));
     let mut events = world.open().await;
-    let before = world.door.rechecks();
+    let before = world.door.asked_for(Visit::Recheck);
     *world.door.broken.lock().unwrap() = true;
     world.door.rechecked(before + 3).await;
     world.send(&[message(room, "still")]).await;

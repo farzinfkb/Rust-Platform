@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use kit_db::Db;
 use kit_db::listen::{Heard, Listener};
 use kit_http::ApiError;
@@ -229,7 +229,9 @@ fn respond(stream: Stream) -> Response {
     let body = stream::unfold(stream, |stream| async move {
         let frame = stream.next().await?;
         Some((Ok::<_, Infallible>(frame), stream))
-    });
+    })
+    // A layer around the body may ask once more after the end.
+    .fuse();
     let mut response = Response::new(Body::from_stream(body));
     let headers = response.headers_mut();
     for (name, value) in [
@@ -296,6 +298,8 @@ impl Watch {
                 Some(Some(now)) if now == self.member => checked = Instant::now(),
                 Some(Some(now)) => return self.switched(&now),
                 Some(None) => return None,
+                // A gate that fails at once never meets the timeout.
+                None if Instant::now() >= limit => return None,
                 None => {}
             }
         }
