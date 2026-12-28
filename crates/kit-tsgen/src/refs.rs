@@ -71,6 +71,33 @@ fn find<'a>(doc: &Value, v: &'a Value, names: bool) -> Option<BadRef<'a>> {
     }
 }
 
+/// Makes the references of a JSON Schema document to its `$defs` lead to the components of an OpenAPI document.
+pub(crate) fn defs_to_components(v: &mut Value) {
+    rewrite(v, false);
+}
+
+fn rewrite(v: &mut Value, names: bool) {
+    match v {
+        Value::Array(a) => a.iter_mut().for_each(|v| rewrite(v, false)),
+        Value::Object(o) => {
+            for (k, v) in o {
+                match (k.as_str(), v) {
+                    (_, v) if names => rewrite(v, false),
+                    ("$ref", Value::String(r)) => {
+                        if let Some(name) = r.strip_prefix("#/$defs/") {
+                            *r = format!("#/components/schemas/{name}");
+                        }
+                    }
+                    // data, not schemas
+                    ("example" | "examples" | "default" | "const" | "enum", _) => {}
+                    (k, v) => rewrite(v, NAME_MAPS.contains(&k)),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn check<'a>(doc: &Value, r: &'a str) -> Option<BadRef<'a>> {
     // Decoded before it is split, as RFC 6901 says: `%2F` separates, only `~1` is a slash in a name.
     let pointer = percent_decoded(r);

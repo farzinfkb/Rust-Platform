@@ -97,3 +97,46 @@ fn a_parameter_of_the_operation_replaces_the_one_of_its_path() {
     let alias = "ListQuery = NonNullable<operations[\"list\"][\"parameters\"][\"query\"]>;";
     assert!(ts.contains(alias), "{ts}");
 }
+
+#[test]
+fn the_types_of_a_json_schema_are_those_of_an_openapi_document() {
+    let types = |at: &str| {
+        serde_json::json!({
+            "savedView": {
+                "type": "object",
+                "required": ["name", "filters"],
+                "properties": {
+                    "name": {"type": "string", "default": {"$ref": "#/$defs/data"}},
+                    "filters": {"type": "array", "items": {"$ref": format!("{at}/viewFilter")}},
+                    "default": {"$ref": format!("{at}/viewFilter")},
+                },
+            },
+            "viewFilter": {"type": "string", "enum": ["open", "closed"]},
+        })
+    };
+    let schema = serde_json::json!({"title": "Shop", "$defs": types("#/$defs")});
+    let same = serde_json::json!({
+        "openapi": "3.1.0",
+        "info": {"title": "Shop", "version": ""},
+        "components": {"schemas": types("#/components/schemas")},
+    });
+    let ts = kit_tsgen::generate_from_defs(&schema).unwrap_or_default();
+    assert!(
+        ts.contains("filters: components[\"schemas\"][\"viewFilter\"][];"),
+        "{ts}"
+    );
+    assert!(ts.contains("export type savedView = "), "{ts}");
+    assert_eq!(Ok(ts), kit_tsgen::generate(&same));
+
+    use kit_tsgen::Error;
+    for (document, error) in [
+        (serde_json::json!([]), Error::NotAnObject),
+        (serde_json::json!({"title": "x"}), Error::NoDefs),
+        (
+            serde_json::json!({"$defs": {"a": {"$ref": "#/$defs/b"}}}),
+            Error::UnknownRef("#/components/schemas/b".into()),
+        ),
+    ] {
+        assert_eq!(kit_tsgen::generate_from_defs(&document), Err(error));
+    }
+}

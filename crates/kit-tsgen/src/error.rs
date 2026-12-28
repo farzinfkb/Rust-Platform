@@ -9,6 +9,8 @@ pub enum Error {
     NotAnObject,
     /// no `openapi` version string, or one that is not 3.x
     UnsupportedVersion(String),
+    /// A JSON Schema document without an object of `$defs`.
+    NoDefs,
     /// A `$ref` that points inside a component's schema, such as
     /// `#/components/schemas/User/properties/name`.
     InnerRef(String),
@@ -27,6 +29,7 @@ impl fmt::Display for Error {
             Error::UnsupportedVersion(v) => {
                 write!(f, "unsupported OpenAPI version `{v}` (3.x only)")
             }
+            Error::NoDefs => f.write_str("the JSON Schema document has no `$defs`"),
             Error::InnerRef(r) => {
                 write!(
                     f,

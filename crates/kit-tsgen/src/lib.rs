@@ -9,7 +9,7 @@
 //! What JSON Schema says that TypeScript cannot (minimum, maxLength, pattern) is left to the server's checks;
 //! `format`, `default` and `description` become doc comments. `example`/`examples` are ignored.
 //!
-//! [`generate`] is pure (it builds anywhere, wasm32 included); [`write_if_changed`] needs the
+//! [`generate`] and [`generate_from_defs`] are pure (they build anywhere, wasm32 included); [`write_if_changed`] needs the
 //! default `fs` feature.
 
 mod aliases;
@@ -19,10 +19,10 @@ mod refs;
 
 use std::collections::{HashMap, HashSet};
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 pub use error::Error;
-use refs::{BadRef, bad_ref, percent_decoded, ref_type};
+use refs::{BadRef, bad_ref, defs_to_components, percent_decoded, ref_type};
 
 const METHODS: [&str; 8] = [
     "get", "put", "post", "delete", "options", "head", "patch", "trace",
@@ -714,6 +714,25 @@ pub fn generate(doc: &Value) -> Result<String, Error> {
     Ok(Gen::new(doc).dts())
 }
 
+/// TypeScript declarations for a JSON Schema document whose types are all in `$defs`, such as
+/// `kit_api::Api::json_schema_defs` makes: the same as [`generate`] gives for an OpenAPI document with these
+/// schemas and no paths. References have to be `#/$defs/<name>`.
+pub fn generate_from_defs(document: &Value) -> Result<String, Error> {
+    let Some(o) = document.as_object() else {
+        return Err(Error::NotAnObject);
+    };
+    let Some(Value::Object(schemas)) = o.get("$defs") else {
+        return Err(Error::NoDefs);
+    };
+    let mut doc = json!({
+        "openapi": "3.1.0",
+        "info": {"title": o.get("title"), "version": ""},
+        "components": {"schemas": schemas},
+    });
+    defs_to_components(&mut doc);
+    generate(&doc)
+}
+
 /// Write `contents` to `path` unless the file already holds exactly that; the parent directory is
 /// created when missing. Returns whether the file was written.
 #[cfg(feature = "fs")]
@@ -734,8 +753,6 @@ pub fn write_if_changed(
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     fn ty(s: Value) -> String {
