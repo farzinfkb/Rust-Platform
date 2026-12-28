@@ -75,7 +75,7 @@ fn telegram(base: String) -> TelegramBackup {
 
 fn doc() -> Document {
     Document {
-        file_name: "db-staging-20261214T0100Z.dump.gz.age.part001".into(),
+        file_name: "db-staging-20261214T010000Z.dump.gz.age.part001".into(),
         caption: "db backup staging 2026-12-14\npart 1/1\nsha256 abc".into(),
         bytes: Arc::new(vec![0, 1, 2, 255, 13, 10, 45, 45, 7]),
     }
@@ -96,7 +96,7 @@ async fn telegram_send_document_goes_to_the_bot_with_chat_caption_and_file() {
     assert!(text.contains(
         "name=\"caption\"\r\n\r\ndb backup staging 2026-12-14\npart 1/1\nsha256 abc\r\n"
     ));
-    assert!(text.contains("filename=\"db-staging-20261214T0100Z.dump.gz.age.part001\""));
+    assert!(text.contains("filename=\"db-staging-20261214T010000Z.dump.gz.age.part001\""));
     let file = doc().bytes;
     assert!(body.windows(file.len()).any(|w| w == file.as_slice()));
     // The token travels in the path only.
@@ -268,7 +268,15 @@ async fn a_run_splits_encrypts_sends_every_part_and_records_it() {
     let n = docs.len();
     for (i, (name, caption, bytes)) in docs.iter().enumerate() {
         assert!(bytes.len() <= 10_000);
-        assert!(name.starts_with("db-staging-") && name.ends_with(&format!(".part{:03}", i + 1)));
+        let stamp = name.strip_prefix("db-staging-").unwrap();
+        let (stamp, rest) = stamp.split_once('.').unwrap();
+        // With the seconds: a second run in the same minute has other names.
+        assert!(
+            chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%dT%H%M%SZ").is_ok()
+                && stamp.len() == "20261214T010000Z".len(),
+            "{stamp}"
+        );
+        assert_eq!(rest, format!("dump.gz.age.part{:03}", i + 1));
         assert!(caption.contains(&format!("part {}/{n}", i + 1)));
         assert!(caption.contains(&format!("sha256 {}", report.sha256)));
         assert!(caption.contains("staging"));

@@ -5,51 +5,14 @@ use std::{sync::Arc, time::Duration};
 use async_trait::async_trait;
 use kit_egress::{Egress, ResponseExt as _, Secret, header};
 
+use crate::sink::{Document, DocumentSink, SendError};
+
 /// Public Bot API endpoint.
 pub const TELEGRAM_BASE_URL: &str = "https://api.telegram.org";
 /// Largest answer read from Telegram.
 const MAX_ANSWER: usize = 64 * 1024;
 /// Bot API upload of a large part over a relay can be slow.
 const SEND_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// One file to deliver.
-pub struct Document {
-    /// Name the file gets in the chat. It goes unescaped into a multipart header, so it must not
-    /// contain quotes or line breaks.
-    pub file_name: String,
-    /// Message text shown with the file.
-    pub caption: String,
-    /// The part. Each attempt gets one read anew from the temp file and nobody else holds it, so a sink
-    /// can take it out of the `Arc` without a copy.
-    pub bytes: Arc<Vec<u8>>,
-}
-
-/// Why a part was not delivered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SendError {
-    /// Worth trying again (network, 5xx, 429, a success that is not Telegram's answer); `after` is
-    /// Telegram's own wait when given.
-    Retryable {
-        /// `retry_after` of a 429 answer; `None` if there was none.
-        after: Option<Duration>,
-    },
-    /// Telegram refused for good (bad token, chat unknown, bot blocked, file too large).
-    ///
-    /// Holds the HTTP status, or Telegram's `error_code` from a 2xx body; 0 if the request could
-    /// not be built.
-    Rejected(u16),
-}
-
-/// Where the parts go. Production is [`TelegramBackup`]; tests use a recorder.
-#[async_trait]
-pub trait DocumentSink: Send + Sync + 'static {
-    /// Makes one attempt to deliver `doc`; retrying is the caller's job.
-    ///
-    /// # Errors
-    ///
-    /// See [`SendError`].
-    async fn send(&self, doc: Document) -> Result<(), SendError>;
-}
 
 /// [`DocumentSink`] that uploads to one chat with `sendDocument`.
 pub struct TelegramBackup {

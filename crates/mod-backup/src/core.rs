@@ -1,21 +1,15 @@
 //! The backup run: record, dump, encrypt, split, send, record the outcome.
 
-use std::{
-    fs::File,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{fs::File, path::PathBuf, sync::Arc, time::Duration};
 
 use chrono::{DateTime, Utc};
 use kit_db::Uuid;
 use kit_jobs::{CancellationToken, JobError};
-use tokio::task::JoinHandle;
 
 use crate::dump::DumpError;
 use crate::model::BackupRun;
-use crate::pipeline::{PipelineError, TempFile, encrypt_dump, part_count, read_part, temp_files};
-use crate::telegram::{Document, SendError};
+use crate::pipeline::{PipelineError, TempFile, encrypt, temp_files};
+use crate::sink::DeliveryError;
 use crate::{Active, Backup};
 
 /// Why a run failed. Codes are stored and shown to staff; they carry no tool output.
@@ -35,9 +29,9 @@ pub enum BackupError {
     Db,
     /// Another run is going, on this server or another one. Nothing was recorded.
     Running,
-    /// A part was still undelivered after all attempts.
+    /// A part was still undelivered after all attempts, whatever the [`DocumentSink`](crate::DocumentSink) is.
     TelegramUnreachable,
-    /// Telegram refused a part for good.
+    /// Telegram, or whatever [`DocumentSink`](crate::DocumentSink) takes its place, refused a part for good.
     TelegramRejected,
 }
 
@@ -376,7 +370,7 @@ async fn execute(a: &Active, id: Uuid, started: DateTime<Utc>) -> Result<RunRepo
             .await
             .map_err(|_| BackupError::Io)?
             .map_err(|_| BackupError::Io)?;
-    let result = dump_and_send(a, id, started, tmp.path(), file).await;
+    let result = dump_and_send(a, id, started, Arc::new(file)).await;
     // Deleting a file of gigabytes takes a good part of a second. A run that is dropped does it on the
     // spot, because the process may be about to end.
     if tokio::task::spawn_blocking(move || drop(tmp))
@@ -392,47 +386,49 @@ async fn dump_and_send(
     a: &Active,
     id: Uuid,
     started: DateTime<Utc>,
-    path: &Path,
-    file: File,
+    file: Arc<File>,
 ) -> Result<RunReport, BackupError> {
     let (size, sha256) = {
-        let (dumper, recipient) = (a.dumper.clone(), a.recipient.clone());
+        let (dumper, recipient, file) = (a.dumper.clone(), a.recipient.clone(), file.clone());
         // A blocking task outlives an aborted job, which also frees the run lock: the guard stops
         // the dump when this future is dropped.
         let cancel = CancellationToken::new();
         let _stop = cancel.clone().drop_guard();
         tokio::task::spawn_blocking(move || {
-            encrypt_dump(dumper.as_ref(), &recipient, file, &cancel)
+            encrypt(
+                |sink| dumper.dump_until(sink, &cancel),
+                &recipient,
+                &file,
+                &cancel,
+            )
         })
         .await
         .map_err(|_| BackupError::Io)?
         .map_err(run_error)?
     };
-    let n = part_count(size, a.part_bytes);
-    let stamp = started.format("%Y%m%dT%H%MZ");
+    // With the seconds: a second attempt in the same minute must not find its names taken.
+    let stamp = started.format("%Y%m%dT%H%M%SZ");
     let date = started.format("%Y-%m-%d");
-    for i in 0..n {
-        // Read for every attempt: a copy kept for the next one would double the memory of a part.
-        let read = || {
-            let (path, part_bytes) = (path.to_owned(), a.part_bytes);
-            tokio::task::spawn_blocking(move || read_part(&path, i, part_bytes, size))
-        };
-        let doc = |bytes| Document {
-            file_name: format!("db-{}-{stamp}.dump.gz.age.part{:03}", a.instance, i + 1),
+    let named = |part, count| {
+        (
+            format!("db-{}-{stamp}.dump.gz.age.part{part:03}", a.instance),
             // Date, part and the checksum of the whole encrypted file: nothing else.
-            caption: format!(
-                "db backup {} {date}\npart {}/{n}\nsha256 {sha256}",
-                a.instance,
-                i + 1
+            format!(
+                "db backup {} {date}\npart {part}/{count}\nsha256 {sha256}",
+                a.instance
             ),
-            bytes: Arc::new(bytes),
-        };
-        send_with_retries(a, read, doc).await?;
-    }
+        )
+    };
+    let sent = a.delivery.deliver(&file, size, named).await;
+    let parts = sent.map_err(|error| match error {
+        DeliveryError::Io => BackupError::Io,
+        DeliveryError::Unreachable => BackupError::TelegramUnreachable,
+        DeliveryError::Rejected(_) => BackupError::TelegramRejected,
+    })?;
     Ok(RunReport {
         id,
         size_bytes: size,
-        parts: n,
+        parts,
         sha256,
     })
 }
@@ -449,39 +445,6 @@ fn run_error(e: PipelineError) -> BackupError {
         PipelineError::Encrypt => BackupError::Encrypt,
         PipelineError::Dump(DumpError::Write) | PipelineError::Io => BackupError::Io,
     }
-}
-
-/// Tries one part up to `attempts` times; waits Telegram's `retry_after` (at most 60 s) or an
-/// exponential backoff from `retry_base`.
-async fn send_with_retries(
-    a: &Active,
-    read: impl Fn() -> JoinHandle<std::io::Result<Vec<u8>>>,
-    doc: impl Fn(Vec<u8>) -> Document,
-) -> Result<(), BackupError> {
-    let mut wait = a.retry_base;
-    for attempt in 1..=a.attempts.max(1) {
-        let bytes = read()
-            .await
-            .map_err(|_| BackupError::Io)?
-            .map_err(|_| BackupError::Io)?;
-        match a.sink.send(doc(bytes)).await {
-            Ok(()) => return Ok(()),
-            Err(SendError::Rejected(status)) => {
-                tracing::warn!(status, "backup part refused by Telegram");
-                return Err(BackupError::TelegramRejected);
-            }
-            Err(SendError::Retryable { after }) => {
-                if attempt == a.attempts.max(1) {
-                    break;
-                }
-                let pause = after.unwrap_or(wait).min(Duration::from_secs(60));
-                tracing::debug!(attempt, "backup part not delivered; retrying");
-                tokio::time::sleep(pause).await;
-                wait = wait.saturating_mul(2);
-            }
-        }
-    }
-    Err(BackupError::TelegramUnreachable)
 }
 
 pub(crate) fn tmp_dir(configured: Option<&str>) -> PathBuf {

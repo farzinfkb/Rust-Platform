@@ -99,7 +99,7 @@ This one declaration mounts the handler, enforces its access rule, documents it 
 | [`mod-ai-usage`](crates/mod-ai-usage) | What a workspace spends on AI: its own provider keys, limits checked before each call, a ledger, rules that choose the model |
 | [`mod-audit`](crates/mod-audit) | One staff audit trail over pluggable sources |
 | [`mod-auth`](crates/mod-auth) | Accounts, OTP, password, TOTP and passkey sign-in, sessions, roles, API tokens, account deletion |
-| [`mod-backup`](crates/mod-backup) | Encrypted database backups sent to a Telegram chat; restoring is a [manual procedure](crates/mod-backup/README.md) |
+| [`mod-backup`](crates/mod-backup) | Encrypted database backups sent to a Telegram chat or a Dropbox folder, and exports of other data in the same way; restoring is a [manual procedure](crates/mod-backup/README.md) |
 | [`mod-cms`](crates/mod-cms) | Articles, pages and FAQs with revisions and scheduling, authors, banners, redirects, sitemap data |
 | [`mod-contacts`](crates/mod-contacts) | The people of a workspace across channels: merge with undo, split, suggestions for duplicates, tags, notes, history |
 | [`mod-conversations`](crates/mod-conversations) | Conversations and comments of any channel: events stored once and in any order, answers sent once, reply windows |

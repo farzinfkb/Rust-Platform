@@ -11,7 +11,7 @@ use kit_db::Uuid;
 use kit_jobs::CancellationToken;
 use sha2::{Digest, Sha256};
 
-use crate::dump::{DumpError, Dumper};
+use crate::dump::DumpError;
 use crate::telegram::MULTIPART_ROOM;
 
 /// Telegram bots may upload 50 MB; parts stay well under that (decimal megabytes).
@@ -69,6 +69,7 @@ impl TempFile {
         Ok((TempFile { path }, file))
     }
 
+    #[cfg(test)]
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
@@ -95,13 +96,13 @@ pub(crate) enum PipelineError {
 
 /// Hashes what passes through to the file, so the file is not read a second time.
 /// Fails once the run is cancelled, which stops any dumper that is still writing.
-struct Hashing {
-    file: File,
+struct Hashing<'a> {
+    file: &'a File,
     hash: Sha256,
     cancel: CancellationToken,
 }
 
-impl Write for Hashing {
+impl Write for Hashing<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         if self.cancel.is_cancelled() {
             return Err(std::io::Error::other("backup cancelled"));
@@ -116,12 +117,12 @@ impl Write for Hashing {
     }
 }
 
-/// Dumps through gzip and age into `file` (new and empty), flushes it and returns its size and
-/// lowercase hex sha256.
-pub(crate) fn encrypt_dump(
-    dumper: &dyn Dumper,
+/// Passes what `fill` writes through gzip and age into `file` (new and empty), flushes it and returns its size
+/// and lowercase hex sha256.
+pub(crate) fn encrypt(
+    fill: impl FnOnce(&mut dyn Write) -> Result<(), DumpError>,
     recipient: &age::x25519::Recipient,
-    file: File,
+    file: &File,
     cancel: &CancellationToken,
 ) -> Result<(u64, String), PipelineError> {
     let recipients: [&dyn age::Recipient; 1] = [recipient];
@@ -135,11 +136,9 @@ pub(crate) fn encrypt_dump(
         })
         .map_err(|_| PipelineError::Io)?;
     let mut gz = GzEncoder::new(writer, Compression::new(6));
-    dumper
-        .dump_until(&mut gz, cancel)
-        .map_err(PipelineError::Dump)?;
+    fill(&mut gz).map_err(PipelineError::Dump)?;
     let writer = gz.finish().map_err(|_| PipelineError::Io)?;
-    let Hashing { file, hash, .. } = writer.finish().map_err(|_| PipelineError::Io)?;
+    let Hashing { hash, .. } = writer.finish().map_err(|_| PipelineError::Io)?;
     file.sync_all().map_err(|_| PipelineError::Io)?;
     file.metadata()
         .map(|m| (m.len(), hex(&hash.finalize())))
@@ -175,17 +174,21 @@ pub(crate) fn part_count(size: u64, part: u64) -> u64 {
     size.div_ceil(part.max(1)).max(1)
 }
 
-/// Reads part `index` (0-based) of the file: bytes `[index*part, min(size, (index+1)*part))`, with
-/// room for the request around it.
-pub(crate) fn read_part(path: &Path, index: u64, part: u64, size: u64) -> std::io::Result<Vec<u8>> {
+/// Reads part `index` (0-based) of the file: bytes `[index*part, min(size, (index+1)*part))`, with room for
+/// the request around it. Nobody else may read or write the file meanwhile.
+pub(crate) fn read_part(
+    mut file: &File,
+    index: u64,
+    part: u64,
+    size: u64,
+) -> std::io::Result<Vec<u8>> {
     let start = index.saturating_mul(part);
     let len = size.saturating_sub(start).min(part);
-    let mut f = File::open(path)?;
-    f.seek(SeekFrom::Start(start))?;
+    file.seek(SeekFrom::Start(start))?;
     let len = usize::try_from(len).unwrap_or(0);
     let mut buf = Vec::with_capacity(len + MULTIPART_ROOM);
     buf.resize(len, 0);
-    f.read_exact(&mut buf)?;
+    file.read_exact(&mut buf)?;
     Ok(buf)
 }
 
@@ -204,7 +207,22 @@ mod tests {
         reason = "a failed test should panic"
     )]
     use super::*;
+    use crate::dump::Dumper;
     use std::io::Cursor;
+
+    fn encrypt_dump(
+        dumper: &dyn Dumper,
+        recipient: &age::x25519::Recipient,
+        file: File,
+        cancel: &CancellationToken,
+    ) -> Result<(u64, String), PipelineError> {
+        encrypt(
+            |sink| dumper.dump_until(sink, cancel),
+            recipient,
+            &file,
+            cancel,
+        )
+    }
 
     struct Fixed(Vec<u8>);
     impl Dumper for Fixed {
@@ -374,13 +392,14 @@ mod tests {
         let n = part_count(size, 100);
         assert_eq!(n, 11);
         let mut joined = Vec::new();
+        let file = File::open(&path).unwrap();
         for i in 0..n {
-            let part = read_part(&path, i, 100, size).unwrap();
+            let part = read_part(&file, i, 100, size).unwrap();
             assert!(part.len() <= 100);
             joined.extend(part);
         }
         assert_eq!(joined, data);
-        assert_eq!(read_part(&path, 10, 100, size).unwrap().len(), 3);
+        assert_eq!(read_part(&file, 10, 100, size).unwrap().len(), 3);
         assert_eq!(sha256_file(&path).unwrap().len(), 64);
         const { assert!(MAX_PART_BYTES <= 45 * 1000 * 1000) };
         std::fs::remove_file(&path).unwrap();

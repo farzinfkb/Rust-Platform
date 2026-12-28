@@ -846,3 +846,17 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - The waits start small again only after a connection that lasted a minute. A server that accepts and closes at once would
   otherwise be called every second.
 - No compression is offered. It would cost memory for each connection, and a small message could grow without a limit.
+
+## 56. Tokens of AI calls, and backups to other places (2026-12-29)
+
+- The tokens of a call are in the ledger and the report, and in no limit. A limit is about money or calls: a token of one
+  model costs many times that of another.
+- They are missing where the provider said neither, and not zero. The report adds up what is known.
+- `DropboxBackup` never overwrites. A file that is there with other contents is a refusal, because parts of two runs under one
+  name would make a file that nobody can open.
+- `EncryptedExport` has no table, lock or schedule. The application knows which data is whose, and a second record of it here
+  would have to be kept right as well.
+- It takes a stream and still writes a temp file: a source that fails half-way must not leave parts behind, and each part names
+  the checksum of the whole. On Unix the file loses its name as soon as it is open, so a crash leaves nothing after that.
+  Elsewhere a crash leaves an encrypted file.
+- `DropboxBackup` asks for its token before every part. A `Backup` lives as long as the server, and a token about four hours.

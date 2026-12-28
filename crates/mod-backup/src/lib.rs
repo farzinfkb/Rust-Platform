@@ -1,4 +1,4 @@
-//! Daily encrypted database backup to Telegram. Off unless configured.
+//! Daily encrypted database backup to Telegram, or to another [`DocumentSink`]. Off unless configured.
 //!
 //! * **Job** `backup.run`, scheduled once a day at `BACKUP_HOUR_UTC`. Runs `pg_dump
 //!   --format=custom` as a child process (timeout, connection from `PG*` variables built from
@@ -21,6 +21,9 @@
 //!   read endpoint `GET /api/v1/admin/backups` (`settings.manage`, not an MCP tool).
 //! * **Interrupted runs**: when the job is stopped, `pg_dump` is killed and the record becomes `failed`
 //!   (`interrupted`). After a crash the next run does that and deletes the temp file it left.
+//! * **Another destination**: [`Backup::with_parts`] takes any [`DocumentSink`], such as [`DropboxBackup`].
+//! * **Other data**: [`EncryptedExport`] encrypts, splits and sends what the application gives it to read,
+//!   with a key and to a place of the receiver's own.
 //! * **Restore**: see the crate's `README.md`.
 //! * Captions carry the date, the part number and the sha256 of the whole encrypted file; logs
 //!   carry sizes and codes. No token, chat id, dump content or tool output is ever logged.
@@ -37,9 +40,12 @@
 mod admin;
 mod config;
 mod core;
+mod dropbox;
 mod dump;
+mod export;
 mod model;
 mod pipeline;
+mod sink;
 mod target;
 mod telegram;
 
@@ -51,13 +57,16 @@ use kit_db::{Db, Migration, ModuleMigrations};
 
 pub use config::{BackupSettings, DEFAULT_HOUR_UTC, DEFAULT_PART_MB, DEFAULT_TIMEOUT_SECS};
 pub use core::{BackupError, RunReport};
+pub use dropbox::{AccessToken, DROPBOX_BASE_URL, DropboxBackup};
 pub use dump::{DumpError, Dumper, PgDump};
+pub use export::{EncryptedExport, ExportError, ExportReport, MAX_EXPORT_NAME};
 /// Stops a [`Dumper`]; re-exported because it is part of that trait.
 pub use kit_jobs::CancellationToken;
 pub use model::{BackupList, BackupRun};
 pub use pipeline::MAX_PART_BYTES;
+pub use sink::{Document, DocumentSink, SendError};
 pub use target::DbTarget;
-pub use telegram::{Document, DocumentSink, SendError, TELEGRAM_BASE_URL, TelegramBackup};
+pub use telegram::{TELEGRAM_BASE_URL, TelegramBackup};
 
 /// Forward-only migrations of the `backup` schema, which holds the run records.
 pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
@@ -91,13 +100,10 @@ const SEND_RETRY_BASE: Duration = Duration::from_secs(3);
 #[derive(Clone)]
 pub(crate) struct Active {
     pub dumper: Arc<dyn Dumper>,
-    pub sink: Arc<dyn DocumentSink>,
     pub recipient: age::x25519::Recipient,
     pub instance: String,
     pub tmp_dir: PathBuf,
-    pub part_bytes: u64,
-    pub attempts: u32,
-    pub retry_base: Duration,
+    pub delivery: sink::Delivery,
     pub hour_utc: u8,
 }
 
@@ -176,13 +182,15 @@ impl Backup {
             db: self.0.db.clone(),
             active: Some(Active {
                 dumper,
-                sink,
                 recipient,
                 instance: config::instance_label(Some(instance.into())),
                 tmp_dir,
-                part_bytes: pipeline::DEFAULT_PART_BYTES,
-                attempts: SEND_ATTEMPTS,
-                retry_base: SEND_RETRY_BASE,
+                delivery: sink::Delivery {
+                    sink,
+                    part_bytes: pipeline::DEFAULT_PART_BYTES,
+                    attempts: SEND_ATTEMPTS,
+                    retry_base: SEND_RETRY_BASE,
+                },
                 hour_utc,
             }),
         }))
@@ -192,9 +200,9 @@ impl Backup {
     #[must_use]
     pub fn with_limits(self, part_bytes: u64, attempts: u32, retry_base: Duration) -> Self {
         let active = self.0.active.clone().map(|mut a| {
-            a.part_bytes = part_bytes.clamp(1, MAX_PART_BYTES);
-            a.attempts = attempts;
-            a.retry_base = retry_base;
+            a.delivery.part_bytes = part_bytes.clamp(1, MAX_PART_BYTES);
+            a.delivery.attempts = attempts;
+            a.delivery.retry_base = retry_base;
             a
         });
         Backup(Arc::new(Inner {

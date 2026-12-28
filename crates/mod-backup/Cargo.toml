@@ -1,6 +1,6 @@
 [package]
 name = "mod-backup"
-description = "Daily encrypted database backup (pg_dump, gzip, age) split into parts and sent to Telegram; off unless configured"
+description = "Daily encrypted database backup (pg_dump, gzip, age) split into parts and sent to Telegram or Dropbox; off unless configured; exports of other data in the same way"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -24,7 +24,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "derive"] }
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
 tracing.workspace = true
 url = "2"
 kit-api = { path = "../kit-api" }

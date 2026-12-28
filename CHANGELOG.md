@@ -50,6 +50,15 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 - Migrations 2 to 5 add the columns and replace the index of the report. Only the first locks the ledger, for a moment;
   calls go on during the others.
 
+**`mod-backup`: Dropbox, and exports of other data:**
+
+- `DropboxBackup` is a `DocumentSink` for a folder of a Dropbox account. It overwrites nothing, and tells a token that is not
+  valid from an account without space. It asks an `AccessToken` of the application for the token of each part, because
+  Dropbox's tokens last a few hours only.
+- `EncryptedExport` compresses, encrypts, splits and sends whatever the application gives it to read, with the public key and
+  to the storage of the receiver. Nothing leaves before the source is read to its end.
+- The file names of a backup have the seconds of its start: `db-<instance>-<YYYYMMDDTHHMMSSZ>…`.
+
 ## v0.10.0 — 2026-12-28
 
 **New crate `mod-tenancy`:**
