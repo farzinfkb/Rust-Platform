@@ -22,7 +22,7 @@ pub(crate) fn client_tag(auth: &Auth, headers: &HeaderMap) -> String {
     tag(
         auth,
         b"rate-client",
-        &client_subject(&session::client_ip(auth, headers)),
+        &kit_http::client_network(&session::client_ip(auth, headers)),
     )
 }
 
@@ -140,17 +140,6 @@ pub(crate) async fn count(
     Ok(())
 }
 
-fn client_subject(raw: &str) -> String {
-    match raw.parse::<IpAddr>() {
-        Ok(IpAddr::V6(a)) => match a.to_ipv4_mapped() {
-            Some(v4) => v4.to_string(),
-            None => format!("{:x?}", &a.segments()[..4]),
-        },
-        Ok(v4) => v4.to_string(),
-        Err(_) => raw.to_owned(),
-    }
-}
-
 /// The 429 every limit of this module answers.
 pub(crate) fn limited(retry_after_secs: u64) -> ApiError {
     ApiError::new(
@@ -190,25 +179,5 @@ pub(crate) async fn hit_in(
         Ok(())
     } else {
         Err(limited(d.retry_after.as_secs()))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::client_subject;
-
-    #[test]
-    fn ipv6_counts_by_subscriber_and_ipv4_by_address() {
-        assert_eq!(client_subject("203.0.113.7"), "203.0.113.7");
-        assert_eq!(client_subject("::ffff:203.0.113.7"), "203.0.113.7");
-        assert_eq!(
-            client_subject("2001:db8:1:2:3:4:5:6"),
-            client_subject("2001:db8:1:2::9")
-        );
-        assert_ne!(
-            client_subject("2001:db8:1:2::9"),
-            client_subject("2001:db8:1:3::9")
-        );
-        assert_eq!(client_subject("unknown"), "unknown");
     }
 }

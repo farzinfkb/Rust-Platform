@@ -43,6 +43,22 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 - `reshape_error` gives error answers the body that the clients of an older API expect.
 - `register_owned` takes messages whose texts are made at run time.
 
+**New crate `mod-access-keys`:**
+
+- Keys with which programs work in a workspace, for the HTTP API, for tools of language models, or for both. A key does
+  what it was made for, as far as its creator may still do that, and ends after a year at the latest.
+- `key_layer` guards the routes for programs: limits per key, per workspace and for unknown tokens, headers that tell
+  what is left, and errors that say why a key does not work. `refuse_keys` turns keys away from all other routes.
+- One line per call in a log of 90 days, without secrets. A handler adds what it did with `CallNote`.
+- It works for the deletion and export of accounts and is a source of the audit trail.
+- Its `core` module builds for wasm32.
+
+**For it, in other crates:**
+
+- `ports::tenancy::WorkspaceAccessPort`: what members may do at this moment, for modules that act in their name.
+  `mod-tenancy` implements it.
+- `kit_http::client_network`: the address by which a limit counts a client.
+
 ## v0.9.0 — 2026-12-28
 
 **New in `kit-jobs`:**

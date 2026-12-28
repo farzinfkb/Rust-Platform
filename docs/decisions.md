@@ -502,3 +502,23 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   system and opening its encryption is the job of the import and not of the library.
 - The address of the client comes from the connection back to the first proxy that is not trusted. The first entry of
   `X-Forwarded-For` is what the client wrote.
+
+## 43. Access keys of workspaces (2026-12-28)
+
+- `mod-access-keys` is a crate of its own and not a part of `mod-auth`. Keys belong to a workspace and borrow the rights of
+  a member, which `mod-auth` knows nothing of. The tokens of staff there stay as they are.
+- What a key may do is worked out at each call from what its creator holds then (`WorkspaceAccessPort`). A copy on the key
+  would outlive the right.
+- A key of somebody who may no longer manage keys rests and works again when they may. One of somebody who left is ended for
+  good: the app calls `revoke_of` in the hook, as no trigger crosses schemas.
+- The log of calls is in this module and not in `mod-audit`. It is deleted after 90 days, while an audit trail only grows.
+  The staff viewer reads it as one more source.
+- The line is written before the answer leaves, so that a program that was told of a change finds it in the log. This costs one
+  write per call.
+- A key counts against its own limit before anything else about it is looked at, and against the limit of the workspace
+  only when it may make the call: keys that do not work take nothing from those that do.
+- The deletion of an account marks its keys. From then on the log keeps no address for them, not even that of a call that
+  was under way.
+- Unknown tokens count against the network they come from, and only they: a key that works is never refused for what others
+  at its address do.
+- The surface comes from the router and never from the URL, which can be spelled in many ways.

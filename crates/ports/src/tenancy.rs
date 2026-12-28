@@ -1,6 +1,8 @@
 //! Workspaces: what other modules may ask about them, and what the app does when somebody leaves one
 //! (implemented by the tenancy module and by the app).
 
+use std::collections::{BTreeSet, HashMap};
+
 use async_trait::async_trait;
 
 pub use kit_tenant::ScopeId;
@@ -55,6 +57,37 @@ pub trait WorkspaceReadPort: Send + Sync {
         workspace: ScopeId,
         user: Uuid,
     ) -> Result<Option<String>, PortError>;
+}
+
+/// What a member may do in a workspace at this moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holder {
+    /// The status of the workspace. The permissions do not say whether it is suspended.
+    pub status: WorkspaceStatus,
+    /// Every permission they hold there.
+    pub permissions: BTreeSet<String>,
+}
+
+/// What members may do, for modules that act in their name.
+#[async_trait]
+pub trait WorkspaceAccessPort: Send + Sync {
+    /// Those of `users` who are members of the workspace and whose account is active. Everybody else is absent.
+    async fn holders(
+        &self,
+        conn: &mut PgConnection,
+        workspace: ScopeId,
+        users: &[Uuid],
+    ) -> Result<HashMap<Uuid, Holder>, PortError>;
+
+    /// The same for one person, with locks until the caller's transaction ends: meanwhile they stay a member with these
+    /// permissions, and whoever calls this for the same workspace waits. It locks the account first, then the
+    /// workspace; a caller locks rows of its own after that.
+    async fn lock_holder(
+        &self,
+        conn: &mut PgConnection,
+        workspace: ScopeId,
+        user: Uuid,
+    ) -> Result<Option<Holder>, PortError>;
 }
 
 /// What the app does in the transaction that changes a team. Every method has a default that does

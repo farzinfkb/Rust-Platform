@@ -16,7 +16,7 @@ mod reshape;
 
 pub use body::JsonBody;
 pub use cached::{cached_json, none_match};
-pub use client::client_ip;
+pub use client::{client_ip, client_network};
 pub use created::created;
 pub use extract::{Path, Query};
 pub use proxies::{ClientAddress, InvalidNetwork, TrustedProxies, set_client_address};

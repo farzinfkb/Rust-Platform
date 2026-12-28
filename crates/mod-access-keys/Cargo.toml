@@ -1,0 +1,51 @@
+[package]
+name = "mod-access-keys"
+description = "Access keys of a workspace for programs: scopes, limits, a guard for the routes and a log per key"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = ["db"]
+# Everything that needs Postgres. Without it (wasm32 builds) only `core` exists.
+db = [
+    "dep:async-trait", "dep:axum", "dep:base64", "dep:chrono", "dep:getrandom", "dep:kit-api", "dep:kit-db",
+    "dep:kit-http", "dep:kit-kv", "dep:kit-tenant", "dep:ports", "dep:serde",
+    "dep:thiserror", "dep:tokio", "dep:tracing",
+    "dep:zeroize",
+]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+serde_json.workspace = true
+sha2 = { version = "0.11", default-features = false }
+async-trait = { version = "0.1", optional = true }
+axum = { workspace = true, optional = true }
+base64 = { version = "0.22", optional = true }
+chrono = { version = "0.4", features = ["serde"], optional = true }
+getrandom = { version = "0.4", optional = true }
+kit-api = { path = "../kit-api", optional = true }
+kit-db = { path = "../kit-db", optional = true }
+kit-http = { path = "../kit-http", optional = true }
+kit-kv = { path = "../kit-kv", optional = true }
+kit-tenant = { path = "../kit-tenant", optional = true }
+ports = { path = "../ports", optional = true }
+thiserror = { version = "2", optional = true }
+tokio = { version = "1", features = ["rt"], optional = true }
+tracing = { workspace = true, optional = true }
+zeroize = { version = "1", optional = true }
+
+[dev-dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+http-body-util = "0.1"
+kit-db = { path = "../kit-db", features = ["testing"] }
+mod-tenancy = { path = "../mod-tenancy" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tower = { version = "0.5", features = ["util"] }
+
+[lints]
+workspace = true

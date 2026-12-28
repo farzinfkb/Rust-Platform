@@ -75,6 +75,8 @@ entered.require("notes.read")?;
 pub mod core;
 
 #[cfg(feature = "db")]
+mod access;
+#[cfg(feature = "db")]
 mod account;
 #[cfg(feature = "db")]
 mod error;
@@ -110,7 +112,8 @@ mod db {
     pub use crate::team::{Member, MemberPatch};
     pub use crate::workspace::{Me, Membership, Workspace};
     pub use ports::tenancy::{
-        MembershipHooks, NoHooks, ScopeId, WorkspaceReadPort, WorkspaceStatus,
+        Holder, MembershipHooks, NoHooks, ScopeId, WorkspaceAccessPort, WorkspaceReadPort,
+        WorkspaceStatus,
     };
 
     /// Migrations of the schema `tenancy`.

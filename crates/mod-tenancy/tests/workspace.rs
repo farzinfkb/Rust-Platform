@@ -12,7 +12,8 @@ use common::{World, refusal};
 use kit_db::sqlx::{self, Connection as _};
 use kit_db::{Uuid, new_id};
 use mod_tenancy::{
-    ScopeGuard, ScopeId, TenancyError, WorkspacePolicy, WorkspaceReadPort, WorkspaceStatus,
+    ScopeGuard, ScopeId, TenancyError, WorkspaceAccessPort, WorkspacePolicy, WorkspaceReadPort,
+    WorkspaceStatus,
 };
 
 const OPEN: WorkspacePolicy = WorkspacePolicy {
@@ -299,4 +300,47 @@ async fn a_deleted_workspace_leaves_nothing() {
         );
     }
     assert_eq!(w.events().await, ["tenancy.workspace_deleted"]);
+}
+
+#[tokio::test]
+async fn modules_that_act_for_members_ask_what_they_may_do() {
+    let w = World::new().await;
+    let (ann, shop) = w.workspace("ann").await;
+    let bob = w.member(shop, "bob", "agent", &[]).await;
+    let eve = w.member(shop, "eve", "agent", &[]).await;
+    let (stranger, _) = w.workspace("joe").await;
+    w.set_status(eve, "blocked").await;
+    let mut conn = w.conn().await;
+    let everyone = [ann, bob, eve, stranger, new_id()];
+    let found = w.tenancy.holders(&mut conn, shop, &everyone).await.unwrap();
+    assert_eq!(found.len(), 2, "{found:?}");
+    let permissions = |who: Uuid| found[&who].permissions.iter().collect::<Vec<_>>();
+    assert_eq!(permissions(ann), ["keys", "read", "team", "write"]);
+    assert_eq!(permissions(bob), ["read"]);
+    assert_eq!(found[&bob].status, WorkspaceStatus::Active);
+    let nowhere = ScopeId::from_uuid(new_id());
+    let none = w.tenancy.holders(&mut conn, nowhere, &everyone).await;
+    assert!(none.unwrap().is_empty());
+
+    w.suspend(shop).await;
+    let mut tx = w.begin().await;
+    for (workspace, who, known) in [
+        (shop, bob, true),
+        (shop, eve, false),
+        (shop, stranger, false),
+        (nowhere, bob, false),
+    ] {
+        let held = w.tenancy.lock_holder(&mut tx, workspace, who).await;
+        let status = held.unwrap().map(|holder| holder.status);
+        assert_eq!(status, known.then_some(WorkspaceStatus::Suspended));
+    }
+
+    // Until this transaction ends nobody else gets the workspace.
+    let mut other = w.begin().await;
+    sqlx::query("SET LOCAL lock_timeout = '200ms'")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let waits = w.tenancy.lock_holder(&mut other, shop, ann).await;
+    assert!(waits.is_err(), "{waits:?}");
 }
