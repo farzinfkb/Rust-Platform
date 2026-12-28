@@ -581,3 +581,31 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - Contacts are another module behind `ContactsPort`. The locks of senders have public names and an order, so that contacts can
   be merged and split while messages come in.
 - Answers to comments through this module come later. They need rules of their own per platform.
+
+## 46. Contacts that can be merged and split (2026-12-28)
+
+- `mod-contacts` never merges on its own. It joins a new sender to a contact by a number for which the channel vouches, and
+  all else is a suggestion for a person. A wrong merge shows one customer the messages of another.
+- The contact that goes is deleted and not marked. A marked one would have to be left out of every query of every module.
+- A merge moves rows by a list of followers, each in the transaction of the merge. The module does not know the tables of
+  others, and one that forgets to register leaves rows without a contact, so the list is a part of building the module.
+- An undo gives back the rows that the merge moved and that are still where it put them. What somebody moved or changed
+  since then stays, and the undo says how many. Rows that came later go along only by the identity they came from.
+- A field goes back only if it still has the value from the merge. Later merges into the same contact are played again
+  without the one that is undone, so merges can be undone in any order and no value outlives the contact it came from.
+- The snapshot of a merge holds personal data. It is deleted after 180 days and the entry in the history stays. Its shape has
+  a version and a stored example in the tests, because an undo reads what an earlier release wrote.
+- The locks of the senders are taken before the rows of the contacts, in the order of `mod-conversations`. If an identity
+  joined between reading and locking, the merge answers `contact_changed` and does not take more locks out of order.
+- "These are two people" outlives a merge: what was said about the one that goes holds for the one that stays. So do open
+  suggestions. The open one about the two is accepted by the merge even when nobody names it.
+  An undo leaves what another merge into the same contact says as well. If the other contact was merged itself in the
+  meantime, the word about it is not followed there: at worst a suggestion is made once more, or one of the same strength
+  is not made for the two that stayed.
+- The snapshot of a merge goes with its undo, for it can hold values of others that were merged before.
+- The history names the people and contacts of the suggestions it keeps in a column of its own, so that the deletion of an
+  account or a contact takes them out of there as well.
+- Names compare weakly and only with two words or more, and a name that more than five have says nothing. A number that
+  somebody writes is of medium strength: it may be that of a friend.
+- The application protects contacts by a code of its own, such as one for people of the team. The module knows no reason.
+- An address that a program read from a chat is marked as such and never becomes the word of the team by a merge.

@@ -1,0 +1,37 @@
+{
+  "v": 1,
+  "source": {
+    "displayName": "Ann",
+    "phone": null,
+    "email": "ann@example.com",
+    "emailSource": "team",
+    "avatarUrl": null,
+    "lastActivityAt": null,
+    "createdAt": "CREATED",
+    "company": "A"
+  },
+  "targetBefore": {
+    "displayName": "Bob",
+    "phone": null,
+    "email": null,
+    "emailSource": null,
+    "avatarUrl": null,
+    "lastActivityAt": null
+  },
+  "targetAfter": {
+    "displayName": "Bob",
+    "phone": null,
+    "email": "ann@example.com",
+    "emailSource": "team",
+    "avatarUrl": null,
+    "lastActivityAt": null,
+    "company": "A"
+  },
+  "fields": { "company": "source" },
+  "moves": {
+    "orders": ["ORDER"],
+    "a table that is gone": ["00000000-0000-0000-0000-000000000001"]
+  },
+  "tags": { "source": ["00000000-0000-0000-0000-000000000002"], "added": [] },
+  "lockKeys": []
+}

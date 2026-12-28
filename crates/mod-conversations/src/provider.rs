@@ -18,6 +18,7 @@ pub struct Channel {
     pub(crate) provider: String,
     pub(crate) window: ReplyWindow,
     pub(crate) limits: TextLimits,
+    pub(crate) numbers: bool,
     pub(crate) adapter: Option<Arc<dyn ChannelProvider>>,
 }
 
@@ -35,8 +36,18 @@ impl Channel {
             provider: provider.into(),
             window,
             limits,
+            numbers: false,
             adapter: None,
         }
+    }
+
+    /// The ids of people on it are their phone numbers: digits with the country code, with or without a plus. This is
+    /// how somebody is found who has the same number elsewhere. A new sender joins the contact with the number only if
+    /// the event has it in [`Participant::phone`](crate::Participant::phone), too.
+    #[must_use]
+    pub fn phone_numbers(mut self) -> Self {
+        self.numbers = true;
+        self
     }
 
     /// Who sends for it.

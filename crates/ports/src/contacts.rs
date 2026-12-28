@@ -1,5 +1,11 @@
-//! The people behind messages and comments: what a module that receives them asks of the one that keeps contacts
-//! (implemented by a contacts module or by the app).
+//! The people behind messages and comments.
+//!
+//! - [`ContactsPort`]: what a module that receives messages asks of the one that keeps contacts.
+//! - [`ContactChannels`]: what the one that keeps contacts asks of a module that receives messages.
+//! - [`FollowsContact`]: rows of any module that belong to a contact, so they move when two contacts become one.
+
+mod channels;
+mod follow;
 
 use std::fmt;
 
@@ -8,6 +14,9 @@ use chrono::{DateTime, Utc};
 
 use crate::tenancy::ScopeId;
 use crate::{PgConnection, PortError, Uuid};
+
+pub use channels::{ChannelIdentity, ContactChannels, ContactMessage, SplitMove, SplitMoved};
+pub use follow::{FollowTable, FollowsContact, RESTORE_CHUNK};
 
 /// What a channel says about somebody who wrote for the first time.
 #[derive(Clone, PartialEq, Eq)]

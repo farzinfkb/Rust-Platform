@@ -68,6 +68,8 @@ mod apply;
 #[cfg(feature = "db")]
 mod comments;
 #[cfg(feature = "db")]
+mod contacts;
+#[cfg(feature = "db")]
 mod deliver;
 #[cfg(feature = "db")]
 mod error;
@@ -148,6 +150,19 @@ mod db {
         fn channel(&self, channel: &str, provider: &str) -> Option<&Channel> {
             let mut channels = self.channels.iter();
             channels.find(|entry| entry.channel == channel && entry.provider == provider)
+        }
+
+        pub(crate) fn has_numbers(&self, channel: &str, provider: &str) -> bool {
+            self.channel(channel, provider)
+                .is_some_and(|entry| entry.numbers)
+        }
+
+        /// Names and providers of the channels whose ids are phone numbers.
+        pub(crate) fn numbered(&self) -> (Vec<&str>, Vec<&str>) {
+            let entries = self.channels.iter().filter(|entry| entry.numbers);
+            entries
+                .map(|entry| (&*entry.channel, &*entry.provider))
+                .unzip()
         }
 
         pub(crate) fn sender(

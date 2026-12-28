@@ -47,6 +47,23 @@ impl Attachment {
             details: Value::Null,
         }
     }
+
+    /// The card with which somebody shared their own phone number. Only for a channel that vouches for it: another
+    /// contact with this number is taken for the same person.
+    #[must_use]
+    pub fn own_card(phone: impl Into<String>) -> Self {
+        Self {
+            details: json!({"phone": phone.into(), "own": true}),
+            ..Self::new("contact", Value::Null)
+        }
+    }
+
+    /// The number of an [`own_card`](Self::own_card).
+    #[must_use]
+    pub fn own_phone(&self) -> Option<&str> {
+        (self.kind == "contact" && self.details["own"] == true)
+            .then(|| self.details["phone"].as_str())?
+    }
 }
 
 /// Redacted: the name of a file and the source of it can tell who somebody is.

@@ -32,6 +32,20 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 - Its `core` module builds for wasm32.
 - `ports::contacts::ContactsPort` finds or makes the contact of a new sender.
 
+**New crate `mod-contacts`:**
+
+- The people of a workspace, each once, however many channels they use. Fields of the application sit beside the own ones.
+- Two contacts are merged with everything that belongs to them, and a merge can be undone for 180 days. What changed since
+  then stays as it is. An identity on a channel can be split off again, with its conversations.
+- Suggestions for contacts that may be the same person: by number, address, name, a shared contact card, or because somebody
+  of the team says so. One that was dismissed comes back only for a stronger reason. Nothing is merged without a person.
+- A new sender joins the contact with the same number if the channel vouches for it.
+- Tags, notes, search, and a history of every merge and split.
+- It has methods and no routes, and works for the deletion and export of accounts through `AccountDataPort`.
+- Its `core` module builds for wasm32.
+- `ports::contacts` has the contracts: `ContactChannels`, which `mod-conversations` serves, and `FollowsContact` for every
+  other module whose rows belong to a contact. `FollowTable` is one for a plain table.
+
 **New in `ports` and `mod-auth`:**
 
 - `ports::tenancy`: `WorkspaceReadPort` and `MembershipHooks`.
