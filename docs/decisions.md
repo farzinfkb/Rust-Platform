@@ -759,7 +759,7 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   because a value of a parameter could otherwise lead to another one. Layers of the application are given to it by name.
 - What a tool takes away needs a confirm. A tool that does so at once has to say that it is meant.
 - What cannot be undone is shown first. The token of a preview belongs to the caller and to the arguments and counts once.
-  A preview counts for no limit.
+  A preview counts for no limit. A call that is refused for a limit (429) keeps its token, for nothing was done.
 
 **`kit-idempotency`**
 

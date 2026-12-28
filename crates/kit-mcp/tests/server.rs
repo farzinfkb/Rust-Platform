@@ -35,6 +35,7 @@ struct Shop {
     done: Mutex<Option<(String, Value)>>,
     forgets: AtomicBool,
     breaks: AtomicBool,
+    busy: AtomicBool,
     begun: Notify,
     go: Notify,
     ended: Notify,
@@ -111,6 +112,10 @@ impl ToolHost for Shop {
             "sleep" => std::future::pending().await,
             "language" => Ok(json!({"code": i18n::current().code()})),
             "fail" => Err(ApiError::internal()),
+            "remove" if self.busy.load(Ordering::Relaxed) => {
+                let status = StatusCode::TOO_MANY_REQUESTS;
+                Err(ApiError::new(status, "busy", "Later.").retry_after(9))
+            }
             "remove" | "tidy" | "clear" => {
                 let left = self.removed.fetch_add(1, Ordering::Relaxed) + 1;
                 cx.before(json!({"name": "old"}));
@@ -549,6 +554,19 @@ async fn a_repeated_change_is_counted_and_can_be_unknown() {
     let used = world.keys.get(&format!("mcp-confirm-used:{token}")).await;
     assert_eq!(used.unwrap(), None);
     assert_eq!(world.removed(), 1);
+}
+
+#[tokio::test]
+async fn a_limit_of_the_tool_itself_costs_no_token() {
+    let world = writer();
+    let shown = world.call("remove", json!({"id": "a"})).await;
+    let sure = json!({"id": "a", "confirm": true, "confirmToken": shown["confirmToken"]});
+    world.shop.busy.store(true, Ordering::Relaxed);
+    let refused = world.call("remove", sure.clone()).await;
+    assert_eq!(refused["error"]["code"], "busy");
+    assert_eq!(world.removed(), 0);
+    world.shop.busy.store(false, Ordering::Relaxed);
+    assert_eq!(world.call("remove", sure).await["removed"], 1);
 }
 
 #[tokio::test]

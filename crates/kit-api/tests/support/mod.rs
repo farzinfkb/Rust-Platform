@@ -106,12 +106,13 @@ async fn rename(
     etag::check(cx.if_match, version)?;
     let sql = "UPDATE public.items SET name = $2, version = version + 1 WHERE id = $1 RETURNING name, version";
     let update = sqlx::query_as(sql).bind(id).bind(args.body.name);
-    let row = update
+    let row: (String, i32) = update
         .fetch_one(&mut *tx)
         .await
         .map_err(IdempotencyError::from)?;
     cx.mark_in(&mut tx).await?;
     tx.commit().await.map_err(IdempotencyError::from)?;
+    cx.version(row.1);
     Ok(item(id, row))
 }
 
@@ -416,6 +417,11 @@ pub(crate) async fn send(
     let request = request.body(Body::from(body.to_string())).unwrap();
     let answer = router.clone().oneshot(request).await.unwrap();
     let status = answer.status();
+    let tag = answer.headers().get("etag").cloned();
     let bytes = answer.into_body().collect().await.unwrap().to_bytes();
-    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    let mut body: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    if let Some(tag) = tag {
+        body["header etag"] = tag.to_str().unwrap().into();
+    }
+    (status, body)
 }

@@ -10,6 +10,7 @@ use tower::ServiceExt as _;
 
 use crate::inventory::RouteEntry;
 use crate::openapi::ApiInfo;
+use crate::paths::{literal, parameter};
 use crate::route::Api;
 
 /// A method that no route has.
@@ -71,10 +72,11 @@ async fn ask(router: &Router, method: &str, path: &str) -> Option<(StatusCode, S
 
 /// A path with something in the place of each parameter.
 fn sample(path: &str) -> String {
-    let parts: Vec<_> = path
-        .split('/')
-        .map(|part| if part.starts_with('{') { "0" } else { part })
-        .collect();
+    let parts = path.split('/').map(|part| match parameter(part) {
+        Some((before, _)) => literal(before) + "0",
+        None => literal(part),
+    });
+    let parts: Vec<_> = parts.collect();
     parts.join("/")
 }
 
@@ -135,28 +137,62 @@ fn missing<'a>(
 }
 
 fn compare(at: &str, old: &Value, new: &Value, wrong: &mut Vec<String>) {
-    let ((old, old_null), (new, new_null)) = (plain(old), plain(new));
+    let ((plain_old, old_null), (plain_new, new_null)) = (plain(old), plain(new));
     if old_null != new_null {
         wrong.push(format!(
             "{at}: null {}",
             if new_null { "is new" } else { "is gone" }
         ));
     }
+    compare_plain(at, plain_old, plain_new, wrong);
+}
+
+/// The variants of two types, each with the one that says the same. `ordered`: they are the parts of a tuple.
+fn compare_parts(at: &str, old: &[&Value], new: &[&Value], ordered: bool, wrong: &mut Vec<String>) {
+    if old.len() != new.len() {
+        wrong.push(format!(
+            "{at}: {} variants instead of {}",
+            new.len(),
+            old.len()
+        ));
+        return;
+    }
+    let mut left = new.to_vec();
+    let mut other = Vec::new();
+    for (nth, was) in old.iter().enumerate() {
+        let same = |is: &&Value| {
+            let mut wrong = Vec::new();
+            compare("", was, is, &mut wrong);
+            wrong.is_empty()
+        };
+        match left.iter().position(same).filter(|_| !ordered) {
+            Some(place) => {
+                left.remove(place);
+            }
+            None => other.push((nth, *was)),
+        }
+    }
+    for ((nth, was), is) in other.into_iter().zip(left) {
+        compare(&format!("{at}|{nth}"), was, is, wrong);
+    }
+}
+
+fn compare_plain(at: &str, old: &Value, new: &Value, wrong: &mut Vec<String>) {
     if values(old) != values(new) {
         wrong.push(format!("{at}: other values"));
     }
-    let (was, is) = (parts(old), parts(new));
-    if was.len() != is.len() {
-        wrong.push(format!(
-            "{at}: {} variants instead of {}",
-            is.len(),
-            was.len()
-        ));
-    } else if !was.is_empty() {
-        for (nth, (was, is)) in was.into_iter().zip(is).enumerate() {
-            compare(&format!("{at}|{nth}"), was, is, wrong);
-        }
-    } else if old["$ref"].is_null() && new["$ref"].is_null() && kinds(old) != kinds(new) {
+    let mut composed = false;
+    for (words, ordered) in [
+        (&["oneOf", "anyOf"][..], false),
+        (&["allOf"], false),
+        (&["prefixItems"], true),
+    ] {
+        let (was, is) = (parts(old, words), parts(new, words));
+        composed |= !was.is_empty() || !is.is_empty();
+        compare_parts(at, &was, &is, ordered, wrong);
+    }
+    let told = |v: &Value| v["$ref"].is_null() && (!composed || !v["type"].is_null());
+    if told(old) && told(new) && kinds(old) != kinds(new) {
         wrong.push(format!("{at}: another kind of value"));
     }
     let (was, is) = (strings(&old["required"]), strings(&new["required"]));
@@ -221,9 +257,8 @@ fn plain(schema: &Value) -> (&Value, bool) {
     (schema, null)
 }
 
-/// The variants of a schema that are more than a value, or the parts of a tuple.
-fn parts(schema: &Value) -> Vec<&Value> {
-    let words = ["oneOf", "anyOf", "allOf", "prefixItems"];
+/// What is under these words of a schema and is more than a value.
+fn parts<'a>(schema: &'a Value, words: &[&str]) -> Vec<&'a Value> {
     let all = words.iter().filter_map(|word| schema[*word].as_array());
     all.flatten()
         .filter(|v| v["type"] != "null" && values(v).is_empty())
@@ -288,8 +323,9 @@ fn values(schema: &Value) -> BTreeSet<String> {
 }
 
 /// Compares the operations of an OpenAPI document with those of the [`Api`]: which are missing or new, and per operation
-/// its id, its parameters, its answers and its permissions. The CSRF header and `Accept-Language` belong to the document as a
-/// whole and are not compared.
+/// its id, its parameters, its JSON body, its answers, the JSON of those that are a success, and its permissions. Types with
+/// a name are compared by that: [`compare_defs`] looks into them. The CSRF header and `Accept-Language` belong to the
+/// document as a whole and are not compared.
 pub fn compare_operations<S: Clone + Send + Sync + 'static>(
     baseline: &Value,
     api: &Api<S>,
@@ -303,14 +339,31 @@ pub fn compare_operations<S: Clone + Send + Sync + 'static>(
     let (old, new) = (operations(baseline), operations(&built));
     let mut wrong = Vec::new();
     missing("operation", old.keys(), new.keys(), "", &mut wrong);
-    for (name, was) in &old {
-        let Some(is) = new.get(name) else { continue };
+    for (name, (old_path, was)) in &old {
+        let Some((new_path, is)) = new.get(name) else {
+            continue;
+        };
         if was["operationId"] != is["operationId"] {
             wrong.push(format!("{name}: another operationId"));
         }
-        if parameters(baseline, was) != parameters(&built, is) {
+        let had = parameters(baseline, old_path, was);
+        let has = parameters(&built, new_path, is);
+        let needed = |all: &Parameters| -> BTreeSet<_> {
+            let all = all.iter();
+            all.map(|(key, (required, _))| (key.clone(), *required))
+                .collect()
+        };
+        if needed(&had) != needed(&has) {
             wrong.push(format!("{name}: other parameters"));
         }
+        for (key, (_, was)) in &had {
+            // One that need not be there can say so with null or without.
+            if let Some((_, is)) = has.get(key) {
+                let at = format!("{name} {}", key.0);
+                compare_plain(&at, plain(was).0, plain(is).0, &mut wrong);
+            }
+        }
+        compare_bodies(name, (baseline, was), (&built, is), &mut wrong);
         let answers = |v: &Value| -> BTreeSet<String> {
             let all = v["responses"].as_object().into_iter().flatten();
             all.map(|(status, _)| status.clone()).collect()
@@ -325,30 +378,71 @@ pub fn compare_operations<S: Clone + Send + Sync + 'static>(
     wrong
 }
 
-fn operations(document: &Value) -> BTreeMap<String, &Value> {
+/// The JSON of a request and of the answers that are a success. A status that only one has is told elsewhere.
+fn compare_bodies(
+    name: &str,
+    (baseline, was): (&Value, &Value),
+    (built, is): (&Value, &Value),
+    wrong: &mut Vec<String>,
+) {
+    let json = |v: &Value| v["content"]["application/json"]["schema"].clone();
+    let old = resolved(baseline, &was["requestBody"]);
+    let new = resolved(built, &is["requestBody"]);
+    compare(&format!("{name} body"), &json(old), &json(new), wrong);
+    if (old["required"] == true) != (new["required"] == true) {
+        let now = if new["required"] == true {
+            "must"
+        } else {
+            "need not"
+        };
+        wrong.push(format!("{name} body: {now} be there now"));
+    }
+    let answers = was["responses"].as_object().into_iter().flatten();
+    for (status, old) in answers.filter(|(status, _)| status.starts_with('2')) {
+        if let Some(new) = is["responses"].get(status) {
+            let (old, new) = (resolved(baseline, old), resolved(built, new));
+            compare(&format!("{name} {status}"), &json(old), &json(new), wrong);
+        }
+    }
+}
+
+/// What a reference inside the document leads to.
+fn resolved<'a>(document: &'a Value, part: &'a Value) -> &'a Value {
+    let place = part["$ref"].as_str().and_then(|r| r.strip_prefix('#'));
+    place.and_then(|p| document.pointer(p)).unwrap_or(part)
+}
+
+/// Each operation with the item of its path.
+fn operations(document: &Value) -> BTreeMap<String, (&Value, &Value)> {
+    const METHODS: [&str; 8] = [
+        "get", "put", "post", "delete", "options", "head", "patch", "trace",
+    ];
     let paths = document["paths"].as_object().into_iter().flatten();
     let all = paths.flat_map(|(path, item)| {
-        let methods = item.as_object().into_iter().flatten();
-        methods.map(move |(method, operation)| (format!("{method} {path}"), operation))
+        let fields = item.as_object().into_iter().flatten();
+        let methods = fields.filter(|(field, _)| METHODS.contains(&field.as_str()));
+        methods.map(move |(method, operation)| (format!("{method} {path}"), (item, operation)))
     });
     all.collect()
 }
 
-fn parameters(document: &Value, operation: &Value) -> BTreeSet<(String, String, bool)> {
-    let all = operation["parameters"].as_array().into_iter().flatten();
+/// By name and place: whether it must be there, and its schema.
+type Parameters<'a> = BTreeMap<(String, String), (bool, &'a Value)>;
+
+fn parameters<'a>(document: &'a Value, path: &'a Value, operation: &'a Value) -> Parameters<'a> {
+    // Those of the operation come last, for they replace those of the path.
+    let all = [path, operation].into_iter();
+    let all = all.flat_map(|v| v["parameters"].as_array().into_iter().flatten());
     let all = all.map(|p| {
-        let p = match name_of(&p["$ref"]) {
-            Some(name) => &document["components"]["parameters"][name],
-            None => p,
-        };
+        let p = resolved(document, p);
         let mut name = p["name"].as_str().unwrap_or_default().to_owned();
         let place = p["in"].as_str().unwrap_or_default().to_owned();
         if place == "header" {
             name.make_ascii_lowercase();
         }
-        (name, place, p["required"] == true)
+        ((name, place), (p["required"] == true, &p["schema"]))
     });
-    all.filter(|(name, ..)| !matches!(name.as_str(), "x-csrftoken" | "accept-language"))
+    all.filter(|((name, _), _)| !matches!(name.as_str(), "x-csrftoken" | "accept-language"))
         .collect()
 }
 

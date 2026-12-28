@@ -70,6 +70,9 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
     }
 }
 
+/// How the description of a dangerous one ends.
+pub(crate) const DANGEROUS: &str = " DANGEROUS: pass confirm=true to run it.";
+
 fn tool<S>(r: &Route<S>) -> Option<McpTool> {
     let Access::Perm(permission) = r.access else {
         return None;
@@ -101,7 +104,7 @@ fn tool<S>(r: &Route<S>) -> Option<McpTool> {
         permission
     );
     if r.dangerous {
-        description.push_str(" DANGEROUS: pass confirm=true to run it.");
+        description.push_str(DANGEROUS);
     }
     Some(McpTool {
         name: r.operation_id,

@@ -522,6 +522,7 @@ impl Inner {
         } = Given::read(tool, args)?;
         self.tools.check(tool, &args)?;
         let mut again = false;
+        let mut spent = None;
         if tool.confirm.needed(&args) {
             if !confirm {
                 return self.preview(cx, tool, args).await;
@@ -535,7 +536,8 @@ impl Inner {
             again = !self
                 .spend(token.as_deref().unwrap_or_default(), left)
                 .await?;
-            cx.confirm_token = token;
+            cx.confirm_token.clone_from(&token);
+            spent = token.filter(|_| !again);
         } else {
             self.count(cx.caller.key, tool).await?;
         }
@@ -544,7 +546,14 @@ impl Inner {
             let done = self.work(tool, self.tools.replay(cx, tool, args)).await?;
             done.ok_or_else(|| not_confirmed(ConfirmRefusal::Used))?
         } else {
-            self.work(tool, self.tools.run(cx, tool, args)).await?
+            let done = self.work(tool, self.tools.run(cx, tool, args)).await;
+            if let (Err(e), Some(token)) = (&done, spent)
+                && e.status == StatusCode::TOO_MANY_REQUESTS
+            {
+                // Nothing was done, and the same call is good later.
+                self.give_back(&token).await;
+            }
+            done?
         };
         Ok(Ended::tool(output, Outcome::Ok))
     }
@@ -579,9 +588,15 @@ impl Inner {
     async fn spend(&self, token: &str, left: u64) -> Result<bool, ApiError> {
         // A little longer than the token is good, for clocks that differ.
         let kept = Duration::from_secs(left + 60);
-        let used = format!("mcp-confirm-used:{token}");
-        let first = self.kv.set_if_absent(&used, b"1", kept).await;
+        let first = self.kv.set_if_absent(&used_key(token), b"1", kept).await;
         first.map_err(|e| ApiError::logged("mcp key store error", e))
+    }
+
+    /// Makes a token good again. Where that fails, the person is asked once more.
+    async fn give_back(&self, token: &str) {
+        if let Err(error) = self.kv.delete(&used_key(token)).await {
+            tracing::warn!(%error, "mcp confirm token stays used");
+        }
     }
 
     async fn count(&self, key: Uuid, tool: &ToolSpec) -> Result<(), ApiError> {
@@ -641,6 +656,11 @@ impl Inner {
             "The change may have been made. Read it back before trying again.",
         ))
     }
+}
+
+/// Where it is kept that a token was used.
+fn used_key(token: &str) -> String {
+    format!("mcp-confirm-used:{token}")
 }
 
 /// For whom a token is good.

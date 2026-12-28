@@ -1,4 +1,72 @@
 {
+  "catalog": [
+    {
+      "dangerous": false,
+      "idempotent": false,
+      "mcp": true,
+      "method": "get",
+      "operation_id": "listItems",
+      "path": "/items",
+      "permission": "items.view",
+      "summary": "List items",
+      "tag": "items"
+    },
+    {
+      "dangerous": false,
+      "idempotent": true,
+      "mcp": true,
+      "method": "post",
+      "operation_id": "createItem",
+      "path": "/items",
+      "permission": "items.write",
+      "summary": "Create an item",
+      "tag": "items"
+    },
+    {
+      "dangerous": false,
+      "idempotent": false,
+      "mcp": true,
+      "method": "put",
+      "operation_id": "putItem",
+      "path": "/items/{id}",
+      "permission": "items.write",
+      "summary": "Replace an item",
+      "tag": "items"
+    },
+    {
+      "dangerous": true,
+      "idempotent": false,
+      "mcp": true,
+      "method": "delete",
+      "operation_id": "deleteItem",
+      "path": "/items/{id}",
+      "permission": "items.write",
+      "summary": "Delete an item",
+      "tag": "items"
+    },
+    {
+      "dangerous": false,
+      "idempotent": false,
+      "mcp": true,
+      "method": "get",
+      "operation_id": "me",
+      "path": "/me",
+      "permission": null,
+      "summary": "Who asks",
+      "tag": "people"
+    },
+    {
+      "dangerous": false,
+      "idempotent": false,
+      "mcp": true,
+      "method": "get",
+      "operation_id": "file",
+      "path": "/files/{*path}",
+      "permission": null,
+      "summary": "A file",
+      "tag": "files"
+    }
+  ],
   "openapi": {
     "components": {
       "parameters": {

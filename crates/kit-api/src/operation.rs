@@ -23,6 +23,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::access::{Access, Caller, Principal};
+use crate::paths::path_params;
 use crate::route::{Api, ErrorSpec, Method, Route, SchemaRef, schema};
 use serve::{Purpose, handler, is_unit};
 
@@ -54,6 +55,7 @@ pub struct Args<P = (), Q = (), B = ()> {
 struct Change {
     before: Option<Value>,
     target_id: Option<String>,
+    version: Option<i32>,
 }
 
 /// What an operation runs with.
@@ -123,6 +125,12 @@ impl OperationCx {
     /// Keeps for the record what the change was made to.
     pub fn target(&self, id: impl Into<String>) {
         self.change().target_id = Some(id.into());
+    }
+
+    /// Says which version the answer shows. The client gets it as `ETag` and sends it back as `If-Match`. An answer that is
+    /// repeated for a key has none: read the item again.
+    pub fn version(&self, version: i32) {
+        self.change().version = Some(version);
     }
 
     fn change(&self) -> std::sync::MutexGuard<'_, Change> {
@@ -254,6 +262,8 @@ pub(crate) struct Spec {
     /// Whether it must be there; `None` where it is not read.
     if_match: Option<bool>,
     rate: Option<&'static str>,
+    /// Whether the work reads path parameters.
+    takes_path: bool,
     pub(crate) kept: Option<fn(&Value) -> Value>,
     #[cfg(feature = "mcp")]
     tool: Option<crate::tools::McpBinding>,
@@ -329,6 +339,7 @@ impl OperationBuilder {
                 idem: Idem::None,
                 if_match: None,
                 rate: None,
+                takes_path: false,
                 kept: None,
                 #[cfg(feature = "mcp")]
                 tool: None,
@@ -410,7 +421,7 @@ impl OperationBuilder {
     }
 
     /// The work: `f(state, cx, args)`. The types of its arguments and its answer are the contract of the operation.
-    pub fn run<S, P, Q, B, O, F, Fut>(self, f: F) -> Operation<S>
+    pub fn run<S, P, Q, B, O, F, Fut>(mut self, f: F) -> Operation<S>
     where
         S: Clone + Send + Sync + 'static,
         P: DeserializeOwned + Send + 'static,
@@ -420,6 +431,7 @@ impl OperationBuilder {
         F: Fn(S, OperationCx, Args<P, Q, B>) -> Fut + Clone + Send + Sync + 'static,
         Fut: Future<Output = Result<O, ApiError>> + Send + 'static,
     {
+        self.spec.takes_path = !is_unit::<P>();
         Operation {
             query: (!is_unit::<Q>()).then_some(schema::<Q>),
             body: (!is_unit::<B>()).then_some(schema::<B>),
@@ -613,6 +625,9 @@ fn problem(spec: &Spec, has_preview: bool, rules: &OperationRules) -> Option<&'s
     }
     if spec.idem != Idem::None && spec.access == Access::Public {
         return Some("anybody may ask for it, so nobody owns its keys");
+    }
+    if spec.takes_path && path_params(spec.rest.unwrap_or_default()).is_empty() {
+        return Some("it reads path parameters, and no route has them");
     }
     if spec.rate.is_some() && rules.limiter.is_none() {
         return Some("it has a rate class, and the rules have no limiter");

@@ -136,7 +136,11 @@ fn the_document_and_the_catalogue_are_as_they_were() {
         version: "1",
         description: "Sells.",
     };
-    let both = json!({"openapi": api.openapi(&info), "tools": tools});
+    let both = json!({
+        "openapi": api.openapi(&info),
+        "tools": tools,
+        "catalog": api.catalog(),
+    });
     let got = serde_json::to_string_pretty(&both).unwrap() + "\n";
     if std::env::var_os("UPDATE_GOLDEN").is_some() {
         let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/document.json");

@@ -2,7 +2,7 @@
 
 use std::any::TypeId;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use axum::Json;
 use axum::body::{Body, Bytes};
@@ -121,11 +121,18 @@ impl Plan {
         }
         let key = self.key(&headers)?;
         let record = Recorder::begin(hear, &self.spec, &sent, &cx);
+        let change = Arc::clone(&cx.change);
         let response = match key {
             None => f(state, cx, sent.args).await.map(|done| self.answer(&done)),
             Some(key) => self.once(key, state, cx, sent, f).await,
         };
-        Ok(record.end(response.unwrap_or_else(ApiError::into_response)))
+        let mut response = response.unwrap_or_else(ApiError::into_response);
+        let version = change.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(version) = version.version.filter(|_| response.status().is_success()) {
+            response.headers_mut().extend(kit_http::etag::tag(version));
+        }
+        drop(version);
+        Ok(record.end(response))
     }
 
     fn key<'h>(&self, headers: &'h HeaderMap) -> Result<Option<&'h str>, ApiError> {

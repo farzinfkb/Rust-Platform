@@ -278,7 +278,7 @@ pub trait ToolHost: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Why it could not.
+    /// Why it could not. A 429 says that nothing was done: the token of the confirm is good again then.
     async fn run(&self, cx: &CallCx, tool: &ToolSpec, args: Value) -> Result<Value, ApiError>;
 
     /// What the call did that spent [`CallCx::confirm_token`], for a client that lost the answer and sends the same again.

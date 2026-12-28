@@ -160,6 +160,8 @@ pub(crate) async fn check(
             // Handlers that optionally read the caller (cart, checkout, ...) must not see a
             // token's owner: replace the principal with the anonymous one.
             req.extensions_mut().insert(Principal::default());
+            #[cfg(feature = "operations")]
+            req.extensions_mut().remove::<kit_idempotency::Owner>();
         }
         return Ok(next.run(req).await);
     }

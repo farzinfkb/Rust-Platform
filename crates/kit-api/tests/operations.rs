@@ -10,9 +10,10 @@ use axum::http::StatusCode;
 use kit_api::testing::probe_router;
 use kit_api::{
     Access, Api, Args, Idem, McpBinding, Method, Operation, OperationBuilder, OperationCx,
-    OperationRules, Route, ToolRequest,
+    OperationRules, Principal, Route, ToolRequest,
 };
 use kit_http::ApiError;
+use kit_idempotency::Owner;
 use kit_mcp::{Confirm, RouteAccess, ToolHost as _, WriteHints, check_tool_routes};
 use serde_json::{Value, json};
 use support::{App, World, api, send};
@@ -118,6 +119,7 @@ async fn an_update_names_the_version_it_changes() {
     );
     let (status, body) = rename(&[("if-match", "\"1\"")]).await;
     assert_eq!((status, &body["version"]), (200, &json!(2)));
+    assert_eq!(body["header etag"], "\"2\"");
 
     // The key belongs to the version too: the same words for another one are another request.
     let key = ("idempotency-key", "k");
@@ -126,7 +128,15 @@ async fn an_update_names_the_version_it_changes() {
     assert_eq!(rename(&[("if-match", "\"3\""), key]).await.0, 422);
 
     let args = json!({"path": {"id": id}, "body": {"name": "newer"}, "if_match": "\"3\""});
-    assert_eq!(world.call("rename_item", args.clone()).await["version"], 4);
+    let renamed = world.call("rename_item", args.clone()).await;
+    assert_eq!(
+        (&renamed["version"], &renamed["etag"]),
+        (&json!(4), &json!("\"4\""))
+    );
+    // The next change needs no other answer.
+    let mut next = args.clone();
+    next["if_match"] = renamed["etag"].clone();
+    assert_eq!(world.call("rename_item", next).await["version"], 5);
     let stale = world.call("rename_item", args).await;
     assert_eq!(stale["error"]["code"], "precondition_failed");
     world.close().await;
@@ -283,6 +293,16 @@ fn what_does_not_fit_together_is_told() {
         (
             done(OperationBuilder::new("showSecret", perm).tool(reads())),
             Some("secrets"),
+        ),
+        (
+            done(plain(McpBinding::new("show_secret", "X", "X."))),
+            Some("secrets"),
+        ),
+        (
+            plain(reads()).run(async |_: (), _: OperationCx, args: Args<String>| {
+                Ok::<_, ApiError>(args.path)
+            }),
+            Some("no route has them"),
         ),
         (done(plain(asks())), Some("has no preview")),
         (done(plain(asks())).preview(nothing), None),
@@ -488,6 +508,18 @@ async fn the_routes_of_a_table_can_be_tools_as_well() {
         )
         .doc("shelves", "Tidy a shelf")
         .optional_body::<Value>(),
+        Route::new(
+            Method::Get,
+            "/drafts/{{x}}{id}",
+            "drainDraft",
+            Access::Perm("items.write"),
+            axum::routing::get(async |kit_http::Path(id): kit_http::Path<String>| {
+                kit_http::etag::with_etag(StatusCode::OK, 3, id)
+            }),
+        )
+        .doc("drafts", "Take a draft")
+        .if_match()
+        .dangerous(true),
         // Not a tool, and in the way of the one before.
         Route::new(
             Method::Post,
@@ -510,6 +542,34 @@ async fn the_routes_of_a_table_can_be_tools_as_well() {
         ))
     });
     let all = Arc::new(world.api.operation_tools(&world.app).join(catalog));
+    // The path has a brace in it, the route is a GET that takes something, and the tag comes along.
+    let own: Vec<_> = all
+        .tools()
+        .iter()
+        .filter(|t| t.name.contains("Dra"))
+        .cloned()
+        .collect();
+    let inventory = table.inventory();
+    let routes: Vec<_> = inventory.iter().map(Into::into).collect();
+    check_tool_routes(&own, &routes).unwrap();
+    assert!(
+        !own[0].description.contains("DANGEROUS"),
+        "{}",
+        own[0].description
+    );
+    let args = json!({"path": {"id": "7"}});
+    let refused = support::call(&all, BOTH, "drainDraft", args).await;
+    assert!(
+        refused["error"]["fields"]["if_match"].is_array(),
+        "{refused}"
+    );
+    let mut args = json!({"path": {"id": "7"}, "if_match": "\"3\""});
+    let shown = support::call(&all, BOTH, "drainDraft", args.clone()).await;
+    args["confirm"] = true.into();
+    args["confirmToken"] = shown["confirmToken"].clone();
+    let drained = support::call(&all, BOTH, "drainDraft", args).await;
+    assert_eq!(drained, json!({"result": "7", "etag": "\"3\""}));
+    layers.store(0, Ordering::Relaxed);
     let call = async |name, args| support::call(&all, BOTH, name, args).await;
     let listed = call("listShelves", json!({})).await;
     assert_eq!(listed, json!({"result": [1]}));
@@ -536,6 +596,30 @@ async fn the_routes_of_a_table_can_be_tools_as_well() {
     let shown = call("remove_item", json!({"path": {"id": id}})).await;
     assert_eq!(shown["preview"], json!({"removes": "old"}));
     world.close().await;
+}
+
+#[tokio::test]
+async fn a_public_operation_does_not_see_whose_token_it_is() {
+    let whose = OperationBuilder::new("whose", Access::Public)
+        .rest(Method::Get, "/whose")
+        .run(async |_: (), cx: OperationCx, _: Args| Ok::<_, ApiError>(cx.owner.is_some()));
+    let api = Api::new().operations(vec![whose], &OperationRules::new());
+    let owner = Owner {
+        scope: kit_tenant::ScopeId::from_uuid(kit_db::new_id()),
+        id: kit_db::new_id(),
+    };
+    for via_token in [true, false] {
+        let principal = Principal {
+            via_token,
+            ..Principal::default()
+        };
+        let router = api.router().with_state(());
+        let router = router
+            .layer(axum::Extension(owner))
+            .layer(axum::Extension(principal));
+        let (_, seen) = send(&router, ("GET", "/whose"), &[], &Value::Null).await;
+        assert_eq!(seen, json!(!via_token));
+    }
 }
 
 #[test]

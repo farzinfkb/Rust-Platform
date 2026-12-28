@@ -36,6 +36,18 @@ struct Mark {
     seen: bool,
 }
 
+/// Only for people, with one part that others have too.
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct Profile {
+    home: Home,
+    mark: Mark,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct Home {
+    street: String,
+}
+
 const TAKEN: &[ErrorSpec] = &[
     ErrorSpec {
         status: 409,
@@ -81,7 +93,11 @@ fn api() -> Api<()> {
             Access::Authenticated,
             get(|| async {}),
         )
-        .doc("items", "Who asks"),
+        .doc("items", "Who asks")
+        .returns::<Profile>(
+            200,
+            || json!({"home": {"street": "a"}, "mark": {"seen": true}}),
+        ),
         Route::new(
             Method::Delete,
             "/marks",
@@ -102,11 +118,13 @@ fn info() -> ApiInfo {
     }
 }
 
-const NAMES: [(&str, &str); 4] = [
+const NAMES: [(&str, &str); 6] = [
     ("Label", "label"),
     ("Item", "shopItem"),
     ("Change", "changeItem"),
     ("Mark", "mark"),
+    ("Profile", "profile"),
+    ("Home", "home"),
 ];
 
 /// The names of the types and what they refer to.
@@ -155,8 +173,10 @@ fn components_take_the_names_of_the_contract() {
         shape(&defs),
         named(&[
             ("changeItem", &["shopItem"]),
+            ("home", &[]),
             ("label", &[]),
             ("mark", &[]),
+            ("profile", &["home", "mark"]),
             ("shopItem", &["label"]),
         ])
     );
@@ -231,11 +251,13 @@ fn a_type_with_two_sides_is_described_twice_when_asked() {
         shape(&defs),
         named(&[
             ("Change", &["ItemInput"]),
+            ("Home", &[]),
             ("Item", &["Label"]),
             ("ItemInput", &["LabelInput"]),
             ("Label", &[]),
             ("LabelInput", &[]),
             ("Mark", &[]),
+            ("Profile", &["Home", "Mark"]),
         ])
     );
     assert_eq!(defs["$defs"]["LabelInput"]["required"], json!(["text"]));
@@ -252,10 +274,12 @@ fn a_type_with_two_sides_is_described_twice_when_asked() {
         names,
         [
             "changeItem",
+            "home",
             "label",
             "mark",
             "newItem",
             "newLabel",
+            "profile",
             "shopItem"
         ]
     );
@@ -277,6 +301,20 @@ fn a_document_for_programs_speaks_of_a_key_only() {
     assert_eq!(document["paths"]["/open"]["get"]["security"], json!([]));
     // A key is refused there.
     assert!(document["paths"].get("/me").is_none());
+    let types: Vec<_> = document["components"]["schemas"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .collect();
+    assert_eq!(types, ["Change", "Item", "Label", "Mark"]);
+    let webhook = json!({"schema": {"$ref": "#/components/schemas/Home"}});
+    let external = ExternalDoc {
+        webhooks: Map::from_iter([("moved".to_owned(), webhook)]),
+        ..external
+    };
+    let with = api().openapi_external(&external);
+    assert!(with["components"]["schemas"]["Home"].is_object());
+    assert!(with["components"]["schemas"].get("Profile").is_none());
     let codes = |status: &str| {
         let schema = &create["responses"][status]["content"]["application/json"]["schema"];
         schema["properties"]["error"]["properties"]["code"]["enum"].clone()
@@ -418,6 +456,16 @@ fn another_shape_is_told() {
             json!({"anyOf": [b(), text()]}),
             "a: null is gone",
         ),
+        (
+            json!({"type": "array", "prefixItems": [b(), text()]}),
+            json!({"anyOf": [b(), text()]}),
+            "a: 2 variants instead of 0",
+        ),
+        (
+            json!({"type": "array", "prefixItems": [b(), text()]}),
+            json!({"type": "array", "prefixItems": [text(), b()]}),
+            "a|0: another type",
+        ),
     ] {
         let wrong = told(old, new);
         assert!(
@@ -434,6 +482,10 @@ fn another_shape_is_told() {
         (
             json!({"type": "object"}),
             json!({"type": "object", "additionalProperties": true}),
+        ),
+        (
+            json!({"oneOf": [object("x"), b(), object("y")]}),
+            json!({"anyOf": [object("y"), object("x"), b()]}),
         ),
     ] {
         assert_eq!(told(old, new), Vec::<String>::new());
@@ -464,6 +516,55 @@ fn a_document_is_compared_with_the_routes() {
             "post /marks: another permission",
         ]
     );
+}
+
+#[test]
+fn types_of_requests_and_answers_are_compared() {
+    let built = api().openapi(&info());
+    let told = |change: fn(&mut Value)| {
+        let mut old = built.clone();
+        change(&mut old);
+        compare_operations(&old, &api())
+    };
+    let nothing = Vec::<String>::new();
+    // What a path says for all its methods, and what is no method.
+    let same = told(|old| {
+        let path = &mut old["paths"]["/marks"];
+        let own = path["delete"]["parameters"].take();
+        path["delete"]["parameters"] = json!([]);
+        path["summary"] = json!("Marks");
+        path["parameters"] = own;
+        path["post"]["parameters"] = json!([]);
+    });
+    // The other method of the path has them too then.
+    assert_eq!(same, ["post /marks: other parameters"]);
+    assert_eq!(
+        told(|old| old["paths"]["/open"]["summary"] = json!("Open")),
+        nothing
+    );
+    let body = told(|old| {
+        let body = &mut old["paths"]["/items"]["post"]["requestBody"];
+        body["content"]["application/json"]["schema"] =
+            json!({"$ref": "#/components/schemas/Mark"});
+        body["required"] = json!(false);
+    });
+    assert_eq!(
+        body,
+        [
+            "post /items body: another type",
+            "post /items body: must be there now"
+        ]
+    );
+    let answer = told(|old| {
+        let answer = &mut old["paths"]["/items"]["post"]["responses"]["201"];
+        answer["content"]["application/json"]["schema"] =
+            json!({"$ref": "#/components/schemas/Mark"});
+    });
+    assert_eq!(answer, ["post /items 201: another type"]);
+    let parameter = told(|old| {
+        old["components"]["parameters"]["IfMatch"]["schema"] = json!({"type": "integer"});
+    });
+    assert_eq!(parameter, ["delete /marks if-match: another kind of value"]);
 }
 
 #[test]

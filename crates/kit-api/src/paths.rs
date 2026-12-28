@@ -8,19 +8,30 @@ const SYNTAX: &str = "a parameter is written {name} at the end of a segment, a c
 /// Parameter names of a route path. The `*` of a catch-all `{*rest}` is not part of its name, and
 /// `{{` is a literal brace.
 pub(crate) fn path_params(path: &str) -> Vec<&str> {
-    path.split('/')
-        .filter_map(|segment| {
-            let mut from = 0;
-            loop {
-                let open = from + segment[from..].find('{')?;
-                if !segment[open + 1..].starts_with('{') {
-                    let name = segment[open + 1..].strip_suffix('}')?;
-                    return Some(name.strip_prefix('*').unwrap_or(name));
-                }
-                from = open + 2;
-            }
-        })
+    let parameters = path.split('/').filter_map(parameter);
+    parameters
+        .map(|(_, name)| name.strip_prefix('*').unwrap_or(name))
         .collect()
+}
+
+/// What is before the parameter of a segment, and its name with the `*` of a catch-all.
+pub(crate) fn parameter(segment: &str) -> Option<(&str, &str)> {
+    let mut from = 0;
+    loop {
+        let open = from + segment[from..].find('{')?;
+        if !segment[open + 1..].starts_with('{') {
+            let name = segment[open + 1..].strip_suffix('}')?;
+            return Some((&segment[..open], name));
+        }
+        from = open + 2;
+    }
+}
+
+/// Text of a route path as a URI has it: two braces stand for one. It stays as it is and is not percent-encoded,
+/// because the router compares it with the path before that is decoded.
+#[cfg(any(feature = "mcp", feature = "testing"))]
+pub(crate) fn literal(text: &str) -> String {
+    text.replace("{{", "{").replace("}}", "}")
 }
 
 /// `path` as the router compares it: parameters without their names, a catch-all with its name.

@@ -124,7 +124,7 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 - Feature `operations`: `OperationBuilder` declares a route together with its work, its limit, its key for repeats and its
   record. `Api::operations` mounts them.
 - Feature `mcp`: an operation is a tool as well (`McpBinding`), and so can be the routes of a table
-  (`Api::catalog_tools`).
+  (`Api::catalog_tools`). An `ETag` of the answer is given to the agent as the field `etag`.
 - Feature `testing`: `probe_router` asks a finished router for every route of the table, `undocumented_errors` finds codes
   without a word in the documentation, and `compare_defs` and `compare_operations` compare with an older contract.
 - `Api::schema_names`, `Api::direction_split` and `Api::json_schema_defs` for the names of an existing contract.

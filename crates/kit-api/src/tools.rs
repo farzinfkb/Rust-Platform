@@ -24,9 +24,9 @@ use serde_json::{Map, Value, json};
 use tower::ServiceExt as _;
 
 use crate::access::{Access, Principal};
-use crate::mcp::{Input, McpTool, mcp_name_denied};
+use crate::mcp::{DANGEROUS, Input, McpTool, mcp_name_denied};
 use crate::operation::{Idem, OnOperation, Spec};
-use crate::paths::path_params;
+use crate::paths::{literal, parameter, path_params};
 use crate::route::{Api, Method, Route, guarded};
 
 /// Everything but the unreserved characters of a URI.
@@ -175,7 +175,9 @@ impl McpBinding {
         let asks = !matches!(self.confirm, Confirm::Never);
         if !matches!(spec.access, Access::Perm(_)) {
             Some("a tool needs an operation with one permission")
-        } else if mcp_name_denied(spec.id, spec.rest.unwrap_or_default()) {
+        } else if mcp_name_denied(spec.id, spec.rest.unwrap_or_default())
+            || mcp_name_denied(self.name, "")
+        {
             Some("by its name it handles secrets, which no tool does")
         } else if asks && !has_preview {
             Some("its tool asks for a confirm and has no preview")
@@ -254,6 +256,8 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
     ///
     /// They reach the handlers behind their access checks and none of the layers that the application puts around
     /// [`Api::router`]. Give them those that belong to the work with [`RouteTools::layered`].
+    ///
+    /// An answer with an `ETag` has it as the field `etag` too, which is what `if_match` of another tool asks for.
     ///
     /// # Panics
     ///
@@ -375,9 +379,12 @@ impl RouteTools {
             required.retain(|name| name != "confirm");
         }
         let access = kit_mcp::Access::Permission(tool.permission);
-        let mut spec = ToolSpec::new(tool.name, tool.name, tool.description, access, schema)
+        // The server says itself how its confirm goes.
+        let description = tool.description.strip_suffix(DANGEROUS);
+        let description = description.unwrap_or(&tool.description).to_owned();
+        let mut spec = ToolSpec::new(tool.name, tool.name, description, access, schema)
             .mirrors(tool.method.upper(), tool.path);
-        if tool.method != Method::Get {
+        if tool.method != Method::Get || tool.dangerous {
             spec = spec.writes(WriteHints {
                 destructive: tool.dangerous,
                 idempotent: tool.method == Method::Put,
@@ -476,16 +483,11 @@ impl Target {
         let mut uri = String::new();
         for segment in self.path.split('/').skip(1) {
             uri.push('/');
-            // Two braces stand for one.
-            let parameter = segment
-                .split_once('{')
-                .filter(|(_, rest)| !rest.starts_with('{'));
-            let Some((before, name)) = parameter else {
-                uri.push_str(&segment.replace("{{", "%7B").replace("}}", "%7D"));
+            let Some((before, name)) = parameter(segment) else {
+                uri.push_str(&literal(segment));
                 continue;
             };
-            uri.push_str(before);
-            let name = name.trim_end_matches('}');
+            uri.push_str(&literal(before));
             let (name, parts) = match name.strip_prefix('*') {
                 Some(name) => (name, true),
                 None => (name, false),
@@ -581,13 +583,31 @@ async fn read(response: Response) -> Result<Value, ApiError> {
         ));
     }
     let failed = |e: &dyn fmt::Display| ApiError::logged("tool", e);
+    let tag = response.headers().get(header::ETAG);
+    let tag = tag.and_then(|v| v.to_str().ok()).map(str::to_owned);
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .map_err(|e| failed(&e))?;
-    if body.is_empty() {
-        return Ok(json!({"ok": true}));
+    let body = if body.is_empty() {
+        json!({"ok": true})
+    } else {
+        serde_json::from_slice(&body).map_err(|e| failed(&e))?
+    };
+    Ok(match tag {
+        Some(tag) => tagged(body, tag),
+        None => body,
+    })
+}
+
+/// An agent sees no headers, and needs this one for `if_match`. A field of the answer with this name stays.
+fn tagged(body: Value, tag: String) -> Value {
+    match body {
+        Value::Object(mut fields) => {
+            fields.entry("etag").or_insert(tag.into());
+            fields.into()
+        }
+        other => json!({"result": other, "etag": tag}),
     }
-    serde_json::from_slice(&body).map_err(|e| failed(&e))
 }
 
 fn object(name: &str, value: &Value) -> Result<Map<String, Value>, ApiError> {
@@ -628,7 +648,15 @@ impl ToolHost for RouteTools {
     fn check(&self, tool: &ToolSpec, args: &Value) -> Result<(), ApiError> {
         let target = self.target(tool)?;
         let request = target.request(args)?;
-        target.uri(&request).map(drop)
+        target.uri(&request)?;
+        if target.to_request.is_none() {
+            let required = tool.input_schema["required"].as_array();
+            let mut names = required.into_iter().flatten().filter_map(Value::as_str);
+            if let Some(name) = names.find(|name| args.get(name).is_none()) {
+                return Err(ApiError::validation().field(name, "field_required"));
+            }
+        }
+        Ok(())
     }
 
     async fn preview(&self, cx: &CallCx, tool: &ToolSpec, args: Value) -> Result<Value, ApiError> {
