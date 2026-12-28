@@ -2312,6 +2312,7 @@ dependencies = [
  "axum",
  "futures-util",
  "http-body-util",
+ "ipnet",
  "mime",
  "serde",
  "serde_json",
@@ -2689,6 +2690,7 @@ dependencies = [
  "ports",
  "ring",
  "schemars 1.2.3",
+ "scrypt 0.12.0",
  "serde",
  "serde_json",
  "sha1",
@@ -2698,6 +2700,7 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "unicode-normalization",
  "webauthn-authenticator-rs",
  "webauthn-rs",
 ]

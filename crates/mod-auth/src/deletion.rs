@@ -252,7 +252,7 @@ pub(crate) async fn lock_user(conn: &mut PgConnection, user: Uuid) -> Result<Str
 }
 
 /// Erases this module's personal data of `user` and turns the row into a tombstone: identities
-/// (phone, e-mail, Telegram, Google), sessions, tokens, one-time codes and pending sign-in state,
+/// (phone, e-mail, Telegram, Google), password, authenticator, sessions, tokens, one-time codes, pending sign-in state,
 /// roles, the display name and the locale. The user row stays (status `deleted`).
 pub(crate) async fn erase_user(conn: &mut PgConnection, user: Uuid) -> Result<(), ApiError> {
     // Outbox: tell the social channel the Telegram link is gone. Only when there
@@ -295,7 +295,10 @@ pub(crate) async fn erase_user(conn: &mut PgConnection, user: Uuid) -> Result<()
         // A contact change may still hold the old e-mail until its mail is handled.
         "UPDATE auth.contact_notices SET email = NULL, done_at = COALESCE(done_at, now())
           WHERE user_id = $1 AND done_at IS NULL",
-    ] {
+    ]
+    .into_iter()
+    .chain(crate::member::ERASE)
+    {
         kit_db::sqlx::query(sql)
             .bind(user)
             .execute(&mut *conn)

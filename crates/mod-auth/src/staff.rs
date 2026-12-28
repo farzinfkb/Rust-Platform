@@ -75,9 +75,9 @@ pub(crate) fn hash_password(password: &str) -> Result<String, String> {
 const HASH_WAIT: u64 = 5;
 
 /// Checks or hashes one password on a blocking thread, as many at a time as there are processor cores. A
-/// check takes 19 MiB and a full core, and anyone may start one: without a limit a burst of sign-ins
+/// check takes 19 MiB, or 32 MiB for an imported hash, and a full core, and anyone may start one: without a limit a burst of sign-ins
 /// takes the memory and the blocking threads of the whole process. 429 when no slot frees in time.
-async fn hashing<T: Send + 'static>(
+pub(crate) async fn hashing<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, ApiError> {
     static SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
@@ -115,7 +115,7 @@ async fn run_in_slot<T: Send + 'static>(
     done.await.map_err(|_| ApiError::internal())
 }
 
-fn verify_password(hash: &str, password: &str) -> bool {
+pub(crate) fn verify_password(hash: &str, password: &str) -> bool {
     PasswordHash::new(hash).is_ok_and(|h| {
         Argon2::default()
             .verify_password(password.as_bytes(), &h)
@@ -124,7 +124,7 @@ fn verify_password(hash: &str, password: &str) -> bool {
 }
 
 /// Hash compared against when the e-mail is unknown, so timing does not reveal accounts.
-fn dummy_hash() -> &'static str {
+pub(crate) fn dummy_hash() -> &'static str {
     static H: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     H.get_or_init(|| hash_password("not-a-real-password").unwrap_or_default())
 }
@@ -197,11 +197,18 @@ pub(crate) async fn clear_email_throttle(
     conn: &mut PgConnection,
     email: &str,
 ) -> Result<(), kit_db::sqlx::Error> {
-    let key = email_throttle_key(auth, email);
+    clear_keys(conn, &email_throttle_key(auth, email)).await
+}
+
+/// Deletes the counter `key` and those whose key goes on after it with `:`.
+pub(crate) async fn clear_keys(
+    conn: &mut PgConnection,
+    key: &str,
+) -> Result<(), kit_db::sqlx::Error> {
     kit_db::sqlx::query(CLEAR_THROTTLE)
-        .bind(&key)
-        .bind(&key)
-        .bind(&key)
+        .bind(key)
+        .bind(key)
+        .bind(key)
         .execute(conn)
         .await
         .map(|_| ())
@@ -418,7 +425,7 @@ impl PendingSignIn {
     }
 }
 
-/// Queues the event `kind` about a staff account, payload `{user_id}`. In a savepoint: a queue that fails must
+/// Queues the event `kind` about an account, payload `{user_id}`. In a savepoint: a queue that fails must
 /// take back neither a counted failure, or its limit would never be reached, nor the recovery of an account.
 pub(crate) async fn queue_aside(conn: &mut PgConnection, kind: &'static str, user: Uuid) {
     let queued = async {
@@ -428,7 +435,7 @@ pub(crate) async fn queue_aside(conn: &mut PgConnection, kind: &'static str, use
         savepoint.commit().await
     };
     if let Err(e) = queued.await {
-        tracing::error!(error = %kit_db::Redacted(&e), user_id = %user, kind, "cannot queue an event of a staff account");
+        tracing::error!(error = %kit_db::Redacted(&e), user_id = %user, kind, "cannot queue an event of an account");
     }
 }
 
@@ -629,7 +636,7 @@ impl std::fmt::Debug for StaffCreated {
 }
 
 /// Longest accepted password: bounds the work one sign-in request can cause.
-const MAX_PASSWORD_BYTES: usize = 1024;
+pub(crate) const MAX_PASSWORD_BYTES: usize = 1024;
 /// The one password rule for staff accounts (CLI and admin API).
 pub(crate) const MIN_PASSWORD_CHARS: usize = 12;
 
@@ -680,6 +687,12 @@ pub(crate) fn new_totp(
 ) -> Result<(Vec<u8>, String), kit_crypto::CryptoError> {
     let secret = crypto::random_bytes::<20>();
     let sealed = crypto::seal_totp(&auth.config().server_key, user, &secret)?;
+    let uri = otpauth_uri(&auth.config().branding.name, email, &secret);
+    Ok((sealed, uri))
+}
+
+/// The address an authenticator app reads from a QR code.
+pub(crate) fn otpauth_uri(issuer: &str, account: &str, secret: &[u8]) -> String {
     let enc = |s: &str| -> String {
         s.bytes()
             .map(|b| {
@@ -691,13 +704,12 @@ pub(crate) fn new_totp(
             })
             .collect()
     };
-    let issuer = enc(&auth.config().branding.name);
-    let uri = format!(
+    let issuer = enc(issuer);
+    format!(
         "otpauth://totp/{issuer}:{}?secret={}&issuer={issuer}&algorithm=SHA1&digits=6&period=30",
-        enc(email),
-        crypto::base32(&secret)
-    );
-    Ok((sealed, uri))
+        enc(account),
+        crypto::base32(secret)
+    )
 }
 
 /// Inserts user + e-mail identity + credentials + roles inside the caller's transaction.

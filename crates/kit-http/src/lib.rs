@@ -11,12 +11,16 @@ pub mod csv;
 pub mod etag;
 mod extract;
 pub mod i18n;
+mod proxies;
+mod reshape;
 
 pub use body::JsonBody;
 pub use cached::{cached_json, none_match};
 pub use client::client_ip;
 pub use created::created;
 pub use extract::{Path, Query};
+pub use proxies::{ClientAddress, InvalidNetwork, TrustedProxies, set_client_address};
+pub use reshape::{ErrorBody, reshape_error};
 
 use std::{collections::BTreeMap, fmt};
 
@@ -25,7 +29,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use serde::Serialize;
+use reshape::Envelope;
 
 /// The error code of an [`ApiError`] response, kept in the response extensions so layers
 /// (error reporting) can tell an expected refusal from a fault.
@@ -168,21 +172,6 @@ impl ApiError {
     }
 }
 
-#[derive(Serialize)]
-struct Envelope<'a> {
-    error: Body<'a>,
-}
-
-#[derive(Serialize)]
-struct Body<'a> {
-    code: &'a str,
-    message: &'a str,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    fields: &'a BTreeMap<String, Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    details: Option<&'a serde_json::Value>,
-}
-
 /// Status, code and fallback text, for logs.
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -208,16 +197,15 @@ impl IntoResponse for ApiError {
             .into_iter()
             .map(|(k, v)| (k, v.into_iter().map(translate).collect()))
             .collect();
-        let body = Envelope {
-            error: Body {
-                code: self.code,
-                message: &message,
-                fields: &fields,
-                details: self.details.as_ref(),
-            },
+        let body = ErrorBody {
+            code: self.code,
+            message,
+            fields,
+            details: self.details,
         };
-        let mut resp = (self.status, Json(body)).into_response();
+        let mut resp = (self.status, Json(Envelope { error: &body })).into_response();
         resp.extensions_mut().insert(ErrorCode(self.code));
+        resp.extensions_mut().insert(body);
         if let Some(s) = self.retry_after
             && let Ok(v) = axum::http::HeaderValue::from_str(&s.to_string())
         {
@@ -284,36 +272,27 @@ mod tests {
         assert_eq!(i18n::Locale::negotiate("fa-IR"), i18n::Locale::Fa);
     }
 
-    #[test]
-    fn envelope_shape() {
+    #[tokio::test]
+    async fn envelope_shape() {
+        async fn sent(e: ApiError) -> serde_json::Value {
+            let body = e.into_response().into_body().collect().await.expect("body");
+            serde_json::from_slice(&body.to_bytes()).expect("json")
+        }
         let e = ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "otp_invalid",
+            "envelope_test",
             "Wrong code",
-        )
-        .field("code", "Wrong code");
-        let body = Envelope {
-            error: Body {
-                code: e.code,
-                message: &e.message,
-                fields: &e.fields,
-                details: e.details.as_ref(),
-            },
-        };
-        let v = serde_json::to_value(body).expect("serialize");
-        assert_eq!(v["error"]["code"], "otp_invalid");
-        assert_eq!(v["error"]["fields"]["code"][0], "Wrong code");
-        assert!(v["error"].get("details").is_none());
-        let e = e.details(serde_json::json!({"ids": [1]}));
-        let body = Envelope {
-            error: Body {
-                code: e.code,
-                message: &e.message,
-                fields: &e.fields,
-                details: e.details.as_ref(),
-            },
-        };
-        let v = serde_json::to_value(body).expect("serialize");
-        assert_eq!(v["error"]["details"]["ids"][0], 1);
+        );
+        let plain =
+            serde_json::json!({"error": {"code": "envelope_test", "message": "Wrong code"}});
+        assert_eq!(sent(e.clone()).await, plain);
+        let full = e
+            .field("code", "Wrong code")
+            .details(serde_json::json!({"ids": [1]}));
+        assert_eq!(
+            sent(full).await,
+            serde_json::json!({"error": {"code": "envelope_test", "message": "Wrong code",
+                "fields": {"code": ["Wrong code"]}, "details": {"ids": [1]}}})
+        );
     }
 }

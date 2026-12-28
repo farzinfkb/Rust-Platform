@@ -484,3 +484,21 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - A suspended workspace takes nobody in and changes nobody's access. Leaving, removing and revoking still work.
 - Owning a workspace blocks the deletion of an account. The owner hands it over or the app deletes it.
 - Events for other modules are off until the app asks for them, as a job of a kind without a handler waits for ever.
+
+## 42. Passwords of members (2026-12-28)
+
+- They are part of `mod-auth` and not a module of their own. A session, the end of all sessions and the deletion of an account
+  have to know them, in the same transaction.
+- Methods and no routes, as for workspaces: the paths and bodies of a sign-in differ per app. The rules do not.
+- The address is the confirmed identity of the account and not a second copy next to the password.
+- A code of the authenticator guards the password only. Who signs in by a code to the phone or through another provider has shown
+  something else already, and the app decides whether to offer both.
+- Wrong passwords never lock an account for everybody: a network it has signed in from before is held to its own limit only.
+  Wrong codes do lock the second step for the day, as whoever enters them has the password.
+- Whatever ends the other sessions of an account ends its trust in browsers too. The token of a reset keeps the end it was
+  made with, whatever is asked for later.
+- A reset by mail does not turn the authenticator off. That takes the support of the app (`reset_second_step`).
+- Data of another system comes in as plain values, a hash in a known format and a secret in the clear. Reading the tables of that
+  system and opening its encryption is the job of the import and not of the library.
+- The address of the client comes from the connection back to the first proxy that is not trusted. The first entry of
+  `X-Forwarded-For` is what the client wrote.

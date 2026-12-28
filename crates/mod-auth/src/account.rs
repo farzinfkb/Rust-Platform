@@ -54,7 +54,7 @@ pub(crate) async fn find_or_create_customer(
     if let Some(found) = find_customer(conn, kind, value).await? {
         return Ok(found.map(|user| (user, false)));
     }
-    if let Some(created) = create_customer(conn, kind, value, display_name).await? {
+    if let Some(created) = create_customer(conn, kind, value, display_name, true).await? {
         return Ok(Some((created, true)));
     }
     // Another first sign-in with the same identity came first, and has ended by now.
@@ -99,11 +99,12 @@ async fn find_customer(
 
 /// Creates the account with its first identity; `None`, and nothing stays, when somebody else has
 /// the identity by now.
-async fn create_customer(
+pub(crate) async fn create_customer(
     conn: &mut PgConnection,
     kind: &str,
     value: &str,
     display_name: Option<&str>,
+    announce: bool,
 ) -> Result<Option<Uuid>, ApiError> {
     let uid = kit_db::new_id();
     kit_db::sqlx::query("INSERT INTO auth.users (id, display_name) VALUES ($1, $2)")
@@ -141,13 +142,15 @@ async fn create_customer(
     .await
     .map_err(db_err)?;
     // Outbox, same transaction: exactly one event per new customer account. Ids only.
-    kit_jobs::enqueue(
-        &mut *conn,
-        kit_jobs::Job::new(CUSTOMER_REGISTERED, serde_json::json!({"user_id": uid}))
-            .dedupe_key(format!("{CUSTOMER_REGISTERED}:{uid}")),
-    )
-    .await
-    .map_err(db_err)?;
+    if announce {
+        kit_jobs::enqueue(
+            &mut *conn,
+            kit_jobs::Job::new(CUSTOMER_REGISTERED, serde_json::json!({"user_id": uid}))
+                .dedupe_key(format!("{CUSTOMER_REGISTERED}:{uid}")),
+        )
+        .await
+        .map_err(db_err)?;
+    }
     if kind == "telegram" {
         // Outbox: a Telegram identity now belongs to this customer.
         // Ids only; the consumer reads the Telegram id through the directory port.
@@ -172,6 +175,6 @@ pub const TELEGRAM_LINKED: &str = "auth.telegram_linked";
 pub const TELEGRAM_UNLINKED: &str = "auth.telegram_unlinked";
 
 /// Outbox event kind enqueued when a customer account is created by a first sign-in (OTP,
-/// Telegram or Google). Payload `{user_id}`, dedupe `auth.customer_registered:<user id>`. Never
+/// Telegram or Google) or with a new password ([`MemberAuth::register`](crate::MemberAuth::register)). Payload `{user_id}`, dedupe `auth.customer_registered:<user id>`. Never
 /// emitted for staff accounts or imported customers.
 pub const CUSTOMER_REGISTERED: &str = "auth.customer_registered";

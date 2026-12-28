@@ -328,7 +328,7 @@ pub(crate) async fn is_owner(conn: &mut Conn, user: Uuid) -> Result<bool, ApiErr
     .map_err(db_err)
 }
 
-/// Ends every live session, API token, pending staff sign-in, password reset and Telegram sign-in of `user`;
+/// Ends every live session, API token, pending sign-in, password reset and trusted device of `user`;
 /// returns how many sessions (every caller: block, disable, TOTP reset and "sign out everywhere" ends the
 /// tokens too).
 pub(crate) async fn end_sessions(

@@ -28,6 +28,9 @@ kit-jobs = { path = "../kit-jobs" }
 ports = { path = "../ports" }
 chrono = { version = "0.4", features = ["serde"] }
 argon2 = "0.6"
+# Checks password hashes that come from another system.
+scrypt = { version = "0.12", default-features = false }
+unicode-normalization = "0.1.26"
 hmac = "0.13"
 sha1 = "0.11"
 sha2 = "0.11"

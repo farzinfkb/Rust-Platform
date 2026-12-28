@@ -22,6 +22,12 @@ pub struct Pruned {
     pub google_logins: u64,
     /// Staff sign-ins that stopped after the password step, expired more than a day ago.
     pub staff_challenges: u64,
+    /// Member sign-ins that stopped after the password step, expired more than a day ago.
+    pub member_challenges: u64,
+    /// Requests for a new member password that expired more than a day ago.
+    pub member_password_resets: u64,
+    /// Trusted devices of members whose trust ended more than a day ago.
+    pub member_devices: u64,
     /// Passkey ceremonies that expired more than a day ago.
     pub passkey_ceremonies: u64,
     /// Sessions that expired more than 90 days ago. The latest session of every user stays: the
@@ -53,6 +59,9 @@ pub async fn prune(auth: &Auth) -> Result<Pruned, sqlx::Error> {
         telegram_logins: delete(auth, "auth.telegram_logins", day).await?,
         google_logins: delete(auth, "auth.google_logins", day).await?,
         staff_challenges: delete(auth, "auth.staff_challenges", day).await?,
+        member_challenges: delete(auth, "auth.member_challenges", day).await?,
+        member_password_resets: delete(auth, "auth.member_password_resets", day).await?,
+        member_devices: delete(auth, "auth.member_devices", day).await?,
         passkey_ceremonies: delete(auth, "auth.webauthn_challenges", day).await?,
         rate_limits: delete(
             auth,

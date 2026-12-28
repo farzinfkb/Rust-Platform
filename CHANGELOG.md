@@ -25,6 +25,24 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 - `DeletionBlocker::OwnsWorkspace` with the code `deletion_owns_workspace` (409). Code that matches every blocker needs
   another arm.
 
+**New in `mod-auth`:** `MemberAuth`, sign-in with an e-mail address and a password for people without a staff account.
+
+- It has methods and no routes, and opens the same customer sessions as the other ways to sign in.
+- An authenticator with ten backup codes, and browsers that are not asked for a code for 30 days.
+- A forgotten password by mail: the request is an outbox event, and its handler makes the link and sends the mail.
+- `set_password` for the support of an application, `change_password` for the member. Both end the other sessions.
+- Accounts of another system bring their scrypt hash (`MemberPassword::from_scrypt_hex`), which the first sign-in replaces,
+  and their authenticator (`import_totp`).
+- Wrong passwords and codes are limited per client, per address and per account.
+- `Pruned` has three more fields. Code that builds the struct itself has to name them.
+
+**New in `kit-http`:**
+
+- `TrustedProxies` finds the address of the client behind reverse proxies, and `set_client_address` puts it into the
+  header that the modules read.
+- `reshape_error` gives error answers the body that the clients of an older API expect.
+- `register_owned` takes messages whose texts are made at run time.
+
 ## v0.9.0 — 2026-12-28
 
 **New in `kit-jobs`:**

@@ -798,6 +798,28 @@ async fn approval_anonymises_the_user_and_the_account_cannot_sign_in_again() {
     .execute(e.pool())
     .await
     .unwrap();
+    // Everything of a sign-in with a password, of both.
+    for sql in [
+        "INSERT INTO auth.member_passwords (user_id, password_hash, imported)
+         SELECT u, 'hash', false FROM unnest(ARRAY[$1, $2]) u",
+        "INSERT INTO auth.member_password_resets (user_id, requested_at, expires_at)
+         SELECT u, now(), now() + interval '1 hour' FROM unnest(ARRAY[$1, $2]) u",
+        "INSERT INTO auth.member_totp (user_id, secret_sealed)
+         SELECT u, 'sealed' FROM unnest(ARRAY[$1, $2]) u",
+        "INSERT INTO auth.member_backup_codes (user_id, code_hash)
+         SELECT u, 'code' FROM unnest(ARRAY[$1, $2]) u",
+        "INSERT INTO auth.member_devices (token_hash, user_id, expires_at)
+         SELECT u::text::bytea, u, now() + interval '1 hour' FROM unnest(ARRAY[$1, $2]) u",
+        "INSERT INTO auth.member_challenges (token_hash, user_id, expires_at, throttle_keys)
+         SELECT u::text::bytea, u, now() + interval '1 hour', '{}' FROM unnest(ARRAY[$1, $2]) u",
+    ] {
+        kit_db::sqlx::query(sql)
+            .bind(user)
+            .bind(stranger)
+            .execute(e.pool())
+            .await
+            .expect(sql);
+    }
     let notice = kit_db::new_id();
     kit_db::sqlx::query(
         "INSERT INTO auth.contact_notices (id, user_id, kind, email) VALUES ($1, $2, 'phone', 'sara@example.com')",
@@ -885,6 +907,20 @@ async fn approval_anonymises_the_user_and_the_account_cannot_sign_in_again() {
             .await
             .unwrap();
     assert_eq!(passkeys, [stranger]);
+    for sql in [
+        "SELECT user_id FROM auth.member_passwords",
+        "SELECT user_id FROM auth.member_password_resets",
+        "SELECT user_id FROM auth.member_totp",
+        "SELECT user_id FROM auth.member_backup_codes",
+        "SELECT user_id FROM auth.member_devices",
+        "SELECT user_id FROM auth.member_challenges",
+    ] {
+        let left: Vec<Uuid> = kit_db::sqlx::query_scalar(sql)
+            .fetch_all(e.pool())
+            .await
+            .expect(sql);
+        assert_eq!(left, [stranger], "{sql}");
+    }
     let leftover: Option<String> =
         kit_db::sqlx::query_scalar("SELECT email FROM auth.contact_notices WHERE id = $1")
             .bind(notice)

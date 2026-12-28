@@ -1017,11 +1017,24 @@ async fn users_list_and_end_their_own_sessions_only() {
     .execute(e.auth.db().pool())
     .await
     .expect("old session");
+    kit_db::sqlx::query(
+        "INSERT INTO auth.member_devices (token_hash, user_id, expires_at)
+         SELECT 'device', user_id, now() + interval '1 day' FROM auth.sessions WHERE id = $1::uuid",
+    )
+    .bind(&laptop_id)
+    .execute(e.auth.db().pool())
+    .await
+    .expect("trusted browser");
     // "Sign out everywhere else" ends the tablet but neither this phone nor the other user.
     let (st, v, _) = phone
         .call(&e.app, "POST", "/api/v1/me/sessions/revoke-others", None)
         .await;
     assert_eq!((st, v["revoked"].as_u64()), (StatusCode::OK, Some(1)));
+    let trusted: i64 = kit_db::sqlx::query_scalar("SELECT count(*) FROM auth.member_devices")
+        .fetch_one(e.auth.db().pool())
+        .await
+        .expect("count");
+    assert_eq!(trusted, 0, "no browser is trusted any more");
     let (st, _, _) = tablet.call(&e.app, "GET", "/api/v1/me", None).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
     let (st, _, _) = phone.call(&e.app, "GET", "/api/v1/me", None).await;
@@ -3192,6 +3205,15 @@ async fn housekeeping_deletes_only_dead_rows() {
         "INSERT INTO auth.webauthn_challenges (token_hash, user_id, purpose, staff_challenge_hash, state, expires_at)
          SELECT d::text::bytea, (SELECT id FROM auth.users LIMIT 1), 'login', '\\x00', '{}', now() + d
            FROM unnest(ARRAY['-2 days', '-1 hour']::interval[]) d",
+        "INSERT INTO auth.member_challenges (token_hash, user_id, expires_at, throttle_keys)
+         SELECT d::text::bytea, (SELECT id FROM auth.users LIMIT 1), now() + d, '{}'
+           FROM unnest(ARRAY['-2 days', '-1 hour']::interval[]) d",
+        "INSERT INTO auth.member_devices (token_hash, user_id, expires_at)
+         SELECT d::text::bytea, (SELECT id FROM auth.users LIMIT 1), now() + d
+           FROM unnest(ARRAY['-2 days', '-1 hour']::interval[]) d",
+        "WITH u AS (INSERT INTO auth.users (id) SELECT gen_random_uuid() FROM generate_series(1, 2) RETURNING id)
+         INSERT INTO auth.member_password_resets (user_id, requested_at, expires_at)
+         SELECT id, now(), now() - row_number() OVER () * interval '23 hours' FROM u",
         "INSERT INTO auth.rate_limits (key, window_start, count)
          VALUES ('prune-old', now() - interval '8 days', 1), ('prune-new', now() - interval '6 days', 1)",
         "INSERT INTO auth.contact_notices (id, user_id, kind, email, created_at)
@@ -3245,6 +3267,9 @@ async fn housekeeping_deletes_only_dead_rows() {
             telegram_logins: 1,
             google_logins: 1,
             staff_challenges: 1,
+            member_challenges: 1,
+            member_password_resets: 1,
+            member_devices: 1,
             passkey_ceremonies: 1,
             sessions: 1,
             rate_limits: 1,

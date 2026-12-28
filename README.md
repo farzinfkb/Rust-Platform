@@ -83,7 +83,7 @@ This one declaration mounts the handler, enforces its access rule, documents it 
 | Crate | What it does |
 |---|---|
 | [`ports`](crates/ports) | Traits and DTOs that modules talk through, one file per domain |
-| [`mod-auth`](crates/mod-auth) | Accounts, OTP, TOTP and passkey sign-in, sessions, roles, API tokens, account deletion |
+| [`mod-auth`](crates/mod-auth) | Accounts, OTP, password, TOTP and passkey sign-in, sessions, roles, API tokens, account deletion |
 | [`mod-audit`](crates/mod-audit) | One staff audit trail over pluggable sources |
 | [`mod-backup`](crates/mod-backup) | Encrypted database backups sent to a Telegram chat; restoring is a [manual procedure](crates/mod-backup/README.md) |
 | [`mod-cms`](crates/mod-cms) | Articles, pages and FAQs with revisions and scheduling, authors, banners, redirects, sitemap data |

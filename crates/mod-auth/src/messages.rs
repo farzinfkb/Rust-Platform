@@ -219,6 +219,24 @@ pub const MESSAGES: &[Message] = &[
         en: "The password must have at least 12 characters.",
     },
     Message {
+        code: "password_length",
+        fa: "رمز عبور باید بین ۸ تا ۱۲۸ نویسه باشد.",
+        ar: "يجب أن تتكوّن كلمة المرور من 8 إلى 128 حرفاً.",
+        en: "The password must have 8 to 128 characters.",
+    },
+    Message {
+        code: "totp_enabled",
+        fa: "ورود دومرحله‌ای از قبل فعال است.",
+        ar: "تسجيل الدخول بخطوتين مفعّل بالفعل.",
+        en: "Two-factor sign-in is already on.",
+    },
+    Message {
+        code: "backup_code_invalid",
+        fa: "کد پشتیبان معتبر نیست.",
+        ar: "الرمز الاحتياطي غير صالح.",
+        en: "The backup code is not valid.",
+    },
+    Message {
         code: "email_invalid",
         fa: "ایمیل معتبر نیست.",
         ar: "البريد الإلكتروني غير صالح.",

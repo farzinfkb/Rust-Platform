@@ -108,6 +108,34 @@ pub fn register(messages: &[Message]) {
     }
 }
 
+/// A message whose texts are read at startup, such as from a file of translations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedMessage {
+    /// The error code or field message code this text belongs to.
+    pub code: String,
+    /// Persian text.
+    pub fa: String,
+    /// Arabic text.
+    pub ar: String,
+    /// English text.
+    pub en: String,
+}
+
+/// [`register`] for messages that are not constants. The texts are kept until the process ends, also when a later
+/// registration replaces them: call it once at startup.
+pub fn register_owned(messages: impl IntoIterator<Item = OwnedMessage>) {
+    let messages: Vec<Message> = messages
+        .into_iter()
+        .map(|m| Message {
+            code: m.code.leak(),
+            fa: m.fa.leak(),
+            ar: m.ar.leak(),
+            en: m.en.leak(),
+        })
+        .collect();
+    register(&messages);
+}
+
 /// Every registered code (for tests checking that all declared error codes are translated).
 pub fn registered_codes() -> Vec<&'static str> {
     catalog()
@@ -290,7 +318,7 @@ pub const KIT_FIELD_MESSAGES: &[Message] = &[
 
 #[cfg(test)]
 mod tests {
-    use super::{KIT_FIELD_MESSAGES, KIT_MESSAGES, Locale, lookup};
+    use super::{KIT_FIELD_MESSAGES, KIT_MESSAGES, Locale, OwnedMessage, lookup, register_owned};
 
     #[test]
     fn every_kit_code_has_one_text_per_language() {
@@ -302,6 +330,20 @@ mod tests {
                 assert_eq!(lookup(m.code, l), Some(m.get(l)));
             }
         }
+    }
+
+    #[test]
+    fn messages_can_come_from_a_file() {
+        let of = |en: &str| OwnedMessage {
+            code: "from_a_file".into(),
+            fa: "فارسی".into(),
+            ar: "عربي".into(),
+            en: en.into(),
+        };
+        register_owned([of("First"), of("Second")]);
+        assert_eq!(lookup("from_a_file", Locale::En), Some("Second"));
+        assert_eq!(lookup("from_a_file", Locale::Fa), Some("فارسی"));
+        assert!(super::registered_codes().contains(&"from_a_file"));
     }
 
     #[test]

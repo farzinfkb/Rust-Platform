@@ -32,6 +32,7 @@ mod emergency;
 mod google;
 mod ident;
 mod me;
+mod member;
 mod messages;
 mod model;
 mod otp;
@@ -78,6 +79,11 @@ pub use google::{
 };
 pub use ident::{Identifier, normalize_email, normalize_phone};
 pub use me::AVATAR_RETIRE_JOB;
+pub use member::{
+    BackupCodes, MEMBER_DEVICE_COOKIE, MEMBER_PASSWORD_RESET_REQUESTED, MEMBER_SECOND_STEP_LOCKED,
+    MemberAuth, MemberPassword, MemberPasswordMail, MemberSession, MemberSignIn,
+    MemberTotpEnrolment, MemberTotpStatus, SecondProof,
+};
 pub use messages::MESSAGES;
 pub use model::*;
 pub use prune::{Pruned, prune};
@@ -292,6 +298,11 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             version: 35,
             name: "users_avatar",
             sql: include_str!("../migrations/0035_users_avatar.sql"),
+        },
+        Migration {
+            version: 36,
+            name: "member_passwords",
+            sql: include_str!("../migrations/0036_member_passwords.sql"),
         },
     ],
     // New databases get today's schema with only the module's own roles (owner, customer).

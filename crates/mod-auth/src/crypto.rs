@@ -131,6 +131,33 @@ pub(crate) fn seal_totp(
     Ok([TOTP_V2, &kit_crypto::seal(&key, &aad, secret)?].concat())
 }
 
+/// The same for the authenticator of a member, under a key of its own.
+fn member_totp_context(server_key: &[u8; 32], user: Uuid) -> (kit_crypto::Key, Vec<u8>) {
+    let key = kit_crypto::Key::from_bytes(*server_key).derive("auth.member-totp.v1");
+    let aad = [b"auth.member_totp.secret:", user.as_bytes().as_slice()].concat();
+    (key, aad)
+}
+
+/// Seals the TOTP secret of the member `user`.
+pub(crate) fn seal_member_totp(
+    server_key: &[u8; 32],
+    user: Uuid,
+    secret: &[u8],
+) -> Result<Vec<u8>, kit_crypto::CryptoError> {
+    let (key, aad) = member_totp_context(server_key, user);
+    kit_crypto::seal(&key, &aad, secret)
+}
+
+/// Opens what [`seal_member_totp`] made for the same member.
+pub(crate) fn open_member_totp(
+    server_key: &[u8; 32],
+    user: Uuid,
+    sealed: &[u8],
+) -> Option<Vec<u8>> {
+    let (key, aad) = member_totp_context(server_key, user);
+    kit_crypto::open(&key, &aad, sealed).ok()
+}
+
 /// An opened TOTP secret.
 pub(crate) struct TotpSecret {
     pub secret: Vec<u8>,
@@ -238,6 +265,25 @@ mod tests {
         // A value from before the marker existed.
         let opened = open_totp(&k, a, &seal(&k, b"old")).expect("open old");
         assert_eq!((&opened.secret[..], opened.outdated), (&b"old"[..], true));
+    }
+
+    #[test]
+    fn a_member_secret_opens_only_for_its_account() {
+        let k = random_bytes::<32>();
+        let (a, b) = (kit_db::new_id(), kit_db::new_id());
+        let sealed = seal_member_totp(&k, a, b"secret").expect("seal");
+        assert_eq!(
+            open_member_totp(&k, a, &sealed).as_deref(),
+            Some(&b"secret"[..])
+        );
+        assert!(
+            open_member_totp(&k, b, &sealed).is_none(),
+            "copied to another row"
+        );
+        assert!(
+            open_totp(&k, a, &sealed).is_none(),
+            "copied to a staff account"
+        );
     }
 
     #[test]
