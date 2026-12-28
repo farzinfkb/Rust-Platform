@@ -14,6 +14,9 @@ const RETRY: chrono::Duration = chrono::Duration::seconds(2);
 /// Missed ticks looked at one by one before jumping ahead.
 const MAX_CATCH_UP: usize = 1_000;
 
+/// A tick this late may have been enqueued, run and archived by another process meanwhile.
+const LATE: chrono::Duration = chrono::Duration::minutes(1);
+
 /// Longest sleep: after a clock step or a paused machine a tick is late by no more than this.
 const MAX_SLEEP: Duration = Duration::from_secs(30);
 
@@ -78,6 +81,11 @@ impl Task {
         (now - last <= within).then_some(last)
     }
 
+    /// Whether the job of the tick `at` may be in the archive, which frees its key: worth a look for a task that catches up.
+    fn may_be_archived(&self, at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+        self.catch_up.is_some() && now - at > LATE
+    }
+
     /// The latest tick due by `now`, starting from the due tick `at`.
     fn latest_due(&self, at: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
         let mut latest = at;
@@ -99,7 +107,7 @@ struct Slot {
     wake: DateTime<Utc>,
     /// An enqueue of this tick failed.
     retry: bool,
-    /// From before the start: its job may be archived already.
+    /// From before the start, or planned again after the clock was set back: its job may be archived already.
     missed: bool,
 }
 
@@ -406,7 +414,7 @@ impl Scheduler {
                 // or may not be stored; the next process that asks for it finds out by its key.
                 let fired = tokio::select! {
                     () = cancel.cancelled() => return,
-                    fired = self.fire_task(task, at, missed) => fired,
+                    fired = self.fire_task(task, at, missed || task.may_be_archived(at, now)) => fired,
                 };
                 match fired {
                     Ok(Some(id)) => {
@@ -429,12 +437,15 @@ impl Scheduler {
 }
 
 /// After the clock was set back: ticks planned by the wrong time may be hours away. One that was
-/// enqueued already does nothing the second time, its key is taken.
+/// enqueued already does nothing the second time: its key is taken, or it is found in the archive if the task catches up.
 fn replan(tasks: &[Task], slots: &mut [Option<Slot>], now: DateTime<Utc>) {
     for (task, slot) in tasks.iter().zip(slots) {
         let next = task.next_after(now);
         if next.is_some_and(|n| slot.as_ref().is_none_or(|s| n < s.at)) {
-            *slot = next.map(Slot::new);
+            *slot = next.map(|at| Slot {
+                missed: task.catch_up.is_some(),
+                ..Slot::new(at)
+            });
         }
     }
 }
@@ -498,6 +509,31 @@ mod tests {
         assert_eq!(daily.missed_by(t(3 * 3600)), Some(t(-20 * 3600)));
         assert_eq!(daily.missed_by(t(4 * 3600)), Some(t(4 * 3600)));
         assert_eq!(daily.missed_by(t(90_000)), Some(t(4 * 3600)));
+    }
+
+    #[test]
+    fn a_late_tick_or_one_planned_again_is_looked_up_in_the_archive() {
+        let t = |s| Utc.timestamp_opt(s, 0).single().unwrap_or_default();
+        let mut hourly = every(Duration::from_secs(3600));
+        assert!(
+            !hourly.may_be_archived(t(3600), t(7000)),
+            "it does not catch up"
+        );
+        let mut slots = [Some(Slot::new(t(36_000)))];
+        replan(std::slice::from_ref(&hourly), &mut slots, t(100));
+        assert_eq!(
+            slots[0].as_ref().map(|s| (s.at, s.missed)),
+            Some((t(3600), false))
+        );
+        hourly.catch_up = Some(Duration::from_secs(100));
+        assert!(!hourly.may_be_archived(t(3600), t(3630)));
+        assert!(hourly.may_be_archived(t(3600), t(3661)));
+        let mut slots = [Some(Slot::new(t(36_000)))];
+        replan(std::slice::from_ref(&hourly), &mut slots, t(100));
+        assert_eq!(
+            slots[0].as_ref().map(|s| (s.at, s.missed)),
+            Some((t(3600), true))
+        );
     }
 
     #[test]

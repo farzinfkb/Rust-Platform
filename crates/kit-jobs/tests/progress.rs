@@ -380,6 +380,23 @@ async fn calls_at_the_same_time_wake_a_job_each() {
 }
 
 #[tokio::test]
+async fn a_job_woken_since_the_transaction_began_is_not_woken_again() {
+    let db = TestDb::new().await;
+    for hours in [1, 2] {
+        let job = Job::new("k", json!({})).delay(Duration::from_secs(hours * 3600));
+        enqueue(&db.pool, job).await.unwrap();
+    }
+    let mut tx = db.pool.begin().await.unwrap();
+    // The transaction has its time from here.
+    sqlx::query("SELECT now()").execute(&mut *tx).await.unwrap();
+    assert!(run_next(&db.pool, "k").await.unwrap());
+    assert!(run_next(&mut *tx, "k").await.unwrap());
+    tx.commit().await.unwrap();
+    assert_eq!(count(&db.pool, "run_at <= now()").await, 2);
+    db.drop_db().await;
+}
+
+#[tokio::test]
 async fn many_workers_run_each_job_of_every_priority_once() {
     let db = TestDb::new().await;
     let jobs: Vec<Job> = (0..300)

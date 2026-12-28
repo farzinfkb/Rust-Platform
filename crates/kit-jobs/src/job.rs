@@ -120,6 +120,7 @@ impl Job {
     pub fn dedupe_key(mut self, key: impl Into<String>) -> Self {
         self.dedupe_key = Some(key.into());
         self.active_key = None;
+        self.coalesce = false;
         self
     }
 
@@ -141,6 +142,10 @@ impl Job {
     /// * While a job with this key waits, also for a retry, the enqueue joins it: it starts when it would have.
     /// * While one runs, it runs once more after that, at the time and with the number of attempts this job asks
     ///   for. If the running attempt fails and is retried, or is put off, that next attempt is the run.
+    /// * Either way the change has at least as many attempts as this job asks for before the job dies.
+    ///
+    /// It is for changes that the handler sees once they are committed. The time of an enqueue that joins is no promise: a
+    /// run before it counts too. For something that is to happen later, such as a publication, use a job of its own.
     ///
     /// The job that is there keeps its payload and other settings, so put into the payload what the key says and have
     /// the handler read the rest. What it has [saved](crate::JobCtx::save_state) is dropped, because it no longer
@@ -162,15 +167,19 @@ impl Job {
 }
 
 /// What an enqueue with a coalesced key does to the job that is there: a running one runs again, a waiting one
-/// forgets its state. A waiting one without a state is locked all the same.
+/// forgets its state and gets the attempts it lacks. A waiting one with nothing to change is locked all the same.
 macro_rules! on_active_key_join {
     () => {
         "ON CONFLICT (active_key) WHERE active_key IS NOT NULL AND status IN ('queued', 'running', 'failed')
          DO UPDATE SET
              rerun_at = CASE WHEN jobs.status = 'running' THEN LEAST(jobs.rerun_at, EXCLUDED.run_at) END,
              rerun_max_attempts = CASE WHEN jobs.status = 'running' THEN EXCLUDED.max_attempts END,
+             max_attempts = CASE WHEN jobs.status = 'running' THEN jobs.max_attempts
+                                 ELSE GREATEST(jobs.max_attempts,
+                                               LEAST(jobs.attempts::bigint + EXCLUDED.max_attempts, 2147483647)::int) END,
              state = CASE WHEN jobs.status = 'running' THEN jobs.state END
-         WHERE jobs.status = 'running' OR jobs.state IS NOT NULL"
+         WHERE jobs.status = 'running' OR jobs.state IS NOT NULL
+            OR jobs.max_attempts < jobs.attempts::bigint + EXCLUDED.max_attempts"
     };
 }
 
@@ -334,15 +343,40 @@ pub async fn requeue_dead<'e, E: PgExecutor<'e>>(
     Ok(res.rows_affected() > 0)
 }
 
+/// Of the first `$limit` jobs of a kind that wait for a later time, in the order of `run_at`, the first that no other call
+/// has locked. The index gives the first of each priority. Only the one that is taken is locked, so that calls at the same
+/// time wake a job each. The time is that of the clock: `now()` would find a job again that was woken since the
+/// transaction began.
+macro_rules! first_unlocked {
+    ($limit:literal) => {
+        concat!(
+            "(SELECT j.id FROM (
+                  SELECT first.id, first.run_at FROM level CROSS JOIN LATERAL (
+                      SELECT id, run_at FROM kit_jobs.jobs
+                       WHERE status IN ('queued', 'failed') AND status = 'queued'
+                         AND priority = level.priority AND kind = $1 AND run_at > (SELECT clock_timestamp())
+                       ORDER BY run_at, id LIMIT ",
+            $limit,
+            ") first
+                  WHERE level.priority IS NOT NULL
+                  ORDER BY first.run_at, first.id LIMIT ",
+            $limit,
+            ") next JOIN kit_jobs.jobs j ON j.id = next.id
+              WHERE j.status = 'queued' AND j.run_at > (SELECT clock_timestamp())
+              ORDER BY next.run_at, next.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED)"
+        )
+    };
+}
+
 /// Makes the waiting job of `kind` that is due first due now. Returns `false` if none waits for a later
 /// time. Jobs that failed keep their backoff.
 ///
 /// For handlers of which only one can work at a time: the ones that find it busy enqueue themselves for
 /// later, and the one that ends calls this.
 pub async fn run_next<'e, E: PgExecutor<'e>>(executor: E, kind: &str) -> Result<bool, sqlx::Error> {
-    let res = sqlx::query(
-        // The first of each priority, as the index has them, and of all these the first that no other call has locked.
-        // Only that one is locked, so that calls at the same time wake a job each (up to 32 of them).
+    // The first of all is nearly always free. Only if another call has locked it are more looked at: with few jobs of the
+    // kind, that reads through all that wait for a later time.
+    let res = sqlx::query(concat!(
         "WITH RECURSIVE level (priority) AS (
              SELECT min(priority) FROM kit_jobs.jobs WHERE status IN ('queued', 'failed')
              UNION ALL
@@ -350,20 +384,13 @@ pub async fn run_next<'e, E: PgExecutor<'e>>(executor: E, kind: &str) -> Result<
                       WHERE j.status IN ('queued', 'failed') AND j.priority > level.priority)
              FROM level WHERE level.priority IS NOT NULL
          )
-         UPDATE kit_jobs.jobs SET run_at = now(), updated_at = now()
-         WHERE id = (SELECT j.id FROM (
-                         SELECT first.id, first.run_at FROM level CROSS JOIN LATERAL (
-                             SELECT id, run_at FROM kit_jobs.jobs
-                              WHERE status IN ('queued', 'failed') AND status = 'queued'
-                                AND priority = level.priority AND kind = $1 AND run_at > now()
-                              ORDER BY run_at, id LIMIT 32
-                         ) first
-                         WHERE level.priority IS NOT NULL
-                         ORDER BY first.run_at, first.id LIMIT 32
-                     ) next JOIN kit_jobs.jobs j ON j.id = next.id
-                     WHERE j.status = 'queued' AND j.run_at > now()
-                     ORDER BY next.run_at, next.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED)",
-    )
+         UPDATE kit_jobs.jobs SET run_at = clock_timestamp(), updated_at = now()
+         WHERE id = COALESCE(",
+        first_unlocked!("1"),
+        ", ",
+        first_unlocked!("32"),
+        ")"
+    ))
     .bind(kind)
     .execute(executor)
     .await?;

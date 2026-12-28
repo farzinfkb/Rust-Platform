@@ -90,7 +90,10 @@ pub async fn migrate(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
                          WHERE indexrelid = to_regclass('kit_jobs.jobs_active_key_uq') AND indisvalid)
                 AND EXISTS (SELECT 1 FROM pg_attribute
                              WHERE attrelid = to_regclass('kit_jobs.jobs_archive')
-                               AND attname = 'active_key')",
+                               AND attname = 'active_key')
+                AND EXISTS (SELECT 1 FROM pg_attribute
+                             WHERE attrelid = to_regclass('kit_jobs.jobs')
+                               AND attname = 'rerun_max_attempts')",
     )
     .fetch_one(pool)
     .await?;
