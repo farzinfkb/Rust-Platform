@@ -31,7 +31,7 @@ flowchart TB
         auth[mod-auth] ~~~ notify[mod-notify] ~~~ media[mod-media] ~~~ inbox[mod-inbox]
         audit[mod-audit] ~~~ settings[mod-settings] ~~~ backup[mod-backup]
         wallet[mod-wallet] ~~~ cms[mod-cms] ~~~ tenancy[mod-tenancy] ~~~ keys[mod-access-keys]
-        conversations[mod-conversations] ~~~ contacts[mod-contacts]
+        conversations[mod-conversations] ~~~ contacts[mod-contacts] ~~~ events[mod-events] ~~~ webhooks[mod-webhooks-out]
     end
     ports["ports<br/>traits and DTOs between modules"]
     subgraph kits["Infrastructure kits"]
@@ -91,12 +91,14 @@ This one declaration mounts the handler, enforces its access rule, documents it 
 | [`mod-cms`](crates/mod-cms) | Articles, pages and FAQs with revisions and scheduling, authors, banners, redirects, sitemap data |
 | [`mod-contacts`](crates/mod-contacts) | The people of a workspace across channels: merge with undo, split, suggestions for duplicates, tags, notes, history |
 | [`mod-conversations`](crates/mod-conversations) | Conversations and comments of any channel: events stored once and in any order, answers sent once, reply windows |
+| [`mod-events`](crates/mod-events) | What happens in a workspace, recorded with the change itself: consumers in the application and a feed that skips nothing |
 | [`mod-inbox`](crates/mod-inbox) | In-app notifications and broadcasts with a live unread count |
 | [`mod-media`](crates/mod-media) | Uploads to S3-compatible storage or through the server, quotas, image renditions |
 | [`mod-notify`](crates/mod-notify) | E-mail, SMS and Telegram: templates, preferences, campaigns with one-click unsubscribe |
 | [`mod-settings`](crates/mod-settings) | Versioned settings over an app-supplied catalog, saved filters |
 | [`mod-tenancy`](crates/mod-tenancy) | Workspaces with one owner, roles and permissions the app names, invitations by one-time link, and the guard for tenant transactions |
 | [`mod-wallet`](crates/mod-wallet) | Customer balances on a double-entry ledger: idempotent movements, credit lines, integrity check, exports |
+| [`mod-webhooks-out`](crates/mod-webhooks-out) | Webhooks that a workspace sets up: signed, tried again for two days, with a log and secrets that change without a gap |
 
 ## Quick start
 

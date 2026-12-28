@@ -609,3 +609,22 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   somebody writes is of medium strength: it may be that of a friend.
 - The application protects contacts by a code of its own, such as one for people of the team. The module knows no reason.
 - An address that a program read from a chat is marked as such and never becomes the word of the team by a merge.
+
+## 47. Events of a workspace and webhooks (2026-12-28)
+
+- `mod-events` records what happens; it is not the outbox of `kit-db`. The outbox tells other modules what to do and is
+  empty afterwards. Events are for receivers that the workspace chose, and are kept for programs that ask.
+- Consumers are asked in the transaction of the change whether they want an event. A setting that is changed at the same
+  time counts for the next event; nothing is cached.
+- The feed gives an event its place when it is read first, not when it is written. A number from the insert is committed
+  in another order than it is given, and a reader would skip what comes later with a smaller one.
+- The data of an event is what a receiver outside may see. There is no second, inner form of it.
+- `mod-webhooks-out` finds the endpoints in a job, not in the transaction of the change: the jobs of the endpoints have
+  keys, for which the changes of a workspace would wait for each other.
+- One job at a time sends to an endpoint, so a receiver that hangs takes one place of the worker. The attempt counts
+  before the request leaves: a process that dies makes it again later, so an event can come twice but is never lost.
+- Order is not promised. A failed delivery does not hold up the ones after it.
+- What waits for an endpoint that is switched off is given up. Switching it on starts with new events; old ones can be
+  sent again from the log.
+- The body is stored as it is signed. Every attempt sends the same bytes with the same id.
+- The answer of a receiver is kept only as a short excerpt, for the team that set the endpoint up.

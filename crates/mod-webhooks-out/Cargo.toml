@@ -1,0 +1,46 @@
+[package]
+name = "mod-webhooks-out"
+description = "Signed webhooks to addresses that a workspace names: retries, rotation of secrets, a log of deliveries"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = ["db"]
+# Everything that needs Postgres. Without it (wasm32 builds) only `core` exists.
+db = [
+    "dep:async-trait", "dep:getrandom", "dep:kit-db", "dep:kit-egress", "dep:kit-http", "dep:kit-jobs",
+    "dep:kit-tenant", "dep:ports", "dep:sqlx", "dep:thiserror", "dep:tokio", "kit-crypto/rng",
+]
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
+kit-crypto = { path = "../kit-crypto", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+uuid = { version = "1", features = ["serde"] }
+zeroize = "1"
+async-trait = { version = "0.1", optional = true }
+getrandom = { version = "0.4", optional = true }
+kit-db = { path = "../kit-db", optional = true }
+kit-egress = { path = "../kit-egress", optional = true }
+kit-http = { path = "../kit-http", optional = true }
+kit-jobs = { path = "../kit-jobs", optional = true }
+kit-tenant = { path = "../kit-tenant", optional = true }
+ports = { path = "../ports", optional = true }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "derive"], optional = true }
+thiserror = { version = "2", optional = true }
+tokio = { version = "1", features = ["time"], optional = true }
+
+[dev-dependencies]
+kit-db = { path = "../kit-db", features = ["testing"] }
+mod-events = { path = "../mod-events" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio-util = "0.7"
+
+[lints]
+workspace = true

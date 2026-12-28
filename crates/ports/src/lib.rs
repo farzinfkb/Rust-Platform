@@ -9,6 +9,7 @@ pub mod audit;
 pub mod catalog;
 pub mod contacts;
 pub mod dashboard;
+pub mod events;
 pub mod fx;
 pub mod kyc;
 pub mod llm;

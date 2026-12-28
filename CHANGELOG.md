@@ -46,6 +46,26 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 - `ports::contacts` has the contracts: `ContactChannels`, which `mod-conversations` serves, and `FollowsContact` for every
   other module whose rows belong to a contact. `FollowTable` is one for a plain table.
 
+**New crate `mod-events`:**
+
+- Events of a workspace, recorded in the transaction of the change. An event that nobody wants is not kept.
+- Consumers get an event in the same transaction. `ports::events` has the contract, `EventConsumer`.
+- A feed of public events after a cursor, for programs. It skips none, however long a transaction took.
+- `record_change` leaves out what says the same as the last event about its subject.
+- It has methods and no routes. Its `core` module builds for wasm32.
+
+**New crate `mod-webhooks-out`:**
+
+- Endpoints that a workspace sets up, with the kinds of events they want. It is an `EventConsumer`.
+- Requests signed as Standard Webhooks, or with a hex signature over the time and the body under header names of the
+  application. After a change of the secret both sign for 24 hours.
+- Nine attempts over almost two days. An endpoint that says it is gone, or failed for three days, is switched off.
+- A log of deliveries for 30 days, sending again on request, and a test request.
+- Addresses are checked and called through `kit-egress`, or another `Transport`.
+- Secrets are sealed by a `SecretVault`, such as a `kit_crypto::Key`, and `reseal` moves them to another key.
+- It has methods and no routes, and works for the deletion and export of accounts through `AccountDataPort`.
+- Its `core` module builds for wasm32.
+
 **New in `ports` and `mod-auth`:**
 
 - `ports::tenancy`: `WorkspaceReadPort` and `MembershipHooks`.
