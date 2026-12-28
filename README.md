@@ -38,7 +38,7 @@ flowchart TB
         direction LR
         api[kit-api] ~~~ db[kit-db] ~~~ http[kit-http] ~~~ jobs[kit-jobs] ~~~ egress[kit-egress]
         crypto[kit-crypto] ~~~ metrics[kit-metrics] ~~~ money[kit-money] ~~~ llm[kit-llm] ~~~ tsgen[kit-tsgen] ~~~ telegram[kit-telegram]
-        tenant[kit-tenant] ~~~ kv[kit-kv] ~~~ files[kit-files] ~~~ av[kit-av]
+        tenant[kit-tenant] ~~~ kv[kit-kv] ~~~ files[kit-files] ~~~ av[kit-av] ~~~ realtime[kit-realtime] ~~~ webhookin[kit-webhook-in]
     end
     pg[(PostgreSQL)]
     app --> modules --> ports --> kits --> pg
@@ -75,9 +75,11 @@ This one declaration mounts the handler, enforces its access rule, documents it 
 | [`kit-llm`](crates/kit-llm) | Eleven LLM providers behind one port: tools, files, structured answers, fallbacks and keys per tenant |
 | [`kit-metrics`](crates/kit-metrics) | Prometheus text metrics, request layer, scrape endpoint |
 | [`kit-money`](crates/kit-money) | Money in integer minor units, with its currency |
+| [`kit-realtime`](crates/kit-realtime) | Live events for pages: rooms the server chooses, sent with the change, rights that end while a stream is open |
 | [`kit-telegram`](crates/kit-telegram) | Telegram bots: client, webhook, router with stored flows, editable texts, broadcasts |
 | [`kit-tenant`](crates/kit-tenant) | One transaction per tenant under row-level security, with tests that every table is classified |
 | [`kit-tsgen`](crates/kit-tsgen) | OpenAPI → TypeScript generator (builds for wasm32) |
+| [`kit-webhook-in`](crates/kit-webhook-in) | Webhooks of other services: checked, stored once before the answer, handled by a job that is tried again |
 
 ### Modules
 
