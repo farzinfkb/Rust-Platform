@@ -32,7 +32,7 @@ pub(crate) const WINDOW: ReplyWindow = ReplyWindow::Rolling {
 };
 
 /// Contacts in the table `contacts`; a phone number finds an earlier one.
-struct Contacts;
+pub(crate) struct Contacts;
 
 #[async_trait]
 impl ContactsPort for Contacts {

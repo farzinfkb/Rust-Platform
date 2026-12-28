@@ -31,7 +31,7 @@ flowchart TB
         auth[mod-auth] ~~~ notify[mod-notify] ~~~ media[mod-media] ~~~ inbox[mod-inbox]
         audit[mod-audit] ~~~ settings[mod-settings] ~~~ backup[mod-backup]
         wallet[mod-wallet] ~~~ cms[mod-cms] ~~~ tenancy[mod-tenancy] ~~~ keys[mod-access-keys]
-        conversations[mod-conversations]
+        conversations[mod-conversations] ~~~ contacts[mod-contacts]
     end
     ports["ports<br/>traits and DTOs between modules"]
     subgraph kits["Infrastructure kits"]
@@ -89,6 +89,7 @@ This one declaration mounts the handler, enforces its access rule, documents it 
 | [`mod-audit`](crates/mod-audit) | One staff audit trail over pluggable sources |
 | [`mod-backup`](crates/mod-backup) | Encrypted database backups sent to a Telegram chat; restoring is a [manual procedure](crates/mod-backup/README.md) |
 | [`mod-cms`](crates/mod-cms) | Articles, pages and FAQs with revisions and scheduling, authors, banners, redirects, sitemap data |
+| [`mod-contacts`](crates/mod-contacts) | The people of a workspace across channels: merge with undo, split, suggestions for duplicates, tags, notes, history |
 | [`mod-conversations`](crates/mod-conversations) | Conversations and comments of any channel: events stored once and in any order, answers sent once, reply windows |
 | [`mod-inbox`](crates/mod-inbox) | In-app notifications and broadcasts with a live unread count |
 | [`mod-media`](crates/mod-media) | Uploads to S3-compatible storage or through the server, quotas, image renditions |
