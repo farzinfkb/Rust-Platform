@@ -11,7 +11,7 @@ use crate::{Decimal, DecimalError, MAX_DIGITS};
 
 impl Decimal {
     /// Reads plain notation, such as `12.5` or `-1000`. An exponent, a `+`, separators and spaces are refused, so trim
-    /// what a person typed. Zeros in front and at the end do not count as digits.
+    /// what a person typed. Zeros in front, and those at the end of the decimals, do not count as digits.
     ///
     /// # Errors
     /// [`DecimalError::Format`] for other text, and [`DecimalError::TooManyDigits`] when it does not fit.
@@ -112,7 +112,7 @@ impl JsonSchema for Decimal {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
             "type": "string",
-            "description": "An exact decimal number in plain notation, never a float.",
+            "description": "An exact decimal number in plain notation, never a float. At most 36 digits.",
             "pattern": "^-?[0-9]+(\\.[0-9]+)?$",
             "examples": ["0.00125"]
         })

@@ -7,7 +7,7 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 
 **New crate `kit-decimal`:**
 
-- `Decimal`: exact numbers of up to 36 significant digits for prices, quantities and rates. Sums and products are exact or
+- `Decimal`: exact numbers of up to 36 digits for prices, quantities and rates. Sums and products are exact or
   an error, and what has to round says how. There is no conversion from or to a float.
 - Rounding to a number of decimals or to a multiple of a step, such as the tick of a price.
 - One form of each value: `1.50` and `1.5` are equal and print as `1.5`. JSON has it as a string.

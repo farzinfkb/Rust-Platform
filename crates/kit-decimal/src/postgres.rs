@@ -17,6 +17,9 @@ const NUMERIC_ARRAY: Oid = Oid(1231);
 
 const POSITIVE: u16 = 0x0000;
 const NEGATIVE: u16 = 0x4000;
+const NAN: u16 = 0xC000;
+const INFINITY: u16 = 0xD000;
+const MINUS_INFINITY: u16 = 0xF000;
 const BASE: i128 = 10_000;
 
 /// Why a column could not be read.
@@ -110,7 +113,8 @@ fn from_binary(bytes: &[u8]) -> Result<Decimal, ReadError> {
     let negative = match *sign {
         POSITIVE => false,
         NEGATIVE => true,
-        _ => return Err(ReadError::NotANumber),
+        NAN | INFINITY | MINUS_INFINITY => return Err(ReadError::NotANumber),
+        _ => return Err(ReadError::Malformed),
     };
     if !odd.is_empty()
         || groups.len() != usize::from(*count)
@@ -150,4 +154,59 @@ fn from_binary(bytes: &[u8]) -> Result<Decimal, ReadError> {
     }
     let mantissa = if negative { -mantissa } else { mantissa };
     Ok(Decimal::new(mantissa, decimals.unsigned_abs())?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(words: &[u16]) -> Result<Decimal, ReadError> {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        from_binary(&bytes)
+    }
+
+    #[test]
+    fn groups_of_zeros_change_nothing() {
+        let value = Decimal::parse("12.5").unwrap();
+        for words in [
+            &[2, 0, POSITIVE, 1, 12, 5000][..],
+            &[3, 1, POSITIVE, 1, 0, 12, 5000],
+            &[4, 0, POSITIVE, 1, 12, 5000, 0, 0],
+        ] {
+            assert_eq!(read(words).unwrap(), value, "{words:?}");
+        }
+        assert_eq!(read(&[2, 9, NEGATIVE, 0, 0, 0]).unwrap(), Decimal::ZERO);
+    }
+
+    #[test]
+    fn what_postgres_does_not_send_is_malformed() {
+        for words in [
+            &[][..],
+            &[0, 0, 0],
+            // One group announced: none and two there.
+            &[1, 0, POSITIVE, 0],
+            &[1, 0, POSITIVE, 0, 1, 1],
+            // A group above 9999, and a sign that does not exist.
+            &[1, 0, POSITIVE, 0, 10_000],
+            &[1, 0, 0x1234, 0, 1],
+        ] {
+            assert!(
+                matches!(read(words), Err(ReadError::Malformed)),
+                "{words:?}"
+            );
+        }
+        let mut odd = to_binary(Decimal::ONE);
+        odd.push(0);
+        assert!(matches!(from_binary(&odd), Err(ReadError::Malformed)));
+        for sign in [NAN, INFINITY, MINUS_INFINITY] {
+            assert!(matches!(read(&[0, 0, sign, 0]), Err(ReadError::NotANumber)));
+        }
+        // The ends of what the weight can say.
+        for weight in [0x7FFF, 0x8000] {
+            assert!(matches!(
+                read(&[1, weight, POSITIVE, 0, 1]),
+                Err(ReadError::Decimal(DecimalError::TooManyDigits))
+            ));
+        }
+    }
 }

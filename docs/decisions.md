@@ -791,7 +791,9 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   decimals it has. A price or a quantity has as many as whoever sells it likes.
 - The arithmetic is our own, on an `i128`. The common library rounds without a word when a product or a stored number has
   too many digits. Here that is an error, so an amount is never a little off.
-- 36 digits is the most for which ten times a number still fits in the `i128`, with which a division needs nothing wider.
+- With 36 digits ten times a number still fits in the `i128`, so a division needs nothing wider.
+- A column with fewer decimals rounds what is written to it, and Postgres says nothing. The crate cannot see the column, so
+  its documentation says to round before.
 - There are no operators `+`, `-` and `*`: they could only panic where the methods give an error.
 - No exponents are read, and no JSON numbers. A service that sends either is dealt with where its answers are read.
 - Postgres judges the arithmetic in the tests, with thousands of numbers of all sizes.

@@ -169,10 +169,26 @@ async fn arithmetic_agrees_with_postgres() {
                 continue;
             }
             assert_eq!(ours.ok(), theirs, "{name} of {a} and {b}");
-            fitted[i] += usize::from(theirs.is_some());
+            fitted[i] += usize::from(theirs.is_some_and(|n| !n.is_zero()));
         }
         assert_eq!(a.cmp(&b) as i32, row.get::<i32, _>("sign"), "{a} and {b}");
     }
     // Enough of each fitted for this to say something.
     assert!(fitted.iter().all(|n| *n > 500), "{fitted:?}");
+}
+
+#[tokio::test]
+async fn postgres_rounds_a_column_with_fewer_decimals_like_half_up() {
+    let test = TestDb::new(&[]).await;
+    let all = numbers(4, 2_000);
+    let rounded: Vec<Decimal> = sqlx::query_scalar(
+        "SELECT n::numeric(72, 3) FROM unnest($1) WITH ORDINALITY AS u (n, i) ORDER BY i",
+    )
+    .bind(&all)
+    .fetch_all(test.db().pool())
+    .await
+    .unwrap();
+    for (value, rounded) in all.into_iter().zip(rounded) {
+        assert_eq!(value.round(3, Rounding::HalfUp), rounded, "{value}");
+    }
 }
