@@ -1,0 +1,1073 @@
+{
+  "openapi": {
+    "components": {
+      "parameters": {
+        "AcceptLanguage": {
+          "in": "header",
+          "name": "Accept-Language",
+          "required": false,
+          "schema": {
+            "enum": [
+              "fa",
+              "ar",
+              "en"
+            ],
+            "type": "string"
+          }
+        },
+        "CsrfToken": {
+          "description": "Value of the csrftoken cookie (session-cookie callers only)",
+          "in": "header",
+          "name": "X-CSRFToken",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        "IdempotencyKey": {
+          "in": "header",
+          "name": "Idempotency-Key",
+          "required": false,
+          "schema": {
+            "maxLength": 128,
+            "type": "string"
+          }
+        },
+        "IdempotencyKeyRequired": {
+          "description": "Required: the same key and body run once; a missing key is 422 validation_failed (field_required on Idempotency-Key)",
+          "in": "header",
+          "name": "Idempotency-Key",
+          "required": true,
+          "schema": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "IfMatch": {
+          "in": "header",
+          "name": "If-Match",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        "IfMatchOptional": {
+          "description": "Current ETag of the item; when sent and stale the change is refused with 412",
+          "in": "header",
+          "name": "If-Match",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        "IfNoneMatch": {
+          "description": "ETag from an earlier answer; unchanged content is 304 Not Modified with no body",
+          "in": "header",
+          "name": "If-None-Match",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        }
+      },
+      "schemas": {
+        "Error": {
+          "properties": {
+            "error": {
+              "properties": {
+                "code": {
+                  "$ref": "#/components/schemas/ErrorCode"
+                },
+                "details": {
+                  "additionalProperties": true,
+                  "description": "Optional machine-readable extra data for some errors (e.g. ids that caused it)",
+                  "type": "object"
+                },
+                "fields": {
+                  "additionalProperties": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "type": "object"
+                },
+                "message": {
+                  "description": "Localized by Accept-Language (fa, ar, en)",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "code",
+                "message"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "type": "object"
+        },
+        "ErrorCode": {
+          "enum": [
+            "account_deleted",
+            "ambiguous_credentials",
+            "csrf_failed",
+            "idempotency_conflict",
+            "idempotency_mismatch",
+            "internal_error",
+            "item_not_found",
+            "method_not_allowed",
+            "name_taken",
+            "not_authenticated",
+            "not_found",
+            "payload_too_large",
+            "permission_denied",
+            "precondition_failed",
+            "precondition_required",
+            "rate_limited",
+            "session_required",
+            "validation_failed"
+          ],
+          "type": "string"
+        },
+        "Item": {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/components/schemas/Kind"
+            },
+            "labels": {
+              "items": {
+                "$ref": "#/components/schemas/Label"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "id",
+            "labels",
+            "kind"
+          ],
+          "type": "object"
+        },
+        "Kind": {
+          "oneOf": [
+            {
+              "enum": [
+                "plain"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "fine",
+              "description": "Costs more.",
+              "type": "string"
+            }
+          ]
+        },
+        "Label": {
+          "properties": {
+            "color": {
+              "default": "",
+              "type": "string"
+            },
+            "text": {
+              "description": "What it says.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "Search": {
+          "properties": {
+            "kind": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/Kind"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "page": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        }
+      },
+      "securitySchemes": {
+        "bearer": {
+          "scheme": "bearer",
+          "type": "http"
+        },
+        "session": {
+          "in": "cookie",
+          "name": "sessionid",
+          "type": "apiKey"
+        }
+      }
+    },
+    "info": {
+      "description": "Sells.",
+      "title": "Shop",
+      "version": "1"
+    },
+    "openapi": "3.1.0",
+    "paths": {
+      "/files/{path}": {
+        "get": {
+          "operationId": "file",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "path",
+              "required": true,
+              "schema": {
+                "type": "string"
+              }
+            },
+            {
+              "$ref": "#/components/parameters/AcceptLanguage"
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "text/csv": {
+                  "example": "a,b",
+                  "schema": {
+                    "type": "string"
+                  }
+                }
+              },
+              "description": "A CSV file (text/csv; UTF-8 with a byte-order mark, CRLF lines)"
+            }
+          },
+          "security": [],
+          "summary": "A file",
+          "tags": [
+            "files"
+          ]
+        }
+      },
+      "/items": {
+        "get": {
+          "operationId": "listItems",
+          "parameters": [
+            {
+              "in": "query",
+              "name": "kind",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Kind"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            {
+              "in": "query",
+              "name": "page",
+              "required": false,
+              "schema": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            {
+              "$ref": "#/components/parameters/AcceptLanguage"
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "example": [],
+                  "schema": {
+                    "items": {
+                      "$ref": "#/components/schemas/Item"
+                    },
+                    "type": "array"
+                  }
+                }
+              },
+              "description": "OK"
+            },
+            "401": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              },
+              "description": "Unauthorized",
+              "x-error-codes": [
+                "not_authenticated"
+              ]
+            },
+            "403": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              },
+              "description": "Forbidden",
+              "x-error-codes": [
+                "permission_denied"
+              ]
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              },
+              "description": "Unprocessable Entity",
+              "x-error-codes": [
+                "validation_failed"
+              ]
+            }
+          },
+          "security": [
+            {
+              "session": []
+            },
+            {
+              "bearer": []
+            }
+          ],
+          "summary": "List items",
+          "tags": [
+            "items"
+          ],
+          "x-permissions": [
+            "items.view"
+          ]
+        },
+        "post": {
+          "operationId": "createItem",
+          "parameters": [
+            {
+              "$ref": "#/components/parameters/AcceptLanguage"
+            },
+            {
+              "$ref": "#/components/parameters/CsrfToken"
+            },
+            {
+              "$ref": "#/components/parameters/IdempotencyKey"
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Item"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "201": {
+              "content": {
+                "application/json": {
+                  "example": {
+                    "id": "1",
+                    "kind": "plain",
+                    "labels": []
+                  },
+                  "schema": {
+                    "$ref": "#/components/schemas/Item"
+                  }
+                }
+              },
+              "description": "Created"
+            },
+            "401": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              },
+              "description": "Unauthorized",
+              "x-error-codes": [
+                "not_authenticated"
+              ]
+            },
+            "403": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              },
+              "description": "Forbidden",
+              "x-error-codes": [
+                "permission_denied",
+                "csrf_failed"
+              ]
+            },
+            "404": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              },
+              "description": "Not Found",
+              "x-error-codes": [
+                "item_not_found"
+              ]
+            },
+            "409": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              },
+              "description": "Conflict",
+              "x-error-codes": [
+                "name_taken"
+              ]
+            },
+            "413": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              },
+              "description": "Content Too Large",
+              "x-error-codes": [
+                "payload_too_large"
+              ]
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              },
+              "description": "Unprocessable Entity",
+              "x-error-codes": [
+                "validation_failed"
+              ]
+            }
+          },
+          "security": [
+            {
+              "session": []
+            },
+            {
+              "bearer": []
+            }
+          ],
+          "summary": "Create an item",
+          "tags": [
+            "items"
+          ],
+          "x-permissions": [
+            "items.write"
+          ]
+        }
+      },
+      "/items/{id}": {
+        "delete": {
+          "operationId": "deleteItem",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "id",
+              "required": true,
+              "schema": {
+                "type": "string"
+              }
+            },
+            {
+              "$ref": "#/components/parameters/AcceptLanguage"
+            },
+            {
+              "$ref": "#/components/parameters/CsrfToken"
+            }
+          ],
+          "responses": {
+            "204": {
+              "description": "No Content"
+            },
+            "401": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              },
+              "description": "Unauthorized",
+              "x-error-codes": [
+                "not_authenticated"
+              ]
+            },
+            "403": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              },
+              "description": "Forbidden",
+              "x-error-codes": [
+                "permission_denied",
+                "csrf_failed"
+              ]
+            }
+          },
+          "security": [
+            {
+              "session": []
+            },
+            {
+              "bearer": []
+            }
+          ],
+          "summary": "Delete an item",
+          "tags": [
+            "items"
+          ],
+          "x-dangerous": true,
+          "x-permissions": [
+            "items.write"
+          ]
+        },
+        "put": {
+          "operationId": "putItem",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "id",
+              "required": true,
+              "schema": {
+                "type": "string"
+              }
+            },
+            {
+              "$ref": "#/components/parameters/AcceptLanguage"
+            },
+            {
+              "$ref": "#/components/parameters/CsrfToken"
+            },
+            {
+              "$ref": "#/components/parameters/IfMatch"
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Item"
+                }
+              }
+            },
+            "required": false
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "example": {
+                    "id": "1",
+                    "kind": "plain",
+                    "labels": []
+                  },
+                  "schema": {
+                    "$ref": "#/components/schemas/Item"
+                  }
+                }
+              },
+              "description": "OK"
+            },
+            "401": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              },
+              "description": "Unauthorized",
+              "x-error-codes": [
+                "not_authenticated"
+              ]
+            },
+            "403": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              },
+              "description": "Forbidden",
+              "x-error-codes": [
+                "permission_denied",
+                "csrf_failed"
+              ]
+            },
+            "404": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              },
+              "description": "Not Found",
+              "x-error-codes": [
+                "item_not_found"
+              ]
+            },
+            "409": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              },
+              "description": "Conflict",
+              "x-error-codes": [
+                "name_taken"
+              ]
+            },
+            "412": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              },
+              "description": "Precondition Failed",
+              "x-error-codes": [
+                "precondition_failed"
+              ]
+            },
+            "413": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              },
+              "description": "Content Too Large",
+              "x-error-codes": [
+                "payload_too_large"
+              ]
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              },
+              "description": "Unprocessable Entity",
+              "x-error-codes": [
+                "validation_failed"
+              ]
+            },
+            "428": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              },
+              "description": "Precondition Required",
+              "x-error-codes": [
+                "precondition_required"
+              ]
+            }
+          },
+          "security": [
+            {
+              "session": []
+            },
+            {
+              "bearer": []
+            }
+          ],
+          "summary": "Replace an item",
+          "tags": [
+            "items"
+          ],
+          "x-permissions": [
+            "items.write"
+          ]
+        }
+      },
+      "/me": {
+        "get": {
+          "operationId": "me",
+          "parameters": [
+            {
+              "$ref": "#/components/parameters/AcceptLanguage"
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "example": {
+                    "color": "red",
+                    "text": null
+                  },
+                  "schema": {
+                    "$ref": "#/components/schemas/Label"
+                  }
+                }
+              },
+              "description": "OK"
+            },
+            "401": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              },
+              "description": "Unauthorized",
+              "x-error-codes": [
+                "not_authenticated"
+              ]
+            },
+            "403": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Error"
+                  }
+                }
+              },
+              "description": "Forbidden",
+              "x-error-codes": [
+                "session_required"
+              ]
+            }
+          },
+          "security": [
+            {
+              "session": []
+            }
+          ],
+          "summary": "Who asks",
+          "tags": [
+            "people"
+          ]
+        }
+      }
+    },
+    "x-permissions": [
+      "items.view",
+      "items.write"
+    ]
+  },
+  "tools": [
+    {
+      "dangerous": false,
+      "description": "List items [GET /items; needs items.view]",
+      "input_schema": {
+        "$defs": {
+          "Kind": {
+            "oneOf": [
+              {
+                "enum": [
+                  "plain"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "fine",
+                "description": "Costs more.",
+                "type": "string"
+              }
+            ]
+          },
+          "Search": {
+            "properties": {
+              "kind": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Kind"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "page": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "query": {
+            "$ref": "#/$defs/Search"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "listItems"
+    },
+    {
+      "dangerous": false,
+      "description": "Create an item [POST /items; needs items.write]",
+      "input_schema": {
+        "$defs": {
+          "Item": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/$defs/Kind"
+              },
+              "labels": {
+                "items": {
+                  "$ref": "#/$defs/Label"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "id",
+              "labels",
+              "kind"
+            ],
+            "type": "object"
+          },
+          "Kind": {
+            "oneOf": [
+              {
+                "enum": [
+                  "plain"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "fine",
+                "description": "Costs more.",
+                "type": "string"
+              }
+            ]
+          },
+          "Label": {
+            "properties": {
+              "color": {
+                "default": "",
+                "type": "string"
+              },
+              "text": {
+                "description": "What it says.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "body": {
+            "$ref": "#/$defs/Item"
+          },
+          "idempotency_key": {
+            "description": "Same key and arguments run once (Idempotency-Key)",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "body"
+        ],
+        "type": "object"
+      },
+      "name": "createItem"
+    },
+    {
+      "dangerous": false,
+      "description": "Replace an item [PUT /items/{id}; needs items.write]",
+      "input_schema": {
+        "$defs": {
+          "Item": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/$defs/Kind"
+              },
+              "labels": {
+                "items": {
+                  "$ref": "#/$defs/Label"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "id",
+              "labels",
+              "kind"
+            ],
+            "type": "object"
+          },
+          "Kind": {
+            "oneOf": [
+              {
+                "enum": [
+                  "plain"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "fine",
+                "description": "Costs more.",
+                "type": "string"
+              }
+            ]
+          },
+          "Label": {
+            "properties": {
+              "color": {
+                "default": "",
+                "type": "string"
+              },
+              "text": {
+                "description": "What it says.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "body": {
+            "$ref": "#/$defs/Item"
+          },
+          "if_match": {
+            "description": "Current ETag of the item (If-Match)",
+            "type": "string"
+          },
+          "path": {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "path",
+          "if_match"
+        ],
+        "type": "object"
+      },
+      "name": "putItem"
+    },
+    {
+      "dangerous": true,
+      "description": "Delete an item [DELETE /items/{id}; needs items.write] DANGEROUS: pass confirm=true to run it.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "confirm": {
+            "const": true,
+            "description": "Must be true: this action deletes or changes data that cannot be restored"
+          },
+          "path": {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "path",
+          "confirm"
+        ],
+        "type": "object"
+      },
+      "name": "deleteItem"
+    }
+  ]
+}

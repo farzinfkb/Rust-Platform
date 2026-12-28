@@ -34,6 +34,17 @@ impl Method {
         }
     }
 
+    /// The name as it is sent.
+    pub fn upper(self) -> &'static str {
+        match self {
+            Method::Get => "GET",
+            Method::Post => "POST",
+            Method::Put => "PUT",
+            Method::Patch => "PATCH",
+            Method::Delete => "DELETE",
+        }
+    }
+
     /// Whether the method changes state (anything but `GET`); such routes document the CSRF header
     /// and a 403 `csrf_failed`, unless [`Route::no_csrf`] says otherwise.
     pub fn changes(self) -> bool {
@@ -76,6 +87,7 @@ pub struct ErrorSpec {
 ///
 /// assert!(Api::new().module(vec![ping]).validate().is_ok());
 /// ```
+#[derive(Clone)]
 pub struct Route<S> {
     /// HTTP method; together with `path` it must be unique.
     pub method: Method,
@@ -346,6 +358,15 @@ impl<S> Route<S> {
     }
 }
 
+/// The handler behind its access check.
+pub(crate) fn guarded<S: Clone + Send + Sync + 'static>(
+    access: Access,
+    handler: &MethodRouter<S>,
+) -> MethodRouter<S> {
+    let check = middleware::from_fn(move |req, next| access::check(access, req, next));
+    handler.clone().route_layer(check)
+}
+
 /// The whole API: all modules' routes.
 ///
 /// ```
@@ -368,6 +389,12 @@ pub struct Api<S> {
     pub(crate) overrides: Vec<(&'static str, serde_json::Value)>,
     /// String values replaced inside every example (see [`Api::example_text`]).
     pub(crate) example_texts: Vec<(&'static str, &'static str)>,
+    pub(crate) names: crate::names::Names,
+    #[cfg(feature = "operations")]
+    pub(crate) operations: Vec<crate::operation::Registered<S>>,
+    /// What [`Api::validate`] says of the operations.
+    #[cfg(feature = "operations")]
+    pub(crate) problems: Vec<String>,
 }
 
 impl<S: Clone + Send + Sync + 'static> Default for Api<S> {
@@ -383,6 +410,11 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
             routes: Vec::new(),
             overrides: Vec::new(),
             example_texts: Vec::new(),
+            names: crate::names::Names::default(),
+            #[cfg(feature = "operations")]
+            operations: Vec::new(),
+            #[cfg(feature = "operations")]
+            problems: Vec::new(),
         }
     }
 
@@ -418,8 +450,12 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
     /// A text naming the first route at fault: a repeated `operationId` or method and path, a path
     /// the router does not take, two paths it cannot tell apart (`/a/{id}` and `/a/{slug}`), a
     /// response without an example, a missing tag or summary, or a misplaced
-    /// [`conditional_get`](Route::conditional_get).
+    /// [`conditional_get`](Route::conditional_get). Of an operation also what does not fit together in it.
     pub fn validate(&self) -> Result<(), String> {
+        #[cfg(feature = "operations")]
+        if let Some(problem) = self.problems.first() {
+            return Err(problem.clone());
+        }
         let mut ids = std::collections::BTreeSet::new();
         let mut keys = std::collections::BTreeSet::new();
         for r in &self.routes {
@@ -445,6 +481,10 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
                 ));
             }
         }
+        #[cfg(feature = "operations")]
+        if let Some(repeated) = self.repeated_operation(&mut ids) {
+            return Err(repeated);
+        }
         paths::check(self.routes.iter().map(|r| r.path))
     }
 
@@ -458,14 +498,7 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
     pub fn router(&self) -> Router<S> {
         let mut router = Router::new();
         for r in &self.routes {
-            let access = r.access;
-            let h = r
-                .handler
-                .clone()
-                .route_layer(middleware::from_fn(move |req, next| {
-                    access::check(access, req, next)
-                }));
-            router = router.route(r.path, h);
+            router = router.route(r.path, guarded(r.access, &r.handler));
         }
         router
     }

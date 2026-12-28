@@ -9,6 +9,14 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+# Operations: a route and its work declared together, with keys for safe repeats, limits and a record.
+operations = ["dep:async-trait", "dep:kit-db", "dep:kit-idempotency"]
+# Tools for agents out of the operations and the routes, for `kit-mcp`.
+mcp = ["operations", "dep:kit-mcp", "dep:percent-encoding", "dep:tower"]
+# Checks for the tests of an application.
+testing = ["dep:tower"]
+
 [dependencies]
 axum.workspace = true
 serde.workspace = true
@@ -18,10 +26,20 @@ kit-http = { path = "../kit-http" }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 uuid = "1"
+async-trait = { version = "0.1", optional = true }
+kit-db = { path = "../kit-db", optional = true }
+kit-idempotency = { path = "../kit-idempotency", optional = true }
+kit-mcp = { path = "../kit-mcp", optional = true }
+percent-encoding = { version = "2.3", optional = true }
+tower = { version = "0.5", default-features = false, features = ["util"], optional = true }
 
 [dev-dependencies]
 allocation-counter = "0.8"
+kit-crypto = { path = "../kit-crypto" }
+kit-db = { path = "../kit-db", features = ["testing"] }
+kit-kv = { path = "../kit-kv" }
 kit-metrics = { path = "../kit-metrics" }
+kit-tenant = { path = "../kit-tenant" }
 tokio.workspace = true
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

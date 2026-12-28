@@ -4,6 +4,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::access::Access;
+use crate::names;
 use crate::paths::path_params;
 use crate::route::{Api, Route};
 
@@ -81,6 +82,8 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
         for r in &self.routes {
             codes.extend(r.errors.iter().map(|e| e.code));
         }
+        #[cfg(feature = "operations")]
+        codes.extend(self.key_codes());
         codes
     }
 
@@ -99,14 +102,23 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
                     _ => None,
                 },
                 dangerous: r.dangerous,
-                idempotent: r.idempotent || r.idempotency_required,
+                idempotent: self.is_idempotent(r),
                 mcp: r.mcp,
             })
             .collect()
     }
 
+    fn is_idempotent(&self, r: &Route<S>) -> bool {
+        #[cfg(feature = "operations")]
+        if self.takes_key(r.operation_id) {
+            return true;
+        }
+        r.idempotent || r.idempotency_required
+    }
+
     /// Fails when a [`Api::key_component`] names a component the document does not have, or when a type
-    /// of a route is called `Error` or `ErrorCode`: the error envelope takes these names.
+    /// of a route is called `Error` or `ErrorCode`: the error envelope takes these names. Of [`Api::schema_names`] it tells
+    /// what does not fit.
     pub fn validate_components(&self, info: &ApiInfo) -> Result<(), String> {
         let mut own = Self::generator();
         for r in &self.routes {
@@ -121,10 +133,17 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
                 "the component name {name} is taken by the error envelope"
             ));
         }
-        let doc = self.openapi(info);
+        // With the names of the Rust types.
+        let (doc, taken) = self.document(info);
+        if let Some(name) = taken.first() {
+            return Err(format!(
+                "direction_split: the name {name} is taken by another type"
+            ));
+        }
         let schemas = &doc["components"]["schemas"];
+        self.names.check(schemas)?;
         for (name, _) in &self.overrides {
-            if schemas.get(*name).is_none() {
+            if schemas.get(name).is_none() {
                 return Err(format!("key_component: no component named {name}"));
             }
         }
@@ -142,7 +161,7 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
         paths: &Map<String, Value>,
         queries: &[Value],
         schemas: &mut Map<String, Value>,
-    ) {
+    ) -> Sides {
         let mut sent = Self::settings().for_serialize().into_generator();
         for r in &self.routes {
             operation(r, &mut sent);
@@ -168,10 +187,18 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
                 copy_required(schema, as_sent);
             }
         }
+        Sides { accepted, sent }
     }
 
     /// The OpenAPI 3.1 document.
     pub fn openapi(&self, info: &ApiInfo) -> Value {
+        let (mut document, _) = self.document(info);
+        self.names.rename(&mut document);
+        document
+    }
+
+    /// The document with the names of the Rust types, and those that two types would need.
+    fn document(&self, info: &ApiInfo) -> (Value, Vec<String>) {
         let mut generator = Self::generator();
         let mut paths: Map<String, Value> = Map::new();
         let mut perms: BTreeSet<&'static str> = BTreeSet::new();
@@ -180,7 +207,13 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
         for r in &self.routes {
             perms.extend(r.access.permissions());
             queries.extend(r.query.map(|q| q(&mut generator).to_value()));
-            let op = operation(r, &mut generator);
+            #[cfg_attr(
+                not(feature = "operations"),
+                allow(unused_mut, reason = "only operations add to it")
+            )]
+            let mut op = operation(r, &mut generator);
+            #[cfg(feature = "operations")]
+            self.describe_key(r.operation_id, &mut op);
             // OpenAPI has no catch-all segment: `{*rest}` is documented as the parameter `rest`.
             let item = paths
                 .entry(r.path.replace("{*", "{"))
@@ -196,7 +229,11 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
 
         let mut schemas: Map<String, Value> =
             generator.take_definitions(true).into_iter().collect();
-        self.require_what_is_sent(&paths, &queries, &mut schemas);
+        let sides = self.require_what_is_sent(&paths, &queries, &mut schemas);
+        let mut taken = Vec::new();
+        if self.names.split {
+            taken = names::split(&mut paths, &mut schemas, &sides);
+        }
         // Keep the component's own keys (description, ...); replace only its value set.
         for (name, schema) in &self.overrides {
             if let Some(Value::Object(existing)) = schemas.get_mut(*name) {
@@ -230,7 +267,7 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
             }),
         );
 
-        json!({
+        let document = json!({
             "openapi": "3.1.0",
             "info": {"title": info.title, "version": info.version, "description": info.description},
             "paths": paths,
@@ -255,15 +292,32 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
                 }
             },
             "x-permissions": perms,
-        })
+        });
+        (document, taken)
     }
+}
+
+/// Which way the types of the document go.
+pub(crate) struct Sides {
+    /// The components that requests refer to.
+    pub(crate) accepted: BTreeSet<String>,
+    /// All of them, as the server sends them.
+    pub(crate) sent: Map<String, Value>,
+}
+
+/// An answer with the error envelope.
+pub(crate) fn error_response(status: u16) -> Value {
+    json!({
+        "description": reason(status),
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+    })
 }
 
 /// What a `$ref` to a component starts with.
 pub(crate) const COMPONENT_PREFIX: &str = "#/components/schemas/";
 
 /// Adds the components `v` refers to, and those they refer to.
-fn collect_refs(v: &Value, schemas: &Map<String, Value>, found: &mut BTreeSet<String>) {
+pub(crate) fn collect_refs(v: &Value, schemas: &Map<String, Value>, found: &mut BTreeSet<String>) {
     match v {
         Value::Array(a) => a.iter().for_each(|x| collect_refs(x, schemas, found)),
         Value::Object(o) => {
@@ -284,7 +338,7 @@ fn collect_refs(v: &Value, schemas: &Map<String, Value>, found: &mut BTreeSet<St
 }
 
 /// Takes over the `required` lists of `from` wherever both schemas have the same properties.
-fn copy_required(to: &mut Value, from: &Value) {
+pub(crate) fn copy_required(to: &mut Value, from: &Value) {
     match (to, from) {
         (Value::Array(to), Value::Array(from)) if to.len() == from.len() => {
             to.iter_mut()
@@ -402,10 +456,7 @@ fn add_errors<S>(r: &Route<S>, responses: &mut Map<String, Value>) {
             responses.insert(st.to_string(), resp);
             continue;
         }
-        let mut resp = json!({
-            "description": reason(st),
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
-        });
+        let mut resp = error_response(st);
         if !codes.is_empty() {
             resp["x-error-codes"] = json!(codes);
         }
