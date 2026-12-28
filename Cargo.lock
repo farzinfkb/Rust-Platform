@@ -2215,7 +2215,7 @@ dependencies = [
 
 [[package]]
 name = "kit-ai-agent"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -2227,7 +2227,7 @@ dependencies = [
 
 [[package]]
 name = "kit-api"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "allocation-counter",
  "async-trait",
@@ -2254,7 +2254,7 @@ dependencies = [
 
 [[package]]
 name = "kit-av"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "rustix",
@@ -2267,7 +2267,7 @@ dependencies = [
 
 [[package]]
 name = "kit-crypto"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305 0.11.0",
@@ -2282,7 +2282,7 @@ dependencies = [
 
 [[package]]
 name = "kit-db"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "chrono",
  "serde",
@@ -2297,7 +2297,7 @@ dependencies = [
 
 [[package]]
 name = "kit-egress"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "bytes",
  "reqwest",
@@ -2313,7 +2313,7 @@ dependencies = [
 
 [[package]]
 name = "kit-files"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2327,7 +2327,7 @@ dependencies = [
 
 [[package]]
 name = "kit-http"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -2344,7 +2344,7 @@ dependencies = [
 
 [[package]]
 name = "kit-idempotency"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -2365,7 +2365,7 @@ dependencies = [
 
 [[package]]
 name = "kit-jobs"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "chrono",
  "croner",
@@ -2383,7 +2383,7 @@ dependencies = [
 
 [[package]]
 name = "kit-kv"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "kit-db",
@@ -2397,7 +2397,7 @@ dependencies = [
 
 [[package]]
 name = "kit-llm"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2412,7 +2412,7 @@ dependencies = [
 
 [[package]]
 name = "kit-mcp"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2436,7 +2436,7 @@ dependencies = [
 
 [[package]]
 name = "kit-metrics"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "axum",
  "http-body-util",
@@ -2447,7 +2447,7 @@ dependencies = [
 
 [[package]]
 name = "kit-money"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -2456,7 +2456,7 @@ dependencies = [
 
 [[package]]
 name = "kit-realtime"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2476,7 +2476,7 @@ dependencies = [
 
 [[package]]
 name = "kit-rules"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "serde_json",
  "thiserror 2.0.21",
@@ -2485,7 +2485,7 @@ dependencies = [
 
 [[package]]
 name = "kit-telegram"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "axum",
  "chrono",
@@ -2510,7 +2510,7 @@ dependencies = [
 
 [[package]]
 name = "kit-tenant"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "kit-db",
  "serde",
@@ -2522,14 +2522,14 @@ dependencies = [
 
 [[package]]
 name = "kit-tsgen"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "kit-webhook-in"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2770,7 +2770,7 @@ dependencies = [
 
 [[package]]
 name = "mod-access-keys"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2798,7 +2798,7 @@ dependencies = [
 
 [[package]]
 name = "mod-ai-reply"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2820,7 +2820,7 @@ dependencies = [
 
 [[package]]
 name = "mod-ai-runs"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2839,7 +2839,7 @@ dependencies = [
 
 [[package]]
 name = "mod-ai-usage"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2863,7 +2863,7 @@ dependencies = [
 
 [[package]]
 name = "mod-audit"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2884,7 +2884,7 @@ dependencies = [
 
 [[package]]
 name = "mod-auth"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "argon2",
  "async-trait",
@@ -2921,7 +2921,7 @@ dependencies = [
 
 [[package]]
 name = "mod-backup"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "age",
  "async-trait",
@@ -2948,7 +2948,7 @@ dependencies = [
 
 [[package]]
 name = "mod-cms"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2970,7 +2970,7 @@ dependencies = [
 
 [[package]]
 name = "mod-contacts"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2994,7 +2994,7 @@ dependencies = [
 
 [[package]]
 name = "mod-conversations"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3016,7 +3016,7 @@ dependencies = [
 
 [[package]]
 name = "mod-events"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3032,7 +3032,7 @@ dependencies = [
 
 [[package]]
 name = "mod-inbox"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3055,7 +3055,7 @@ dependencies = [
 
 [[package]]
 name = "mod-knowledge"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "kit-db",
@@ -3072,7 +3072,7 @@ dependencies = [
 
 [[package]]
 name = "mod-media"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3102,7 +3102,7 @@ dependencies = [
 
 [[package]]
 name = "mod-notify"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3131,7 +3131,7 @@ dependencies = [
 
 [[package]]
 name = "mod-settings"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3153,7 +3153,7 @@ dependencies = [
 
 [[package]]
 name = "mod-tenancy"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3171,7 +3171,7 @@ dependencies = [
 
 [[package]]
 name = "mod-triage"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3194,7 +3194,7 @@ dependencies = [
 
 [[package]]
 name = "mod-wallet"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3217,7 +3217,7 @@ dependencies = [
 
 [[package]]
 name = "mod-webhooks-out"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3656,7 +3656,7 @@ dependencies = [
 
 [[package]]
 name = "ports"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "chrono",
