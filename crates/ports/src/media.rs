@@ -23,6 +23,29 @@ pub trait MediaAccessPort: Send + Sync {
     ) -> Result<bool, PortError>;
 }
 
+/// A record that needs a media file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaHolder {
+    /// The file.
+    pub media_id: Uuid,
+    /// What the record belongs to, if it can be left without the file when that is cleaned up: the conversation of a
+    /// message, say. With `None` the record always keeps the file.
+    pub group: Option<Uuid>,
+}
+
+/// Tells which records need a file, so that `mod-media` deletes none that is in use. Implemented by every module that stores
+/// ids of media files; app-server registers them all.
+#[async_trait]
+pub trait MediaReferencePort: Send + Sync {
+    /// Every record of this module that holds one of `media_ids`. Read the records themselves, on `conn`, and no index of
+    /// them that may lag behind. There can be several thousand ids: use one query.
+    async fn holders(
+        &self,
+        conn: &mut PgConnection,
+        media_ids: &[Uuid],
+    ) -> Result<Vec<MediaHolder>, PortError>;
+}
+
 /// A ready public object as another module shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicMedia {

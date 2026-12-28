@@ -14,7 +14,7 @@ use crate::core::{Backend, PENDING_MAX_AGE_HOURS, retire};
 use crate::purpose::{MediaPurpose, Visibility, normalize_mime};
 use crate::quota;
 use crate::uploads::{SNIFF_BYTES, content_fits};
-use crate::util::{MAX_FILENAME_CHARS, clean_filename, db_err, storage_err, unavailable};
+use crate::util::{MAX_FILENAME_CHARS, clean_filename, db_err, port_err, storage_err, unavailable};
 
 /// A file for [`Media::put_file`].
 #[derive(Clone)]
@@ -114,7 +114,7 @@ impl<P> FileInfo<P> {
     }
 }
 
-/// Why a file was not stored or read. [`ApiError`] has an answer for each.
+/// Why a file was not stored, read, kept or deleted. [`ApiError`] has an answer for each.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum FileError {
@@ -138,6 +138,10 @@ pub enum FileError {
     Source(std::io::Error),
     /// The file store failed.
     Store(kit_files::StoreError),
+    /// Nothing tells which files are in use ([`Media::with_references`]).
+    NoReferences,
+    /// A module could not tell which files it holds.
+    Port(ports::PortError),
     /// The database failed.
     Database(sqlx::Error),
 }
@@ -155,6 +159,8 @@ impl fmt::Display for FileError {
             Self::Removed => "the file was deleted",
             Self::Source(_) => "the source of the file failed",
             Self::Store(_) => "the file store failed",
+            Self::NoReferences => "nothing is registered that tells which files are in use",
+            Self::Port(e) => return write!(f, "port: {e}"),
             Self::Database(e) => return write!(f, "database: {}", kit_db::Redacted(e)),
         })
     }
@@ -182,7 +188,10 @@ impl From<FileError> for ApiError {
         let answer = |status, code| ApiError::new(status, code, code);
         match e {
             FileError::NotConfigured => unavailable(),
-            FileError::PublicPurpose => ApiError::logged("media file error", e),
+            FileError::PublicPurpose | FileError::NoReferences => {
+                ApiError::logged("media file error", e)
+            }
+            FileError::Port(e) => port_err(e),
             FileError::TypeNotAllowed => {
                 ApiError::validation().field("content_type", "media_type_not_allowed")
             }

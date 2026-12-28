@@ -288,7 +288,7 @@ impl<P: MediaPurpose> Media<P> {
     }
 
     /// [`CLEANUP_JOB`]: retires uploads still `pending` after 24 hours, up to 500 per run, and
-    /// returns how many. Then removes the files of up to 500 deleted rows that are due: the ones
+    /// returns how many. Drops deletion previews that are over. Then removes the files of up to 500 deleted rows that are due: the ones
     /// just retired, those whose [`PURGE_JOB`] ran out of attempts, and those purged while an
     /// upload could still arrive. A file that cannot be removed is logged and tried again an hour
     /// later. A no-op without a store.
@@ -322,6 +322,7 @@ impl<P: MediaPurpose> Media<P> {
         .bind(CLEANUP_BATCH)
         .execute(self.db().pool())
         .await?;
+        crate::unused::forget_old_previews(self.db().pool()).await?;
         self.purge_due().await?;
         Ok(retired)
     }

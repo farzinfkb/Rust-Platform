@@ -443,3 +443,13 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   host knows.
 - Presigned uploads are not counted. Their `complete` would need a new error, which changes the API of every host.
 - The module makes the keys. An import stores its files anew instead of bringing keys along.
+
+## 39. Deleting files that nothing needs (2026-12-28)
+
+- The records themselves are asked, through a port, in the transaction that deletes. A table of references in the library
+  would be a copy that can be wrong, and a wrong one loses a file.
+- A record locks its files before it is written (`claim`), a deletion locks them before it asks. Whoever comes second sees
+  what the first one did.
+- With nothing registered to ask, a deletion is refused instead of finding every file free.
+- Rules such as "delete after 90 days" stay in the app: they select by its own data (channel, conversation, tags). It runs
+  them as a schedule of `kit-jobs` and passes the files it found to `delete_unused`.

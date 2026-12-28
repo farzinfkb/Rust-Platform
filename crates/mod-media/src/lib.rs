@@ -25,6 +25,9 @@
 //!   give it back. Only for private purposes. The rows are in the same library, with the same
 //!   deletion and clean-up, but without a URL: the host has a route of its own that sends them.
 //!   They can count against a quota ([`Media::set_quota`]); presigned uploads do not.
+//! * Deleting what nobody needs: [`Media::delete_unused`] asks the records of the other modules
+//!   first, [`Media::claim`] keeps a file for a record that is being written, and
+//!   [`Media::preview_deletion`] shows a person what would go before they confirm it.
 //! * Image variants: a job makes AVIF and WebP renditions of public site
 //!   images; see `variants`.
 //!
@@ -55,6 +58,7 @@ mod store;
 #[cfg(test)]
 mod toy;
 mod transcode;
+mod unused;
 mod uploads;
 mod util;
 mod variants;
@@ -65,7 +69,7 @@ use axum::extract::FromRef;
 use kit_api::{Access, ErrorSpec, Method, Route};
 use kit_db::{Db, Migration, ModuleMigrations};
 use kit_files::FileStore;
-use ports::media::MediaAccessPort;
+use ports::media::{MediaAccessPort, MediaReferencePort};
 
 pub use account::AccountDataService;
 pub use config::MediaConfig;
@@ -88,6 +92,7 @@ pub use transcode::{
     EncodedVariant, ImageCrateTranscoder, ImageTranscoder, MAX_RENDITION_WIDTH, MAX_SOURCE_PIXELS,
     MAX_SOURCE_SIDE, TranscodeError, Transcoded, VariantFormat,
 };
+pub use unused::{Candidate, DeletionPreview, MAX_DELETION, Unused};
 pub use variants::{RENDITION_POLICY, VARIANTS_JOB, VARIANTS_SWEEP_JOB, VariantsOutcome};
 
 /// Forward-only migrations of the `media` Postgres schema, for the app to run through `kit_db`.
@@ -165,6 +170,11 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             name: "server_files",
             sql: include_str!("../migrations/0014_server_files.sql"),
         },
+        Migration {
+            version: 15,
+            name: "delete_previews",
+            sql: include_str!("../migrations/0015_delete_previews.sql"),
+        },
     ],
 };
 
@@ -184,6 +194,7 @@ struct Inner<P> {
     storage: Option<Storage>,
     files: Option<Arc<dyn FileStore>>,
     access: Vec<(P, Arc<dyn MediaAccessPort>)>,
+    references: Vec<Arc<dyn MediaReferencePort>>,
     transcoder: Option<Arc<dyn ImageTranscoder>>,
     /// One image load and encode at a time (`make_variants`).
     encode_slot: Arc<tokio::sync::Semaphore>,
@@ -225,6 +236,7 @@ impl<P: MediaPurpose> Media<P> {
             storage: None,
             files: None,
             access: Vec::new(),
+            references: Vec::new(),
             transcoder: None,
             encode_slot: Arc::new(tokio::sync::Semaphore::new(1)),
         }))
@@ -252,6 +264,14 @@ impl<P: MediaPurpose> Media<P> {
     #[must_use]
     pub fn with_access(mut self, purpose: P, port: Arc<dyn MediaAccessPort>) -> Self {
         Arc::make_mut(&mut self.0).access.push((purpose, port));
+        self
+    }
+
+    /// Asks `port` which records hold a file before [`Media::delete_unused`] deletes it. Register one for every module that
+    /// stores ids of media files: what is not registered is not seen.
+    #[must_use]
+    pub fn with_references(mut self, port: Arc<dyn MediaReferencePort>) -> Self {
+        Arc::make_mut(&mut self.0).references.push(port);
         self
     }
 
