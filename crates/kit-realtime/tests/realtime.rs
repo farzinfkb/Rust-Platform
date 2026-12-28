@@ -58,6 +58,8 @@ impl Door {
 impl Gate for Door {
     async fn member(&self, _: &HeaderMap, visit: Visit) -> Result<Option<Member>, PortError> {
         self.visits.lock().unwrap().push(visit);
+        // Both as they are now, so that a test which changes them meanwhile gets no mixture.
+        let broken = *self.broken.lock().unwrap();
         let member = self.member.lock().unwrap().clone();
         let held = self.held.lock().unwrap().clone();
         if let (Some(held), Visit::Open) = (held, visit) {
@@ -70,7 +72,7 @@ impl Gate for Door {
             tokio::time::sleep(Duration::from_millis(5)).await;
             self.looks.fetch_sub(1, Ordering::SeqCst);
         }
-        if *self.broken.lock().unwrap() {
+        if broken {
             return Err(PortError("no answer".into()));
         }
         Ok(member)
