@@ -187,7 +187,9 @@ fn compare_plain(at: &str, old: &Value, new: &Value, wrong: &mut Vec<String>) {
         (&["allOf"], false),
         (&["prefixItems"], true),
     ] {
-        let (was, is) = (parts(old, words), parts(new, words));
+        // Values to choose from are compared as a set.
+        let choice = words.contains(&"anyOf");
+        let (was, is) = (parts(old, words, choice), parts(new, words, choice));
         composed |= !was.is_empty() || !is.is_empty();
         compare_parts(at, &was, &is, ordered, wrong);
     }
@@ -257,11 +259,11 @@ fn plain(schema: &Value) -> (&Value, bool) {
     (schema, null)
 }
 
-/// What is under these words of a schema and is more than a value.
-fn parts<'a>(schema: &'a Value, words: &[&str]) -> Vec<&'a Value> {
+/// What is under these words of a schema. Of a choice only what is more than a value.
+fn parts<'a>(schema: &'a Value, words: &[&str], choice: bool) -> Vec<&'a Value> {
     let all = words.iter().filter_map(|word| schema[*word].as_array());
     all.flatten()
-        .filter(|v| v["type"] != "null" && values(v).is_empty())
+        .filter(|v| !choice || (v["type"] != "null" && values(v).is_empty()))
         .collect()
 }
 

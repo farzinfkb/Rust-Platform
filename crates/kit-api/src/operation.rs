@@ -5,6 +5,9 @@
 
 mod serve;
 
+#[cfg(feature = "mcp")]
+pub(crate) use serve::RefusedBeforeWork;
+
 use std::collections::BTreeSet;
 use std::fmt;
 use std::future::Future;

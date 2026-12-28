@@ -123,8 +123,11 @@ async fn an_update_names_the_version_it_changes() {
 
     // The key belongs to the version too: the same words for another one are another request.
     let key = ("idempotency-key", "k");
-    assert_eq!(rename(&[("if-match", "\"2\""), key]).await.0, 200);
-    assert_eq!(rename(&[("if-match", "\"2\""), key]).await.0, 200);
+    let (status, body) = rename(&[("if-match", "\"2\""), key]).await;
+    assert_eq!((status, &body["header etag"]), (200, &json!("\"3\"")));
+    // By now the item can have another version than the one in the stored answer.
+    let (status, body) = rename(&[("if-match", "\"2\""), key]).await;
+    assert_eq!((status, body.get("header etag")), (200, None));
     assert_eq!(rename(&[("if-match", "\"3\""), key]).await.0, 422);
 
     let args = json!({"path": {"id": id}, "body": {"name": "newer"}, "if_match": "\"3\""});
@@ -184,6 +187,16 @@ async fn a_limit_counts_both_ways_in() {
     let (status, _) = send(&world.http(BOTH), ("POST", "/items"), &key, &body).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(world.runs(), 1);
+
+    // A yes that a person gave is good after the wait.
+    let mut args = json!({"path": {"id": world.add("old").await}});
+    let shown = world.call("remove_item", args.clone()).await;
+    args["confirm"] = true.into();
+    args["confirmToken"] = shown["confirmToken"].clone();
+    let refused = world.call("remove_item", args.clone()).await;
+    assert_eq!(refused["error"]["code"], "too_many_requests");
+    world.app.counted.store(0, Ordering::Relaxed);
+    assert_eq!(world.call("remove_item", args).await["name"], "old");
     world.close().await;
 }
 
@@ -563,6 +576,9 @@ async fn the_routes_of_a_table_can_be_tools_as_well() {
         refused["error"]["fields"]["if_match"].is_array(),
         "{refused}"
     );
+    let args = json!({"path": {"id": "7"}, "if_match": null});
+    let refused = support::call(&all, BOTH, "drainDraft", args).await;
+    assert!(refused["error"]["fields"]["if_match"].is_array());
     let mut args = json!({"path": {"id": "7"}, "if_match": "\"3\""});
     let shown = support::call(&all, BOTH, "drainDraft", args.clone()).await;
     args["confirm"] = true.into();

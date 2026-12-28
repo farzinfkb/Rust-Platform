@@ -140,6 +140,7 @@ impl CallRecord {
 struct Change {
     before: Option<Value>,
     target_id: Option<String>,
+    refused_before: bool,
 }
 
 /// What a tool, a resource or a prompt runs with.
@@ -179,6 +180,16 @@ impl CallCx {
     /// Keeps for the record what the change was made to. Without it the record has the argument `id`, if that is a UUID.
     pub fn target(&self, id: impl Into<String>) {
         self.change().target_id = Some(id.into());
+    }
+
+    /// Says that the call ends with an error before anything was done, for example because of a limit. The token of its
+    /// confirm is good again then. Say it only where that is certain: the same token runs the change once more.
+    pub fn refused_before_work(&self) {
+        self.change().refused_before = true;
+    }
+
+    pub(crate) fn was_refused_before_work(&self) -> bool {
+        self.change().refused_before
     }
 
     pub(crate) fn put_into(&self, record: &mut CallRecord) {

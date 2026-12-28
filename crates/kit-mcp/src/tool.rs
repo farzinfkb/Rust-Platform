@@ -278,7 +278,7 @@ pub trait ToolHost: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Why it could not. A 429 says that nothing was done: the token of the confirm is good again then.
+    /// Why it could not. Where nothing was done yet, [`CallCx::refused_before_work`] keeps the token of the confirm good.
     async fn run(&self, cx: &CallCx, tool: &ToolSpec, args: Value) -> Result<Value, ApiError>;
 
     /// What the call did that spent [`CallCx::confirm_token`], for a client that lost the answer and sends the same again.

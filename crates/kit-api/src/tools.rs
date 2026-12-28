@@ -25,7 +25,7 @@ use tower::ServiceExt as _;
 
 use crate::access::{Access, Principal};
 use crate::mcp::{DANGEROUS, Input, McpTool, mcp_name_denied};
-use crate::operation::{Idem, OnOperation, Spec};
+use crate::operation::{Idem, OnOperation, RefusedBeforeWork, Spec};
 use crate::paths::{literal, parameter, path_params};
 use crate::route::{Api, Method, Route, guarded};
 
@@ -257,7 +257,11 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
     /// They reach the handlers behind their access checks and none of the layers that the application puts around
     /// [`Api::router`]. Give them those that belong to the work with [`RouteTools::layered`].
     ///
-    /// An answer with an `ETag` has it as the field `etag` too, which is what `if_match` of another tool asks for.
+    /// An answer with an `ETag` has it as the field `etag` too. That of a version, as from [`OperationCx::version`] and
+    /// [`with_etag`](kit_http::etag::with_etag), is what `if_match` of another tool asks for.
+    ///
+    /// A call that the [`RateLimiter`](crate::RateLimiter) of the rules refuses keeps its confirm token. Any other error, a
+    /// 429 of the work or of a layer too, may come after a change, and the call needs a new preview.
     ///
     /// # Panics
     ///
@@ -561,7 +565,11 @@ impl Target {
             }
         }));
         let answer = router.clone().oneshot(http).await;
-        read(answer.unwrap_or_else(|never| match never {})).await
+        let answer = answer.unwrap_or_else(|never| match never {});
+        if answer.extensions().get::<RefusedBeforeWork>().is_some() {
+            cx.refused_before_work();
+        }
+        read(answer).await
     }
 }
 
@@ -652,7 +660,12 @@ impl ToolHost for RouteTools {
         if target.to_request.is_none() {
             let required = tool.input_schema["required"].as_array();
             let mut names = required.into_iter().flatten().filter_map(Value::as_str);
-            if let Some(name) = names.find(|name| args.get(name).is_none()) {
+            // Only a body can be null.
+            let there = |name: &str| {
+                args.get(name)
+                    .is_some_and(|v| name == "body" || !v.is_null())
+            };
+            if let Some(name) = names.find(|name| !there(name)) {
                 return Err(ApiError::validation().field(name, "field_required"));
             }
         }

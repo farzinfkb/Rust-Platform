@@ -547,10 +547,10 @@ impl Inner {
             done.ok_or_else(|| not_confirmed(ConfirmRefusal::Used))?
         } else {
             let done = self.work(tool, self.tools.run(cx, tool, args)).await;
-            if let (Err(e), Some(token)) = (&done, spent)
-                && e.status == StatusCode::TOO_MANY_REQUESTS
+            if let (Err(_), Some(token)) = (&done, spent)
+                && cx.was_refused_before_work()
             {
-                // Nothing was done, and the same call is good later.
+                // The same call is good later.
                 self.give_back(&token).await;
             }
             done?

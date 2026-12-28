@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use serde_json::{Map, Value, json};
 
 use crate::access::Access;
-use crate::openapi::ApiInfo;
+use crate::openapi::{ApiInfo, collect_refs};
 use crate::route::Api;
 
 /// What the document of [`Api::openapi_external`] says beside its routes.
@@ -35,12 +35,10 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
     #[must_use]
     pub fn openapi_external(&self, external: &ExternalDoc) -> Value {
         let mut document = self.openapi(&external.info);
-        let mut unseen = BTreeSet::new();
         for route in &self.routes {
             let path = route.path.replace("{*", "{");
             if route.access == Access::Authenticated {
-                let gone = leave_out(&mut document["paths"], &path, route.method.lower());
-                references(&gone, &mut unseen);
+                leave_out(&mut document["paths"], &path, route.method.lower());
                 continue;
             }
             let described = &mut document["paths"][path][route.method.lower()];
@@ -67,64 +65,33 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
         if !external.webhooks.is_empty() {
             document["webhooks"] = external.webhooks.clone().into();
         }
-        forget(&mut document, unseen);
+        forget(&mut document);
         open(&mut document["components"]["schemas"]);
         document
     }
 }
 
 /// Takes an operation out of the paths.
-fn leave_out(paths: &mut Value, path: &str, method: &str) -> Value {
+fn leave_out(paths: &mut Value, path: &str, method: &str) {
     let Value::Object(paths) = paths else {
-        return Value::Null;
+        return;
     };
     let Some(Value::Object(item)) = paths.get_mut(path) else {
-        return Value::Null;
+        return;
     };
-    let gone = item.remove(method).unwrap_or_default();
+    item.remove(method);
     if item.is_empty() {
         paths.remove(path);
     }
-    gone
 }
 
-/// Adds the types that a part of the document refers to.
-fn references(part: &Value, names: &mut BTreeSet<String>) {
-    match part {
-        Value::String(text) => names.extend(
-            text.strip_prefix("#/components/schemas/")
-                .map(str::to_owned),
-        ),
-        Value::Array(items) => items.iter().for_each(|item| references(item, names)),
-        Value::Object(fields) => fields.values().for_each(|field| references(field, names)),
-        _ => {}
-    }
-}
-
-/// These types and all that they refer to.
-fn with_parts(types: &Map<String, Value>, names: BTreeSet<String>) -> BTreeSet<String> {
-    let mut all = BTreeSet::new();
-    let mut open: Vec<_> = names.into_iter().collect();
-    while let Some(name) = open.pop() {
-        let mut parts = BTreeSet::new();
-        references(types.get(&name).unwrap_or(&Value::Null), &mut parts);
-        if all.insert(name) {
-            open.extend(parts);
-        }
-    }
-    all
-}
-
-/// Drops the types of what was left out, but for those that something else refers to.
-fn forget(document: &mut Value, unseen: BTreeSet<String>) {
+/// Drops the types that nothing refers to: those of what was left out, and those whose fields are parameters.
+fn forget(document: &mut Value) {
     let Value::Object(mut types) = document["components"]["schemas"].take() else {
         return;
     };
-    let unseen = with_parts(&types, unseen);
     let mut seen = BTreeSet::new();
-    references(document, &mut seen);
-    seen.extend(types.keys().filter(|name| !unseen.contains(*name)).cloned());
-    let seen = with_parts(&types, seen);
+    collect_refs(document, &types, &mut seen);
     types.retain(|name, _| seen.contains(name));
     document["components"]["schemas"] = types.into();
 }

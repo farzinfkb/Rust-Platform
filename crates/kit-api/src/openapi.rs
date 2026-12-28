@@ -324,7 +324,9 @@ pub(crate) fn collect_refs(v: &Value, schemas: &Map<String, Value>, found: &mut 
             let name = o
                 .get("$ref")
                 .and_then(Value::as_str)
-                .and_then(|r| r.strip_prefix(COMPONENT_PREFIX));
+                .and_then(|r| r.strip_prefix(COMPONENT_PREFIX))
+                // It can go on to a part of the component.
+                .and_then(|r| r.split('/').next());
             if let Some(name) = name
                 && found.insert(name.to_owned())
                 && let Some(schema) = schemas.get(name)

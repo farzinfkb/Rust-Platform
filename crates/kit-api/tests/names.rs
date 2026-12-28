@@ -43,6 +43,18 @@ struct Profile {
     mark: Mark,
 }
 
+/// The query of such a route, which nothing in a document refers to.
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct Wanted {
+    part: Option<Part>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+enum Part {
+    Home,
+    Mark,
+}
+
 #[derive(Serialize, Deserialize, JsonSchema)]
 struct Home {
     street: String,
@@ -94,6 +106,7 @@ fn api() -> Api<()> {
             get(|| async {}),
         )
         .doc("items", "Who asks")
+        .query::<Wanted>()
         .returns::<Profile>(
             200,
             || json!({"home": {"street": "a"}, "mark": {"seen": true}}),
@@ -118,13 +131,15 @@ fn info() -> ApiInfo {
     }
 }
 
-const NAMES: [(&str, &str); 6] = [
+const NAMES: [(&str, &str); 8] = [
     ("Label", "label"),
     ("Item", "shopItem"),
     ("Change", "changeItem"),
     ("Mark", "mark"),
     ("Profile", "profile"),
     ("Home", "home"),
+    ("Wanted", "wanted"),
+    ("Part", "part"),
 ];
 
 /// The names of the types and what they refer to.
@@ -176,8 +191,10 @@ fn components_take_the_names_of_the_contract() {
             ("home", &[]),
             ("label", &[]),
             ("mark", &[]),
+            ("part", &[]),
             ("profile", &["home", "mark"]),
             ("shopItem", &["label"]),
+            ("wanted", &["part"]),
         ])
     );
     let document = api.openapi(&info());
@@ -257,7 +274,9 @@ fn a_type_with_two_sides_is_described_twice_when_asked() {
             ("Label", &[]),
             ("LabelInput", &[]),
             ("Mark", &[]),
+            ("Part", &[]),
             ("Profile", &["Home", "Mark"]),
+            ("Wanted", &["Part"]),
         ])
     );
     assert_eq!(defs["$defs"]["LabelInput"]["required"], json!(["text"]));
@@ -279,8 +298,10 @@ fn a_type_with_two_sides_is_described_twice_when_asked() {
             "mark",
             "newItem",
             "newLabel",
+            "part",
             "profile",
-            "shopItem"
+            "shopItem",
+            "wanted"
         ]
     );
 }
@@ -307,7 +328,7 @@ fn a_document_for_programs_speaks_of_a_key_only() {
         .keys()
         .collect();
     assert_eq!(types, ["Change", "Item", "Label", "Mark"]);
-    let webhook = json!({"schema": {"$ref": "#/components/schemas/Home"}});
+    let webhook = json!({"schema": {"$ref": "#/components/schemas/Home/properties/street"}});
     let external = ExternalDoc {
         webhooks: Map::from_iter([("moved".to_owned(), webhook)]),
         ..external
@@ -465,6 +486,11 @@ fn another_shape_is_told() {
             json!({"type": "array", "prefixItems": [b(), text()]}),
             json!({"type": "array", "prefixItems": [text(), b()]}),
             "a|0: another type",
+        ),
+        (
+            json!({"type": "array", "prefixItems": [{"enum": ["a", "b"]}, text()]}),
+            json!({"type": "array", "prefixItems": [{"enum": ["a", "c"]}, text()]}),
+            "a|0: other values",
         ),
     ] {
         let wrong = told(old, new);

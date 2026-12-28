@@ -26,6 +26,10 @@ pub(super) enum Purpose {
     Preview,
 }
 
+/// With an answer that the limiter gave: nothing was done.
+#[derive(Clone, Copy)]
+pub(crate) struct RefusedBeforeWork;
+
 struct Plan {
     spec: Spec,
     purpose: Purpose,
@@ -103,7 +107,11 @@ impl Plan {
             let Some(limiter) = &self.rules.limiter else {
                 return Err(ApiError::logged("operation", "no limiter"));
             };
-            limiter.count(class, &cx).await?;
+            if let Err(refusal) = limiter.count(class, &cx).await {
+                let mut refusal = refusal.into_response();
+                refusal.extensions_mut().insert(RefusedBeforeWork);
+                return Ok(refusal);
+            }
         }
         let headers = parts.headers.clone();
         let hear = parts.extensions.get::<OnOperation>().cloned();
