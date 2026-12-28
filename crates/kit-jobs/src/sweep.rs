@@ -68,7 +68,8 @@ pub struct DueSweep {
 pub struct Swept {
     /// The name the source was added with.
     pub source: String,
-    /// Rows it took, also those before an error.
+    /// Rows it took, also those before an error. A claim that was stopped by the time limit is not counted, although
+    /// its commit may have arrived.
     pub claimed: u64,
     /// It took as many as it may in one sweep: the next one goes on.
     pub more: bool,
@@ -123,8 +124,12 @@ impl DueSweep {
         self
     }
 
-    /// Most time per source and sweep. A source that is not done by then is stopped, which rolls its open transaction
-    /// back, and counts as failed. A sweep lasts as long as its slowest source: keep this below the time between two ticks,
+    /// Most time per source and sweep. A source that is not done by then is stopped and counts as failed; its open
+    /// transaction is rolled back. The database does not learn of it while a statement runs: that one goes on, and keeps
+    /// its connection, until it ends. So give the pool [timeouts](kit_db::SessionTimeouts) for statements and locks that
+    /// are shorter than this, or a source that waits for a lock takes one more connection with every sweep.
+    ///
+    /// A sweep lasts as long as its slowest source: keep this below the time between two ticks,
     /// or one source that hangs makes all of them late.
     #[must_use]
     pub fn time_limit(mut self, limit: Duration) -> Self {

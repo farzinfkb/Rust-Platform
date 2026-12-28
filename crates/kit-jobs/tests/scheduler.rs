@@ -10,7 +10,7 @@ mod common;
 
 use std::time::Duration;
 
-use chrono::{TimeZone, Timelike, Utc};
+use chrono::{Datelike, TimeZone, Timelike, Utc};
 use common::{TestDb, count, wait_for};
 use kit_jobs::{CancellationToken, Scheduler};
 use serde_json::json;
@@ -239,16 +239,18 @@ async fn a_tick_has_the_queue_and_priority_of_its_task() {
 async fn a_missed_tick_is_made_up_for_once_also_after_it_was_archived() {
     const YEAR: Duration = Duration::from_secs(366 * 86_400);
     let db = TestDb::new().await;
-    // Each start runs two tasks of one kind that catch up and one that does not, until `made` is there.
+    // Half a year from now and ago, so that no tick falls into the test.
+    let yearly = format!("0 0 1 {} *", (Utc::now().month0() + 6) % 12 + 1);
+    // Each start runs two tasks of one kind that catch up and one that does not and finds `made` jobs.
     let start = async |made: i64| {
         let s = Scheduler::new(db.pool.clone())
-            .cron("yearly", "0 0 1 1 *")
+            .cron("yearly", &yearly)
             .unwrap()
             .catch_up(YEAR)
-            .cron("yearly", "0 0 1 1 *")
+            .cron("yearly", &yearly)
             .unwrap()
             .catch_up(YEAR)
-            .cron("other", "0 0 1 1 *")
+            .cron("other", &yearly)
             .unwrap()
             // Tells that the start is over: the tasks are looked at in this order.
             .every("mark", Duration::from_secs(1))
@@ -281,12 +283,90 @@ async fn a_missed_tick_is_made_up_for_once_also_after_it_was_archived() {
         2
     );
     start(0).await;
-    let ticks: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM kit_jobs.jobs_archive WHERE run_at = date_trunc('year', now(), 'UTC')",
+    assert_eq!(archived(&db.pool).await, 2);
+    db.drop_db().await;
+}
+
+async fn archived(pool: &sqlx::PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM kit_jobs.jobs_archive")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_tick_that_is_archived_at_that_moment_is_not_made_up_for() {
+    let db = TestDb::new().await;
+    let at = Utc.with_ymd_and_hms(2030, 1, 1, 12, 0, 0).unwrap();
+    let make = || {
+        Scheduler::new(db.pool.clone())
+            .cron("daily", "0 12 * * *")
+            .unwrap()
+            .catch_up(Duration::from_secs(3600))
+    };
+    // As if it had been created when it was due.
+    assert!(make().fire("daily", at).await.unwrap()[0].is_some());
+    sqlx::query("UPDATE kit_jobs.jobs SET created_at = run_at")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let mut archiving = db.pool.begin().await.unwrap();
+    sqlx::query(
+        "WITH moved AS (DELETE FROM kit_jobs.jobs RETURNING *)
+         INSERT INTO kit_jobs.jobs_archive
+             (id, queue, kind, payload, run_at, attempts, max_attempts, status, dedupe_key, created_at, updated_at)
+         SELECT id, queue, kind, payload, run_at, attempts, max_attempts, 'done', dedupe_key, created_at, updated_at
+         FROM moved",
     )
-    .fetch_one(&db.pool)
+    .execute(&mut *archiving)
     .await
     .unwrap();
-    assert_eq!(ticks, 2);
+    let other = make();
+    let fired = tokio::spawn(async move { other.fire("daily", at).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!fired.is_finished(), "waits for the archive");
+    archiving.commit().await.unwrap();
+    assert_eq!(fired.await.unwrap().unwrap(), [None]);
+    assert_eq!(count(&db.pool, "true").await, 0);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn processes_that_start_together_make_up_for_a_tick_once_also_after_a_failure() {
+    let db = TestDb::new().await;
+    let rename = async |sql: &'static str| {
+        sqlx::raw_sql(sql).execute(&db.pool).await.unwrap();
+    };
+    let yearly = format!("0 0 1 {} *", (Utc::now().month0() + 6) % 12 + 1);
+    rename("ALTER TABLE kit_jobs.jobs RENAME TO jobs_away").await;
+    let cancel = CancellationToken::new();
+    let running: Vec<_> = (0..3)
+        .map(|_| {
+            let s = Scheduler::new(db.pool.clone())
+                .cron("yearly", &yearly)
+                .unwrap()
+                .catch_up(Duration::MAX)
+                .every("mark", Duration::from_secs(1))
+                .unwrap();
+            tokio::spawn(s.run(cancel.clone()))
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    rename("ALTER TABLE kit_jobs.jobs_away RENAME TO jobs").await;
+    wait_for("the missed tick", || async {
+        count(&db.pool, "kind = 'yearly'").await >= 1
+    })
+    .await;
+    // Long enough for the others to try again too.
+    let marks = count(&db.pool, "kind = 'mark'").await;
+    wait_for("later ticks", || async {
+        count(&db.pool, "kind = 'mark'").await >= marks + 4
+    })
+    .await;
+    cancel.cancel();
+    for h in running {
+        h.await.unwrap();
+    }
+    assert_eq!(count(&db.pool, "kind = 'yearly'").await, 1);
     db.drop_db().await;
 }

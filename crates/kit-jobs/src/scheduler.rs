@@ -99,6 +99,8 @@ struct Slot {
     wake: DateTime<Utc>,
     /// An enqueue of this tick failed.
     retry: bool,
+    /// From before the start: its job may be archived already.
+    missed: bool,
 }
 
 impl Slot {
@@ -107,16 +109,36 @@ impl Slot {
             at,
             wake: at,
             retry: false,
+            missed: false,
         }
     }
 
+    /// Where a process that starts at `now` begins.
+    fn first(task: &Task, now: DateTime<Utc>) -> Option<Self> {
+        if let Some(at) = task.missed_by(now) {
+            return Some(Self {
+                missed: true,
+                ..Self::new(at)
+            });
+        }
+        task.next_after(now).map(Self::new)
+    }
+
+    /// After the tick `at` was enqueued: the next one. If that took until later ticks were due, the latest of them, so
+    /// that none of a rare task is lost and those of a frequent one come in no burst.
+    fn after_success(task: &Task, at: DateTime<Utc>, now: DateTime<Utc>) -> Option<Self> {
+        let next = task.next_after(at)?;
+        Some(Self::new(task.latest_due(next, now)))
+    }
+
     /// The same tick again after a pause, or as soon as the next tick replaces it.
-    fn after_failure(task: &Task, at: DateTime<Utc>, now: DateTime<Utc>) -> Self {
+    fn after_failure(task: &Task, at: DateTime<Utc>, missed: bool, now: DateTime<Utc>) -> Self {
         let again = now + RETRY;
         Self {
             at,
             wake: task.next_after(at).map_or(again, |next| next.min(again)),
             retry: true,
+            missed,
         }
     }
 }
@@ -262,7 +284,9 @@ impl Scheduler {
     /// otherwise wait for the next day.
     ///
     /// [`Scheduler::run`] does it once, when it starts. It enqueues only that one tick, however many were missed, and not one
-    /// whose job is there or in the archive. A task that is new makes up for a tick before its first start too.
+    /// whose job is there or in the archive. A task that is new makes up for a tick before its first start too, and so does
+    /// one whose times have changed or that has another position among the tasks of its kind: its last tick by the new
+    /// times is one that never ran. Work that must not be done twice checks that itself.
     ///
     /// ```
     /// # fn tasks(pool: sqlx::PgPool) -> Result<kit_jobs::Scheduler, kit_jobs::ScheduleError> {
@@ -287,7 +311,8 @@ impl Scheduler {
 
     /// Enqueues the tick of every task registered for `kind` at `scheduled_at` (idempotent across
     /// instances). Returns the new job ids (`None` entries are ticks another instance already
-    /// enqueued). Used by [`Scheduler::run`]; public for tests and manual catch-up.
+    /// enqueued). Public for tests and manual catch-up. A tick whose job is archived is enqueued again, except for a
+    /// task with [`Scheduler::catch_up`] and if the job was created no more than a day before `scheduled_at`.
     pub async fn fire(
         &self,
         kind: &str,
@@ -295,7 +320,10 @@ impl Scheduler {
     ) -> Result<Vec<Option<Uuid>>, sqlx::Error> {
         let mut out = Vec::new();
         for task in self.tasks.iter().filter(|t| t.kind == kind) {
-            out.push(self.fire_task(task, scheduled_at).await?);
+            out.push(
+                self.fire_task(task, scheduled_at, task.catch_up.is_some())
+                    .await?,
+            );
         }
         Ok(out)
     }
@@ -304,6 +332,7 @@ impl Scheduler {
         &self,
         task: &Task,
         scheduled_at: DateTime<Utc>,
+        may_be_archived: bool,
     ) -> Result<Option<Uuid>, sqlx::Error> {
         let tick = scheduled_at.timestamp_millis();
         let key = match task.nth {
@@ -316,13 +345,15 @@ impl Scheduler {
             .priority(task.priority)
             .run_at(scheduled_at)
             .dedupe_key(key.clone());
-        if task.catch_up.is_none() {
+        if !may_be_archived {
             return enqueue(&self.pool, job).await;
         }
         // An old tick may have run and be archived, which frees its key. Looked up after the insert: a job archived
         // before that is seen here, and one that is not archived yet still holds the key.
         let mut tx = self.pool.begin().await?;
-        let id = enqueue(&mut *tx, job).await?;
+        let Some(id) = enqueue(&mut *tx, job).await? else {
+            return Ok(None);
+        };
         let archived: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM kit_jobs.jobs_archive
                              WHERE kind = $1 AND created_at > $2 - interval '1 day' AND dedupe_key = $3)",
@@ -332,12 +363,12 @@ impl Scheduler {
         .bind(&key)
         .fetch_one(&mut *tx)
         .await?;
-        if id.is_none() || archived {
+        if archived {
             tx.rollback().await?;
             return Ok(None);
         }
         tx.commit().await?;
-        Ok(id)
+        Ok(Some(id))
     }
 
     /// Runs until cancelled: sleeps to each task's next tick and enqueues it.
@@ -345,12 +376,7 @@ impl Scheduler {
         let mut next: Vec<Option<Slot>> = self
             .tasks
             .iter()
-            .map(|t| {
-                let now = Utc::now();
-                t.missed_by(now)
-                    .or_else(|| t.next_after(now))
-                    .map(Slot::new)
-            })
+            .map(|t| Slot::first(t, Utc::now()))
             .collect();
         let mut seen = Utc::now();
         loop {
@@ -371,16 +397,16 @@ impl Scheduler {
             seen = now;
             for (task, slot) in self.tasks.iter().zip(next.iter_mut()) {
                 let now = Utc::now();
-                let at = match slot {
-                    Some(s) if s.wake <= now && s.retry => task.latest_due(s.at, now),
-                    Some(s) if s.wake <= now => s.at,
+                let (at, missed) = match slot {
+                    Some(s) if s.wake <= now && s.retry => (task.latest_due(s.at, now), s.missed),
+                    Some(s) if s.wake <= now => (s.at, s.missed),
                     _ => continue,
                 };
                 // A database that does not answer must not hold the shutdown up. A tick cut off here may
                 // or may not be stored; the next process that asks for it finds out by its key.
                 let fired = tokio::select! {
                     () = cancel.cancelled() => return,
-                    fired = self.fire_task(task, at) => fired,
+                    fired = self.fire_task(task, at, missed) => fired,
                 };
                 match fired {
                     Ok(Some(id)) => {
@@ -389,14 +415,11 @@ impl Scheduler {
                     Ok(None) => {}
                     Err(e) => {
                         tracing::error!(kind = %task.kind, error = %kit_db::Redacted(&e), "scheduled tick failed; will retry");
-                        *slot = Some(Slot::after_failure(task, at, Utc::now()));
+                        *slot = Some(Slot::after_failure(task, at, missed, Utc::now()));
                         continue;
                     }
                 }
-                // Skip ticks missed while we were busy/asleep instead of bursting.
-                *slot = task
-                    .next_after(at.max(Utc::now() - chrono::Duration::milliseconds(1)))
-                    .map(Slot::new);
+                *slot = Slot::after_success(task, at, Utc::now());
                 if slot.is_none() {
                     tracing::error!(kind = %task.kind, "schedule has no further tick; the task has ended");
                 }
@@ -445,11 +468,11 @@ mod tests {
     fn a_failed_tick_is_kept_until_the_next_one_is_due() {
         let t = |s| Utc.timestamp_opt(s, 0).single().unwrap_or_default();
         let hourly = every(Duration::from_secs(3600));
-        let s = Slot::after_failure(&hourly, t(3600), t(3610));
+        let s = Slot::after_failure(&hourly, t(3600), false, t(3610));
         assert_eq!((s.at, s.wake, s.retry), (t(3600), t(3612), true));
         assert_eq!(hourly.latest_due(s.at, s.wake), t(3600));
         // The next tick comes before the pause ends, and takes over.
-        let s = Slot::after_failure(&hourly, t(3600), t(7199));
+        let s = Slot::after_failure(&hourly, t(3600), false, t(7199));
         assert_eq!(s.wake, t(7200));
         assert_eq!(hourly.latest_due(s.at, s.wake), t(7200));
         // Several missed: only the latest counts.
@@ -475,6 +498,16 @@ mod tests {
         assert_eq!(daily.missed_by(t(3 * 3600)), Some(t(-20 * 3600)));
         assert_eq!(daily.missed_by(t(4 * 3600)), Some(t(4 * 3600)));
         assert_eq!(daily.missed_by(t(90_000)), Some(t(4 * 3600)));
+    }
+
+    #[test]
+    fn a_tick_that_became_due_during_the_enqueue_is_next() {
+        let t = |s| Utc.timestamp_opt(s, 0).single().unwrap_or_default();
+        let hourly = every(Duration::from_secs(3600));
+        let next = |now| Slot::after_success(&hourly, t(3600), t(now)).map(|s| s.at);
+        assert_eq!(next(3601), Some(t(7200)));
+        assert_eq!(next(7201), Some(t(7200)), "due since the enqueue began");
+        assert_eq!(next(15_000), Some(t(14_400)), "only the latest");
     }
 
     #[test]
@@ -509,7 +542,7 @@ mod tests {
         // Planned three hours ahead of the right time; the other one's tick is due and was not stored.
         let mut slots = [
             Some(Slot::new(t(10_860))),
-            Some(Slot::after_failure(&tasks[1], t(0), t(1))),
+            Some(Slot::after_failure(&tasks[1], t(0), false, t(1))),
         ];
         replan(&tasks, &mut slots, t(30));
         let at = |i: usize| slots[i].as_ref().map(|s: &Slot| (s.at, s.retry));

@@ -37,7 +37,8 @@ pub enum AfterError {
 /// # Errors
 /// The key, `interval` or the time of `after_error` is out of limits, or the backend failed; the work has not run then.
 /// If the backend failed only after it had stored the entry, the next run can be as late as after `interval`.
-/// A backend that fails after the work is only logged: the next run is then after `interval`.
+/// A backend that fails after the work is only logged: the next run is then after `interval`, or at the next call if
+/// the work took longer than that.
 ///
 /// # Example
 /// ```
@@ -97,7 +98,7 @@ where
         },
     };
     if let Err(e) = freed {
-        tracing::warn!(key, error = %e, "the work failed and is not tried again before its next interval");
+        tracing::warn!(key, error = %e, "the work failed and the pause before its next run could not be set");
     }
     Ok(Once::Failed(error))
 }

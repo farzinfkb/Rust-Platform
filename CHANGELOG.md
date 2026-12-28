@@ -21,6 +21,7 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
   scheduler. A source that fails or panics does not stop the others, and one that hangs is stopped after a time limit.
 - `Scheduler::queue` and `Scheduler::priority` for the ticks of a task. `Scheduler::catch_up` makes up for the last tick
   when no process was there to enqueue it.
+- A scheduler no longer skips a tick that becomes due while the one before is still being enqueued.
 
 **New in `kit-db`:** `Batches` repeats a statement in small transactions until nothing is left or its rounds are used up;
 `delete_older_than` deletes the old rows of a table that way.

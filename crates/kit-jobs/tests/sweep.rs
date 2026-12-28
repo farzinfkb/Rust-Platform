@@ -149,7 +149,7 @@ async fn a_source_that_hangs_does_not_stop_the_next_sweep() {
     let quick = Arc::new(AtomicI64::new(0));
     let seen = Arc::clone(&quick);
     let sweep = DueSweep::new()
-        .time_limit(Duration::from_millis(100))
+        .time_limit(Duration::from_secs(1))
         .source("hangs", {
             let first = AtomicI64::new(0);
             move |_| {
@@ -184,6 +184,37 @@ async fn a_source_that_hangs_does_not_stop_the_next_sweep() {
     cancel.cancel();
     running.await.unwrap();
     assert_eq!(quick.load(Ordering::SeqCst), 3);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_source_behind_a_lock_is_stopped_and_goes_on_later() {
+    let db = TestDb::new().await;
+    sqlx::raw_sql("CREATE TABLE due (id bigint); INSERT INTO due VALUES (1), (2)")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let pool = db.pool.clone();
+    let sweep = DueSweep::new()
+        .time_limit(Duration::from_secs(1))
+        .source("due", move |_| {
+            let pool = pool.clone();
+            async move {
+                let mut tx = pool.begin().await?;
+                let taken = sqlx::query("DELETE FROM due").execute(&mut *tx).await?;
+                tx.commit().await?;
+                Ok(taken.rows_affected())
+            }
+        });
+    let mut lock = db.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE due IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    assert_eq!(brief(&sweep.run_once().await), [("due", 0, false, true)]);
+    lock.rollback().await.unwrap();
+    // What was stopped is rolled back: the rows are there for the next sweep.
+    assert_eq!(brief(&sweep.run_once().await), [("due", 2, false, false)]);
     db.drop_db().await;
 }
 
