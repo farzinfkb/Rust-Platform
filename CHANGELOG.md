@@ -20,6 +20,17 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 - `Reader`: sign-in with code and password, a sealed session, search by public name, the joined channels. Nothing sends.
 - `fake::FakeFeed` with the feature `testing`. The contract builds for wasm32.
 
+**New crate `kit-websocket`:**
+
+- `connect` keeps a WebSocket open along the routes of `kit-egress`: it comes back by itself with growing random waits, sends
+  signs of life, and gives up a connection that went silent.
+- After each interruption `SocketEvent::Resync` comes before the first new message. An application that reads too slowly loses
+  the connection and is told, instead of filling the memory.
+- An `Endpoint` is asked before each attempt where to connect and what to send first, such as a fresh token.
+- `fake::FakeSocket` with the feature `testing`. The contract builds for wasm32.
+
+**New in `kit-egress`:** `EgressRequest::http1_only`, for a request that upgrades its connection.
+
 **`mod-auth`: a staff sign-in with a code by e-mail:**
 
 - `POST /auth/staff/code/request` and `POST /auth/staff/code/verify` take the place of the password. TOTP or a passkey

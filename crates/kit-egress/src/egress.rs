@@ -118,12 +118,20 @@ struct Inner {
     routes: Vec<Route>,
     rules: RuleSet,
     breaker_cfg: BreakerConfig,
-    /// Keyed by (route index, connect timeout, public addresses only).
-    clients: Mutex<HashMap<(usize, Duration, bool), Client>>,
+    clients: Mutex<HashMap<ClientKey, Client>>,
     /// Only failing scopes have an entry; a success removes it.
     breakers: Mutex<HashMap<Scope, BreakerState>>,
     /// Name resolution of `public_only` requests on the direct route.
     lookup: Lookup,
+}
+
+/// What a pooled client was built for.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ClientKey {
+    route: usize,
+    connect_timeout: Duration,
+    public_only: bool,
+    http1_only: bool,
 }
 
 /// What one breaker covers: a route index and one [`destination`] behind it, or the whole relay
@@ -258,7 +266,12 @@ impl Egress {
         let policy = self.inner.rules.lookup(&host);
         // The host is also its name as a destination on port 443, which such a client is mostly for.
         let route = self.inner.candidates(policy, &host, Instant::now())[0];
-        self.inner.client(route, policy.connect_timeout, false)
+        self.inner.client(ClientKey {
+            route,
+            connect_timeout: policy.connect_timeout,
+            public_only: false,
+            http1_only: false,
+        })
     }
 
     /// Names of the routes (in order) that `host` would use.
@@ -296,6 +309,7 @@ impl Egress {
             timeout: None,
             retryable: false,
             public_only: false,
+            http1_only: false,
         })
     }
 
@@ -410,28 +424,25 @@ impl Inner {
         breakers.remove(&(route, Some(destination.to_owned())));
     }
 
-    fn client(
-        &self,
-        route: usize,
-        connect_timeout: Duration,
-        public_only: bool,
-    ) -> Result<Client, EgressError> {
-        let key = (route, connect_timeout, public_only);
+    fn client(&self, key: ClientKey) -> Result<Client, EgressError> {
         let mut clients = lock(&self.clients);
         if let Some(c) = clients.get(&key) {
             return Ok(c.clone());
         }
-        let r = &self.routes[route];
+        let r = &self.routes[key.route];
         let build_err = |source: reqwest::Error| EgressError::ClientBuild {
             route: r.name.clone(),
             source: source.without_url(),
         };
         let mut b = Client::builder()
             .use_rustls_tls()
-            .connect_timeout(connect_timeout)
+            .connect_timeout(key.connect_timeout)
             .redirect(redirect::Policy::none());
+        if key.http1_only {
+            b = b.http1_only();
+        }
         match &r.kind {
-            RouteKind::Direct if public_only => {
+            RouteKind::Direct if key.public_only => {
                 b = b
                     .no_proxy()
                     .dns_resolver(Arc::new(PublicResolver(self.lookup)));
@@ -520,6 +531,7 @@ pub struct EgressRequest {
     timeout: Option<Duration>,
     retryable: bool,
     public_only: bool,
+    http1_only: bool,
 }
 
 impl fmt::Debug for EgressRequest {
@@ -579,6 +591,13 @@ impl EgressRequest {
         self
     }
 
+    /// Sends the request with HTTP/1.1, whatever else the server offers. A request that upgrades its
+    /// connection, as a WebSocket does, needs it.
+    pub fn http1_only(mut self) -> Self {
+        self.http1_only = true;
+        self
+    }
+
     /// Sends the request along the host's routes and returns the first response, whatever its
     /// status. Redirects are not followed.
     ///
@@ -613,8 +632,12 @@ impl EgressRequest {
                 latency_ms = field::Empty,
                 outcome = field::Empty,
             );
-            let connect = connect_within(policy.connect_timeout, total);
-            let client = inner.client(route, connect, self.public_only)?;
+            let client = inner.client(ClientKey {
+                route,
+                connect_timeout: connect_within(policy.connect_timeout, total),
+                public_only: self.public_only,
+                http1_only: self.http1_only,
+            })?;
             let mut rb = client
                 .request(self.method.clone(), self.url.clone())
                 .headers(self.headers.clone())
@@ -737,7 +760,15 @@ mod tests {
             );
         }
         // A name that looks public and resolves to a local address fails in the resolver.
-        let client = e.inner.client(0, Duration::from_secs(1), true).unwrap();
+        let client = e
+            .inner
+            .client(ClientKey {
+                route: 0,
+                connect_timeout: Duration::from_secs(1),
+                public_only: true,
+                http1_only: false,
+            })
+            .unwrap();
         assert!(
             client
                 .get(format!("http://localhost:{port}/"))

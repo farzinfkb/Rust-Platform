@@ -38,7 +38,7 @@ flowchart TB
     subgraph kits["Infrastructure kits"]
         direction LR
         api[kit-api] ~~~ db[kit-db] ~~~ http[kit-http] ~~~ jobs[kit-jobs] ~~~ egress[kit-egress]
-        crypto[kit-crypto] ~~~ metrics[kit-metrics] ~~~ money[kit-money] ~~~ decimal[kit-decimal] ~~~ llm[kit-llm] ~~~ tsgen[kit-tsgen] ~~~ telegram[kit-telegram] ~~~ reader[kit-telegram-reader]
+        crypto[kit-crypto] ~~~ metrics[kit-metrics] ~~~ money[kit-money] ~~~ decimal[kit-decimal] ~~~ llm[kit-llm] ~~~ tsgen[kit-tsgen] ~~~ telegram[kit-telegram] ~~~ reader[kit-telegram-reader] ~~~ websocket[kit-websocket]
         tenant[kit-tenant] ~~~ kv[kit-kv] ~~~ files[kit-files] ~~~ av[kit-av] ~~~ realtime[kit-realtime] ~~~ webhookin[kit-webhook-in] ~~~ rules[kit-rules] ~~~ agent[kit-ai-agent] ~~~ idem[kit-idempotency] ~~~ mcp[kit-mcp]
     end
     pg[(PostgreSQL)]
@@ -84,6 +84,7 @@ This one declaration mounts the handler, enforces its access rule, documents it 
 | [`kit-rules`](crates/kit-rules) | Rules that people write: named conditions over facts, the first that matches, words compared as Persian and Arabic writers vary them |
 | [`kit-telegram`](crates/kit-telegram) | Telegram bots: client, webhook, router with stored flows, editable texts, broadcasts |
 | [`kit-telegram-reader`](crates/kit-telegram-reader) | Reads Telegram channels with a user account: posts in order, edits, gaps, and a position to go on from |
+| [`kit-websocket`](crates/kit-websocket) | WebSocket client that connects again by itself and says when messages may be missing |
 | [`kit-tenant`](crates/kit-tenant) | One transaction per tenant under row-level security, with tests that every table is classified |
 | [`kit-tsgen`](crates/kit-tsgen) | OpenAPI or JSON Schema → TypeScript generator (builds for wasm32) |
 | [`kit-webhook-in`](crates/kit-webhook-in) | Webhooks of other services: checked, stored once before the answer, handled by a job that is tried again |
