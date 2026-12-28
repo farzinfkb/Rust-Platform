@@ -261,7 +261,11 @@ impl<S: Clone + Send + Sync + 'static> Api<S> {
     /// [`with_etag`](kit_http::etag::with_etag), is what `if_match` of another tool asks for.
     ///
     /// A call that the [`RateLimiter`](crate::RateLimiter) of the rules refuses keeps its confirm token. Any other error, a
-    /// 429 of the work or of a layer too, may come after a change, and the call needs a new preview.
+    /// 429 of the work or of a layer too, may come after a change, and the call needs a new preview. With an
+    /// [`Idem`] the same call can go on instead, for its token is its key and the change is made once.
+    ///
+    /// A layer or a handler that passes on the refusal of another operation, after a change of its own, has to make a new
+    /// answer of it.
     ///
     /// # Panics
     ///
@@ -568,6 +572,8 @@ impl Target {
         let answer = answer.unwrap_or_else(|never| match never {});
         if answer.extensions().get::<RefusedBeforeWork>().is_some() {
             cx.refused_before_work();
+        } else {
+            cx.work_began();
         }
         read(answer).await
     }

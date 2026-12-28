@@ -141,6 +141,7 @@ struct Change {
     before: Option<Value>,
     target_id: Option<String>,
     refused_before: bool,
+    began: bool,
 }
 
 /// What a tool, a resource or a prompt runs with.
@@ -184,12 +185,20 @@ impl CallCx {
 
     /// Says that the call ends with an error before anything was done, for example because of a limit. The token of its
     /// confirm is good again then. Say it only where that is certain: the same token runs the change once more.
+    /// It does not count after [`work_began`](Self::work_began).
     pub fn refused_before_work(&self) {
         self.change().refused_before = true;
     }
 
+    /// Says that something may be done by now. A host that takes several steps in one call says it at the first of them,
+    /// so that the refusal of a later one does not make the token good again.
+    pub fn work_began(&self) {
+        self.change().began = true;
+    }
+
     pub(crate) fn was_refused_before_work(&self) -> bool {
-        self.change().refused_before
+        let change = self.change();
+        change.refused_before && !change.began
     }
 
     pub(crate) fn put_into(&self, record: &mut CallRecord) {

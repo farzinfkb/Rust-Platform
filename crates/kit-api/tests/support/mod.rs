@@ -240,6 +240,10 @@ impl RateLimiter for Limit {
     }
 }
 
+pub(crate) fn limiter(app: &App) -> Arc<dyn RateLimiter> {
+    Arc::new(Limit(Arc::clone(&app.counted)))
+}
+
 fn principal(permissions: &[&str]) -> Principal {
     Principal {
         user_id: Some(KEY.to_string()),
@@ -271,7 +275,7 @@ impl World {
         };
         let rules = OperationRules::new()
             .idempotency(Idempotency::new(pool))
-            .limiter(Arc::new(Limit(Arc::clone(&app.counted))));
+            .limiter(limiter(&app));
         Self {
             test,
             api: api(&rules),

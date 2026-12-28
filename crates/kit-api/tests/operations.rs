@@ -188,15 +188,6 @@ async fn a_limit_counts_both_ways_in() {
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(world.runs(), 1);
 
-    // A yes that a person gave is good after the wait.
-    let mut args = json!({"path": {"id": world.add("old").await}});
-    let shown = world.call("remove_item", args.clone()).await;
-    args["confirm"] = true.into();
-    args["confirmToken"] = shown["confirmToken"].clone();
-    let refused = world.call("remove_item", args.clone()).await;
-    assert_eq!(refused["error"]["code"], "too_many_requests");
-    world.app.counted.store(0, Ordering::Relaxed);
-    assert_eq!(world.call("remove_item", args).await["name"], "old");
     world.close().await;
 }
 
@@ -611,6 +602,40 @@ async fn the_routes_of_a_table_can_be_tools_as_well() {
     );
     let shown = call("remove_item", json!({"path": {"id": id}})).await;
     assert_eq!(shown["preview"], json!({"removes": "old"}));
+    world.close().await;
+}
+
+#[tokio::test]
+async fn a_yes_is_good_after_the_wait() {
+    let mut world = World::new().await;
+    // It has no key, so nothing but the token stands for the yes.
+    let sweep = OperationBuilder::new("sweepItems", Access::Perm("items.write"))
+        .rate_class("write")
+        .tool(
+            McpBinding::new("sweep_items", "Sweep", "Sweeps.")
+                .writes(WriteHints::default())
+                .confirm(Confirm::Always),
+        )
+        .run(async |app: App, _: OperationCx, _: Args| {
+            app.runs.fetch_add(1, Ordering::Relaxed);
+            Ok::<_, ApiError>("swept")
+        })
+        .preview(async |_: App, _: OperationCx, _: Args| Ok(json!("sweeps")));
+    let limiter = support::limiter(&world.app);
+    let rules = OperationRules::new().limiter(limiter);
+    world.api = Api::new().operations(vec![sweep], &rules);
+
+    let shown = world.call("sweep_items", json!({})).await;
+    let sure = json!({"confirm": true, "confirmToken": shown["confirmToken"]});
+    world.app.counted.store(100, Ordering::Relaxed);
+    let refused = world.call("sweep_items", sure.clone()).await;
+    assert_eq!(refused["error"]["code"], "too_many_requests");
+    world.app.counted.store(0, Ordering::Relaxed);
+    let done = world.call("sweep_items", sure.clone()).await;
+    assert_eq!(done["result"], "swept");
+    // It counts once.
+    assert!(world.call("sweep_items", sure).await["error"].is_object());
+    assert_eq!(world.runs(), 1);
     world.close().await;
 }
 

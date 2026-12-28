@@ -13,7 +13,7 @@ repository.workspace = true
 # Operations: a route and its work declared together, with keys for safe repeats, limits and a record.
 operations = ["dep:async-trait", "dep:kit-db", "dep:kit-idempotency"]
 # Tools for agents out of the operations and the routes, for `kit-mcp`.
-mcp = ["operations", "dep:kit-mcp", "dep:percent-encoding", "dep:tower"]
+mcp = ["operations", "dep:kit-mcp", "dep:tower"]
 # Checks for the tests of an application.
 testing = ["dep:tower"]
 
@@ -30,7 +30,7 @@ async-trait = { version = "0.1", optional = true }
 kit-db = { path = "../kit-db", optional = true }
 kit-idempotency = { path = "../kit-idempotency", optional = true }
 kit-mcp = { path = "../kit-mcp", optional = true }
-percent-encoding = { version = "2.3", optional = true }
+percent-encoding = "2.3"
 tower = { version = "0.5", default-features = false, features = ["util"], optional = true }
 
 [dev-dependencies]

@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use percent_encoding::percent_decode_str;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -326,10 +327,11 @@ pub(crate) fn collect_refs(v: &Value, schemas: &Map<String, Value>, found: &mut 
                 .and_then(Value::as_str)
                 .and_then(|r| r.strip_prefix(COMPONENT_PREFIX))
                 // It can go on to a part of the component.
-                .and_then(|r| r.split('/').next());
+                .and_then(|r| r.split('/').next())
+                .map(|r| percent_decode_str(r).decode_utf8_lossy());
             if let Some(name) = name
-                && found.insert(name.to_owned())
-                && let Some(schema) = schemas.get(name)
+                && found.insert(name.to_string())
+                && let Some(schema) = schemas.get(&*name)
             {
                 collect_refs(schema, schemas, found);
             }

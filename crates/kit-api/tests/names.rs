@@ -594,6 +594,34 @@ fn types_of_requests_and_answers_are_compared() {
 }
 
 #[test]
+fn a_type_with_signs_in_its_name_stays() {
+    #[derive(Serialize, JsonSchema)]
+    #[schemars(rename = "Page<Home>")]
+    struct Page {
+        home: Home,
+    }
+
+    let route = Route::new(
+        Method::Get,
+        "/pages",
+        "pages",
+        Access::Public,
+        get(|| async {}),
+    );
+    let route = route.returns::<Page>(200, || json!({"home": {"street": "a"}}));
+    let external = ExternalDoc {
+        info: info(),
+        security_scheme: "accessKey",
+        tags: Vec::new(),
+        webhooks: serde_json::Map::new(),
+    };
+    let api: Api<()> = Api::new().module(vec![route]);
+    let document = api.openapi_external(&external);
+    let types = document["components"]["schemas"].as_object().unwrap();
+    assert_eq!(types.keys().collect::<Vec<_>>(), ["Home", "Page<Home>"]);
+}
+
+#[test]
 fn every_code_needs_a_word_in_the_documentation() {
     let missing = undocumented_errors(&api(), "- `session_required`: sign in.");
     assert!(missing.contains(&"name_taken"), "{missing:?}");

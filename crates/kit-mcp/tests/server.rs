@@ -113,7 +113,10 @@ impl ToolHost for Shop {
             "language" => Ok(json!({"code": i18n::current().code()})),
             "fail" => Err(ApiError::internal()),
             "remove" if self.busy.load(Ordering::Relaxed) => {
-                if args["id"] == "a" {
+                if args["id"] == "c" {
+                    cx.work_began();
+                }
+                if args["id"] != "b" {
                     cx.refused_before_work();
                 }
                 let status = StatusCode::TOO_MANY_REQUESTS;
@@ -571,16 +574,16 @@ async fn a_limit_of_the_tool_itself_costs_no_token() {
     world.shop.busy.store(false, Ordering::Relaxed);
     assert_eq!(world.call("remove", sure).await["removed"], 1);
 
-    // The same answer from somewhere in the middle of the work says nothing.
-    let shown = world.call("remove", json!({"id": "b"})).await;
-    let sure = json!({"id": "b", "confirm": true, "confirmToken": shown["confirmToken"]});
-    world.shop.busy.store(true, Ordering::Relaxed);
-    assert_eq!(
-        world.call("remove", sure.clone()).await["error"]["code"],
-        "busy"
-    );
-    world.shop.busy.store(false, Ordering::Relaxed);
-    assert!(world.call("remove", sure).await["error"].is_object());
+    // The same answer without a word on it, and after another step of the call.
+    for id in ["b", "c"] {
+        let shown = world.call("remove", json!({"id": id})).await;
+        let sure = json!({"id": id, "confirm": true, "confirmToken": shown["confirmToken"]});
+        world.shop.busy.store(true, Ordering::Relaxed);
+        let refused = world.call("remove", sure.clone()).await;
+        assert_eq!(refused["error"]["code"], "busy");
+        world.shop.busy.store(false, Ordering::Relaxed);
+        assert!(world.call("remove", sure).await["error"].is_object());
+    }
     assert_eq!(world.removed(), 1);
 }
 
