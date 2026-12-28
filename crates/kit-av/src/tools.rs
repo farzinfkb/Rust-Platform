@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -8,7 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::sync::Semaphore;
 
 use crate::{MediaFacts, Profile, SPEECH_BITS_PER_SECOND, parse_probe};
@@ -18,28 +19,56 @@ const CONVERTED_FORMATS: &str = "ogg,mp3,mov,mp4,m4a,matroska,webm,wav,aac,flac"
 /// What `ffprobe` may read: the same and pictures.
 const PROBED_FORMATS: &str =
     "ogg,mp3,mov,mp4,m4a,matroska,webm,wav,aac,flac,gif,png_pipe,jpeg_pipe,webp_pipe";
+/// Pixels of a picture that is decoded for a conversion: a video in 8K has 33 million.
+const CONVERTED_PIXELS: &str = "40000000";
+/// Pixels of a picture that is looked at: the largest photos of phones have 200 million.
+const PROBED_PIXELS: &str = "250000000";
+/// Threads of a decoder, a filter or an encoder. Each one of a decoder can hold a picture of its own.
+const THREADS: &str = "4";
+/// What a program says when it is not the fault of the file. It does not translate them. An "Input/output error" is not
+/// among them: it says that of files that are cut off, too.
+const FAULTS_OF_THE_HOST: [&str; 4] = [
+    "Unknown encoder",
+    "No space left on device",
+    "Cannot allocate memory",
+    "Too many open files",
+];
 /// Most that is kept of the answer of `ffprobe`.
 const MAX_STDOUT: u64 = 200_000;
 /// Most that is kept of the messages of a program.
 const MAX_STDERR: u64 = 2_000;
 
 /// Why a file could not be examined or converted.
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum ToolError {
     /// The program is not installed or cannot be started.
     #[error("the program for audio and video cannot be started")]
     Unavailable(#[source] io::Error),
-    /// The file is of no format that is allowed, broken, or has nothing to convert. Holds the first messages of the program,
-    /// which can quote the file: for a developer, not for the log.
+    /// The file is of no format that is allowed, broken, too large a picture, or has nothing to convert. To try again does not
+    /// help. Holds the first messages of the program, which can quote the file: for a developer, not for the log.
     #[error("the file cannot be read as audio or video")]
     Unreadable(String),
+    /// The program was killed or lacks something on this host: memory, room on the disk, an encoder. The file may be good,
+    /// or one that needs more memory than [`Ffmpeg::max_memory`] allows. Holds the first messages, as above.
+    #[error("the program for audio and video failed")]
+    Failed(String),
     /// The program took too long and was stopped.
     #[error("the program for audio and video took too long")]
     Timeout,
-    /// The temporary directory failed.
-    #[error("a temporary file failed")]
+    /// The file is not there or may not be read, or the temporary directory failed.
+    #[error("a file could not be opened or written")]
     Io(#[from] io::Error),
+}
+
+impl fmt::Debug for ToolError {
+    /// Without the messages of the program.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable(e) | Self::Io(e) => write!(f, "ToolError({self}: {e})"),
+            _ => write!(f, "ToolError({self})"),
+        }
+    }
 }
 
 /// Looks into recordings and pictures and converts them.
@@ -119,14 +148,16 @@ fn output_in(dir: &TempDir, profile: Profile) -> PathBuf {
     dir.path().join("out").with_extension(profile.extension())
 }
 
-/// [`MediaTools`] with the programs `ffmpeg` and `ffprobe`. A clone shares the limit of runs at once.
+/// [`MediaTools`] with the programs `ffmpeg` and `ffprobe`. A clone shares the limits of runs at once.
 #[derive(Debug, Clone)]
 pub struct Ffmpeg {
     ffmpeg: OsString,
     ffprobe: OsString,
     convert_timeout: Duration,
     probe_timeout: Duration,
-    slots: Arc<Semaphore>,
+    max_memory: u64,
+    conversions: Arc<Semaphore>,
+    looks: Arc<Semaphore>,
 }
 
 impl Default for Ffmpeg {
@@ -136,7 +167,8 @@ impl Default for Ffmpeg {
 }
 
 impl Ffmpeg {
-    /// The programs of the `PATH`. A conversion may take a minute and a look 20 seconds, and two run at once.
+    /// The programs of the `PATH`. A conversion may take a minute and a look 20 seconds, each with 1 GiB of memory. Two
+    /// conversions run at once, and two looks beside them.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -144,7 +176,9 @@ impl Ffmpeg {
             ffprobe: "ffprobe".into(),
             convert_timeout: Duration::from_secs(60),
             probe_timeout: Duration::from_secs(20),
-            slots: Arc::new(Semaphore::new(2)),
+            max_memory: 1 << 30,
+            conversions: Arc::new(Semaphore::new(2)),
+            looks: Arc::new(Semaphore::new(2)),
         }
     }
 
@@ -156,7 +190,7 @@ impl Ffmpeg {
         self
     }
 
-    /// Other time limits. Waiting for a turn does not count.
+    /// Other time limits. Waiting for a turn does not count and has no limit.
     #[must_use]
     pub const fn timeouts(mut self, convert: Duration, probe: Duration) -> Self {
         self.convert_timeout = convert;
@@ -164,17 +198,33 @@ impl Ffmpeg {
         self
     }
 
-    /// How many programs run at once, at least one; further calls wait. One conversion of a video can already use every core.
+    /// How many bytes of memory a program may use. One that needs more ends with [`ToolError::Failed`]. On Linux only: on
+    /// other systems nothing but the size of the pictures is limited.
     #[must_use]
-    pub fn at_once(mut self, runs: usize) -> Self {
-        self.slots = Arc::new(Semaphore::new(runs.clamp(1, Semaphore::MAX_PERMITS)));
+    pub const fn max_memory(mut self, bytes: u64) -> Self {
+        self.max_memory = bytes;
         self
     }
 
-    async fn run(&self, command: Command, limit: Duration) -> Result<Vec<u8>, ToolError> {
+    /// How many conversions run at once, at least one, and how many looks beside them; further calls wait. One conversion
+    /// of a video uses about four cores.
+    #[must_use]
+    pub fn at_once(mut self, runs: usize) -> Self {
+        let runs = runs.clamp(1, Semaphore::MAX_PERMITS);
+        self.conversions = Arc::new(Semaphore::new(runs));
+        self.looks = Arc::new(Semaphore::new(runs));
+        self
+    }
+
+    async fn run(
+        &self,
+        command: Command,
+        turns: &Semaphore,
+        limit: Duration,
+    ) -> Result<Vec<u8>, ToolError> {
         // Never closed.
-        let _slot = self.slots.acquire().await.map_err(io::Error::other)?;
-        tokio::time::timeout(limit, finish(command))
+        let _turn = turns.acquire().await.map_err(io::Error::other)?;
+        tokio::time::timeout(limit, finish(command, self.max_memory))
             .await
             // The process is killed as it is dropped.
             .map_err(|_| ToolError::Timeout)?
@@ -184,33 +234,40 @@ impl Ffmpeg {
 #[async_trait]
 impl MediaTools for Ffmpeg {
     async fn probe(&self, path: &Path) -> Result<MediaFacts, ToolError> {
+        let dir = TempDir::new()?;
+        let input = input_in(&dir, path).await?;
         let mut command = Command::new(&self.ffprobe);
         command
             .args(["-v", "error"])
-            .args(only_this_file(PROBED_FORMATS))
+            .args(limits(PROBED_FORMATS, PROBED_PIXELS))
             .args(["-of", "json", "-show_entries"])
             .arg(
-                "stream=codec_type,width,height,duration:stream_disposition=attached_pic:\
-                 stream_side_data=rotation:format=format_name,duration",
+                "stream=codec_type,width,height,sample_aspect_ratio,duration:\
+                 stream_disposition=attached_pic:stream_side_data=rotation:\
+                 format=format_name,duration:format_tags=major_brand",
             )
             .arg("-i")
-            .arg(file_url(path)?);
-        let json = self.run(command, self.probe_timeout).await?;
+            .arg(file_url(&input)?);
+        let json = self.run(command, &self.looks, self.probe_timeout).await?;
         parse_probe(&json).ok_or_else(|| ToolError::Unreadable("no picture and no sound".into()))
     }
 
     async fn convert(&self, path: &Path, profile: Profile) -> Result<Converted, ToolError> {
         let dir = TempDir::new()?;
+        let input = input_in(&dir, path).await?;
         let out = output_in(&dir, profile);
         let mut command = Command::new(&self.ffmpeg);
         command
             .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
-            .args(only_this_file(CONVERTED_FORMATS))
+            .args(["-filter_threads", THREADS])
+            .args(limits(CONVERTED_FORMATS, CONVERTED_PIXELS))
             .arg("-i")
-            .arg(file_url(path)?)
+            .arg(file_url(&input)?)
             .args(profile.args())
+            .args(["-threads", THREADS])
             .arg(file_url(&out)?);
-        self.run(command, self.convert_timeout).await?;
+        self.run(command, &self.conversions, self.convert_timeout)
+            .await?;
         let size = tokio::fs::metadata(&out).await?.len();
         if size == 0 {
             return Err(ToolError::Unreadable("the result is empty".into()));
@@ -219,9 +276,38 @@ impl MediaTools for Ffmpeg {
     }
 }
 
-/// Input options that keep a hostile file from naming others.
-const fn only_this_file(formats: &'static str) -> [&'static str; 4] {
-    ["-protocol_whitelist", "file", "-format_whitelist", formats]
+/// Input options that keep a hostile file from naming others and from filling the memory.
+const fn limits(formats: &'static str, pixels: &'static str) -> [&'static str; 8] {
+    [
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        formats,
+        "-max_pixels",
+        pixels,
+        "-threads",
+        THREADS,
+    ]
+}
+
+/// The file at `path` under a name that tells nothing. `ffmpeg` goes by the extension too: it takes `photo.jpg` for the
+/// first of a series of pictures, which is not allowed, and `%d` in a name for a number.
+async fn input_in(dir: &TempDir, path: &Path) -> io::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    if !tokio::fs::metadata(&path).await?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+    }
+    // Told here, where it is not taken for a broken file.
+    tokio::fs::File::open(&path).await?;
+    #[cfg(unix)]
+    let path = {
+        let link = dir.path().join("in");
+        tokio::fs::symlink(&path, &link).await?;
+        link
+    };
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(path)
 }
 
 /// `path` so that neither a dash nor a colon in it means anything.
@@ -232,7 +318,7 @@ fn file_url(path: &Path) -> io::Result<OsString> {
 }
 
 /// Runs a program to its end and returns what it printed.
-async fn finish(mut command: Command) -> Result<Vec<u8>, ToolError> {
+async fn finish(mut command: Command, max_memory: u64) -> Result<Vec<u8>, ToolError> {
     // The environment of the server holds its secrets.
     let kept = ["PATH", "LD_LIBRARY_PATH", "TMPDIR", "LANG"];
     let kept = kept.map(|name| (name, std::env::var_os(name)));
@@ -245,19 +331,50 @@ async fn finish(mut command: Command) -> Result<Vec<u8>, ToolError> {
         .kill_on_drop(true)
         .spawn()
         .map_err(ToolError::Unavailable)?;
+    limit_memory(&child, max_memory)?;
     let (out, err) = (child.stdout.take(), child.stderr.take());
     let (out, err, status) = tokio::join!(
         start_of(out, MAX_STDOUT),
         start_of(err, MAX_STDERR),
         child.wait()
     );
-    if status?.success() {
-        Ok(out?)
-    } else {
-        Err(ToolError::Unreadable(
-            String::from_utf8_lossy(&err?).trim().to_owned(),
-        ))
+    let status = status?;
+    if status.success() {
+        return Ok(out?);
     }
+    let said = String::from_utf8_lossy(&err?).trim().to_owned();
+    // Without a code it was killed, for instance because the memory of the host was used up.
+    let host = status.code().is_none() || FAULTS_OF_THE_HOST.iter().any(|f| said.contains(f));
+    Err(if host {
+        ToolError::Failed(said)
+    } else {
+        ToolError::Unreadable(said)
+    })
+}
+
+/// Set when the program has just started, before it has read anything of the file.
+#[cfg(target_os = "linux")]
+fn limit_memory(child: &Child, bytes: u64) -> io::Result<()> {
+    use rustix::process::{Pid, Resource, Rlimit, getrlimit, prlimit};
+    let Some(pid) = child.id().and_then(|id| Pid::from_raw(id.try_into().ok()?)) else {
+        return Ok(());
+    };
+    // Nobody may raise the limit that the server has itself.
+    let bytes = getrlimit(Resource::Data)
+        .maximum
+        .map_or(bytes, |own| own.min(bytes));
+    let limit = Rlimit {
+        current: Some(bytes),
+        maximum: Some(bytes),
+    };
+    prlimit(Some(pid), Resource::Data, limit)?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::unnecessary_wraps, reason = "as on Linux")]
+fn limit_memory(_: &Child, _: u64) -> io::Result<()> {
+    Ok(())
 }
 
 /// The first `max` bytes of a pipe. The rest is read too, or the program would wait for ever to write it.

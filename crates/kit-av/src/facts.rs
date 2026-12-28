@@ -1,27 +1,22 @@
 use serde::Deserialize;
 
 /// What is known about a file without decoding it. What the file does not tell is `None`.
+///
+/// The double of a test starts with `MediaFacts::default()` and sets what it needs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MediaFacts {
-    /// Width of the picture in pixels as it is shown, so after the rotation that phones note in their videos.
+    /// There is something to hear.
+    pub has_audio: bool,
+    /// There is a moving picture. Not for a photo, nor for the cover of a song.
+    pub has_video: bool,
+    /// Width of the picture in square pixels as it is shown, so after the rotation that phones note in their videos. The
+    /// rotation that a camera notes in a photo (EXIF) is not applied.
     pub width: Option<u32>,
     /// Its height.
     pub height: Option<u32>,
     /// Length of a recording in milliseconds.
     pub duration_ms: Option<u64>,
-}
-
-impl MediaFacts {
-    /// Facts for the double of a test.
-    #[must_use]
-    pub const fn new(width: Option<u32>, height: Option<u32>, duration_ms: Option<u64>) -> Self {
-        Self {
-            width,
-            height,
-            duration_ms,
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -37,6 +32,7 @@ struct Stream {
     codec_type: Option<String>,
     width: Option<i64>,
     height: Option<i64>,
+    sample_aspect_ratio: Option<String>,
     duration: Option<String>,
     #[serde(default)]
     disposition: Disposition,
@@ -59,12 +55,30 @@ struct SideData {
 struct Format {
     format_name: Option<String>,
     duration: Option<String>,
+    #[serde(default)]
+    tags: Tags,
 }
 
-/// Reads the JSON of `ffprobe`. `None` if it is not that, or if the file has neither a picture nor sound.
+#[derive(Default, Deserialize)]
+struct Tags {
+    major_brand: Option<String>,
+}
+
+/// Photos in the container of a video (HEIC, AVIF). Many consist of tiles, and older versions of `ffprobe` give the size of
+/// one tile for that of the photo.
+const PHOTO_BRANDS: [&str; 8] = [
+    "heic", "heix", "heim", "heis", "mif1", "mif2", "miaf", "avif",
+];
+
+/// Reads the JSON of `ffprobe`. `None` if it is not that, if the file has neither a picture nor sound, or if it is a photo in
+/// the container of a video (HEIC, AVIF), whose size it does not tell reliably.
 #[must_use]
 pub fn parse_probe(json: &[u8]) -> Option<MediaFacts> {
     let probe: Probe = serde_json::from_slice(json).ok()?;
+    let brand = probe.format.tags.major_brand.as_deref();
+    if brand.is_some_and(|b| PHOTO_BRANDS.contains(&b)) {
+        return None;
+    }
     let of_kind = |kind: &'static str| {
         probe.streams.iter().find(move |s| {
             // The cover of a song is not its picture.
@@ -75,7 +89,9 @@ pub fn parse_probe(json: &[u8]) -> Option<MediaFacts> {
     let main = picture.or(sound)?;
 
     let side = |n: Option<i64>| n.and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
-    let (mut width, mut height) = (side(main.width), side(main.height));
+    let stretch = main.sample_aspect_ratio.as_deref().and_then(ratio);
+    let shown = main.width.map(|w| stretched(w, stretch));
+    let (mut width, mut height) = (side(shown), side(main.height));
     let rotation = main.side_data_list.iter().find_map(|s| s.rotation);
     if rotation.is_some_and(|r| (r.abs() % 180.0 - 90.0).abs() < 45.0) {
         std::mem::swap(&mut width, &mut height);
@@ -91,10 +107,31 @@ pub fn parse_probe(json: &[u8]) -> Option<MediaFacts> {
         .filter(|_| !still)
         .find_map(|d| milliseconds(d.as_deref()?));
     Some(MediaFacts {
+        has_audio: sound.is_some(),
+        has_video: picture.is_some() && !still,
         width,
         height,
         duration_ms,
     })
+}
+
+/// `4:3` as two numbers. `0:1` stands for unknown.
+fn ratio(text: &str) -> Option<(i64, i64)> {
+    let (wide, high) = text.split_once(':')?;
+    let (wide, high) = (wide.parse().ok()?, high.parse().ok()?);
+    (wide > 0 && high > 0).then_some((wide, high))
+}
+
+/// The width in square pixels.
+fn stretched(width: i64, ratio: Option<(i64, i64)>) -> i64 {
+    let Some((wide, high)) = ratio else {
+        return width;
+    };
+    // To the nearest, as players do. A number beyond all reason is no width at all.
+    width
+        .checked_mul(wide)
+        .and_then(|w| w.checked_add(high / 2))
+        .map_or(0, |w| w / high)
 }
 
 fn milliseconds(seconds: &str) -> Option<u64> {
@@ -143,6 +180,49 @@ mod tests {
                 Some((Some(sides.0), Some(sides.1), None)),
                 "{rotation}"
             );
+        }
+    }
+
+    #[test]
+    fn pixels_that_are_not_square() {
+        for (ratio, width) in [
+            ("4:3", Some(1920)),
+            ("1:1", Some(1440)),
+            ("0:1", Some(1440)),
+            ("N/A", Some(1440)),
+            ("3:0", Some(1440)),
+            ("1:9000", None),
+            ("9223372036854775807:1", None),
+        ] {
+            let video = format!(
+                r#"{{"streams":[{{"codec_type":"video","width":1440,"height":1080,
+                    "sample_aspect_ratio":"{ratio}"}}]}}"#
+            );
+            assert_eq!(facts(&video), Some((width, Some(1080), None)), "{ratio}");
+        }
+    }
+
+    #[test]
+    fn what_can_be_heard_and_seen() {
+        let kinds = |json: &str| parse_probe(json.as_bytes()).map(|f| (f.has_audio, f.has_video));
+        let sound = r#"{"codec_type":"audio"}"#;
+        let picture = r#"{"codec_type":"video"}"#;
+        let cover = r#"{"codec_type":"video","disposition":{"attached_pic":1}}"#;
+        for (streams, format, expected) in [
+            (format!("{picture},{sound}"), "mov,mp4", (true, true)),
+            (picture.to_owned(), "mov,mp4", (false, true)),
+            (format!("{cover},{sound}"), "mp3", (true, false)),
+            (picture.to_owned(), "jpeg_pipe", (false, false)),
+        ] {
+            let json =
+                format!(r#"{{"streams":[{streams}],"format":{{"format_name":"{format}"}}}}"#);
+            assert_eq!(kinds(&json), Some(expected), "{json}");
+        }
+        for (brand, known) in [("heic", false), ("avif", false), ("isom", true)] {
+            let json = format!(
+                r#"{{"streams":[{picture}],"format":{{"tags":{{"major_brand":"{brand}"}}}}}}"#
+            );
+            assert_eq!(kinds(&json).is_some(), known, "{brand}");
         }
     }
 

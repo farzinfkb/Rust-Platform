@@ -37,9 +37,11 @@ failure.
 
 **New crate `kit-av`:** audio and video that people send, with the programs `ffmpeg` and `ffprobe` of the host.
 
-- `probe` tells the size of a picture and the length of a recording. `convert` makes voice messages, round video messages
+- `probe` tells what there is to hear and to see, the size of a picture and the length of a recording. `convert` makes voice messages, round video messages
   and speech for a model, without the metadata of the original.
-- A file cannot make the programs open another one. Every run has a time limit, and only a few run at once.
+- A file cannot make the programs open another one. Every run has a limit of time, of pixels and, on Linux, of memory, and
+  only a few run at once.
+- An error tells whether the file is bad (`Unreadable`) or the host lacks something (`Failed`), which a job tries again.
 - Its tests need `ffmpeg`.
 
 **New in `mod-media`:** files that the server receives itself, beside the presigned uploads, which are unchanged.

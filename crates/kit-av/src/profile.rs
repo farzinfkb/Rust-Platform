@@ -9,7 +9,8 @@ pub enum Profile {
     VoiceOgg,
     /// A voice message for Instagram: AAC in M4A, mono.
     VoiceM4a,
-    /// A round video message: H.264 in MP4, the middle square with 384 pixels a side, at most a minute.
+    /// A round video message: H.264 in MP4, the middle square with 384 pixels a side, at most a minute, with sound if there
+    /// is any. A file without a moving picture is refused.
     VideoNote,
     /// Speech for a model that listens: a small MP3.
     Speech {
@@ -49,23 +50,26 @@ impl Profile {
     pub(crate) fn args(self) -> Vec<String> {
         let own = match self {
             Self::VoiceOgg => {
-                "-vn -ac 1 -ar 48000 -c:a libopus -b:a 32k -application voip -f ogg".to_owned()
+                "-map 0:a:0 -ac 1 -ar 48000 -c:a libopus -b:a 32k -application voip -f ogg"
+                    .to_owned()
             }
             Self::VoiceM4a => {
-                "-vn -ac 1 -ar 44100 -c:a aac -b:a 64k -movflags +faststart -f ipod".to_owned()
+                "-map 0:a:0 -ac 1 -ar 44100 -c:a aac -b:a 64k -movflags +faststart -f ipod"
+                    .to_owned()
             }
-            Self::VideoNote => "-t 60 \
-                 -vf crop='min(iw,ih)':'min(iw,ih)',scale=384:384,setsar=1 \
+            // The capital V leaves out covers. The square is one on the screen, also where the pixels are not.
+            Self::VideoNote => "-map 0:V:0 -map 0:a:0? -t 60 \
+                 -vf crop='min(iw,ih/sar)':'min(iw*sar,ih)',scale=384:384,setsar=1 \
                  -c:v libx264 -preset veryfast -crf 28 -pix_fmt yuv420p \
                  -c:a aac -b:a 64k -ac 1 -movflags +faststart -f mp4"
                 .to_owned(),
             Self::Speech { max_seconds } => format!(
-                "-vn -t {} -ac 1 -ar 16000 -c:a libmp3lame -b:a {SPEECH_BITS_PER_SECOND} \
+                "-map 0:a:0 -t {} -ac 1 -ar 16000 -c:a libmp3lame -b:a {SPEECH_BITS_PER_SECOND} \
                  -write_xing 0 -id3v2_version 0 -f mp3",
                 max_seconds.saturating_add(1)
             ),
         };
-        "-sn -dn -map_metadata -1 -map_chapters -1"
+        "-map_metadata -1 -map_chapters -1"
             .split_ascii_whitespace()
             .chain(own.split_ascii_whitespace())
             .map(str::to_owned)
@@ -79,25 +83,25 @@ mod tests {
 
     #[test]
     fn the_arguments_are_those_the_channels_need() {
-        let common = "-sn -dn -map_metadata -1 -map_chapters -1 ";
+        let common = "-map_metadata -1 -map_chapters -1 ";
         for (profile, own) in [
             (
                 Profile::VoiceOgg,
-                "-vn -ac 1 -ar 48000 -c:a libopus -b:a 32k -application voip -f ogg",
+                "-map 0:a:0 -ac 1 -ar 48000 -c:a libopus -b:a 32k -application voip -f ogg",
             ),
             (
                 Profile::VoiceM4a,
-                "-vn -ac 1 -ar 44100 -c:a aac -b:a 64k -movflags +faststart -f ipod",
+                "-map 0:a:0 -ac 1 -ar 44100 -c:a aac -b:a 64k -movflags +faststart -f ipod",
             ),
             (
                 Profile::VideoNote,
-                "-t 60 -vf crop='min(iw,ih)':'min(iw,ih)',scale=384:384,setsar=1 -c:v libx264 \
-                 -preset veryfast -crf 28 -pix_fmt yuv420p -c:a aac -b:a 64k -ac 1 \
+                "-map 0:V:0 -map 0:a:0? -t 60 -vf crop='min(iw,ih/sar)':'min(iw*sar,ih)',\
+                 scale=384:384,setsar=1 -c:v libx264 -preset veryfast -crf 28 -pix_fmt yuv420p -c:a aac -b:a 64k -ac 1 \
                  -movflags +faststart -f mp4",
             ),
             (
                 Profile::Speech { max_seconds: 90 },
-                "-vn -t 91 -ac 1 -ar 16000 -c:a libmp3lame -b:a 32000 -write_xing 0 \
+                "-map 0:a:0 -t 91 -ac 1 -ar 16000 -c:a libmp3lame -b:a 32000 -write_xing 0 \
                  -id3v2_version 0 -f mp3",
             ),
         ] {

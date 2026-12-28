@@ -462,3 +462,7 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   and the host updates it with its system.
 - What a channel accepts is a named profile and not a list of arguments from the caller, so nothing from outside gets into a
   command line.
+- Photos in HEIC and AVIF are refused. The versions of `ffprobe` in use give the size of one tile for that of the photo, and
+  no size is better than a wrong one.
+- The memory of the programs is limited from outside with `prlimit`, as `ffmpeg` does not count what the libraries it uses
+  take. The limit of pixels comes first and gives the clearer error.

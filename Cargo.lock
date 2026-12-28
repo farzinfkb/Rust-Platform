@@ -2237,6 +2237,7 @@ name = "kit-av"
 version = "0.8.0"
 dependencies = [
  "async-trait",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

@@ -7,7 +7,7 @@
 //!
 //! The files come from strangers, so `ffmpeg` may open nothing but the file it is given, in one of a few formats: a playlist
 //! that names other files or addresses is refused. No shell is involved, the programs get none of the server's
-//! environment, every run has a time limit, and only a few run at once. Decoders have had bugs all the same. A host that
+//! environment, every run has a limit of time, of pixels and, on Linux, of memory, and only a few run at once. Decoders have had bugs all the same. A host that
 //! wants more puts the process that calls this crate in a container with limits of its own.
 //!
 //! The programs are not part of the crate. Where they are missing, calls end with [`ToolError::Unavailable`], and an app can
@@ -20,7 +20,7 @@
 //! # async fn send() -> Result<(), ToolError> {
 //! let tools = Ffmpeg::new();
 //! let facts = tools.probe(Path::new("/srv/files/recording")).await?;
-//! println!("{:?} ms", facts.duration_ms);
+//! assert!(facts.has_audio, "nothing to hear");
 //! let voice = tools.convert(Path::new("/srv/files/recording"), Profile::VoiceOgg).await?;
 //! let bytes = voice.bytes().await?;
 //! # Ok(())
