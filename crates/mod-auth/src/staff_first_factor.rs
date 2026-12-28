@@ -24,12 +24,12 @@ use crate::{
     staff,
 };
 
-/// Counts the sign-ins the host opened for `user`.
+/// Counts the sign-ins opened for `user` without a password: by the host, and with a code by e-mail.
 pub(crate) fn open_key(user: Uuid) -> String {
     format!("staff-open:{user}")
 }
 
-/// Sign-ins the host may open for one account in [`OPEN_WINDOW`]. Each writes an audit row that cannot be
+/// Such sign-ins of one account in [`OPEN_WINDOW`]. Each writes an audit row that cannot be
 /// deleted, so somebody who holds only the first factor must not be able to write them without end.
 pub(crate) const OPEN_LIMIT: u32 = 30;
 pub(crate) const OPEN_WINDOW: std::time::Duration = std::time::Duration::from_secs(3600);
@@ -37,7 +37,8 @@ pub(crate) const OPEN_WINDOW: std::time::Duration = std::time::Duration::from_se
 /// Opens the sign-in of `staff` as the password step does, after the host has checked another first
 /// factor. The answer is for `POST /auth/staff/totp` or the passkey routes, which finish it.
 ///
-/// `method` names that factor in the audit log (`staff.first_factor`): a constant such as `"telegram"`.
+/// `method` names that factor in the audit log (`staff.first_factor`): a constant such as `"telegram"`. `"email_code"` is
+/// the name of the code that this module sends itself.
 ///
 /// The host answers for the first factor: the link between it and the account, that the proof is fresh and
 /// used once, and that the challenge reaches only the browser that asked to sign in. Call this in the

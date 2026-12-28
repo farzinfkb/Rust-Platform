@@ -13,7 +13,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
 };
 use chrono::{DateTime, Utc};
-use kit_db::Uuid;
+use kit_db::{Uuid, sqlx::PgConnection};
 use kit_http::{ApiError, JsonBody};
 use serde_json::{Value, json};
 
@@ -118,6 +118,19 @@ where
         user: None,
         network: &network,
     };
+    // One code for each network that asks. A code is good for longer than one of a customer, and with many open at once
+    // the wrong guesses of a single stranger would use up the limit for everybody.
+    kit_db::sqlx::query(
+        "DELETE FROM auth.otp_challenges
+          WHERE kind = $1 AND value = $2 AND purpose = $3 AND network = $4",
+    )
+    .bind(id.kind())
+    .bind(id.value())
+    .bind(otp::STAFF_LOGIN)
+    .bind(&network)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
     otp::store(&mut tx, &id, code).await?;
     let known: bool = kit_db::sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM auth.staff_credentials c JOIN auth.users u ON u.id = c.user_id
@@ -148,8 +161,8 @@ where
 /// handler of [`STAFF_CODE_REQUESTED`] with the `request_id` of its payload.
 ///
 /// A retry makes a new code for the same request, so a handler that died after its mail sends a second one, and the
-/// code of that one works. Nothing is sent, and the answer is `Ok`, for a request that is unknown, used, or older than
-/// 10 minutes, for one from before the sessions of the account were ended, and for an account that is not active staff
+/// code of that one works. Nothing is sent, and the answer is `Ok`, for a request that is unknown, used, older than
+/// 10 minutes, or followed by another one from the same network, for one from before the sessions of the account were ended, and for an account that is not active staff
 /// any more.
 ///
 /// # Errors
@@ -219,6 +232,20 @@ fn one_refusal(e: ApiError) -> ApiError {
     } else {
         e
     }
+}
+
+/// Ends the codes sent to `email`, and the requests for one that still wait in the queue.
+pub(crate) async fn end_codes(conn: &mut PgConnection, email: &str) -> Result<(), ApiError> {
+    kit_db::sqlx::query(
+        "UPDATE auth.otp_challenges SET consumed_at = now()
+          WHERE kind = 'email' AND value = $1 AND purpose = $2 AND consumed_at IS NULL",
+    )
+    .bind(email)
+    .bind(otp::STAFF_LOGIN)
+    .execute(conn)
+    .await
+    .map(|_| ())
+    .map_err(db_err)
 }
 
 pub(crate) fn requested_example() -> Value {

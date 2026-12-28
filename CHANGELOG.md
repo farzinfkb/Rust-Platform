@@ -19,7 +19,8 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
   finishes the sign-in as always. Off until the host calls `with_staff_email_code`.
 - The host handles the event `auth.staff_code_requested` with `send_staff_code`, which hands the code to its
   `StaffCodeMailer`. The code is in the mail only, never in the queue.
-- Migration 37. Update all instances before turning it on.
+- Migration 37 replaces a check on `auth.otp_challenges`, which locks that table for a moment. Update all instances before
+  turning it on.
 
 ## v0.10.0 — 2026-12-28
 

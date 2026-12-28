@@ -60,6 +60,8 @@ pub(crate) async fn change(
     .await
     .map_err(taken_or)?;
     let revoked = end_sessions(auth, conn, user).await?;
+    // That ends the codes to the new address only.
+    crate::staff_code::end_codes(conn, old).await?;
     staff::clear_email_throttle(auth, conn, old)
         .await
         .map_err(db_err)?;

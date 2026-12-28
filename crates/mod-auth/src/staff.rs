@@ -261,7 +261,7 @@ pub(crate) async fn unlock(
 }
 
 /// The staff accounts among `staff` (id, e-mail) that a limit over all networks refuses now: too
-/// many failed second factors, too many wrong passwords, or too many sign-ins opened by the host.
+/// many failed second factors, too many wrong passwords, or too many sign-ins opened by a code or the host.
 pub(crate) async fn refused(
     auth: &Auth,
     staff: &[(Uuid, &str)],
@@ -304,7 +304,7 @@ pub(crate) struct PendingSignIn {
     pub sealed: Vec<u8>,
     pub last_step: i64,
     challenge_hash: Vec<u8>,
-    /// How the host checked the first factor; `None` after a password.
+    /// How the host checked the first factor; `None` after a password or a code by e-mail.
     method: Option<String>,
 }
 

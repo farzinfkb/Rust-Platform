@@ -289,7 +289,7 @@ pub(crate) async fn limit_checks(auth: &Auth, headers: &HeaderMap) -> Result<(),
 
 /// Checks `code` against the open challenges of `id` issued for `purpose` to `user`, and consumes
 /// them all. Answers 422 `otp_invalid` for a wrong code and 422 `otp_expired` when none is open
-/// (never asked, used, expired, or too many attempts). Returns the transaction with the challenges
+/// (never asked, used, expired, or too many attempts); what `staff_code` makes of the two is one answer. Returns the transaction with the challenges
 /// consumed; dropping it without commit leaves them open.
 ///
 /// A wrong code counts (committed) on every open challenge, so several valid codes do not give more
@@ -318,10 +318,12 @@ pub(crate) async fn consume(
         let from_here = format!("otp-guess-net:{sub}:{network}");
         (format!("otp-guess:{sub}"), Some(from_here))
     };
-    let open: Vec<(Uuid, Vec<u8>)> = kit_db::sqlx::query_as(
-        "SELECT id, code_hash FROM auth.otp_challenges
+    // A used code for staff still takes guesses, and matches none. Otherwise the limits would show when the owner of the
+    // address has signed in, and so that there is an account.
+    let open: Vec<(Uuid, Vec<u8>, bool)> = kit_db::sqlx::query_as(
+        "SELECT id, code_hash, consumed_at IS NOT NULL FROM auth.otp_challenges
          WHERE kind = $1 AND value = $2 AND purpose = $3 AND user_id IS NOT DISTINCT FROM $4
-           AND consumed_at IS NULL AND expires_at > now()
+           AND (consumed_at IS NULL OR $8) AND expires_at > now()
            AND CASE WHEN network = $7 THEN attempts ELSE other_attempts END < $5
          ORDER BY created_at DESC, id DESC LIMIT $6 FOR UPDATE",
     )
@@ -332,6 +334,7 @@ pub(crate) async fn consume(
     .bind(auth.config().otp.max_attempts)
     .bind(MAX_OPEN)
     .bind(&network)
+    .bind(purpose == STAFF_LOGIN)
     .fetch_all(&mut *tx)
     .await
     .map_err(session::db_err)?;
@@ -352,10 +355,10 @@ pub(crate) async fn consume(
     }
     let code = normalize_digits(code);
     // Every hash is compared, so the time does not tell which code was close.
-    let hit = open.iter().fold(false, |hit, (challenge, hash)| {
-        hit | crypto::ct_eq(&code_hash(auth, *challenge, &code), hash)
+    let hit = open.iter().fold(false, |hit, (challenge, hash, used)| {
+        hit | (crypto::ct_eq(&code_hash(auth, *challenge, &code), hash) & !used)
     });
-    let ids: Vec<Uuid> = open.into_iter().map(|(challenge, _)| challenge).collect();
+    let ids: Vec<Uuid> = open.into_iter().map(|(challenge, ..)| challenge).collect();
     if !hit {
         kit_db::sqlx::query(
             "UPDATE auth.otp_challenges

@@ -705,7 +705,7 @@ where
             .errors(TOTP_ERRORS),
         Route::new(Method::Post, "/api/v1/auth/staff/code/request", "requestStaffCode", Access::Public, post(staff_code::request::<S>))
             .doc("auth", "Send a sign-in code to the e-mail of a staff account; an unknown address gets the answer of a known one")
-            .describe("The mail goes to an active staff account only, and its code works once, for 10 minutes. The limits are those of the other one-time codes to the address.")
+            .describe("The mail goes to an active staff account only, and its code works once, for 10 minutes. A new code ends the one asked for before from the same network. The limits are those of the other one-time codes to the address.")
             .body::<StaffCodeRequest>()
             .returns::<OtpRequested>(200, staff_code::requested_example)
             .errors(STAFF_CODE_ERRORS)

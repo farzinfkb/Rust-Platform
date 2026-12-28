@@ -806,6 +806,9 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - Every address gets a stored request, also one without an account. So wrong codes are counted and answered in the same
   way for both, and what is wrong with a code is never said.
 - A request counts towards the limits of all one-time codes to the address: they protect the mailbox, whatever the code is for.
-- Strangers can use up the limit on wrong codes for a day, as they can for customers. Staff then use their password, or
-  a network they signed in from before.
+- A used code still counts wrong guesses until it expires. So the limits do not show when somebody has signed in.
+- One code is open for each network that asks, because a code is good for 10 minutes. A single network then never uses up
+  the limit on wrong codes for all. Several can, for a day, as they can for customers. Staff then use their password, or a
+  network they signed in from before.
+- Sign-ins by code and those the host opens share the limit of 30 an hour: each writes to the audit log.
 - Whatever ends the sessions of the account ends its open codes too.

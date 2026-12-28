@@ -4964,52 +4964,124 @@ async fn staff_sign_in_with_a_code_by_mail_and_the_second_factor() {
     assert_eq!(method, None);
 }
 
+/// What a stranger sees who asks for codes and guesses until the limit of the network, with what happens in between.
+async fn strangers_view(
+    e: &Env,
+    net: u8,
+    email: &str,
+    between: impl AsyncFn(&Env),
+) -> Vec<(StatusCode, Value, Value)> {
+    let mut c = Client {
+        ip: Some(format!("203.0.{net}.7")),
+        ..Client::default()
+    };
+    c.call(&e.app, "GET", "/api/v1/public/config", None).await;
+    let mut got = Vec::new();
+    for round in 0..3 {
+        for _ in 0..2 {
+            let (st, v) = ask_code(e, &mut c, email).await;
+            got.push((st, v["error"]["code"].clone(), v["length"].clone()));
+        }
+        // The next code without waiting a minute for it.
+        kit_db::sqlx::query("DELETE FROM auth.rate_limits WHERE key LIKE 'otp-cool:%'")
+            .execute(e.auth.db().pool())
+            .await
+            .expect("cooldown");
+        for guess in 0..4 {
+            if (round, guess) == (1, 1) {
+                between(e).await;
+            }
+            let (st, v) = give_code(e, &mut c, email, "000000").await;
+            got.push((st, v["error"]["code"].clone(), Value::Null));
+        }
+    }
+    got
+}
+
 #[tokio::test]
 async fn a_code_for_staff_tells_nobody_which_accounts_exist() {
     let e = env().await;
     let (_, staff) = staff_client(&e).await;
-    let mut all = Vec::new();
-    for (n, email, blocked) in [
-        (1, BOSS, false),
-        (2, "nobody@example.com", false),
-        (3, BOSS, true),
-    ] {
-        if blocked {
-            kit_db::sqlx::query("UPDATE auth.users SET status = 'blocked' WHERE id = $1")
-                .bind(staff.user_id)
-                .execute(e.auth.db().pool())
-                .await
-                .expect("block");
-            assert_eq!(mailed_code(&e).await, None);
-        }
-        kit_db::sqlx::query("DELETE FROM auth.rate_limits")
+    let pool = e.auth.db().pool();
+    let quiet = async |_: &Env| {};
+    let nobody = strangers_view(&e, 1, "nobody@example.com", quiet).await;
+    assert_eq!(queued(&e, mod_auth::STAFF_CODE_REQUESTED).await.len(), 0);
+    assert_eq!(nobody[0].0, StatusCode::OK);
+    assert_eq!(nobody[1].0, StatusCode::TOO_MANY_REQUESTS);
+    // Ten guesses from one network, and then no more.
+    assert_eq!(nobody[15].0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(nobody[16].0, StatusCode::TOO_MANY_REQUESTS);
+
+    assert_eq!(strangers_view(&e, 2, BOSS, quiet).await, nobody);
+    clear_limits(&e).await;
+    // The owner ends all codes in the middle of it, as a sign-in does.
+    let recovered = async |e: &Env| {
+        mod_auth::set_staff_password(&e.auth, BOSS, "correct horse battery")
+            .await
+            .expect("password");
+    };
+    assert_eq!(strangers_view(&e, 3, BOSS, recovered).await, nobody);
+    clear_limits(&e).await;
+    kit_db::sqlx::query("UPDATE auth.users SET status = 'blocked' WHERE id = $1")
+        .bind(staff.user_id)
+        .execute(pool)
+        .await
+        .expect("block");
+    let before = queued(&e, mod_auth::STAFF_CODE_REQUESTED).await.len();
+    assert_eq!(strangers_view(&e, 4, BOSS, quiet).await, nobody);
+    let after = queued(&e, mod_auth::STAFF_CODE_REQUESTED).await.len();
+    assert_eq!(after, before);
+    assert_eq!(mailed_code(&e).await, None);
+}
+
+#[tokio::test]
+async fn one_network_does_not_use_up_the_guesses_of_all() {
+    let e = env().await;
+    let _ = staff_client(&e).await;
+    let mut c = Client {
+        ip: Some("203.0.113.7".into()),
+        ..Client::default()
+    };
+    c.call(&e.app, "GET", "/api/v1/public/config", None).await;
+    for _ in 0..5 {
+        assert_eq!(ask_code(&e, &mut c, BOSS).await.0, StatusCode::OK);
+        kit_db::sqlx::query("DELETE FROM auth.rate_limits WHERE key LIKE 'otp-%'")
             .execute(e.auth.db().pool())
             .await
             .expect("limits");
-        let mut c = Client {
-            ip: Some(format!("203.0.{n}.7")),
-            ..Client::default()
-        };
-        c.call(&e.app, "GET", "/api/v1/public/config", None).await;
-        let mut got = Vec::new();
-        for _ in 0..2 {
-            let (st, v) = ask_code(&e, &mut c, email).await;
-            got.push((st, v["error"]["code"].clone(), v["length"].clone()));
-        }
-        // Past the attempts of the code and past the limit of the network.
-        for _ in 0..12 {
-            let (st, v) = give_code(&e, &mut c, email, "000000").await;
-            got.push((st, v["error"]["code"].clone(), Value::Null));
-        }
-        all.push(got);
-        // Only the active account has a request in the queue.
-        assert_eq!(queued(&e, mod_auth::STAFF_CODE_REQUESTED).await.len(), 1);
     }
-    assert_eq!(all[0], all[1]);
-    assert_eq!(all[0][0].0, StatusCode::OK);
-    assert_eq!(all[0][1].0, StatusCode::TOO_MANY_REQUESTS);
-    // The earlier codes of the blocked account count too, so its limit is only reached sooner.
-    assert_eq!(all[0][..3], all[2][..3]);
+    let stored: i64 = kit_db::sqlx::query_scalar(
+        "SELECT count(*) FROM auth.otp_challenges WHERE purpose = 'staff_login'",
+    )
+    .fetch_one(e.auth.db().pool())
+    .await
+    .expect("codes");
+    assert_eq!(stored, 1);
+    // Of the requests before the last one no mail goes out.
+    let events = queued(&e, mod_auth::STAFF_CODE_REQUESTED).await;
+    assert_eq!(events.len(), 5);
+    let id = |v: &Value| v["request_id"].as_str().expect("id").parse().expect("uuid");
+    let mut sent = 0;
+    for event in &events {
+        mod_auth::send_staff_code(&e.auth, id(event))
+            .await
+            .expect("send");
+        sent = e.codes.sent.lock().expect("sent").len();
+    }
+    assert_eq!(sent, 1);
+}
+
+#[tokio::test]
+async fn an_address_that_is_none_gets_no_code() {
+    let e = env().await;
+    let (mut c, _) = staff_client(&e).await;
+    for answer in [
+        ask_code(&e, &mut c, "boss").await,
+        give_code(&e, &mut c, "boss", "123456").await,
+    ] {
+        assert_eq!(answer.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(answer.1["error"]["code"], "validation_failed");
+    }
 }
 
 #[tokio::test]
@@ -5058,6 +5130,13 @@ async fn a_code_for_staff_dies_with_wrong_tries_with_time_and_with_a_recovery() 
     for email in [BOSS, "new@example.com"] {
         assert_code_refused(give_code(&e, &mut other, email, &code).await);
     }
+    let open: i64 = kit_db::sqlx::query_scalar(
+        "SELECT count(*) FROM auth.otp_challenges WHERE purpose = 'staff_login' AND consumed_at IS NULL",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("codes");
+    assert_eq!(open, 0, "also those to the old address");
 }
 
 #[tokio::test]
