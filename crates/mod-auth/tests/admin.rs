@@ -3637,6 +3637,23 @@ async fn without_a_mailer_a_forgotten_password_is_off() {
 }
 
 #[tokio::test]
+async fn without_a_mailer_codes_for_staff_are_off() {
+    let e = &env().await;
+    for (path, body) in [
+        ("request", json!({"email": "boss@example.com"})),
+        (
+            "verify",
+            json!({"email": "boss@example.com", "code": "123456"}),
+        ),
+    ] {
+        let path = format!("/api/v1/auth/staff/code/{path}");
+        let (st, v, _) = e.call("POST", &path, Some(body), None).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(v["error"]["code"], "staff_code_unavailable");
+    }
+}
+
+#[tokio::test]
 async fn the_staff_list_shows_a_refused_sign_in_and_enable_lifts_it() {
     let e = &env().await;
     let (_, t) = owner(e, "boss@example.com").await;

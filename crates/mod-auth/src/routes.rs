@@ -111,6 +111,36 @@ const PASSWORD_RESET_OFF: ErrorSpec = ErrorSpec {
     status: 503,
     code: "password_reset_unavailable",
 };
+const STAFF_CODE_OFF: ErrorSpec = ErrorSpec {
+    status: 503,
+    code: "staff_code_unavailable",
+};
+const STAFF_CODE_ERRORS: &[ErrorSpec] = &[
+    ErrorSpec {
+        status: 422,
+        code: "validation_failed",
+    },
+    ErrorSpec {
+        status: 429,
+        code: "rate_limited",
+    },
+    STAFF_CODE_OFF,
+];
+const STAFF_CODE_VERIFY_ERRORS: &[ErrorSpec] = &[
+    ErrorSpec {
+        status: 422,
+        code: "validation_failed",
+    },
+    ErrorSpec {
+        status: 422,
+        code: "otp_invalid",
+    },
+    ErrorSpec {
+        status: 429,
+        code: "rate_limited",
+    },
+    STAFF_CODE_OFF,
+];
 const PASSWORD_FORGOT_ERRORS: &[ErrorSpec] = &[
     ErrorSpec {
         status: 422,
@@ -673,6 +703,20 @@ where
             .body::<StaffTotp>()
             .returns::<Me>(200, me::me_example)
             .errors(TOTP_ERRORS),
+        Route::new(Method::Post, "/api/v1/auth/staff/code/request", "requestStaffCode", Access::Public, post(staff_code::request::<S>))
+            .doc("auth", "Send a sign-in code to the e-mail of a staff account; an unknown address gets the answer of a known one")
+            .describe("The mail goes to an active staff account only, and its code works once, for 10 minutes. The limits are those of the other one-time codes to the address.")
+            .body::<StaffCodeRequest>()
+            .returns::<OtpRequested>(200, staff_code::requested_example)
+            .errors(STAFF_CODE_ERRORS)
+            .no_mcp(),
+        Route::new(Method::Post, "/api/v1/auth/staff/code/verify", "verifyStaffCode", Access::Public, post(staff_code::verify::<S>))
+            .doc("auth", "Staff step 1 with the code of the mail instead of the password; answers with a TOTP challenge")
+            .describe("A code that is wrong, used or expired, and an account that may not sign in, are all 422 otp_invalid. The second step is the one after a password: TOTP or a passkey.")
+            .body::<StaffCodeVerify>()
+            .returns::<StaffChallenge>(200, staff::challenge_example)
+            .errors(STAFF_CODE_VERIFY_ERRORS)
+            .no_mcp(),
         Route::new(Method::Post, "/api/v1/auth/staff/password/forgot", "staffPasswordForgot", Access::Public, post(staff_password::forgot::<S>))
             .doc("auth", "Ask for a mail with a link to set a new staff password; an unknown address gets the answer of a known one")
             .describe("The mail goes to an active staff account only; its link works once, for 30 minutes, and ends the links before it. Three requests an hour per address and network, ten per address over all networks that the account was not used from before.")
@@ -688,7 +732,7 @@ where
             .errors(PASSWORD_RESET_ERRORS)
             .no_mcp(),
         Route::new(Method::Post, "/api/v1/auth/staff/webauthn/begin", "staffWebauthnBegin", Access::Public, post(webauthn::login_begin::<S>))
-            .doc("auth", "Staff step 2 with a passkey or security key instead of TOTP: send the password-step `challenge`; answers with the browser options for navigator.credentials.get (single use, 5 minutes)")
+            .doc("auth", "Staff step 2 with a passkey or security key instead of TOTP: send the `challenge` of step 1; answers with the browser options for navigator.credentials.get (single use, 5 minutes)")
             .body::<webauthn::StaffPasskeyBegin>()
             .returns::<webauthn::PasskeyOptions>(200, webauthn::options_example)
             .errors(PASSKEY_LOGIN_BEGIN_ERRORS)

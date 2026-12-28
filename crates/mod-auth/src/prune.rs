@@ -20,7 +20,7 @@ pub struct Pruned {
     pub telegram_logins: u64,
     /// Google sign-ins that expired more than a day ago.
     pub google_logins: u64,
-    /// Staff sign-ins that stopped after the password step, expired more than a day ago.
+    /// Staff sign-ins that stopped after the first step, expired more than a day ago.
     pub staff_challenges: u64,
     /// Member sign-ins that stopped after the password step, expired more than a day ago.
     pub member_challenges: u64,

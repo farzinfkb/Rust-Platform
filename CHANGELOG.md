@@ -13,6 +13,14 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 - One form of each value: `1.50` and `1.5` are equal and print as `1.5`. JSON has it as a string.
 - With the feature `sqlx` it is a `NUMERIC` column. Without it the crate builds for wasm32.
 
+**`mod-auth`: a staff sign-in with a code by e-mail:**
+
+- `POST /auth/staff/code/request` and `POST /auth/staff/code/verify` take the place of the password. TOTP or a passkey
+  finishes the sign-in as always. Off until the host calls `with_staff_email_code`.
+- The host handles the event `auth.staff_code_requested` with `send_staff_code`, which hands the code to its
+  `StaffCodeMailer`. The code is in the mail only, never in the queue.
+- Migration 37. Update all instances before turning it on.
+
 ## v0.10.0 — 2026-12-28
 
 **New crate `mod-tenancy`:**

@@ -56,7 +56,7 @@ pub async fn open_staff_sign_in(
 ) -> Result<StaffChallenge, ApiError> {
     // A savepoint when the caller has a transaction: the locks hold until the challenge is stored.
     let mut tx = conn.begin().await.map_err(db_err)?;
-    let opened = open(auth, &mut tx, staff, method).await;
+    let opened = open(auth, &mut tx, staff, method, Some(method)).await;
     // Awaited also after a refusal: a dropped transaction keeps its locks until the connection is used again.
     match opened {
         Ok(_) => tx.commit().await,
@@ -66,14 +66,27 @@ pub async fn open_staff_sign_in(
     opened
 }
 
-async fn open(
+/// [`open_staff_sign_in`] after a first factor that this module has checked. The sign-in does not count as one of the
+/// host. The caller rolls its transaction back after an error.
+pub(crate) async fn open_own(
     auth: &Auth,
     conn: &mut PgConnection,
     staff: Uuid,
     method: &'static str,
 ) -> Result<StaffChallenge, ApiError> {
+    open(auth, conn, staff, method, None).await
+}
+
+/// `method` is for the audit log, `of_host` stays with the sign-in.
+async fn open(
+    auth: &Auth,
+    conn: &mut PgConnection,
+    staff: Uuid,
+    method: &'static str,
+    of_host: Option<&'static str>,
+) -> Result<StaffChallenge, ApiError> {
     usable(conn, staff).await?;
-    let challenge = staff::open_challenge(auth, conn, staff, Some(method)).await?;
+    let challenge = staff::open_challenge(auth, conn, staff, of_host).await?;
     let detail = json!({"method": method});
     audit(conn, staff, "staff.first_factor", "staff", staff, detail).await?;
     Ok(challenge)

@@ -321,6 +321,12 @@ pub const MESSAGES: &[Message] = &[
         en: "Resetting the password by e-mail is not available; ask an administrator for a new one.",
     },
     Message {
+        code: "staff_code_unavailable",
+        fa: "ورود با کد ایمیلی در دسترس نیست؛ با رمز عبور وارد شوید.",
+        ar: "تسجيل الدخول برمز عبر البريد الإلكتروني غير متاح؛ سجّل الدخول بكلمة المرور.",
+        en: "Signing in with a code by e-mail is not available; use your password.",
+    },
+    Message {
         code: "reset_token_invalid",
         fa: "این پیوند دیگر معتبر نیست؛ دوباره درخواست بازیابی رمز عبور بدهید.",
         ar: "هذا الرابط لم يعد صالحاً؛ اطلب استعادة كلمة المرور من جديد.",

@@ -795,3 +795,15 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - There are no operators `+`, `-` and `*`: they could only panic where the methods give an error.
 - No exponents are read, and no JSON numbers. A service that sends either is dealt with where its answers are read.
 - Postgres judges the arithmetic in the tests, with thousands of numbers of all sizes.
+
+## 53. A code by e-mail as the first step of staff (2026-12-29)
+
+- It replaces the password only. With TOTP or a passkey after it, a mailbox alone never opens a staff account, as with
+  a forgotten password (§25). The host chooses it; the password goes on beside it.
+- The code is made when the mail is, as with §25, and the queue holds only the id of the request.
+- Every address gets a stored request, also one without an account. So wrong codes are counted and answered in the same
+  way for both, and what is wrong with a code is never said.
+- A request counts towards the limits of all one-time codes to the address: they protect the mailbox, whatever the code is for.
+- Strangers can use up the limit on wrong codes for a day, as they can for customers. Staff then use their password, or
+  a network they signed in from before.
+- Whatever ends the sessions of the account ends its open codes too.

@@ -144,13 +144,13 @@ pub(crate) struct PasskeyRename {
 
 #[derive(Clone, Deserialize, JsonSchema)]
 pub(crate) struct StaffPasskeyBegin {
-    /// The `challenge` of the password step (`POST /auth/staff/login`).
+    /// The `challenge` of the first step (`POST /auth/staff/login`).
     pub challenge: String,
 }
 
 #[derive(Clone, Deserialize, JsonSchema)]
 pub(crate) struct StaffPasskeyFinish {
-    /// The `challenge` of the password step.
+    /// The `challenge` of the first step.
     pub challenge: String,
     pub challenge_id: String,
     /// The browser's `PublicKeyCredential` from `navigator.credentials.get`, JSON-encoded.
@@ -241,7 +241,7 @@ fn conflict(code: &'static str, message: &'static str) -> ApiError {
     ApiError::new(StatusCode::CONFLICT, code, message)
 }
 
-/// Whether the account has a passkey and passkeys are on (shown after the password step).
+/// Whether the account has a passkey and passkeys are on (shown after the first step).
 pub(crate) async fn has_passkeys(
     auth: &Auth,
     conn: &mut Conn,

@@ -160,6 +160,22 @@ pub struct StaffPasswordForgot {
     pub email: String,
 }
 
+/// Asks for a sign-in code by e-mail.
+#[derive(Clone, Deserialize, JsonSchema)]
+pub struct StaffCodeRequest {
+    /// E-mail address of the staff account.
+    pub email: String,
+}
+
+/// First step of staff sign-in with a code in place of the password.
+#[derive(Clone, Deserialize, JsonSchema)]
+pub struct StaffCodeVerify {
+    /// E-mail address the code was asked for.
+    pub email: String,
+    /// The code of the mail. Persian and Arabic-Indic digits are accepted.
+    pub code: String,
+}
+
 /// Sets a new password with the token of the mail.
 #[derive(Clone, Deserialize, JsonSchema)]
 pub struct StaffPasswordReset {
@@ -169,7 +185,7 @@ pub struct StaffPasswordReset {
     pub new_password: String,
 }
 
-/// Password accepted; send the TOTP code with this challenge within 5 minutes.
+/// First step accepted; send the TOTP code with this challenge within 5 minutes.
 #[derive(Clone, Serialize, JsonSchema)]
 pub struct StaffChallenge {
     /// A second factor is needed to finish signing in; currently always `true`.
@@ -186,7 +202,7 @@ pub struct StaffChallenge {
 /// Second step of staff sign-in with an authenticator code.
 #[derive(Clone, Deserialize, JsonSchema)]
 pub struct StaffTotp {
-    /// The `challenge` returned by the password step.
+    /// The `challenge` returned by the first step.
     pub challenge: String,
     /// Current 6-digit code of the authenticator app; Persian and Arabic-Indic digits are accepted. A
     /// code works only once.
@@ -253,6 +269,8 @@ redacted_debug! {
     StaffLogin {}
     StaffChallenge { totp_required, webauthn_available }
     StaffTotp {}
+    StaffCodeRequest {}
+    StaffCodeVerify {}
     StaffPasswordForgot {}
     StaffPasswordReset {}
     ProfilePatch { locale }

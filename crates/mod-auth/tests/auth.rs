@@ -26,6 +26,21 @@ struct Env {
     app: Router,
     sender: Arc<MemorySender>,
     mails: Arc<Mails>,
+    codes: Arc<Codes>,
+}
+
+/// Keeps the mails with a sign-in code for staff.
+#[derive(Default)]
+struct Codes {
+    sent: std::sync::Mutex<Vec<mod_auth::StaffCodeMail>>,
+}
+
+#[async_trait]
+impl mod_auth::StaffCodeMailer for Codes {
+    async fn send(&self, mail: mod_auth::StaffCodeMail) -> Result<(), String> {
+        self.sent.lock().expect("sent").push(mail);
+        Ok(())
+    }
 }
 
 /// Keeps the mails with a link for a new staff password.
@@ -215,6 +230,8 @@ async fn env_on(
     }
     let mails = Arc::new(Mails::default());
     auth = auth.with_staff_password_reset(mails.clone());
+    let codes = Arc::new(Codes::default());
+    auth = auth.with_staff_email_code(codes.clone());
     kit_http::i18n::register(mod_auth::MESSAGES);
     let app = Api::<Auth>::new()
         .module(mod_auth::routes())
@@ -231,6 +248,7 @@ async fn env_on(
         app,
         sender,
         mails,
+        codes,
     }
 }
 
@@ -4843,4 +4861,245 @@ async fn an_account_is_recovered_even_when_the_queue_is_broken() {
         .expect("password");
     let (st, _) = staff_login(&e, &mut c, NEW_PASSWORD).await;
     assert_eq!(st, StatusCode::OK);
+}
+
+/// Asks for a sign-in code of staff; the status and the answer.
+async fn ask_code(e: &Env, c: &mut Client, email: &str) -> (StatusCode, Value) {
+    let path = "/api/v1/auth/staff/code/request";
+    let (st, v, _) = c
+        .call(&e.app, "POST", path, Some(json!({"email": email})))
+        .await;
+    (st, v)
+}
+
+async fn give_code(e: &Env, c: &mut Client, email: &str, code: &str) -> (StatusCode, Value) {
+    let path = "/api/v1/auth/staff/code/verify";
+    let body = json!({"email": email, "code": code});
+    let (st, v, _) = c.call(&e.app, "POST", path, Some(body)).await;
+    (st, v)
+}
+
+/// Handles the newest request as the host does; the code of the mail, if one went out.
+async fn mailed_code(e: &Env) -> Option<String> {
+    let events = queued(e, mod_auth::STAFF_CODE_REQUESTED).await;
+    let request = events.last().expect("a request")["request_id"]
+        .as_str()
+        .expect("id")
+        .parse()
+        .expect("uuid");
+    let before = e.codes.sent.lock().expect("sent").len();
+    mod_auth::send_staff_code(&e.auth, request)
+        .await
+        .expect("mail");
+    let sent = e.codes.sent.lock().expect("sent");
+    (sent.len() > before).then(|| sent.last().expect("a mail").code.clone())
+}
+
+fn assert_code_refused((st, v): (StatusCode, Value)) {
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(v["error"]["code"], "otp_invalid");
+}
+
+/// A code of as many digits that is not `code`.
+fn another(code: &str) -> &'static str {
+    if code == "000000" { "000001" } else { "000000" }
+}
+
+const BOSS: &str = "boss@example.com";
+
+#[tokio::test]
+async fn staff_sign_in_with_a_code_by_mail_and_the_second_factor() {
+    let e = env().await;
+    let (mut c, staff) = staff_client(&e).await;
+    let (st, v) = ask_code(&e, &mut c, " Boss@Example.com ").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        v,
+        json!({"cooldown_seconds": 60, "expires_in": 600, "length": 6, "channel": "email"})
+    );
+    // Nothing in the queue gives the code away, and none works before the mail is made.
+    let events = queued(&e, mod_auth::STAFF_CODE_REQUESTED).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].as_object().expect("payload").len(), 1);
+    let first = mailed_code(&e).await.expect("mail");
+    let code = mailed_code(&e).await.expect("a retry sends again");
+    {
+        let sent = e.codes.sent.lock().expect("sent");
+        assert_eq!(sent[1].to, BOSS);
+        let shown = format!("{:?}", sent[1]);
+        assert!(!shown.contains(&code) && !shown.contains("boss"), "{shown}");
+    }
+    assert_eq!(e.sender.count(), 0);
+    if first != code {
+        assert_code_refused(give_code(&e, &mut c, BOSS, &first).await);
+    }
+
+    let (st, step) = give_code(&e, &mut c, BOSS, &code).await;
+    assert_eq!((st, &step["totp_required"]), (StatusCode::OK, &json!(true)));
+    assert!(!c.cookies.contains_key("sessionid"));
+    assert_code_refused(give_code(&e, &mut c, BOSS, &code).await);
+    assert_eq!(mailed_code(&e).await, None, "a used request sends nothing");
+
+    let totp = json!({"challenge": step["challenge"], "code": totp_now(&staff.otpauth_uri)});
+    let (st, _, _) = c
+        .call(&e.app, "POST", "/api/v1/auth/staff/totp", Some(totp))
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(c.cookies.contains_key("sessionid"));
+    let pool = e.auth.db().pool();
+    let detail: Value = kit_db::sqlx::query_scalar(
+        "SELECT detail FROM auth.admin_audit WHERE action = 'staff.first_factor' AND actor_id = $1",
+    )
+    .bind(staff.user_id)
+    .fetch_one(pool)
+    .await
+    .expect("audit");
+    assert_eq!(detail, json!({"method": "email_code"}));
+    // The method of a session names a factor of the host only.
+    let method: Option<String> =
+        kit_db::sqlx::query_scalar("SELECT method FROM auth.sessions WHERE kind = 'staff'")
+            .fetch_one(pool)
+            .await
+            .expect("session");
+    assert_eq!(method, None);
+}
+
+#[tokio::test]
+async fn a_code_for_staff_tells_nobody_which_accounts_exist() {
+    let e = env().await;
+    let (_, staff) = staff_client(&e).await;
+    let mut all = Vec::new();
+    for (n, email, blocked) in [
+        (1, BOSS, false),
+        (2, "nobody@example.com", false),
+        (3, BOSS, true),
+    ] {
+        if blocked {
+            kit_db::sqlx::query("UPDATE auth.users SET status = 'blocked' WHERE id = $1")
+                .bind(staff.user_id)
+                .execute(e.auth.db().pool())
+                .await
+                .expect("block");
+            assert_eq!(mailed_code(&e).await, None);
+        }
+        kit_db::sqlx::query("DELETE FROM auth.rate_limits")
+            .execute(e.auth.db().pool())
+            .await
+            .expect("limits");
+        let mut c = Client {
+            ip: Some(format!("203.0.{n}.7")),
+            ..Client::default()
+        };
+        c.call(&e.app, "GET", "/api/v1/public/config", None).await;
+        let mut got = Vec::new();
+        for _ in 0..2 {
+            let (st, v) = ask_code(&e, &mut c, email).await;
+            got.push((st, v["error"]["code"].clone(), v["length"].clone()));
+        }
+        // Past the attempts of the code and past the limit of the network.
+        for _ in 0..12 {
+            let (st, v) = give_code(&e, &mut c, email, "000000").await;
+            got.push((st, v["error"]["code"].clone(), Value::Null));
+        }
+        all.push(got);
+        // Only the active account has a request in the queue.
+        assert_eq!(queued(&e, mod_auth::STAFF_CODE_REQUESTED).await.len(), 1);
+    }
+    assert_eq!(all[0], all[1]);
+    assert_eq!(all[0][0].0, StatusCode::OK);
+    assert_eq!(all[0][1].0, StatusCode::TOO_MANY_REQUESTS);
+    // The earlier codes of the blocked account count too, so its limit is only reached sooner.
+    assert_eq!(all[0][..3], all[2][..3]);
+}
+
+#[tokio::test]
+async fn a_code_for_staff_dies_with_wrong_tries_with_time_and_with_a_recovery() {
+    let e = env().await;
+    let (mut c, _) = staff_client(&e).await;
+    let pool = e.auth.db().pool();
+    let mut fresh = async || {
+        kit_db::sqlx::query("DELETE FROM auth.rate_limits")
+            .execute(pool)
+            .await
+            .expect("limits");
+        assert_eq!(ask_code(&e, &mut c, BOSS).await.0, StatusCode::OK);
+        let code = mailed_code(&e).await.expect("mail");
+        (code, c.cookies.clone())
+    };
+    let (code, cookies) = fresh().await;
+    let mut other = Client {
+        cookies,
+        ..Client::default()
+    };
+    for _ in 0..5 {
+        assert_code_refused(give_code(&e, &mut other, BOSS, another(&code)).await);
+    }
+    assert_code_refused(give_code(&e, &mut other, BOSS, &code).await);
+
+    let (code, _) = fresh().await;
+    kit_db::sqlx::query("UPDATE auth.otp_challenges SET expires_at = now() - interval '1 second'")
+        .execute(pool)
+        .await
+        .expect("expire");
+    assert_code_refused(give_code(&e, &mut other, BOSS, &code).await);
+    assert_eq!(mailed_code(&e).await, None);
+
+    let (code, _) = fresh().await;
+    mod_auth::set_staff_password(&e.auth, BOSS, "correct horse battery")
+        .await
+        .expect("password");
+    assert_code_refused(give_code(&e, &mut other, BOSS, &code).await);
+    assert_eq!(mailed_code(&e).await, None);
+
+    let (code, _) = fresh().await;
+    mod_auth::change_staff_email(&e.auth, BOSS, "new@example.com")
+        .await
+        .expect("e-mail");
+    for email in [BOSS, "new@example.com"] {
+        assert_code_refused(give_code(&e, &mut other, email, &code).await);
+    }
+}
+
+#[tokio::test]
+async fn codes_for_staff_and_for_customers_do_not_mix() {
+    let e = env().await;
+    let (mut c, _) = staff_client(&e).await;
+    assert_eq!(ask_code(&e, &mut c, BOSS).await.0, StatusCode::OK);
+    let code = mailed_code(&e).await.expect("mail");
+    let body = json!({"email": BOSS, "code": code});
+    let (st, _, _) = c
+        .call(&e.app, "POST", "/api/v1/auth/otp/verify", Some(body))
+        .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    clear_limits(&e).await;
+    let body = json!({"email": BOSS});
+    let (st, _, _) = c
+        .call(&e.app, "POST", "/api/v1/auth/otp/request", Some(body))
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let customers = code_for(&e, Identifier::Email(BOSS.into()));
+    if customers != code {
+        assert_code_refused(give_code(&e, &mut c, BOSS, &customers).await);
+    }
+    assert_eq!(give_code(&e, &mut c, BOSS, &code).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn too_many_second_factors_hold_up_a_sign_in_by_code_and_keep_the_code() {
+    let e = env().await;
+    let (mut c, staff) = staff_client(&e).await;
+    assert_eq!(ask_code(&e, &mut c, BOSS).await.0, StatusCode::OK);
+    let code = mailed_code(&e).await.expect("mail");
+    kit_db::sqlx::query(
+        "INSERT INTO auth.rate_limits (key, window_start, count) VALUES ('staff-2fa:' || $1::text, now(), 20)",
+    )
+    .bind(staff.user_id)
+    .execute(e.auth.db().pool())
+    .await
+    .expect("lock");
+    let (st, _) = give_code(&e, &mut c, BOSS, &code).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    clear_limits(&e).await;
+    assert_eq!(give_code(&e, &mut c, BOSS, &code).await.0, StatusCode::OK);
 }

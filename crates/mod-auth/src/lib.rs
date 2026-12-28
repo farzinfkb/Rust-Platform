@@ -44,6 +44,7 @@ mod search;
 mod sender;
 mod session;
 mod staff;
+mod staff_code;
 mod staff_email;
 mod staff_first_factor;
 mod staff_link;
@@ -93,6 +94,7 @@ pub use routes::routes;
 pub use sender::{MemorySender, OtpSender};
 pub use session::{CSRF_COOKIE, SESSION_COOKIE, SessionInfo, csrf_layer, session_layer};
 pub use staff::{SECOND_FACTOR_LOCKED, StaffCreated, create_staff};
+pub use staff_code::{STAFF_CODE_REQUESTED, StaffCodeMail, StaffCodeMailer, send_staff_code};
 pub use staff_first_factor::{
     StaffSession, end_staff_sessions, open_staff_session, open_staff_sign_in,
     staff_credentials_changed_at,
@@ -304,6 +306,11 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             name: "member_passwords",
             sql: include_str!("../migrations/0036_member_passwords.sql"),
         },
+        Migration {
+            version: 37,
+            name: "staff_code",
+            sql: include_str!("../migrations/0037_staff_code.sql"),
+        },
     ],
     // New databases get today's schema with only the module's own roles (owner, customer).
     baseline: Some(kit_db::Baseline {
@@ -450,6 +457,8 @@ pub(crate) struct Inner {
     pub webauthn: Option<webauthn_rs::Webauthn>,
     /// Sends the link for a new staff password; the routes are off when `None`.
     pub staff_password_mailer: Option<Arc<dyn StaffPasswordMailer>>,
+    /// Sends the sign-in codes of staff; the routes are off when `None`.
+    pub staff_code_mailer: Option<Arc<dyn StaffCodeMailer>>,
     /// The host may open staff sessions without a second factor.
     pub host_staff_sessions: bool,
     /// The bot is there for support only.
@@ -511,6 +520,7 @@ impl Auth {
             media: None,
             webauthn: None,
             staff_password_mailer: None,
+            staff_code_mailer: None,
             host_staff_sessions: false,
             support: None,
             permission_descriptions: Vec::new(),
@@ -687,6 +697,18 @@ impl Auth {
     pub fn with_staff_password_reset(mut self, mailer: Arc<dyn StaffPasswordMailer>) -> Self {
         self.building("with_staff_password_reset")
             .staff_password_mailer = Some(mailer);
+        self
+    }
+
+    /// Lets staff sign in with a code by e-mail in place of the password; the second factor stays. Without this call
+    /// the two routes answer 503 `staff_code_unavailable`. The host also handles [`STAFF_CODE_REQUESTED`]. The sign-in
+    /// with a password goes on beside it. Call while building the state, before cloning.
+    ///
+    /// # Panics
+    /// When the state was already cloned (the setting would not reach the clones).
+    #[must_use]
+    pub fn with_staff_email_code(mut self, mailer: Arc<dyn StaffCodeMailer>) -> Self {
+        self.building("with_staff_email_code").staff_code_mailer = Some(mailer);
         self
     }
 

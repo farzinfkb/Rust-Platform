@@ -213,7 +213,8 @@ pub async fn send_staff_password_reset(
         .await
 }
 
-/// Ends the open reset of `user`, and every request made so far: one that still waits in the queue sends no mail.
+/// Ends the open reset and the sign-in codes of `user`, and every request made so far: one that still waits in the
+/// queue sends no mail.
 pub(crate) async fn end_open(conn: &mut PgConnection, user: Uuid) -> Result<(), ApiError> {
     kit_db::sqlx::query(
         "UPDATE auth.staff_credentials SET reset_hash = NULL, reset_expires_at = NULL,
@@ -221,6 +222,16 @@ pub(crate) async fn end_open(conn: &mut PgConnection, user: Uuid) -> Result<(), 
           WHERE user_id = $1",
     )
     .bind(user)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    kit_db::sqlx::query(
+        "UPDATE auth.otp_challenges SET consumed_at = now()
+          WHERE kind = 'email' AND value = (SELECT email FROM auth.staff_credentials WHERE user_id = $1)
+            AND purpose = $2 AND consumed_at IS NULL",
+    )
+    .bind(user)
+    .bind(crate::otp::STAFF_LOGIN)
     .execute(conn)
     .await
     .map(|_| ())

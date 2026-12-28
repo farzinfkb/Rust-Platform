@@ -6,7 +6,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use kit_db::Uuid;
+use kit_db::{Uuid, sqlx::PgConnection};
 use kit_http::{ApiError, JsonBody};
 use serde_json::{Value, json};
 
@@ -49,7 +49,7 @@ fn channel_unavailable(id: &Identifier) -> ApiError {
 }
 
 /// The identifier in a rate-limit key: a keyed hash, so the table does not reveal phone numbers.
-fn subject(auth: &Auth, id: &Identifier) -> String {
+pub(crate) fn subject(auth: &Auth, id: &Identifier) -> String {
     crypto::keyed_tag(
         &auth.config().server_key,
         &[
@@ -60,7 +60,7 @@ fn subject(auth: &Auth, id: &Identifier) -> String {
     )
 }
 
-fn code_hash(auth: &Auth, challenge: Uuid, code: &str) -> Vec<u8> {
+pub(crate) fn code_hash(auth: &Auth, challenge: Uuid, code: &str) -> Vec<u8> {
     crypto::keyed_hash(
         &auth.config().server_key,
         &[b"otp", challenge.as_bytes(), code.as_bytes()],
@@ -105,6 +105,7 @@ const NETWORK_GUESS_LIMIT: u32 = 10;
 pub(crate) const LOGIN: &str = "login";
 pub(crate) const CONTACT_CHANGE: &str = "contact_change";
 pub(crate) const ACCOUNT_DELETION: &str = "account_deletion";
+pub(crate) const STAFF_LOGIN: &str = "staff_login";
 
 /// Checks the channel and the rate limits, stores a fresh code for `id` and sends it. The
 /// answer depends on the channel and the limits, not on whether an account exists, with one exception:
@@ -124,7 +125,43 @@ pub(crate) async fn issue(
     if !channel_allowed(&auth.config().otp_channels, id) {
         return Err(channel_unavailable(id));
     }
-    let p = auth.config().otp.clone();
+    let network = limit_requests(auth, headers, id).await?;
+    let p = &auth.config().otp;
+    let code = new_code(auth);
+    let challenge = kit_db::new_id();
+    let row = NewCode {
+        challenge,
+        hash: code_hash(auth, challenge, &code),
+        ttl_seconds: p.ttl_seconds,
+        purpose,
+        user,
+        network: &network,
+    };
+    let mut conn = auth.db().pool().acquire().await.map_err(session::db_err)?;
+    store(&mut conn, id, row).await?;
+    // Nobody waits for this connection while the code is on its way.
+    drop(conn);
+
+    if let Err(e) = auth.0.sender.send(id, &code).await {
+        // Same answer either way (no enumeration); delivery problems are alerted from logs.
+        tracing::error!(channel = id.channel(), error = %e, "otp delivery failed");
+    }
+    Ok(OtpRequested {
+        cooldown_seconds: p.cooldown_seconds,
+        expires_in: p.ttl_seconds,
+        length: p.length,
+        channel: id.channel().into(),
+    })
+}
+
+/// Counts a request for a code to `id`, whatever the code is for, and refuses it over a limit. Returns the tag of the
+/// client's network, which goes with the code.
+pub(crate) async fn limit_requests(
+    auth: &Auth,
+    headers: &HeaderMap,
+    id: &Identifier,
+) -> Result<String, ApiError> {
+    let p = &auth.config().otp;
     let network = ratelimit::network_tag(auth, headers);
     let sub = subject(auth, id);
     ratelimit::hit_client(auth, headers, "otp", 3600, p.per_ip_per_hour).await?;
@@ -159,40 +196,53 @@ pub(crate) async fn issue(
         .await?;
     }
 
-    let code = p
-        .fixed_code
+    Ok(network)
+}
+
+/// A fresh code by the policy.
+pub(crate) fn new_code(auth: &Auth) -> String {
+    let p = &auth.config().otp;
+    p.fixed_code
         .clone()
-        .unwrap_or_else(|| crypto::numeric_code(p.length));
-    let challenge = kit_db::new_id();
+        .unwrap_or_else(|| crypto::numeric_code(p.length))
+}
+
+/// A code to store.
+pub(crate) struct NewCode<'a> {
+    pub challenge: Uuid,
+    pub hash: Vec<u8>,
+    pub ttl_seconds: i64,
+    pub purpose: &'static str,
+    /// The signed-in user who asked; `None` for a sign-in.
+    pub user: Option<Uuid>,
+    /// Tag of the network that asked.
+    pub network: &'a str,
+}
+
+pub(crate) async fn store(
+    conn: &mut PgConnection,
+    id: &Identifier,
+    code: NewCode<'_>,
+) -> Result<(), ApiError> {
     kit_db::sqlx::query(
         "INSERT INTO auth.otp_challenges (id, kind, value, code_hash, expires_at, purpose, user_id, network)
          VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5), $6, $7, $8)",
     )
-    .bind(challenge)
+    .bind(code.challenge)
     .bind(id.kind())
     .bind(id.value())
-    .bind(code_hash(auth, challenge, &code))
-    .bind(p.ttl_seconds as f64)
-    .bind(purpose)
-    .bind(user)
-    .bind(network)
-    .execute(auth.db().pool())
+    .bind(code.hash)
+    .bind(code.ttl_seconds as f64)
+    .bind(code.purpose)
+    .bind(code.user)
+    .bind(code.network)
+    .execute(conn)
     .await
-    .map_err(session::db_err)?;
-
-    if let Err(e) = auth.0.sender.send(id, &code).await {
-        // Same answer either way (no enumeration); delivery problems are alerted from logs.
-        tracing::error!(channel = id.channel(), error = %e, "otp delivery failed");
-    }
-    Ok(OtpRequested {
-        cooldown_seconds: p.cooldown_seconds,
-        expires_in: p.ttl_seconds,
-        length: p.length,
-        channel: id.channel().into(),
-    })
+    .map(|_| ())
+    .map_err(session::db_err)
 }
 
-fn otp_error(code: &'static str) -> ApiError {
+pub(crate) fn otp_error(code: &'static str) -> ApiError {
     ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, code, code).field("code", code)
 }
 

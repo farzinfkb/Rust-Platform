@@ -1,6 +1,7 @@
 //! Staff sign-in: e-mail + password (argon2id), then a mandatory second factor (TOTP here, a
-//! passkey in `webauthn`). `staff_first_factor` lets the host check something else than a password,
-//! or open the session itself when it was allowed to.
+//! passkey in `webauthn`). `staff_code` takes a code by e-mail in place of the password, and
+//! `staff_first_factor` lets the host check something else, or open the session itself when it was
+//! allowed to.
 //!
 //! What slows guessing down, and whom it can lock out:
 //! - Passwords: [`EMAIL_NET_LIMIT`] tries per e-mail and network, and a far higher ceiling per
@@ -297,7 +298,7 @@ pub(crate) async fn refused(
     Ok(ids.into_iter().collect())
 }
 
-/// A sign-in that passed the password step and waits for its second factor.
+/// A sign-in that passed the first step and waits for its second factor.
 pub(crate) struct PendingSignIn {
     pub user: Uuid,
     pub sealed: Vec<u8>,
