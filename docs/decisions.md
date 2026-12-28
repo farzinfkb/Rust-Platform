@@ -748,3 +748,38 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   about a minute. After that it is a failure in the log, and the team knows.
 - `Suggest` sends nothing at all, not even that a person will answer.
 - Comments under posts and groups are left out. They need checks of their own.
+
+## 51. Operations, tools for agents and safe repeats (2026-12-28)
+
+- An operation is one function with everything that belongs to it: permission, limit, key for repeats, texts, errors. A route
+  and a tool are two ways to the same steps, so neither can ask for less than the other.
+- All of it is optional and off by default. Without the features and the new methods, the document and the catalogue of an
+  `Api` are the same byte for byte, which a test holds.
+- A tool sends a request to the handler of its route, behind the same access check. It has a router with this one route,
+  because a value of a parameter could otherwise lead to another one. Layers of the application are given to it by name.
+- What a tool takes away needs a confirm. A tool that does so at once has to say that it is meant.
+- What cannot be undone is shown first. The token of a preview belongs to the caller and to the arguments and counts once.
+  A preview counts for no limit.
+
+**`kit-idempotency`**
+
+- That a change is made is written in the transaction of the change. A mark before it would lose changes, and one after it
+  would make them twice.
+- Each attempt has an id of its own. One that took too long and lost its key to another can no longer commit.
+- When the change is made and its answer is lost, the client hears `idempotency_result_unknown` and not a guess.
+- The work runs in a task of its own, so a client that hangs up does not stop it halfway.
+- Answers are `json` and not `jsonb`: a repeated request gets the same bytes, in the same order.
+
+**`kit-mcp`**
+
+- No sessions and no streams. Any process can answer any request, and a restart loses nothing.
+- A tool that is not there is an error of the protocol. One that the caller may not use answers as a tool, so that the model
+  can say which right is missing.
+- No clock stops a tool that changes something. The agent would try again what is still being done.
+
+**Names of an existing contract**
+
+- `schema_names` gives types the names that clients already have, instead of new names in Rust. In strict mode a type without
+  a name fails the test of the application.
+- `direction_split` is a choice of the application because it changes the names in its document.
+- `compare_defs` compares what a client sees and not the text, for two generators word the same type differently.

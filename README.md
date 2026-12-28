@@ -39,7 +39,7 @@ flowchart TB
         direction LR
         api[kit-api] ~~~ db[kit-db] ~~~ http[kit-http] ~~~ jobs[kit-jobs] ~~~ egress[kit-egress]
         crypto[kit-crypto] ~~~ metrics[kit-metrics] ~~~ money[kit-money] ~~~ llm[kit-llm] ~~~ tsgen[kit-tsgen] ~~~ telegram[kit-telegram]
-        tenant[kit-tenant] ~~~ kv[kit-kv] ~~~ files[kit-files] ~~~ av[kit-av] ~~~ realtime[kit-realtime] ~~~ webhookin[kit-webhook-in] ~~~ rules[kit-rules] ~~~ agent[kit-ai-agent]
+        tenant[kit-tenant] ~~~ kv[kit-kv] ~~~ files[kit-files] ~~~ av[kit-av] ~~~ realtime[kit-realtime] ~~~ webhookin[kit-webhook-in] ~~~ rules[kit-rules] ~~~ agent[kit-ai-agent] ~~~ idem[kit-idempotency] ~~~ mcp[kit-mcp]
     end
     pg[(PostgreSQL)]
     app --> modules --> ports --> kits --> pg
@@ -65,23 +65,25 @@ This one declaration mounts the handler, enforces its access rule, documents it 
 | Crate | What it does |
 |---|---|
 | [`kit-ai-agent`](crates/kit-ai-agent) | A turn of a language model with tools of the application: steps, a deadline, another model only when nothing was changed |
-| [`kit-api`](crates/kit-api) | Route table → axum router with access checks, OpenAPI 3.1, MCP action catalog |
+| [`kit-api`](crates/kit-api) | Route table → axum router with access checks, OpenAPI 3.1, MCP action catalog; operations that are a route and a tool at once |
 | [`kit-av`](crates/kit-av) | Audio and video that people send: size and length of a file, conversion for channels, with `ffmpeg` |
 | [`kit-crypto`](crates/kit-crypto) | Keys, sealing (ChaCha20-Poly1305), HKDF/HMAC derivation, webhook signatures |
 | [`kit-db`](crates/kit-db) | Postgres pool, per-module forward-only migrations, UUIDv7, key rotation, test databases |
 | [`kit-egress`](crates/kit-egress) | Outbound HTTP through configurable relays and proxies, with circuit breakers |
 | [`kit-files`](crates/kit-files) | Files the server keeps itself: streaming store on a disk or in memory, safe download headers and ranges |
 | [`kit-http`](crates/kit-http) | Error envelope, localized messages, JSON body, query and path extractors, CSV export |
+| [`kit-idempotency`](crates/kit-idempotency) | Requests that are safe to repeat: each key makes its change once and gets the same answer again |
 | [`kit-jobs`](crates/kit-jobs) | Durable Postgres jobs: worker, scheduler, retention |
 | [`kit-kv`](crates/kit-kv) | Disposable values with a time to live, and a distributed lock, on Postgres or in memory |
 | [`kit-llm`](crates/kit-llm) | Eleven LLM providers behind one port: tools, files, structured answers, fallbacks and keys per tenant |
+| [`kit-mcp`](crates/kit-mcp) | A server for agents over HTTP: tools with permissions, limits, a record, and a preview before what cannot be undone |
 | [`kit-metrics`](crates/kit-metrics) | Prometheus text metrics, request layer, scrape endpoint |
 | [`kit-money`](crates/kit-money) | Money in integer minor units, with its currency |
 | [`kit-realtime`](crates/kit-realtime) | Live events for pages: rooms the server chooses, sent with the change, rights that end while a stream is open |
 | [`kit-rules`](crates/kit-rules) | Rules that people write: named conditions over facts, the first that matches, words compared as Persian and Arabic writers vary them |
 | [`kit-telegram`](crates/kit-telegram) | Telegram bots: client, webhook, router with stored flows, editable texts, broadcasts |
 | [`kit-tenant`](crates/kit-tenant) | One transaction per tenant under row-level security, with tests that every table is classified |
-| [`kit-tsgen`](crates/kit-tsgen) | OpenAPI → TypeScript generator (builds for wasm32) |
+| [`kit-tsgen`](crates/kit-tsgen) | OpenAPI or JSON Schema → TypeScript generator (builds for wasm32) |
 | [`kit-webhook-in`](crates/kit-webhook-in) | Webhooks of other services: checked, stored once before the answer, handled by a job that is tried again |
 
 ### Modules

@@ -104,6 +104,38 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
   before and after the call; keywords hand over or apply a playbook without a model.
 - They have methods and no routes. Their `core` modules, and all of `kit-rules`, build for wasm32.
 
+**New crate `kit-idempotency`:**
+
+- Requests that a client may repeat: each `Idempotency-Key` makes its change once, and a repeated request gets the stored
+  answer. A key with another request is refused, and so is a second request while the first one runs.
+- `Claim::mark_in` writes in the transaction of the change that it is made.
+- Its `core` module builds for wasm32.
+
+**New crate `kit-mcp`:**
+
+- A server for the Model Context Protocol over HTTP, without sessions: tools, prompts and resources, with permissions, limits
+  and a record of each call.
+- A tool with a `Confirm` shows first what it would do and runs only with the token of that preview.
+- `core::untrusted` marks texts from outside. `check_tool_routes` compares the rights of tools with those of the routes.
+- Its `core` module builds for wasm32.
+
+**New in `kit-api`, all of it optional:**
+
+- Feature `operations`: `OperationBuilder` declares a route together with its work, its limit, its key for repeats and its
+  record. `Api::operations` mounts them.
+- Feature `mcp`: an operation is a tool as well (`McpBinding`), and so can be the routes of a table
+  (`Api::catalog_tools`).
+- Feature `testing`: `probe_router` asks a finished router for every route of the table, `undocumented_errors` finds codes
+  without a word in the documentation, and `compare_defs` and `compare_operations` compare with an older contract.
+- `Api::schema_names`, `Api::direction_split` and `Api::json_schema_defs` for the names of an existing contract.
+- `Api::openapi_external`, the document of an API that programs call with a key.
+- `Api::inventory` lists the routes with their access.
+
+**New in `kit-tsgen`:** `generate_from_defs` makes the types of a JSON Schema document. `Error` has the variant `NoDefs`; code
+that matches every variant needs another arm.
+
+**New in `kit-http`:** `i18n::with_locale` runs a task of its own in the language of the request.
+
 **New in `kit-crypto`:** `webhook::sign_body` and `webhook::verify_body`, a hex HMAC of the body alone.
 
 **New in `kit-db`:** `listen::Listener`, which hears `NOTIFY` and notices a lost connection.
