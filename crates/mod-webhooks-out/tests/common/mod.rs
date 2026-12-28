@@ -217,8 +217,11 @@ impl World {
 
     /// The time of the next attempt comes, and a sweep.
     pub(crate) async fn later(&self) {
-        self.exec("UPDATE webhooks_out.deliveries SET next_at = now() WHERE status = 'pending'")
-            .await;
+        self.exec(
+            "UPDATE webhooks_out.deliveries SET next_at = now() WHERE status = 'pending';
+             UPDATE webhooks_out.endpoints SET paused_until = NULL",
+        )
+        .await;
         self.app.sweep_due(self.pool()).await.unwrap();
         self.work().await;
     }

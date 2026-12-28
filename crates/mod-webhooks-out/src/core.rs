@@ -31,6 +31,17 @@ pub const RETRIES: [Duration; 8] = [
 /// Attempts of one delivery.
 pub const MAX_ATTEMPTS: usize = RETRIES.len() + 1;
 
+/// Failures in a row, of any deliveries, after which an endpoint gets a pause.
+pub const PATIENCE: u32 = 3;
+
+/// The pause after so many failures in a row: none before [`PATIENCE`], then from half a minute up to ten. Then one attempt
+/// is made and decides about the next pause.
+#[must_use]
+pub fn pause(failures: u32) -> Option<Duration> {
+    let more = failures.checked_sub(PATIENCE)?;
+    Some(Duration::from_secs(30 << more.min(5)).min(Duration::from_mins(10)))
+}
+
 /// How requests to an endpoint are signed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -195,6 +206,14 @@ mod tests {
             b"{}",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn pauses_grow() {
+        let seconds = [0, 2, 3, 4, 5, 7, 8, 9, u32::MAX].map(|n| pause(n).map(|p| p.as_secs()));
+        let expected = [None, None, Some(30), Some(60), Some(120), Some(480)];
+        assert_eq!(seconds[..6], expected);
+        assert_eq!(seconds[6..], [Some(600); 3]);
     }
 
     #[test]

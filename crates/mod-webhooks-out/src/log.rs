@@ -10,7 +10,7 @@ use kit_tenant::ScopeId;
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
 
-use crate::deliver::{Attempt, Target, deliver_job, target};
+use crate::deliver::{Attempt, LAST_ATTEMPT, Target, deliver_job, target};
 use crate::{WebhookError, WebhooksOut, core};
 
 /// Most deliveries of one page.
@@ -22,12 +22,32 @@ pub const KEEP_DAYS: i32 = 30;
 /// The kind of event of a test message.
 pub const TEST_KIND: &str = "webhook.test";
 
-/// Test messages that an endpoint gets in a minute.
-const TESTS: u32 = 5;
+/// Test messages of a workspace in a minute.
+const TESTS: u32 = 10;
+
+/// Deliveries that a workspace can ask for again in a minute.
+const REPEATS: u32 = 60;
 
 const MINUTE: Duration = Duration::from_mins(1);
 
 const RATE_LIMITS: &str = "webhooks_out.rate_limits";
+
+/// Counts something that a person of the workspace asks for. By workspace, for an endpoint is quickly made anew.
+async fn limit(
+    conn: &mut PgConnection,
+    scope: ScopeId,
+    what: &str,
+    most: u32,
+) -> Result<(), WebhookError> {
+    let key = format!("{what}:{}", scope.as_uuid());
+    let hit = ratelimit::hit(conn, RATE_LIMITS, &key, MINUTE, most).await?;
+    if hit.allowed {
+        return Ok(());
+    }
+    Err(WebhookError::TooOften {
+        retry_after: hit.retry_after.as_secs(),
+    })
+}
 
 /// How far a delivery is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
@@ -147,13 +167,15 @@ impl WebhooksOut {
         Ok(page)
     }
 
-    /// Sends a delivery that failed again at once. One that was given up gets all its attempts once more.
+    /// Sends a delivery that failed again, as soon as others that are due have gone. One that has no attempts left gets all
+    /// of them once more. A pause of the endpoint ends.
     ///
     /// # Errors
     ///
     /// - [`WebhookError::DeliveryNotFound`]
     /// - [`WebhookError::NotRetryable`]: it arrived, or was not tried yet.
     /// - [`WebhookError::EndpointOff`]
+    /// - [`WebhookError::TooOften`]
     /// - A database error.
     pub async fn retry(
         &self,
@@ -161,11 +183,12 @@ impl WebhooksOut {
         scope: ScopeId,
         delivery: Uuid,
     ) -> Result<(), WebhookError> {
+        limit(conn, scope, "retry", REPEATS).await?;
         // The endpoint first, as everybody who changes both.
-        let (endpoint, off): (Uuid, bool) = sqlx::query_as(
-            "SELECT id, off_reason IS NOT NULL FROM webhooks_out.endpoints
+        let (endpoint, generation, off): (Uuid, i32, bool) = sqlx::query_as(
+            "UPDATE webhooks_out.endpoints SET paused_until = NULL
               WHERE scope_id = $2 AND id = (SELECT endpoint_id FROM webhooks_out.deliveries WHERE id = $1)
-                FOR SHARE",
+              RETURNING id, generation, off_reason IS NOT NULL",
         )
         .bind(delivery)
         .bind(scope.as_uuid())
@@ -177,17 +200,19 @@ impl WebhooksOut {
         }
         let again = sqlx::query(
             "UPDATE webhooks_out.deliveries
-                SET attempts = CASE WHEN status = 'dead' THEN 0 ELSE attempts END, status = 'pending', next_at = now(),
-                    finished_at = NULL
+                SET attempts = CASE WHEN status = 'dead' OR attempts >= $3 THEN 0 ELSE attempts END,
+                    status = 'pending', generation = $2, next_at = now(), finished_at = NULL
               WHERE id = $1 AND (status = 'dead' OR status = 'pending' AND attempts > 0 AND error IS NOT NULL)",
         )
         .bind(delivery)
+        .bind(generation)
+        .bind(LAST_ATTEMPT)
         .execute(&mut *conn)
         .await?;
         if again.rows_affected() == 0 {
             return Err(WebhookError::NotRetryable);
         }
-        enqueue(conn, deliver_job(endpoint)).await?;
+        enqueue(conn, deliver_job(endpoint, false)).await?;
         Ok(())
     }
 
@@ -196,7 +221,7 @@ impl WebhooksOut {
     ///
     /// # Errors
     ///
-    /// [`WebhookError::EndpointNotFound`], [`WebhookError::TooManyTests`], or a database error. What the receiver says is
+    /// [`WebhookError::EndpointNotFound`], [`WebhookError::TooOften`], or a database error. What the receiver says is
     /// no error.
     pub async fn test(
         &self,
@@ -211,13 +236,7 @@ impl WebhooksOut {
             .fetch_optional(&mut *conn)
             .await?;
         let target = found.ok_or(WebhookError::EndpointNotFound)?;
-        let key = format!("test:{endpoint}");
-        let hit = ratelimit::hit(&mut conn, RATE_LIMITS, &key, MINUTE, TESTS).await?;
-        if !hit.allowed {
-            return Err(WebhookError::TooManyTests {
-                retry_after: hit.retry_after.as_secs(),
-            });
-        }
+        limit(&mut conn, scope, "test", TESTS).await?;
         let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
             .fetch_one(&mut *conn)
             .await?;
@@ -228,9 +247,9 @@ impl WebhooksOut {
         Ok(self.attempt(&target, id, &body).await)
     }
 
-    /// Deletes at most `limit` events that are older than [`KEEP_DAYS`], with their deliveries, and old counters. An event
-    /// that still waits for an attempt stays. Returns how many there were. A source for a `kit_jobs::DueSweep`, every
-    /// hour.
+    /// Deletes at most `limit` events that are older than [`KEEP_DAYS`], with their deliveries, and as many secrets that no
+    /// longer count after a rotation, and old counters. Returns how many events and secrets there were. A source for a
+    /// `kit_jobs::DueSweep`, every hour.
     ///
     /// # Errors
     ///
@@ -238,18 +257,23 @@ impl WebhooksOut {
     pub async fn prune(&self, pool: &PgPool, limit: i64) -> Result<u64, sqlx::Error> {
         let gone = sqlx::query(
             "DELETE FROM webhooks_out.messages WHERE id = ANY (ARRAY(
-                 SELECT id FROM webhooks_out.messages m
-                  WHERE created_at <= now() - make_interval(days => $1)
-                    AND NOT EXISTS (SELECT FROM webhooks_out.deliveries
-                                     WHERE message_id = m.id AND status = 'pending')
+                 SELECT id FROM webhooks_out.messages WHERE created_at <= now() - make_interval(days => $1)
                   ORDER BY created_at LIMIT $2 FOR UPDATE SKIP LOCKED))",
         )
         .bind(KEEP_DAYS)
         .bind(limit)
         .execute(pool)
         .await?;
+        let secrets = sqlx::query(
+            "UPDATE webhooks_out.endpoints SET previous_secret = NULL, previous_until = NULL WHERE id = ANY (ARRAY(
+                 SELECT id FROM webhooks_out.endpoints WHERE previous_until <= now()
+                  ORDER BY previous_until LIMIT $1 FOR UPDATE SKIP LOCKED))",
+        )
+        .bind(limit)
+        .execute(pool)
+        .await?;
         ratelimit::prune(pool, RATE_LIMITS, MINUTE).await?;
-        Ok(gone.rows_affected())
+        Ok(gone.rows_affected() + secrets.rows_affected())
     }
 
     /// Deletes what was told about a subject, or waits to be, for when its data must go. Returns how many events there

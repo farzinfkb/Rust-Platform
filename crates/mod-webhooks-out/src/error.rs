@@ -28,9 +28,9 @@ pub enum WebhookError {
     /// The delivery arrived, or was not tried yet.
     #[error("the delivery cannot be made again")]
     NotRetryable,
-    /// Too many test messages in a short time.
-    #[error("too many tests")]
-    TooManyTests {
+    /// The workspace asked for too many tests or repeats in a short time.
+    #[error("too many tests or repeats")]
+    TooOften {
         /// When the next one is possible, in seconds.
         retry_after: u64,
     },
@@ -75,7 +75,7 @@ impl WebhookError {
             Self::TooManyEndpoints => (409, "webhook_endpoints_limit"),
             Self::EndpointOff => (409, "webhook_endpoint_off"),
             Self::NotRetryable => (409, "webhook_delivery_not_retryable"),
-            Self::TooManyTests { .. } => (429, "webhook_tests_limit"),
+            Self::TooOften { .. } => (429, "webhook_requests_limit"),
             Self::Vault | Self::Db(_) => (500, "internal"),
         }
     }

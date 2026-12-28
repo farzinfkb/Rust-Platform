@@ -3,7 +3,9 @@
 //! - **Endpoints** with the kinds of events they want. Each has a secret that is shown once and can be changed without
 //!   losing a message.
 //! - **Signed** requests, as Standard Webhooks or with a hex signature over the time and the body.
-//! - **Retries** over almost two days: nine attempts, further and further apart. Who does not answer holds up nobody else.
+//! - **Retries** over almost two days: nine attempts, further and further apart.
+//! - **Pauses** for an endpoint that fails several times in a row, up to ten minutes. Then one request is made, and when it
+//!   arrives the rest follows. So one that does not answer hardly takes time from others.
 //! - **Off by itself**: an endpoint that says it is gone, or that failed for three days, is not asked any more.
 //! - **A log** of deliveries for 30 days, with the start of each answer; failed ones can be sent again.
 //!
@@ -90,6 +92,7 @@ mod db {
     use std::sync::Arc;
 
     use kit_db::{Migration, ModuleMigrations};
+    use kit_egress::header::{HeaderName, HeaderValue};
     use kit_tenant::{TableClass, TableEntry};
 
     use crate::core::HeaderNames;
@@ -145,16 +148,37 @@ mod db {
         }
 
         /// Other headers for [`Scheme::Timestamped`](crate::core::Scheme::Timestamped).
+        ///
+        /// # Panics
+        ///
+        /// When one is no name of a header, or two are the same.
         #[must_use]
         pub fn header_names(mut self, names: HeaderNames) -> Self {
+            let all = [names.timestamp, names.signature, names.previous, names.id];
+            let mut parsed = Vec::with_capacity(all.len());
+            for name in all {
+                let header = HeaderName::try_from(name);
+                assert!(header.is_ok(), "not the name of a header: {name:?}");
+                assert!(
+                    !parsed.contains(&header.ok()),
+                    "the header {name} is there twice"
+                );
+                parsed.push(HeaderName::try_from(name).ok());
+            }
             self.headers = names;
             self
         }
 
         /// The `User-Agent` of the requests, by which a receiver knows the application.
+        ///
+        /// # Panics
+        ///
+        /// When it cannot be the value of a header.
         #[must_use]
         pub fn user_agent(mut self, name: impl Into<Arc<str>>) -> Self {
             self.user_agent = name.into();
+            let valid = HeaderValue::from_str(&self.user_agent).is_ok();
+            assert!(valid, "not a user agent: {:?}", self.user_agent);
             self
         }
 

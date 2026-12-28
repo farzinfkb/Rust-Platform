@@ -5,13 +5,15 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::{FLAGGED, PAID, PERSON, SENT, World, key, refusal};
+use kit_crypto::webhook;
 use kit_crypto::webhook::standard::{self, Secret};
 use kit_db::{new_id, sqlx};
+use kit_egress::{Guard, GuardPolicy};
 use kit_tenant::ScopeId;
 use mod_webhooks_out::core::{HeaderNames, MAX_URL, Scheme};
 use mod_webhooks_out::{
-    EndpointPatch, MAX_ENDPOINTS, MESSAGES, OffReason, SecretVault, TABLES, WebhookError,
-    WebhooksOut,
+    EndpointPatch, MAX_ENDPOINTS, MESSAGES, OffReason, SecretVault, TABLES, Transport,
+    WebhookError, WebhooksOut,
 };
 use ports::account::AccountDataPort;
 
@@ -160,6 +162,63 @@ async fn both_secrets_sign_after_a_rotation() {
     );
     assert!(opens(0, &old) && opens(0, &new));
     assert!(!opens(1, &old) && opens(1, &new));
+
+    // The old one does not stay for ever.
+    let left = "webhooks_out.endpoints WHERE previous_secret IS NOT NULL";
+    assert_eq!(w.count(left).await, 1);
+    assert_eq!(w.app.prune(w.pool(), 10).await.unwrap(), 1);
+    assert_eq!(w.count(left).await, 0);
+}
+
+/// The other scheme, as a receiver checks it: with the text of the secret, and the old one under its own header.
+#[tokio::test]
+async fn both_secrets_sign_the_time_and_the_body() {
+    let w = World::new().await;
+    let made = w.try_make(URL, &[PAID], Scheme::Timestamped).await;
+    let (endpoint, old) = made.unwrap();
+    let mut conn = w.conn().await;
+    let new = w.app.rotate_secret(&mut conn, w.scope, endpoint.id).await;
+    let new = new.unwrap();
+    w.paid().await;
+    w.work().await;
+    let sent = w.sent().remove(0);
+    let now = sent.header("X-Timestamp").unwrap().parse().unwrap();
+    for (header, secret) in [("X-Signature", &*new), ("X-Signature-Previous", &old)] {
+        let signature = webhook::sign(secret.as_bytes(), now, sent.body.as_bytes());
+        assert_eq!(sent.header(header), Some(&*signature), "{header}");
+    }
+}
+
+/// The transport that applications use refuses what is not public.
+#[tokio::test]
+async fn a_guard_is_a_transport() {
+    let guard = Guard::new(GuardPolicy::any_public()).unwrap();
+    let guard: &dyn Transport = &guard;
+    let url = "https://127.0.0.1/hook";
+    assert_eq!(guard.check(url).await, Err("not_public"));
+    let refused = guard.post(url, &[], String::new()).await;
+    assert_eq!(refused, Err("not_public"));
+    let public = "https://8.8.8.8/hook";
+    let headers = [("a b", String::new())];
+    let refused = guard.post(public, &headers, String::new()).await;
+    assert_eq!(refused, Err("invalid_header"));
+}
+
+#[tokio::test]
+#[should_panic(expected = "not a user agent")]
+async fn a_user_agent_is_a_header() {
+    let w = World::new().await;
+    let _ = w.app.clone().user_agent("a\nb");
+}
+
+#[tokio::test]
+#[should_panic(expected = "is there twice")]
+async fn headers_are_different() {
+    let w = World::new().await;
+    let _ = w.app.clone().header_names(HeaderNames {
+        id: "x-signature",
+        ..HeaderNames::default()
+    });
 }
 
 #[tokio::test]
@@ -262,7 +321,7 @@ async fn nothing_is_forgotten_in_the_lists() {
         E::TooManyEndpoints,
         E::EndpointOff,
         E::NotRetryable,
-        E::TooManyTests { retry_after: 1 },
+        E::TooOften { retry_after: 1 },
     ];
     assert_eq!(known.len(), all.len());
     for error in all {

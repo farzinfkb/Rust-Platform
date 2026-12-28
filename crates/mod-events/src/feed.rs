@@ -60,7 +60,10 @@ pub struct Feed {
 impl Events {
     /// The public events of a workspace after a cursor, the oldest first: `limit` of them, 1 to [`MAX_PAGE`].
     ///
-    /// Where the connection is in a transaction, end it soon: other readers of the workspace can be waiting for it.
+    /// Where the connection is in a transaction, commit it before anybody gets the page: the places of its events are
+    /// given in there, and after a rollback the cursor is that of a page that never was. Do it soon, for other readers of
+    /// the workspace can be waiting.
+    ///
     /// Events that are older than they are [kept](Self::keep) are gone without a word.
     ///
     /// # Errors
@@ -95,7 +98,9 @@ impl Events {
         })
     }
 
-    /// The cursor of somebody who begins to read: after everything that is there.
+    /// The cursor of somebody who begins to read: after everything that is there. The same goes for its transaction as for
+    /// that of [`read_after`](Self::read_after). Where nobody read for days, everything since then gets its place now, so
+    /// call it when a program is set up and not in every request.
     ///
     /// # Errors
     ///
@@ -110,6 +115,16 @@ impl Events {
         .await?;
         Ok(last.unwrap_or(0))
     }
+}
+
+/// Until the end of the transaction nobody else gives places in a workspace or deletes its events. Whoever changes several
+/// of them takes it first, or two could wait for each other.
+pub(crate) async fn lock_feed(conn: &mut PgConnection, scope: ScopeId) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('events.feed:' || $1::text, 0))")
+        .bind(scope.as_uuid())
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 /// Gives committed events their places, in the order of writing, and returns how many.
@@ -127,10 +142,7 @@ async fn place(conn: &mut PgConnection, scope: ScopeId) -> Result<u64, sqlx::Err
     }
     // Also where the caller has no transaction: the lock must last until the places are committed.
     let mut tx = conn.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('events.feed:' || $1::text, 0))")
-        .bind(scope.as_uuid())
-        .execute(&mut *tx)
-        .await?;
+    lock_feed(&mut tx, scope).await?;
     let placed = sqlx::query(
         "UPDATE events.events e SET seq = placed.seq
            FROM (SELECT id, nextval('events.events_seq') AS seq

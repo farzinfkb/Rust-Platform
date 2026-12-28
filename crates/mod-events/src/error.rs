@@ -10,6 +10,9 @@ pub enum EventsError {
     /// The application did not name this kind when it made its [`Events`](crate::Events).
     #[error("no such kind of event: {0}")]
     UnknownKind(String),
+    /// The data is longer than [`MAX_DATA_BYTES`](crate::core::MAX_DATA_BYTES) as JSON.
+    #[error("the data of the event is too large")]
+    TooLarge,
     /// A consumer failed.
     #[error("consumer: {0}")]
     Consumer(PortError),

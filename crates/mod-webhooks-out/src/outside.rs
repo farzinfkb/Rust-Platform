@@ -1,6 +1,7 @@
 //! What the application gives: where secrets are sealed, and how requests leave.
 
 use std::fmt;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use kit_crypto::{Key, open, seal};
@@ -9,6 +10,9 @@ use kit_db::reseal::{Blob, Table};
 use kit_egress::header::{HeaderName, HeaderValue};
 use kit_egress::{Guard, GuardErrorKind, Method};
 use zeroize::Zeroizing;
+
+use crate::core::MAX_RESPONSE;
+use crate::deliver::ATTEMPT_LIMIT;
 
 /// Seals the secrets of endpoints. A [`Key`] is one.
 ///
@@ -41,7 +45,7 @@ impl SecretVault for Key {
 pub struct Answer {
     /// The status, any.
     pub status: u16,
-    /// The body.
+    /// The body, or its start.
     pub body: Vec<u8>,
 }
 
@@ -68,7 +72,10 @@ pub trait Transport: Send + Sync {
     /// Why not, as a stable name.
     async fn check(&self, url: &str) -> Result<String, &'static str>;
 
-    /// Sends a body and reads the answer. After [`ATTEMPT_LIMIT`](crate::ATTEMPT_LIMIT) nobody waits for it.
+    /// Sends a body and tells the answer. After [`ATTEMPT_LIMIT`](crate::ATTEMPT_LIMIT) nobody waits for it.
+    ///
+    /// The receiver has decided once its status is there: a body that is long, slow or broken is no error but cut, for only
+    /// its first [`MAX_RESPONSE`](crate::core::MAX_RESPONSE) bytes are kept.
     ///
     /// # Errors
     ///
@@ -81,8 +88,7 @@ pub trait Transport: Send + Sync {
     ) -> Result<Answer, &'static str>;
 }
 
-/// With [`GuardPolicy::any_public`](kit_egress::GuardPolicy::any_public). An answer that is larger than its policy
-/// allows counts as a failure.
+/// With [`GuardPolicy::any_public`](kit_egress::GuardPolicy::any_public).
 #[async_trait]
 impl Transport for Guard {
     async fn check(&self, url: &str) -> Result<String, &'static str> {
@@ -98,7 +104,14 @@ impl Transport for Guard {
         headers: &[(&'static str, String)],
         body: String,
     ) -> Result<Answer, &'static str> {
-        let mut request = self.request(Method::POST, url).body(body);
+        // Ends a little before nobody waits any more, or a slow body would cost the status.
+        let limit = ATTEMPT_LIMIT.saturating_sub(Duration::from_secs(1));
+        let mut request = self
+            .request(Method::POST, url)
+            .body(body)
+            .timeout(limit)
+            .max_body(MAX_RESPONSE)
+            .start_of_body();
         for (name, value) in headers {
             let name = HeaderName::try_from(*name).map_err(|_| "invalid_header")?;
             let value = HeaderValue::try_from(value).map_err(|_| "invalid_header")?;

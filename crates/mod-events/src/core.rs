@@ -5,6 +5,10 @@ use serde_json::Value;
 /// Longest name of a kind, in bytes.
 pub const MAX_KIND_BYTES: usize = 100;
 
+/// Most data of an event, as bytes of JSON. Every receiver gets all of it with every attempt: name large things by their
+/// id instead.
+pub const MAX_DATA_BYTES: usize = 256 * 1024;
+
 /// A kind of event that the application records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EventType {

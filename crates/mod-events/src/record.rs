@@ -6,9 +6,10 @@ use kit_db::{Uuid, new_id};
 use kit_tenant::ScopeId;
 use ports::events::{DomainEvent, EventConsumer};
 use serde_json::Value;
-use sqlx::{PgConnection, PgPool};
+use sqlx::{Acquire, PgConnection, PgPool};
 
-use crate::core::without_nul;
+use crate::core::{MAX_DATA_BYTES, without_nul};
+use crate::feed::lock_feed;
 use crate::{Events, EventsError};
 
 /// Which side of a subject an event tells about and what that is like now: an event for a side that is as the last one
@@ -30,7 +31,7 @@ impl Events {
     ///
     /// # Errors
     ///
-    /// [`EventsError::UnknownKind`], and what a consumer or the database answers.
+    /// [`EventsError::UnknownKind`], [`EventsError::TooLarge`], and what a consumer or the database answers.
     pub async fn record(
         &self,
         conn: &mut PgConnection,
@@ -51,8 +52,8 @@ impl Events {
 
     /// As [`record`](Self::record), and also `None` when the last event about this side of the subject said the same.
     ///
-    /// Calls for one side of a subject wait for each other's transactions. An event that nobody wants is not remembered:
-    /// the first one that somebody wants is recorded.
+    /// Calls for one side of a subject wait for each other's transactions. An event that nobody wants is not remembered,
+    /// but what it changed is: the first one that somebody wants after it is recorded.
     ///
     /// # Errors
     ///
@@ -68,6 +69,17 @@ impl Events {
     ) -> Result<Option<Uuid>, EventsError> {
         let wanting = self.wanting(conn, scope, kind).await?;
         if wanting.is_empty() {
+            // The last event no longer says how it is.
+            sqlx::query(
+                "DELETE FROM events.fingerprints
+                  WHERE scope_id = $1 AND subject_id = $2 AND aspect = $3 AND fingerprint <> sha256($4)",
+            )
+            .bind(scope.as_uuid())
+            .bind(subject)
+            .bind(change.aspect)
+            .bind(change.now)
+            .execute(conn)
+            .await?;
             return Ok(None);
         }
         let new = sqlx::query(
@@ -92,6 +104,7 @@ impl Events {
     }
 
     /// Deletes what was recorded about a subject, for when its data must go. Returns how many events there were.
+    /// Readers of the workspace's feed wait until the transaction ends.
     ///
     /// # Errors
     ///
@@ -102,16 +115,19 @@ impl Events {
         scope: ScopeId,
         subject: Uuid,
     ) -> Result<u64, sqlx::Error> {
+        let mut tx = conn.begin().await?;
+        lock_feed(&mut tx, scope).await?;
         sqlx::query("DELETE FROM events.fingerprints WHERE scope_id = $1 AND subject_id = $2")
             .bind(scope.as_uuid())
             .bind(subject)
-            .execute(&mut *conn)
+            .execute(&mut *tx)
             .await?;
         let gone = sqlx::query("DELETE FROM events.events WHERE scope_id = $1 AND subject_id = $2")
             .bind(scope.as_uuid())
             .bind(subject)
-            .execute(conn)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(gone.rows_affected())
     }
 
@@ -156,6 +172,8 @@ impl Events {
         limit: i64,
     ) -> Result<u64, sqlx::Error> {
         let mut gone = 0;
+        let mut tx = conn.begin().await?;
+        lock_feed(&mut tx, scope).await?;
         for rows in [
             "DELETE FROM events.events WHERE id = ANY (ARRAY(
                  SELECT id FROM events.events WHERE scope_id = $1 LIMIT $2))",
@@ -166,10 +184,11 @@ impl Events {
             let done = sqlx::query(rows)
                 .bind(scope.as_uuid())
                 .bind(limit)
-                .execute(&mut *conn)
+                .execute(&mut *tx)
                 .await?;
             gone += done.rows_affected();
         }
+        tx.commit().await?;
         Ok(gone)
     }
 
@@ -199,6 +218,9 @@ impl Events {
         wanting: &[&Arc<dyn EventConsumer>],
     ) -> Result<Uuid, EventsError> {
         let (id, public, data) = (new_id(), self.is_public(kind)?, without_nul(data));
+        if data.to_string().len() > MAX_DATA_BYTES {
+            return Err(EventsError::TooLarge);
+        }
         let at = sqlx::query_scalar(
             "INSERT INTO events.events (id, scope_id, kind, public, subject_id, data)
              VALUES ($1, $2, $3, $4, $5, $6) RETURNING created_at",

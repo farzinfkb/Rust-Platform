@@ -9,7 +9,7 @@ use kit_db::sqlx::{self, AssertSqlSafe, PgConnection, PgPool};
 use kit_db::testing::TestDb;
 use kit_db::{Uuid, new_id};
 use kit_tenant::ScopeId;
-use mod_events::core::EventType;
+use mod_events::core::{EventType, MAX_DATA_BYTES};
 use mod_events::{Change, Events, EventsError, MIGRATIONS};
 use ports::PortError;
 use ports::events::{DomainEvent, EventConsumer};
@@ -133,6 +133,10 @@ async fn only_wanted_events_are_kept() {
         .await;
     assert!(matches!(unknown, Err(EventsError::UnknownKind(kind)) if kind == "order.lost"));
 
+    let large = json!("x".repeat(MAX_DATA_BYTES - 1));
+    let refused = w.events.record(&mut conn, w.scope, PAID, None, large).await;
+    assert!(matches!(refused, Err(EventsError::TooLarge)));
+
     // From the moment on that somebody wants it.
     w.listener.wants.lock().unwrap().push(FLAGGED);
     let now = w
@@ -188,6 +192,18 @@ async fn an_event_that_says_the_same_is_left_out() {
     assert!(say("priority", "sent").await);
     assert!(say("status", "failed").await);
     assert!(say("status", "sent").await);
+    // A change that nobody wanted to hear of counts: the next event says something new.
+    let stop = |wants: bool| {
+        let mut wanted = w.listener.wants.lock().unwrap();
+        wanted.clear();
+        wanted.extend(wants.then_some(PAID));
+    };
+    stop(false);
+    assert!(!say("status", "sent").await);
+    assert!(!say("priority", "high").await);
+    stop(true);
+    assert!(!say("status", "sent").await, "nothing changed");
+    assert!(say("priority", "sent").await, "it was high meanwhile");
     // Known for as long as events are kept.
     w.run("UPDATE events.fingerprints SET set_at = now() - interval '7 days'")
         .await;
@@ -256,6 +272,87 @@ async fn pages_and_the_end_of_the_feed() {
     assert_eq!(w.read(end, 10).await.0, [0; 0]);
     w.paid(&mut conn, 6).await;
     assert_eq!(w.read(end, 10).await.0, [6]);
+    drop(conn);
+    w.test.cleanup().await;
+}
+
+/// Two who say the same at the same time: one event.
+#[tokio::test]
+async fn a_change_is_told_once() {
+    let w = World::new(&[PAID]).await;
+    let subject = new_id();
+    let change = Change {
+        aspect: "status",
+        now: b"sent",
+    };
+    let say = async || {
+        let mut tx = w.pool().begin().await.unwrap();
+        let said = w
+            .events
+            .record_change(&mut tx, w.scope, PAID, subject, change, json!({"n": 1}))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tx.commit().await.unwrap();
+        said.is_some()
+    };
+    let (one, other) = tokio::join!(say(), say());
+    assert!(one != other);
+    assert_eq!(w.count("events").await, 1);
+    w.test.cleanup().await;
+}
+
+/// Places that a reader took back are given again, and nobody misses an event.
+#[tokio::test]
+async fn a_page_that_is_rolled_back() {
+    let w = World::new(&[PAID]).await;
+    let mut conn = w.pool().acquire().await.unwrap();
+    w.paid(&mut conn, 1).await;
+    let mut tx = w.pool().begin().await.unwrap();
+    let page = w.events.read_after(&mut tx, w.scope, 0, 10).await.unwrap();
+    assert_eq!(page.events.len(), 1);
+    tx.rollback().await.unwrap();
+    w.paid(&mut conn, 2).await;
+    let (seen, cursor, _) = w.read(0, 10).await;
+    assert_eq!(seen, [1, 2]);
+    assert!(cursor > page.cursor);
+
+    // With a snapshot from before, a reader fails rather than to give a place twice.
+    w.paid(&mut conn, 3).await;
+    let mut old = w.pool().begin().await.unwrap();
+    sqlx::raw_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; SELECT 1")
+        .execute(&mut *old)
+        .await
+        .unwrap();
+    assert_eq!(w.read(cursor, 10).await.0, [3]);
+    let refused = w.events.read_after(&mut old, w.scope, cursor, 10).await;
+    assert!(matches!(refused, Err(EventsError::Db(_))));
+    drop(old);
+    drop(conn);
+    w.test.cleanup().await;
+}
+
+/// Somebody deletes while others read: they take turns.
+#[tokio::test]
+async fn a_deletion_waits_for_a_reader() {
+    let w = World::new(&[PAID]).await;
+    let mut conn = w.pool().acquire().await.unwrap();
+    let subject = new_id();
+    let data = json!({"n": 1});
+    let about = w
+        .events
+        .record(&mut conn, w.scope, PAID, Some(subject), data);
+    about.await.unwrap();
+    let mut reader = w.pool().begin().await.unwrap();
+    let page = w.events.read_after(&mut reader, w.scope, 0, 10).await;
+    assert_eq!(page.unwrap().events.len(), 1);
+    let forget = w.events.forget(&mut conn, w.scope, subject);
+    let commit = async {
+        w.test.wait_for_locks(1).await;
+        reader.commit().await.unwrap();
+    };
+    let (gone, ()) = tokio::join!(forget, commit);
+    assert_eq!(gone.unwrap(), 1);
     drop(conn);
     w.test.cleanup().await;
 }
@@ -365,13 +462,23 @@ async fn the_queries_have_their_indexes() {
     let mut tx = w.pool().begin().await.unwrap();
     w.paid(&mut tx, 1).await;
     let mut before = 0;
-    for (what, most) in [("a page", 60), ("the end", 10), ("a subject", 5)] {
+    for (what, most) in [
+        ("a page", 60),
+        ("the end", 10),
+        ("a subject", 5),
+        ("a workspace that is gone", 5),
+    ] {
         match what {
             "a page" => {
                 let page = w.events.read_after(&mut tx, w.scope, 5_000, 20).await;
                 assert_eq!(page.unwrap().events.len(), 20);
             }
             "the end" => assert_eq!(w.events.end(&mut tx, w.scope).await.unwrap(), 6_001),
+            "a workspace that is gone" => {
+                let gone = ScopeId::from_uuid(new_id());
+                let gone = w.events.delete_scope(&mut tx, gone, 100).await;
+                assert_eq!(gone.unwrap(), 0);
+            }
             _ => {
                 let gone = w.events.forget(&mut tx, w.scope, new_id()).await;
                 assert_eq!(gone.unwrap(), 0);

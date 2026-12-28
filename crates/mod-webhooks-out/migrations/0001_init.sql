@@ -16,12 +16,18 @@ CREATE TABLE endpoints (
     off_reason      text        CHECK (off_reason IN ('person', 'failing', 'gone')),
     -- Since when no delivery worked.
     failing_since   timestamptz,
+    -- Failed attempts since then, and until when nothing is sent because of them.
+    failures        integer     NOT NULL DEFAULT 0,
+    paused_until    timestamptz,
+    -- Moves on when the endpoint is switched off: what waits from before is not sent any more.
+    generation      integer     NOT NULL DEFAULT 0,
     created_by      uuid,
     created_at      timestamptz NOT NULL DEFAULT now(),
     updated_at      timestamptz NOT NULL DEFAULT now(),
     CHECK ((previous_secret IS NULL) = (previous_until IS NULL))
 );
 CREATE INDEX endpoints_scope ON endpoints (scope_id, id);
+CREATE INDEX endpoints_previous ON endpoints (previous_until) WHERE previous_until IS NOT NULL;
 CREATE INDEX endpoints_created_by ON endpoints (created_by) WHERE created_by IS NOT NULL;
 
 -- One event, once for all endpoints that hear of it. The id is that of the event.
@@ -32,17 +38,23 @@ CREATE TABLE messages (
     subject_id uuid,
     -- The very bytes that are signed and sent, so that every attempt sends the same.
     body       text        NOT NULL,
-    created_at timestamptz NOT NULL DEFAULT now()
+    created_at timestamptz NOT NULL DEFAULT now(),
+    -- When its deliveries were made.
+    fanned_out_at timestamptz
 );
 CREATE INDEX messages_scope ON messages (scope_id);
 CREATE INDEX messages_subject ON messages (scope_id, subject_id) WHERE subject_id IS NOT NULL;
 CREATE INDEX messages_created ON messages (created_at);
+CREATE INDEX messages_waiting ON messages (created_at) WHERE fanned_out_at IS NULL;
 
 CREATE TABLE deliveries (
     id          uuid PRIMARY KEY,
-    endpoint_id uuid        NOT NULL REFERENCES endpoints ON DELETE CASCADE,
+    -- No foreign key: the log of an endpoint can be long, so a job deletes it after the endpoint.
+    endpoint_id uuid        NOT NULL,
     message_id  uuid        NOT NULL REFERENCES messages ON DELETE CASCADE,
     status      text        NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivered', 'dead')),
+    -- That of the endpoint when somebody last wanted this to be sent.
+    generation  integer     NOT NULL DEFAULT 0,
     attempts    integer     NOT NULL DEFAULT 0,
     -- The next attempt. An attempt that runs has moved it on already, so one that dies is made again.
     next_at     timestamptz NOT NULL DEFAULT now(),
@@ -56,7 +68,7 @@ CREATE TABLE deliveries (
 );
 CREATE INDEX deliveries_log ON deliveries (endpoint_id, id);
 CREATE INDEX deliveries_status ON deliveries (endpoint_id, status, id);
-CREATE INDEX deliveries_due ON deliveries (endpoint_id, next_at, id) WHERE status = 'pending';
+CREATE INDEX deliveries_due ON deliveries (endpoint_id, generation, next_at, id) WHERE status = 'pending';
 
 -- For `kit_db::ratelimit`.
 CREATE TABLE rate_limits (

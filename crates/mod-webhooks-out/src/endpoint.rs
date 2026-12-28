@@ -7,7 +7,7 @@ use kit_crypto::webhook::standard;
 use kit_db::reseal::{ResealError, ResealReport};
 use kit_db::{Db, Uuid, new_id};
 use kit_tenant::ScopeId;
-use sqlx::PgConnection;
+use sqlx::{Acquire, PgConnection};
 use zeroize::Zeroizing;
 
 use crate::core::{Scheme, url_is_valid};
@@ -70,6 +70,8 @@ pub struct Endpoint {
     pub off_reason: Option<OffReason>,
     /// Since when no delivery arrived.
     pub failing_since: Option<DateTime<Utc>>,
+    /// Until when nothing is sent there after several failures in a row; `None` while there is no pause.
+    pub paused_until: Option<DateTime<Utc>>,
     /// Who made it.
     pub created_by: Option<Uuid>,
     /// When.
@@ -107,7 +109,8 @@ macro_rules! endpoint_columns {
             $before,
             " id, url, description, kinds, scheme,
               CASE WHEN previous_until > now() THEN previous_until END AS previous_until,
-              off_reason, failing_since, created_by, created_at, updated_at ",
+              off_reason, failing_since,
+              CASE WHEN paused_until > now() THEN paused_until END AS paused_until, created_by, created_at, updated_at ",
             $after
         )
     };
@@ -189,17 +192,18 @@ impl WebhooksOut {
     ) -> Result<(Endpoint, Zeroizing<String>), WebhookError> {
         check_description(&new.description)?;
         let kinds = self.checked_kinds(&new.kinds)?;
-        // One at a time, or two could be the last one that is allowed.
+        // One at a time until the end of a transaction, or two could be the last one that is allowed.
+        let mut tx = conn.begin().await?;
         sqlx::query(
             "SELECT pg_advisory_xact_lock(hashtextextended('webhooks_out:' || $1::text, 0))",
         )
         .bind(scope.as_uuid())
-        .execute(&mut *conn)
+        .execute(&mut *tx)
         .await?;
         let there: i64 =
             sqlx::query_scalar("SELECT count(*) FROM webhooks_out.endpoints WHERE scope_id = $1")
                 .bind(scope.as_uuid())
-                .fetch_one(&mut *conn)
+                .fetch_one(&mut *tx)
                 .await?;
         if there >= MAX_ENDPOINTS {
             return Err(WebhookError::TooManyEndpoints);
@@ -220,8 +224,9 @@ impl WebhooksOut {
         .bind(new.scheme.as_str())
         .bind(sealed)
         .bind(by)
-        .fetch_one(conn)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok((endpoint, secret))
     }
 
@@ -268,7 +273,8 @@ impl WebhooksOut {
         .ok_or(WebhookError::EndpointNotFound)
     }
 
-    /// Changes an endpoint. What waits for one that is switched off is not sent any more, also not later.
+    /// Changes an endpoint. What waits for one that is switched off is not sent any more, also not later. With another
+    /// address its failures are forgotten.
     ///
     /// # Errors
     ///
@@ -295,7 +301,10 @@ impl WebhooksOut {
                     scheme = COALESCE($6, scheme),
                     off_reason = CASE WHEN $7 THEN NULL WHEN NOT $7 THEN COALESCE(off_reason, 'person')
                                       ELSE off_reason END,
-                    failing_since = CASE WHEN $7 AND off_reason IS NOT NULL THEN NULL ELSE failing_since END,
+                    generation = generation + CASE WHEN NOT $7 AND off_reason IS NULL THEN 1 ELSE 0 END,
+                    failing_since = CASE WHEN $7 AND off_reason IS NOT NULL OR $3 <> url THEN NULL ELSE failing_since END,
+                    failures = CASE WHEN $7 AND off_reason IS NOT NULL OR $3 <> url THEN 0 ELSE failures END,
+                    paused_until = CASE WHEN $7 AND off_reason IS NOT NULL OR $3 <> url THEN NULL ELSE paused_until END,
                     updated_at = now()
               WHERE id = $1 AND scope_id = $2 RETURNING",
             ""
@@ -312,7 +321,7 @@ impl WebhooksOut {
         .ok_or(WebhookError::EndpointNotFound)?;
         if patch.on == Some(false) {
             // It gives up what waits.
-            kit_jobs::enqueue(conn, deliver_job(endpoint)).await?;
+            kit_jobs::enqueue(conn, deliver_job(endpoint, false)).await?;
         }
         Ok(changed)
     }
@@ -348,7 +357,7 @@ impl WebhooksOut {
         Ok(secret)
     }
 
-    /// Deletes an endpoint with the log of its deliveries.
+    /// Deletes an endpoint. A job deletes the log of its deliveries, which nobody finds from now on.
     ///
     /// # Errors
     ///
@@ -363,11 +372,12 @@ impl WebhooksOut {
             sqlx::query("DELETE FROM webhooks_out.endpoints WHERE id = $1 AND scope_id = $2")
                 .bind(endpoint)
                 .bind(scope.as_uuid())
-                .execute(conn)
+                .execute(&mut *conn)
                 .await?;
         if gone.rows_affected() == 0 {
             return Err(WebhookError::EndpointNotFound);
         }
+        kit_jobs::enqueue(conn, deliver_job(endpoint, false)).await?;
         Ok(())
     }
 

@@ -21,7 +21,8 @@ CREATE TABLE events (
 );
 CREATE INDEX events_feed ON events (scope_id, seq) WHERE seq IS NOT NULL;
 CREATE INDEX events_unplaced ON events (scope_id, written) WHERE seq IS NULL AND public;
-CREATE INDEX events_subject ON events (scope_id, subject_id) WHERE subject_id IS NOT NULL;
+-- Also for the deletion of a whole workspace.
+CREATE INDEX events_subject ON events (scope_id, subject_id);
 CREATE INDEX events_created ON events (created_at);
 
 -- What the last event about something said, so that one that says the same is left out.

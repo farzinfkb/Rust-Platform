@@ -42,9 +42,9 @@ pub static MESSAGES: &[Message] = &[
         en: "This message cannot be sent again.",
     },
     Message {
-        code: "webhook_tests_limit",
-        fa: "آزمایش‌ها زیاد بود. کمی بعد دوباره تلاش کنید.",
-        ar: "اختبارات كثيرة. حاول بعد قليل.",
-        en: "Too many tests. Try again in a moment.",
+        code: "webhook_requests_limit",
+        fa: "درخواست‌ها زیاد بود. کمی بعد دوباره تلاش کنید.",
+        ar: "طلبات كثيرة. حاول بعد قليل.",
+        en: "Too many requests. Try again in a moment.",
     },
 ];

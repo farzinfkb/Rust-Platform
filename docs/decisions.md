@@ -618,13 +618,25 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   time counts for the next event; nothing is cached.
 - The feed gives an event its place when it is read first, not when it is written. A number from the insert is committed
   in another order than it is given, and a reader would skip what comes later with a smaller one.
-- The data of an event is what a receiver outside may see. There is no second, inner form of it.
+- The data of an event is what a receiver outside may see. There is no second, inner form of it. It has at most 256 KB,
+  since every receiver gets all of it with every attempt.
+- A change that nobody wanted to hear of still makes the last event about the subject out of date, so the next one is not
+  taken for a repetition.
 - `mod-webhooks-out` finds the endpoints in a job, not in the transaction of the change: the jobs of the endpoints have
   keys, for which the changes of a workspace would wait for each other.
-- One job at a time sends to an endpoint, so a receiver that hangs takes one place of the worker. The attempt counts
-  before the request leaves: a process that dies makes it again later, so an event can come twice but is never lost.
+- One job at a time sends to an endpoint, so a receiver that hangs takes one place of the worker. After three failures in a
+  row the endpoint gets a pause that grows to ten minutes, and then one request decides. Jobs of endpoints that failed
+  wait behind the others, and the job that finds the endpoints of an event goes before all.
+- The attempt counts before the request leaves: a process that dies makes it again later, so an event can come twice but
+  is never lost.
+- An endpoint is switched off after three days without a success, once one delivery has used all its attempts or after
+  a hundred failures: where much waits, no delivery comes to its last attempt.
+- The status decides whether an event arrived. A receiver that answers 200 has it, whatever its body does afterwards.
 - Order is not promised. A failed delivery does not hold up the ones after it.
-- What waits for an endpoint that is switched off is given up. Switching it on starts with new events; old ones can be
-  sent again from the log.
+- What waits for an endpoint that is switched off is given up, also when it is on again before a job ran: each delivery
+  has the number of the period it belongs to. Switching it on starts with new events; old ones can be sent again from
+  the log.
+- The deliveries have no foreign key to the endpoint. A job deletes them after it, in parts.
+- Tests and repeats are limited by workspace, for an endpoint is quickly deleted and made anew.
 - The body is stored as it is signed. Every attempt sends the same bytes with the same id.
 - The answer of a receiver is kept only as a short excerpt, for the team that set the endpoint up.

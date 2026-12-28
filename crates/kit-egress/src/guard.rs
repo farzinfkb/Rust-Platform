@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use reqwest::{
     Client, Method, StatusCode, Url,
     dns::{Addrs, Name, Resolve, Resolving},
@@ -373,6 +373,7 @@ impl Guard {
             body: None,
             timeout: self.policy.timeout,
             max_body: self.policy.max_body,
+            start_only: false,
         }
     }
 
@@ -460,6 +461,7 @@ pub struct GuardRequest {
     body: Option<Bytes>,
     timeout: Duration,
     max_body: usize,
+    start_only: bool,
 }
 
 impl fmt::Debug for GuardRequest {
@@ -470,6 +472,7 @@ impl fmt::Debug for GuardRequest {
             .field("body_bytes", &self.body.as_ref().map(Bytes::len))
             .field("timeout", &self.timeout)
             .field("max_body", &self.max_body)
+            .field("start_only", &self.start_only)
             .finish_non_exhaustive()
     }
 }
@@ -507,6 +510,14 @@ impl GuardRequest {
         self
     }
 
+    /// For whoever needs the status, and of the body at most a sample: one that is longer than allowed is cut there, and
+    /// one that breaks off or takes too long is what had come by then. Neither is an error any more.
+    #[must_use]
+    pub fn start_of_body(mut self) -> Self {
+        self.start_only = true;
+        self
+    }
+
     /// Sends the request, follows redirects as the policy says and reads the answer. Nothing is tried twice.
     ///
     /// # Errors
@@ -515,11 +526,7 @@ impl GuardRequest {
     pub async fn send(self) -> Result<GuardResponse, GuardError> {
         let span = span(self.method.as_str());
         let started = Instant::now();
-        let limit = self.timeout;
-        let mut at = String::new();
-        let answer = timeout(limit, self.follow(&mut at).instrument(span.clone()))
-            .await
-            .unwrap_or_else(|_| Err(GuardError::new(GuardErrorKind::Timeout, at)));
+        let answer = self.answer(started).instrument(span.clone()).await;
         span.record("latency_ms", started.elapsed().as_millis() as u64);
         match &answer {
             Ok(a) => {
@@ -532,8 +539,25 @@ impl GuardRequest {
         answer
     }
 
-    /// `at` is the host being asked, for whoever stops waiting.
-    async fn follow(mut self, at: &mut String) -> Result<GuardResponse, GuardError> {
+    async fn answer(mut self, started: Instant) -> Result<GuardResponse, GuardError> {
+        let limit = self.timeout;
+        let mut at = String::new();
+        let (url, answer) = timeout(limit, self.follow(&mut at))
+            .await
+            .unwrap_or_else(|_| Err(GuardError::new(GuardErrorKind::Timeout, at)))?;
+        let left = limit.saturating_sub(started.elapsed());
+        if self.start_only {
+            return Ok(self.read_start(url, answer, left).await);
+        }
+        let late = GuardError::new(GuardErrorKind::Timeout, host(&url));
+        timeout(left, self.read(url, answer))
+            .await
+            .unwrap_or(Err(late))
+    }
+
+    /// The answer that is no redirect to follow, before its body. `at` is the host being asked, for whoever stops
+    /// waiting.
+    async fn follow(&mut self, at: &mut String) -> Result<(Url, reqwest::Response), GuardError> {
         let mut url = self.guard.checked(Url::parse(&self.url))?;
         let may_follow = self.guard.policy.max_redirects > 0
             && matches!(self.method, Method::GET | Method::HEAD);
@@ -554,7 +578,7 @@ impl GuardRequest {
                 .map_err(|e| GuardError::client(&url, e))?;
             let target = match answer.headers().get(LOCATION) {
                 Some(to) if may_follow && is_redirect(answer.status()) => to,
-                _ => return self.read(url, answer).await,
+                _ => return Ok((url, answer)),
             };
             if redirects == self.guard.policy.max_redirects {
                 return Err(GuardError::new(
@@ -589,6 +613,32 @@ impl GuardRequest {
                 Err(GuardError::new(GuardErrorKind::TooLarge, host(&url)))
             }
             Err(BodyError::Read(e)) => Err(GuardError::client(&url, e)),
+        }
+    }
+
+    async fn read_start(
+        &self,
+        url: Url,
+        mut answer: reqwest::Response,
+        left: Duration,
+    ) -> GuardResponse {
+        let (status, headers) = (answer.status(), answer.headers().clone());
+        let mut start = BytesMut::new();
+        let reading = async {
+            while start.len() < self.max_body
+                && let Ok(Some(chunk)) = answer.chunk().await
+            {
+                let room = self.max_body - start.len();
+                start.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
+        };
+        // Late or not, what came is there.
+        let _ = timeout(left, reading).await;
+        GuardResponse {
+            status,
+            url,
+            headers,
+            body: start.freeze(),
         }
     }
 }
@@ -920,6 +970,24 @@ mod tests {
             ("/junk", Network),
         ] {
             assert_eq!(get(&g, &at(path)).await.unwrap_err(), want, "{path}");
+        }
+        // Whoever wants the start only gets the status in any case.
+        for (path, start) in [
+            ("/exact", "12345678"),
+            ("/declared", ""),
+            ("/hidden", "12345678"),
+            ("/stalled", "123"),
+            ("/broken", "123"),
+        ] {
+            let sent = g.request(Method::GET, &at(path)).start_of_body().send();
+            let answer = timeout(Duration::from_secs(5), sent).await.unwrap();
+            let answer = answer.unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert_eq!(answer.status, StatusCode::OK, "{path}");
+            assert_eq!(answer.body, start, "{path}");
+        }
+        for (path, want) in [("/silent", Timeout), ("/junk", Network)] {
+            let sent = g.request(Method::GET, &at(path)).start_of_body().send();
+            assert_eq!(sent.await.unwrap_err().kind, want, "{path}");
         }
         // Nobody asked to switch protocols: an answer like any other, without a body.
         let early = get(&g, &at("/early")).await.unwrap();
