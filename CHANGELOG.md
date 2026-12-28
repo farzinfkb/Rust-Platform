@@ -42,6 +42,14 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 - `confirm_staff_totp` checks a code of the authenticator app before a dangerous action of a signed-in staff member, beside
   `confirm_staff_password`. Each code works once, here or at the sign-in.
 
+**`mod-ai-usage`: tokens in the ledger and the report:**
+
+- A settled call has the tokens of its prompt and its answer, as the provider says; `NULL` where it says neither. The report adds
+  them up as `tokens` of a period and of each task, model and key. Calls before the update add nothing.
+- Breaking for code that builds `UsageLine` or `PeriodReport` itself: both have the new field `tokens`.
+- Migrations 2 to 5 add the columns and replace the index of the report. Only the first locks the ledger, for a moment;
+  calls go on during the others.
+
 ## v0.10.0 — 2026-12-28
 
 **New crate `mod-tenancy`:**

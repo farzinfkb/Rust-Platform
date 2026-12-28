@@ -6,7 +6,7 @@
 //! - **A ledger** of calls. Each is held at an estimate before it leaves and settled at its cost afterwards, so calls at the
 //!   same time count one after the other.
 //! - **Warnings**, one in each period, when much of a limit is used.
-//! - **A report** of this period and the last one: by task, by model, by key, and of every limit.
+//! - **A report** of this period and the last one, in money, calls and tokens: by task, by model, by key, and of every limit.
 //! - **Rules** that choose the model by what a call is about, over `kit-rules`.
 //!
 //! [`core`] has the rules of limits as plain functions.
@@ -184,11 +184,33 @@ mod db {
     /// Migrations of the schema `ai_usage`.
     pub static MIGRATIONS: ModuleMigrations = ModuleMigrations::new(
         "ai_usage",
-        &[Migration {
-            version: 1,
-            name: "init",
-            sql: include_str!("../migrations/0001_init.sql"),
-        }],
+        &[
+            Migration {
+                version: 1,
+                name: "init",
+                sql: include_str!("../migrations/0001_init.sql"),
+            },
+            Migration {
+                version: 2,
+                name: "tokens",
+                sql: include_str!("../migrations/0002_tokens.sql"),
+            },
+            Migration {
+                version: 3,
+                name: "tokens_valid",
+                sql: include_str!("../migrations/0003_tokens_valid.sql"),
+            },
+            Migration {
+                version: 4,
+                name: "ledger_report",
+                sql: include_str!("../migrations/0004_ledger_report.sql"),
+            },
+            Migration {
+                version: 5,
+                name: "ledger_scope",
+                sql: include_str!("../migrations/0005_ledger_scope.sql"),
+            },
+        ],
     );
 
     /// The tables of the module for the application's `kit_tenant::TableRegistry`. A tenant transaction reads none

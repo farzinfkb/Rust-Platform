@@ -236,6 +236,11 @@ async fn a_missing_cost_comes_from_the_price_and_else_stays_an_estimate() {
     let spent: Vec<_> = world.calls().await.iter().map(|call| call.4).collect();
     let unknown = i64::try_from(DEFAULT_ESTIMATE).unwrap();
     assert_eq!(spent, [500, unknown, i64::try_from(MIN_ESTIMATE).unwrap()]);
+    // Zero of both is what a provider that says nothing leaves, and not a length.
+    assert_eq!(
+        world.tokens().await,
+        [(Some(300), Some(20)), (Some(300), Some(20)), (None, None)]
+    );
     world.test.cleanup().await;
 }
 

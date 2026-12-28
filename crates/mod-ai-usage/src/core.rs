@@ -101,6 +101,27 @@ impl Usage {
     }
 }
 
+/// How long prompts and answers were, in tokens. A call of which the provider does not say it adds nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Tokens {
+    /// Those of the prompts, what came from a cache included.
+    pub input_tokens: u64,
+    /// Those of the answers, reasoning included.
+    pub output_tokens: u64,
+}
+
+impl Tokens {
+    /// Of prompts and of answers.
+    #[must_use]
+    pub const fn new(input_tokens: u64, output_tokens: u64) -> Self {
+        Self {
+            input_tokens,
+            output_tokens,
+        }
+    }
+}
+
 /// How much may be used in a period. Start with [`LimitRule::new`] and set the rest.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[non_exhaustive]

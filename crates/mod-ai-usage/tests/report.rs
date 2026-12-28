@@ -6,7 +6,7 @@ use common::*;
 use kit_db::new_id;
 use kit_db::sqlx::{self, AssertSqlSafe};
 use kit_tenant::ScopeId;
-use mod_ai_usage::core::{KeySource, LimitRule, MAX_LIMITS, Period, Usage};
+use mod_ai_usage::core::{KeySource, LimitRule, MAX_LIMITS, Period, Tokens, Usage};
 use mod_ai_usage::{KEEP_DAYS, UsageError, UsageLine, UsageReport};
 use ports::llm_chat::ChatError;
 
@@ -17,9 +17,13 @@ fn used(micro_usd: u64, requests: u64) -> Usage {
     }
 }
 
+/// Every answer of [`paid`] is as long as the others.
 fn line<T>(name: T, micro_usd: u64, requests: u64) -> UsageLine<T> {
-    let used = used(micro_usd, requests);
-    UsageLine { name, used }
+    UsageLine {
+        name,
+        used: used(micro_usd, requests),
+        tokens: Tokens::new(requests * 100, requests * 10),
+    }
 }
 
 async fn report(world: &World, period: Period) -> UsageReport {
@@ -106,6 +110,7 @@ async fn a_report_adds_up_this_period_and_the_last() {
     let day = report(&world, Period::Day).await;
     assert_eq!((day.period, day.time_zone.as_str()), (Period::Day, "UTC"));
     assert_eq!(day.current.total, used(420, 3));
+    assert_eq!(day.current.tokens, Tokens::new(300, 30));
     assert_eq!(
         day.current.by_task,
         [
@@ -124,6 +129,14 @@ async fn a_report_adds_up_this_period_and_the_last() {
     let keys = [line(KeySource::Shared, 400, 2), line(KeySource::Own, 20, 1)];
     assert_eq!(day.current.by_key, keys);
     assert_eq!(day.previous.total, used(40, 1));
+    // Nobody wrote down how long that one was.
+    assert_eq!(day.previous.tokens, Tokens::default());
+    assert_eq!(
+        serde_json::to_value(&day.current.by_key[1]).unwrap(),
+        serde_json::json!({
+            "name": "own", "micro_usd": 20, "requests": 1, "input_tokens": 100, "output_tokens": 10
+        })
+    );
     assert_eq!(day.previous.window.end, day.current.window.start);
     let limit = &day.limits[0];
     assert_eq!(
@@ -138,6 +151,22 @@ async fn a_report_adds_up_this_period_and_the_last() {
     let month = report(&world, Period::Month).await;
     assert!(month.current.window.end - month.current.window.start >= chrono::Duration::days(28));
     assert_eq!(month.limits, day.limits, "a limit has its own period");
+    world.test.cleanup().await;
+}
+
+/// Without one of these columns a report reads each row of two periods.
+#[tokio::test]
+async fn the_index_of_the_report_has_all_that_it_reads() {
+    let world = World::new().await;
+    let covers: bool = sqlx::query_scalar(
+        "SELECT array_agg(a.attname::text) @> ARRAY['scope_id', 'created_at', 'task', 'counted_model', 'key_source',
+                                                    'status', 'spent_micro_usd', 'input_tokens', 'output_tokens']
+           FROM pg_attribute a WHERE a.attrelid = 'ai_usage.ledger_report'::regclass",
+    )
+    .fetch_one(world.pool())
+    .await
+    .unwrap();
+    assert!(covers);
     world.test.cleanup().await;
 }
 

@@ -305,6 +305,16 @@ impl World {
         .unwrap()
     }
 
+    /// The tokens of the prompts and the answers, in the same order.
+    pub(crate) async fn tokens(&self) -> Vec<(Option<i64>, Option<i64>)> {
+        sqlx::query_as(
+            "SELECT input_tokens, output_tokens FROM ai_usage.ledger ORDER BY created_at, id",
+        )
+        .fetch_all(self.pool())
+        .await
+        .unwrap()
+    }
+
     /// What the last call left.
     pub(crate) async fn last(&self) -> (String, i64) {
         let last = self.calls().await.pop().unwrap();

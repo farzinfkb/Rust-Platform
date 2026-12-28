@@ -5,7 +5,7 @@ use kit_tenant::ScopeId;
 use serde::Serialize;
 use sqlx::PgConnection;
 
-use crate::core::{KeySource, Period, Usage};
+use crate::core::{KeySource, Period, Tokens, Usage};
 use crate::ledger::{self, Span, Windows, usage};
 use crate::{AiUsage, Limit, UsageError};
 
@@ -36,6 +36,9 @@ pub struct UsageLine<T> {
     /// How much.
     #[serde(flatten)]
     pub used: Usage,
+    /// How long its prompts and answers were.
+    #[serde(flatten)]
+    pub tokens: Tokens,
 }
 
 /// What was used in a period. Lines are in the order of money, then calls. One whose calls all failed is there with zeros.
@@ -45,6 +48,8 @@ pub struct PeriodReport {
     pub window: Window,
     /// Everything.
     pub total: Usage,
+    /// How long all prompts and answers were.
+    pub tokens: Tokens,
     /// By task.
     pub by_task: Vec<UsageLine<String>>,
     /// By the model that answered, or the one asked for when none did.
@@ -106,6 +111,8 @@ struct Line {
     key_source: Option<String>,
     spent: i64,
     requests: i64,
+    input_tokens: i64,
+    output_tokens: i64,
 }
 
 impl AiUsage {
@@ -128,7 +135,9 @@ impl AiUsage {
         let lines: Vec<Line> = sqlx::query_as(
             "SELECT created_at >= $3 AS current, task, counted_model AS model, key_source,
                     COALESCE(sum(spent_micro_usd), 0)::bigint AS spent,
-                    count(*) FILTER (WHERE status <> 'failed') AS requests
+                    count(*) FILTER (WHERE status <> 'failed') AS requests,
+                    COALESCE(sum(input_tokens), 0)::bigint AS input_tokens,
+                    COALESCE(sum(output_tokens), 0)::bigint AS output_tokens
                FROM ai_usage.ledger
               WHERE scope_id = $1 AND created_at >= $2 AND created_at < $4
               GROUP BY created_at >= $3, GROUPING SETS ((), (key_source), (task), (counted_model))
@@ -200,6 +209,7 @@ fn empty(window: Window) -> PeriodReport {
     PeriodReport {
         window,
         total: Usage::default(),
+        tokens: Tokens::default(),
         by_task: Vec::new(),
         by_model: Vec::new(),
         by_key: Vec::new(),
@@ -209,14 +219,19 @@ fn empty(window: Window) -> PeriodReport {
 impl PeriodReport {
     fn add(&mut self, line: Line) {
         let used = usage((line.spent, line.requests));
+        let tokens = Tokens::new(
+            line.input_tokens.unsigned_abs(),
+            line.output_tokens.unsigned_abs(),
+        );
         if let Some(name) = line.task {
-            self.by_task.push(UsageLine { name, used });
+            self.by_task.push(UsageLine { name, used, tokens });
         } else if let Some(name) = line.model {
-            self.by_model.push(UsageLine { name, used });
+            self.by_model.push(UsageLine { name, used, tokens });
         } else if let Some(name) = line.key_source.as_deref().and_then(KeySource::parse) {
-            self.by_key.push(UsageLine { name, used });
+            self.by_key.push(UsageLine { name, used, tokens });
         } else {
             self.total = used;
+            self.tokens = tokens;
         }
     }
 }

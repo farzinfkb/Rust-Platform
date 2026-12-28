@@ -5,7 +5,7 @@ use kit_tenant::ScopeId;
 use sqlx::{Connection as _, PgConnection, PgPool};
 
 use crate::AiUsage;
-use crate::core::{KeySource, LimitRule, Period, Usage};
+use crate::core::{KeySource, LimitRule, Period, Tokens, Usage};
 use crate::limits::lock;
 
 /// How long calls are kept, in days.
@@ -210,6 +210,7 @@ pub(crate) enum End {
     /// It was charged, as far as anybody can tell.
     Settled {
         cost: Option<u64>,
+        tokens: Option<Tokens>,
         served: Option<String>,
     },
 }
@@ -221,14 +222,19 @@ pub(crate) async fn settle(
     id: kit_db::Uuid,
     end: &End,
 ) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
-    let (status, cost, served) = match end {
-        End::Failed => ("failed", None, None),
-        End::Settled { cost, served } => ("settled", *cost, served.as_deref()),
+    let (status, cost, tokens, served) = match end {
+        End::Failed => ("failed", None, None, None),
+        End::Settled {
+            cost,
+            tokens,
+            served,
+        } => ("settled", *cost, *tokens, served.as_deref()),
     };
     sqlx::query_scalar(
         "WITH ended AS (
              UPDATE ai_usage.ledger
-                SET status = $2, cost_micro_usd = $3, served_model = $4, settled_at = clock_timestamp()
+                SET status = $2, cost_micro_usd = $3, served_model = $4, input_tokens = $5, output_tokens = $6,
+                    settled_at = clock_timestamp()
               WHERE id = $1 AND status = 'held'
              RETURNING *),
          added AS (
@@ -244,6 +250,8 @@ pub(crate) async fn settle(
     .bind(status)
     .bind(cost.map(|cost| signed(cost.min(MAX_COST))))
     .bind(served)
+    .bind(tokens.map(|tokens| signed(tokens.input_tokens)))
+    .bind(tokens.map(|tokens| signed(tokens.output_tokens)))
     .fetch_optional(conn)
     .await
 }

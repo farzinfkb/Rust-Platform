@@ -11,13 +11,15 @@ use kit_llm::core::{ModelRoute, ProviderId, requests_for, served_model_of};
 use kit_tenant::ScopeId;
 use ports::PortError;
 use ports::llm_catalog::ModelCatalogPort;
-use ports::llm_chat::{ChatError, ChatRequest, ChatResponse, LlmChatPort, ModelSelector, Refusal};
+use ports::llm_chat::{
+    ChatError, ChatRequest, ChatResponse, ChatUsage, LlmChatPort, ModelSelector, Refusal,
+};
 use serde::Serialize;
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
 use tracing::Instrument as _;
 
-use crate::core::{KeySource, LimitRule, Period, Usage, estimate, is_too_much};
+use crate::core::{KeySource, LimitRule, Period, Tokens, Usage, estimate, is_too_much};
 use crate::keys::{KeySources, PAYER};
 use crate::ledger::{self, End, Held, Windows};
 use crate::limits::{Limit, lock};
@@ -295,6 +297,7 @@ impl UsageGate {
         match answer {
             Ok(answer) => End::Settled {
                 cost: self.cost(answer).await,
+                tokens: tokens(answer.usage),
                 served: Some(counted_as(answer, &attempt.routes)),
             },
             // The provider may have charged for it. Which model the gateway took nobody says.
@@ -302,6 +305,7 @@ impl UsageGate {
                 ChatError::Timeout | ChatError::BadResponse | ChatError::Provider(408 | 504 | 524),
             ) => End::Settled {
                 cost: None,
+                tokens: None,
                 served: match attempt.routes.as_slice() {
                     [only] => Some(only.clone()),
                     _ => None,
@@ -513,6 +517,13 @@ async fn not_yet_given(
     .await?;
     due.retain(|(_, warning)| fresh.contains(&warning.rule.warning_key()));
     Ok(due)
+}
+
+/// How long the prompt and the answer were; `None` when the provider said neither. One that it left out alone is 0, which is
+/// all that a [`ChatUsage`] tells of it.
+fn tokens(usage: ChatUsage) -> Option<Tokens> {
+    let tokens = Tokens::new(usage.input_tokens.into(), usage.output_tokens.into());
+    (tokens != Tokens::default()).then_some(tokens)
 }
 
 /// The name under which an answer counts: the route asked for, or what a gateway that chose by itself says.
