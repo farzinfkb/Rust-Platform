@@ -1,0 +1,31 @@
+[package]
+name = "kit-ai-agent"
+description = "Runs a language model with tools of the application: steps, a deadline, and a second model only when nothing was changed"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = ["runtime"]
+# Everything that runs a model. Without it (wasm32 builds) only `core` exists.
+runtime = ["dep:async-trait", "dep:futures-util", "dep:ports", "dep:serde_json", "dep:thiserror", "dep:tokio"]
+
+[dependencies]
+async-trait = { version = "0.1", optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
+ports = { path = "../ports", optional = true }
+serde_json = { workspace = true, optional = true }
+thiserror = { version = "2", optional = true }
+tokio = { version = "1", default-features = false, features = ["sync", "time"], optional = true }
+
+[dev-dependencies]
+async-trait = "0.1"
+serde_json.workspace = true
+tokio = { version = "1", features = ["macros", "rt", "test-util", "time"] }
+
+[lints]
+workspace = true

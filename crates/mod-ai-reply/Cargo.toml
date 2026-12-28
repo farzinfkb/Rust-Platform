@@ -1,0 +1,43 @@
+[package]
+name = "mod-ai-reply"
+description = "Answers customers with a model or drafts for a person: when it may, what stops it, playbooks and hand-over"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = ["db"]
+# Everything that needs Postgres. Without it (wasm32 builds) only `core` exists.
+db = [
+    "dep:async-trait", "dep:chrono", "dep:kit-ai-agent", "dep:kit-db", "dep:kit-jobs", "dep:kit-tenant",
+    "dep:ports", "dep:serde_json", "dep:sqlx", "dep:thiserror", "dep:tokio", "dep:tracing",
+]
+
+[dependencies]
+kit-rules = { path = "../kit-rules" }
+serde.workspace = true
+async-trait = { version = "0.1", optional = true }
+chrono = { version = "0.4", default-features = false, features = ["serde", "std"], optional = true }
+kit-ai-agent = { path = "../kit-ai-agent", optional = true }
+kit-db = { path = "../kit-db", optional = true }
+kit-jobs = { path = "../kit-jobs", optional = true }
+kit-tenant = { path = "../kit-tenant", optional = true }
+ports = { path = "../ports", optional = true }
+serde_json = { workspace = true, optional = true }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "derive"], optional = true }
+thiserror = { version = "2", optional = true }
+tokio = { version = "1", features = ["time"], optional = true }
+tracing = { workspace = true, optional = true }
+uuid = { version = "1", features = ["serde"] }
+
+[dev-dependencies]
+kit-db = { path = "../kit-db", features = ["testing"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+tokio-util = "0.7"
+
+[lints]
+workspace = true

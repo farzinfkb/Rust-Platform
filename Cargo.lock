@@ -2214,6 +2214,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kit-ai-agent"
+version = "0.9.0"
+dependencies = [
+ "async-trait",
+ "futures-util",
+ "ports",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "kit-api"
 version = "0.9.0"
 dependencies = [
@@ -2407,6 +2419,15 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "kit-rules"
+version = "0.9.0"
+dependencies = [
+ "serde_json",
+ "thiserror 2.0.21",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -2723,6 +2744,71 @@ dependencies = [
 ]
 
 [[package]]
+name = "mod-ai-reply"
+version = "0.9.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "kit-ai-agent",
+ "kit-db",
+ "kit-jobs",
+ "kit-rules",
+ "kit-tenant",
+ "ports",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "mod-ai-runs"
+version = "0.9.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "kit-ai-agent",
+ "kit-db",
+ "kit-llm",
+ "kit-tenant",
+ "ports",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "mod-ai-usage"
+version = "0.9.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "kit-crypto",
+ "kit-db",
+ "kit-egress",
+ "kit-http",
+ "kit-llm",
+ "kit-rules",
+ "kit-tenant",
+ "ports",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "mod-audit"
 version = "0.9.0"
 dependencies = [
@@ -2915,6 +3001,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "mod-knowledge"
+version = "0.9.0"
+dependencies = [
+ "async-trait",
+ "kit-db",
+ "kit-rules",
+ "kit-tenant",
+ "ports",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "mod-media"
 version = "0.9.0"
 dependencies = [
@@ -3011,6 +3114,29 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "zeroize",
+]
+
+[[package]]
+name = "mod-triage"
+version = "0.9.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "kit-ai-agent",
+ "kit-db",
+ "kit-jobs",
+ "kit-kv",
+ "kit-rules",
+ "kit-tenant",
+ "ports",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
