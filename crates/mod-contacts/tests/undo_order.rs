@@ -6,6 +6,7 @@ mod common;
 use common::{BY, LONG, PERSON, World, with_phone};
 use kit_db::{Uuid, sqlx};
 use mod_contacts::MergeOptions;
+use mod_contacts::core::{Reason, Strength};
 use ports::account::AccountDataPort;
 
 /// The suggestion about two contacts: what became of it, and whose words it has.
@@ -75,6 +76,101 @@ async fn what_another_merge_says_as_well_stays() {
     }
 }
 
+/// Somebody says something about Eve herself while the words about Ann and Bob hold for her.
+#[tokio::test]
+async fn what_was_said_since_stays() {
+    let world = World::new().await;
+    for ann_first in [true, false] {
+        let [ann, bob, eve, joe] = [
+            world.named("Ann").await,
+            world.named("Bob").await,
+            world.named("Eve").await,
+            world.named("Joe").await,
+        ];
+        hint(&world, ann, joe, "of ann", false).await;
+        hint(&world, bob, joe, "of bob", true).await;
+        let first = world.merge(ann, eve).await.event;
+        phone_too(&world, eve, joe).await;
+        let second = world.merge(bob, eve).await.event;
+        assert_eq!(said(&world, eve, joe).await.unwrap().0, "dismissed");
+        for event in if ann_first {
+            [first, second]
+        } else {
+            [second, first]
+        } {
+            world.try_undo(event).await.unwrap();
+        }
+        let left = said(&world, eve, joe).await;
+        assert_eq!(left, Some(("open".into(), "of ann".into())), "{ann_first}");
+    }
+
+    // Looked at again, and still two people.
+    let [ann, eve, joe] = [
+        world.named("Ann").await,
+        world.named("Eve").await,
+        world.named("Joe").await,
+    ];
+    hint(&world, ann, joe, "of ann", true).await;
+    let event = world.merge(ann, eve).await.event;
+    let again = phone_too(&world, eve, joe).await;
+    world.dismiss(again).await;
+    world.try_undo(event).await.unwrap();
+    assert_eq!(said(&world, eve, joe).await.unwrap().0, "dismissed");
+}
+
+/// A reason that is stronger than a hint.
+async fn phone_too(world: &World, one: Uuid, other: Uuid) -> Uuid {
+    let suggested = world.tx(async |conn| {
+        let reason = Reason::new("same_phone", common::now()).value("1");
+        let app = &world.app;
+        app.suggest(conn, world.scope, (one, other), reason, Strength::Strong)
+            .await
+    });
+    suggested.await.unwrap().suggestion.id
+}
+
+/// An undo and the deletion of an account wait for the first merge before they hold the second, so they never wait for each
+/// other.
+#[tokio::test]
+async fn the_history_is_locked_in_its_order() {
+    let world = World::new().await;
+    let [ann, bob, eve, joe] = [
+        world.named("Ann").await,
+        world.named("Bob").await,
+        world.named("Eve").await,
+        world.named("Joe").await,
+    ];
+    hint(&world, ann, joe, "x", true).await;
+    hint(&world, bob, joe, "x", true).await;
+    let first = world.merge(ann, eve).await.event;
+    let second = world.merge(bob, eve).await.event;
+    let lock = "SELECT id FROM contacts.events WHERE id = $1 FOR UPDATE NOWAIT";
+    for undo in [false, true] {
+        let mut tx = world.pool().begin().await.unwrap();
+        let held = sqlx::query(lock).bind(first).execute(&mut *tx).await;
+        held.unwrap();
+        let work = async {
+            if undo {
+                world.try_undo(second).await.unwrap();
+            } else {
+                let mut account = world.pool().begin().await.unwrap();
+                let done = world.app.anonymise(&mut account, PERSON).await;
+                done.unwrap();
+                account.commit().await.unwrap();
+            }
+        };
+        let other = async {
+            world.test.wait_for_locks(1).await;
+            let free = sqlx::query(lock).bind(second).execute(&mut *tx).await;
+            free.unwrap();
+            tx.commit().await.unwrap();
+        };
+        tokio::time::timeout(LONG, async { tokio::join!(work, other) })
+            .await
+            .unwrap();
+    }
+}
+
 /// What was known of Eve before opens only when nobody says any more that she is not Joe.
 #[tokio::test]
 async fn what_was_there_opens_with_the_last() {
@@ -138,6 +234,9 @@ async fn a_deletion_during_a_merge_leaves_nothing() {
     ];
     hint(&world, ann, joe, "x", true).await;
     hint(&world, bob, joe, "x", true).await;
+    // One that is open names whoever made the hint, and nobody who decided.
+    let kim = world.named("Kim").await;
+    hint(&world, ann, kim, "x", false).await;
     let options = MergeOptions::default();
     let app = &world.app;
     for account in [true, false] {

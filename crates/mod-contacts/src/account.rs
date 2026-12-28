@@ -13,22 +13,21 @@ impl AccountDataPort for Contacts {
     /// Forgets who wrote a note and who decided, also in what the history keeps for the undo of a merge. The notes and
     /// the history stay: they belong to the workspace.
     async fn anonymise(&self, conn: &mut PgConnection, user: Uuid) -> Result<(), PortError> {
-        // The history, suggestions and notes, in the order in which merges and their undo lock them.
+        // The history, suggestions and notes, in the order in which merges and their undo lock them. The history by its
+        // ids, for an undo holds several merges.
+        sqlx::query(
+            "SELECT FROM contacts.events
+              WHERE actor_user_id = $1 OR (snapshot_names @> ARRAY[$1] AND snapshot_names <> '{}')
+              ORDER BY id FOR UPDATE",
+        )
+        .bind(user)
+        .execute(&mut *conn)
+        .await?;
         sqlx::query("UPDATE contacts.events SET actor_user_id = NULL WHERE actor_user_id = $1")
             .bind(user)
             .execute(&mut *conn)
             .await?;
         self.forget_decisions(conn, user).await?;
-        sqlx::query(
-            "UPDATE contacts.suggestions
-                SET reasons = (SELECT jsonb_agg(CASE WHEN reason ->> 'userId' = $1
-                                                     THEN reason - 'userId' - 'value' ELSE reason END ORDER BY nth)
-                                 FROM jsonb_array_elements(reasons) WITH ORDINALITY each (reason, nth))
-              WHERE jsonb_path_query_array(reasons, '$[*].userId') ? $1",
-        )
-        .bind(user.to_string())
-        .execute(&mut *conn)
-        .await?;
         // Once more: a merge that held a suggestion until now has written it into the history, and a new one.
         self.forget_decisions(conn, user).await?;
         sqlx::query("UPDATE contacts.notes SET user_id = NULL WHERE user_id = $1")
@@ -96,8 +95,18 @@ impl Contacts {
         .await?;
         sqlx::query("UPDATE contacts.suggestions SET decided_by = NULL WHERE decided_by = $1")
             .bind(user)
-            .execute(conn)
+            .execute(&mut *conn)
             .await?;
+        sqlx::query(
+            "UPDATE contacts.suggestions
+                SET reasons = (SELECT jsonb_agg(CASE WHEN reason ->> 'userId' = $1
+                                                     THEN reason - 'userId' - 'value' ELSE reason END ORDER BY nth)
+                                 FROM jsonb_array_elements(reasons) WITH ORDINALITY each (reason, nth))
+              WHERE jsonb_path_query_array(reasons, '$[*].userId') ? $1",
+        )
+        .bind(user.to_string())
+        .execute(conn)
+        .await?;
         Ok(())
     }
 }

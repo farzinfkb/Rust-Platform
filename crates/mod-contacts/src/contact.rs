@@ -493,6 +493,17 @@ async fn forget_history(
     .bind(contact)
     .fetch_all(&mut *conn)
     .await?;
+    // All of it at once and by its ids, as others lock it.
+    sqlx::query(
+        "SELECT FROM contacts.events
+          WHERE scope_id = $1 AND (contact_id = ANY ($2) OR other_contact_id = ANY ($2)
+                                   OR (snapshot_names && $2 AND snapshot_names <> '{}'))
+          ORDER BY id FOR UPDATE",
+    )
+    .bind(scope.as_uuid())
+    .bind(&gone)
+    .execute(&mut *conn)
+    .await?;
     sqlx::query(
         "DELETE FROM contacts.events
           WHERE scope_id = $1 AND (contact_id = ANY ($2) OR other_contact_id = ANY ($2))",

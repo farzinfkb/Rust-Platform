@@ -11,8 +11,9 @@ use sqlx::types::Json;
 
 use crate::contact::{Contact, hold, insert, write};
 use crate::core::{
-    Brought, Dismissed, Fate, Fields, LaterMerge, MergeSnapshot, Picks, SourceFields, Standing,
-    StoredSuggestion, SuggestionStatus, UndoSnapshot, handed_over, undo_window_open, without_merge,
+    Brought, Dismissed, Fate, Fields, LaterMerge, MergeSnapshot, Picks, Reason, SourceFields,
+    StoredSuggestion, SuggestionStatus, UndoSnapshot, Word, handed_over, undo_window_open,
+    without_merge,
 };
 use crate::history::{EventKind, NewEvent};
 use crate::merge::{put_tags, to_json};
@@ -47,16 +48,9 @@ struct MergeRow {
     now: DateTime<Utc>,
 }
 
-macro_rules! merge_row {
-    ($lock:literal) => {
-        concat!(
-            "SELECT kind, contact_id, other_contact_id, CASE WHEN kind = 'merged' THEN snapshot END AS snapshot,
-                    undone_at, created_at, now() AS now
-               FROM contacts.events WHERE id = $1 AND scope_id = $2",
-            $lock
-        )
-    };
-}
+const MERGE_ROW: &str = "SELECT kind, contact_id, other_contact_id, CASE WHEN kind = 'merged' THEN snapshot END AS snapshot,
+        undone_at, created_at, now() AS now
+   FROM contacts.events WHERE id = $1 AND scope_id = $2";
 
 impl MergeRow {
     /// What undo needs, if it is possible: the contact that went, the one that stayed and the snapshot.
@@ -97,7 +91,7 @@ impl Contacts {
         event: Uuid,
         actor: Actor,
     ) -> Result<Undone, ContactError> {
-        let peeked: Option<MergeRow> = sqlx::query_as(merge_row!(""))
+        let peeked: Option<MergeRow> = sqlx::query_as(MERGE_ROW)
             .bind(event)
             .bind(scope.as_uuid())
             .fetch_optional(&mut *conn)
@@ -108,8 +102,9 @@ impl Contacts {
             channels.lock(conn, scope, keys, survivor).await?;
         }
         let held = hold(conn, scope, &[survivor]).await?.pop();
+        lock_merges(conn, scope, survivor).await?;
         // Another undo may have been first.
-        let row: Option<MergeRow> = sqlx::query_as(merge_row!(" FOR UPDATE"))
+        let row: Option<MergeRow> = sqlx::query_as(MERGE_ROW)
             .bind(event)
             .bind(scope.as_uuid())
             .fetch_optional(&mut *conn)
@@ -323,21 +318,44 @@ impl Contacts {
                 created_at: accepted.created_at,
             });
         }
-        if let Some(gone) = &snapshot.dismissed {
-            rows.extend_from_slice(&gone.rows);
-            withdraw(conn, scope, event, survivor, gone).await?;
+        if let Some(dismissed) = snapshot.dismissed.clone() {
+            rows.extend_from_slice(&dismissed.rows);
+            let gone = Word { source, dismissed };
+            withdraw(conn, scope, event, survivor, &gone).await?;
         }
         insert_stored(conn, scope, &rows).await?;
         Ok(())
     }
 }
 
+/// Locks all merges into a contact that stand, in the order in which everybody locks the history. An undo changes some of
+/// them besides its own.
+async fn lock_merges(
+    conn: &mut PgConnection,
+    scope: ScopeId,
+    survivor: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "SELECT FROM contacts.events
+          WHERE scope_id = $1 AND contact_id = $2 AND kind = 'merged' AND undone_at IS NULL
+          ORDER BY id FOR UPDATE",
+    )
+    .bind(scope.as_uuid())
+    .bind(survivor)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// A suggestion of the contact that stayed.
 #[derive(sqlx::FromRow)]
-struct StandingRow {
+struct BroughtRow {
     id: Uuid,
-    source: Uuid,
-    created_at: DateTime<Utc>,
-    dismissed: Json<Dismissed>,
+    other: Uuid,
+    status: SuggestionStatus,
+    reasons: Json<Vec<Reason>>,
+    decided_by: Option<Uuid>,
+    decided_at: Option<DateTime<Utc>>,
 }
 
 /// Takes back what a merge did with the suggestions of the contact that stayed, unless another merge says the same.
@@ -346,58 +364,51 @@ async fn withdraw(
     scope: ScopeId,
     event: Uuid,
     survivor: Uuid,
-    gone: &Dismissed,
+    gone: &Word,
 ) -> Result<(), sqlx::Error> {
-    // The history before the suggestions, as everybody locks them.
-    let rows: Vec<StandingRow> = sqlx::query_as(
-        "SELECT id, other_contact_id AS source, created_at, snapshot -> 'dismissed' AS dismissed
+    let rows: Vec<(Uuid, Uuid, Json<Dismissed>)> = sqlx::query_as(
+        "SELECT id, other_contact_id, snapshot -> 'dismissed' AS dismissed
            FROM contacts.events
           WHERE scope_id = $1 AND contact_id = $2 AND kind = 'merged' AND undone_at IS NULL AND id <> $3
             AND other_contact_id IS NOT NULL AND jsonb_typeof(snapshot -> 'dismissed') = 'object'
-          ORDER BY id FOR UPDATE",
+          ORDER BY id",
     )
     .bind(scope.as_uuid())
     .bind(survivor)
     .bind(event)
     .fetch_all(&mut *conn)
     .await?;
-    let (ids, mut standing): (Vec<Uuid>, Vec<Standing>) = rows
+    let (ids, mut standing): (Vec<Uuid>, Vec<Word>) = rows
         .into_iter()
-        .map(|row| {
-            let merge = Standing {
-                source: row.source,
-                at: row.created_at,
-                dismissed: row.dismissed.0,
-            };
-            (row.id, merge)
-        })
+        .map(|(id, source, Json(dismissed))| (id, Word { source, dismissed }))
         .unzip();
     let before = standing.clone();
 
-    let touched = [&gone.carried[..], &gone.carried_open, &gone.closed].concat();
-    let brought: Vec<(Uuid, Uuid, SuggestionStatus, bool)> = sqlx::query_as(
-        "SELECT s.id, CASE WHEN s.contact_a_id = $3 THEN s.contact_b_id ELSE s.contact_a_id END, s.status,
-                s.updated_at = e.created_at
-           FROM contacts.suggestions s JOIN contacts.events e ON e.id = $4
-          WHERE s.scope_id = $1 AND s.id = ANY ($2) ORDER BY s.id FOR UPDATE OF s",
+    let did = &gone.dismissed;
+    let touched = [&did.carried[..], &did.carried_open, &did.closed].concat();
+    let brought: Vec<BroughtRow> = sqlx::query_as(
+        "SELECT id, CASE WHEN contact_a_id = $3 THEN contact_b_id ELSE contact_a_id END AS other, status, reasons,
+                decided_by, decided_at
+           FROM contacts.suggestions WHERE scope_id = $1 AND id = ANY ($2) ORDER BY id FOR UPDATE",
     )
     .bind(scope.as_uuid())
     .bind(touched)
     .bind(survivor)
-    .bind(event)
     .fetch_all(&mut *conn)
     .await?;
     let (mut goes, mut restated) = (Vec::new(), Vec::new());
-    for (id, other, status, untouched) in brought {
+    for row in brought {
         let row = Brought {
-            id,
-            other,
-            status,
-            untouched,
+            id: row.id,
+            other: row.other,
+            status: row.status,
+            reasons: row.reasons.0,
+            decided_by: row.decided_by,
+            decided_at: row.decided_at,
         };
         match handed_over(&row, gone, &mut standing) {
             Fate::Stays => {}
-            Fate::Goes => goes.push(id),
+            Fate::Goes => goes.push(row.id),
             Fate::Restated(what) => restated.push(what),
         }
     }
@@ -410,10 +421,9 @@ async fn withdraw(
             SET status = v.status, strength = COALESCE(v.strength, s.strength), reasons = COALESCE(v.reasons, s.reasons),
                 decided_by = v.decided_by,
                 decided_at = CASE WHEN v.status = 'dismissed' THEN COALESCE(v.decided_at, now()) END,
-                updated_at = COALESCE(v.updated_at, now())
+                updated_at = now()
            FROM jsonb_to_recordset($1)
-                AS v (id uuid, status text, strength text, reasons jsonb, decided_by uuid, decided_at timestamptz,
-                      updated_at timestamptz)
+                AS v (id uuid, status text, strength text, reasons jsonb, decided_by uuid, decided_at timestamptz)
           WHERE s.id = v.id",
     )
     .bind(Json(restated))

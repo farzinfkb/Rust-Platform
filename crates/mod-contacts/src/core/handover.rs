@@ -15,27 +15,39 @@ pub struct Brought {
     pub other: Uuid,
     /// What became of it.
     pub status: SuggestionStatus,
-    /// Whether it did not change since the merge that is undone.
-    pub untouched: bool,
+    /// What speaks for it.
+    pub reasons: Vec<Reason>,
+    /// Who dismissed it.
+    pub decided_by: Option<Uuid>,
+    /// When.
+    pub decided_at: Option<DateTime<Utc>>,
 }
 
-/// Another merge into the same contact, which stands.
+impl Brought {
+    /// Whether the last word about it is this one, so nobody said anything since.
+    fn decided_as(&self, said: &StoredSuggestion) -> bool {
+        self.status == said.status
+            && self.decided_by == said.decided_by
+            && self.decided_at == said.decided_at
+    }
+}
+
+/// A merge, and what it did with suggestions.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Standing {
+pub struct Word {
     /// The contact that went.
     pub source: Uuid,
-    /// When it was.
-    pub at: DateTime<Utc>,
-    /// What it did with suggestions.
+    /// What was known about it, and what became of that.
     pub dismissed: Dismissed,
 }
 
-impl Standing {
-    fn about(&self, other: Uuid, status: SuggestionStatus) -> Option<&StoredSuggestion> {
+impl Word {
+    /// What was known about the one that went and another. There is at most one suggestion about two contacts.
+    fn about(&self, other: Uuid) -> Option<&StoredSuggestion> {
         let mut rows = self.dismissed.rows.iter();
         rows.find(|row| {
             let pair = [row.contact_a_id, row.contact_b_id];
-            row.status == status && pair.contains(&self.source) && pair.contains(&other)
+            pair.contains(&self.source) && pair.contains(&other)
         })
     }
 }
@@ -55,14 +67,12 @@ pub struct Restated {
     pub decided_by: Option<Uuid>,
     /// When.
     pub decided_at: Option<DateTime<Utc>>,
-    /// The time of the merge that brought it, if it did not change since.
-    pub updated_at: Option<DateTime<Utc>>,
 }
 
 /// What to do with a suggestion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fate {
-    /// Nothing: somebody decided since.
+    /// Nothing: somebody said something since.
     Stays,
     /// Nobody says it any more.
     Goes,
@@ -72,54 +82,47 @@ pub enum Fate {
 
 /// What becomes of a suggestion that the merge that is `gone` brought or closed. If one of those that stand says the same,
 /// it is noted there, so that it goes or opens when that one is undone.
-pub fn handed_over(row: &Brought, gone: &Dismissed, standing: &mut [Standing]) -> Fate {
+pub fn handed_over(row: &Brought, gone: &Word, standing: &mut [Word]) -> Fate {
     use SuggestionStatus::{Dismissed as No, Open};
 
-    let was_there = gone.closed.contains(&row.id);
-    let closed_since = standing
-        .iter()
-        .any(|merge| merge.dismissed.closed.contains(&row.id));
-    let as_brought = if gone.carried_open.contains(&row.id) {
-        closed_since || (row.status == Open && row.untouched)
-    } else {
-        row.status == No
+    let Some(said) = gone.about(row.other) else {
+        return Fate::Stays;
     };
+    let was_there = gone.dismissed.closed.contains(&row.id);
+    let closed_since = said.status == Open
+        && standing
+            .iter()
+            .any(|merge| merge.dismissed.closed.contains(&row.id));
+    let as_brought =
+        (row.decided_as(said) || closed_since) && (was_there || row.reasons == said.reasons);
     if !as_brought {
         return Fate::Stays;
     }
 
     let about = |status| {
         let mut merges = standing.iter().enumerate();
-        merges.find_map(|(at, merge)| Some((at, merge.about(row.other, status)?.clone())))
+        merges.find_map(|(at, merge)| {
+            let said = merge.about(row.other)?;
+            (said.status == status).then(|| (at, said.clone()))
+        })
     };
     let decided = about(No);
     if was_there {
-        let Some((at, no)) = decided else {
-            let brought_by = standing
-                .iter()
-                .find(|merge| merge.dismissed.carried_open.contains(&row.id));
-            return Fate::Restated(Restated {
-                id: row.id,
-                status: Open,
-                strength: None,
-                reasons: None,
-                decided_by: None,
-                decided_at: None,
-                updated_at: brought_by.map(|merge| merge.at),
-            });
-        };
-        let closed = &mut standing[at].dismissed.closed;
-        if !closed.contains(&row.id) {
-            closed.push(row.id);
-        }
+        // Its own reasons stay. It opens when nobody says any more that these are two people.
+        let no = decided.map(|(at, no)| {
+            let closed = &mut standing[at].dismissed.closed;
+            if !closed.contains(&row.id) {
+                closed.push(row.id);
+            }
+            no
+        });
         return Fate::Restated(Restated {
             id: row.id,
-            status: No,
+            status: if no.is_some() { No } else { Open },
             strength: None,
             reasons: None,
-            decided_by: no.decided_by,
-            decided_at: no.decided_at,
-            updated_at: None,
+            decided_by: no.as_ref().and_then(|no| no.decided_by),
+            decided_at: no.and_then(|no| no.decided_at),
         });
     }
 
@@ -143,6 +146,5 @@ pub fn handed_over(row: &Brought, gone: &Dismissed, standing: &mut [Standing]) -
         reasons: Some(said.reasons),
         decided_by: said.decided_by,
         decided_at: said.decided_at,
-        updated_at: Some(merge.at),
     })
 }
