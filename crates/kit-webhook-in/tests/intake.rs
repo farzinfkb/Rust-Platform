@@ -551,9 +551,9 @@ async fn an_event_is_tried_again_at_once() {
     let sql = "SELECT id FROM webhook_in.events";
     let id: Uuid = sqlx::query_scalar(sql).fetch_one(&mut *conn).await.unwrap();
     let retry = async {
-        while !w.inbox.retry(&mut conn, w.scope, id).await.unwrap() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        // The event has failed and its job is about to end. Before that the job would not be held.
+        w.test.wait_for_locks(1).await;
+        assert!(w.inbox.retry(&mut conn, w.scope, id).await.unwrap());
         let running = w.count("kit_jobs.jobs WHERE status = 'running'").await;
         held.commit().await.unwrap();
         running
