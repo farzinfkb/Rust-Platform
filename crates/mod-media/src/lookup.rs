@@ -73,8 +73,10 @@ impl<P: MediaPurpose> MediaLookupPort for MediaLookup<P> {
             return Ok(Vec::new());
         }
         sqlx::query_scalar(
+            // Locked, so that `Media::delete_unused` waits for the record that is about to be written.
             "SELECT id FROM media.media
-             WHERE id = ANY($1) AND owner_id = $2 AND purpose = $3 AND status = 'ready'",
+             WHERE id = ANY($1) AND owner_id = $2 AND purpose = $3 AND status = 'ready'
+             ORDER BY id FOR SHARE",
         )
         .bind(ids)
         .bind(owner)

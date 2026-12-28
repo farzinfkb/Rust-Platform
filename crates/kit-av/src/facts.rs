@@ -66,12 +66,13 @@ struct Tags {
 
 /// Photos in the container of a video (HEIC, AVIF). Many consist of tiles, and older versions of `ffprobe` give the size of
 /// one tile for that of the photo.
-const PHOTO_BRANDS: [&str; 8] = [
+pub(crate) const PHOTO_BRANDS: [&str; 8] = [
     "heic", "heix", "heim", "heis", "mif1", "mif2", "miaf", "avif",
 ];
 
 /// Reads the JSON of `ffprobe`. `None` if it is not that, if the file has neither a picture nor sound, or if it is a photo in
-/// the container of a video (HEIC, AVIF), whose size it does not tell reliably.
+/// the container of a video (HEIC, AVIF), whose size it does not tell reliably. Nor is there anything to tell of a photo without a size: `ffprobe`
+/// says no more of one that is too large.
 #[must_use]
 pub fn parse_probe(json: &[u8]) -> Option<MediaFacts> {
     let probe: Probe = serde_json::from_slice(json).ok()?;
@@ -88,8 +89,16 @@ pub fn parse_probe(json: &[u8]) -> Option<MediaFacts> {
     let (picture, sound) = (of_kind("video"), of_kind("audio"));
     let main = picture.or(sound)?;
 
+    // ffprobe takes a still for a video of one frame.
+    let still = probe
+        .format
+        .format_name
+        .is_some_and(|name| name.ends_with("_pipe"));
+
     let side = |n: Option<i64>| n.and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
-    let stretch = main.sample_aspect_ratio.as_deref().and_then(ratio);
+    // In a photo it is the resolution for printing, which no viewer applies.
+    let stretch = main.sample_aspect_ratio.as_deref().filter(|_| !still);
+    let stretch = stretch.and_then(ratio);
     let shown = main.width.map(|w| stretched(w, stretch));
     let (mut width, mut height) = (side(shown), side(main.height));
     let rotation = main.side_data_list.iter().find_map(|s| s.rotation);
@@ -97,11 +106,9 @@ pub fn parse_probe(json: &[u8]) -> Option<MediaFacts> {
         std::mem::swap(&mut width, &mut height);
     }
 
-    // ffprobe takes a still for a video of one frame.
-    let still = probe
-        .format
-        .format_name
-        .is_some_and(|name| name.ends_with("_pipe"));
+    if still && (width.is_none() || height.is_none()) {
+        return None;
+    }
     let duration_ms = [&probe.format.duration, &main.duration]
         .into_iter()
         .filter(|_| !still)
@@ -200,13 +207,16 @@ mod tests {
             );
             assert_eq!(facts(&video), Some((width, Some(1080), None)), "{ratio}");
         }
+        let scan = r#"{"streams":[{"codec_type":"video","width":1728,"height":1100,
+            "sample_aspect_ratio":"204:98"}],"format":{"format_name":"jpeg_pipe"}}"#;
+        assert_eq!(facts(scan), Some((Some(1728), Some(1100), None)));
     }
 
     #[test]
     fn what_can_be_heard_and_seen() {
         let kinds = |json: &str| parse_probe(json.as_bytes()).map(|f| (f.has_audio, f.has_video));
         let sound = r#"{"codec_type":"audio"}"#;
-        let picture = r#"{"codec_type":"video"}"#;
+        let picture = r#"{"codec_type":"video","width":4,"height":2}"#;
         let cover = r#"{"codec_type":"video","disposition":{"attached_pic":1}}"#;
         for (streams, format, expected) in [
             (format!("{picture},{sound}"), "mov,mp4", (true, true)),
@@ -247,6 +257,7 @@ mod tests {
             "[]",
             "{}",
             r#"{"streams":[{"codec_type":"subtitle"}]}"#,
+            r#"{"streams":[{"codec_type":"video"}],"format":{"format_name":"jpeg_pipe"}}"#,
             r#"{"streams":[{"codec_type":"video","disposition":{"attached_pic":1}}]}"#,
         ] {
             assert_eq!(facts(nothing), None, "{nothing}");

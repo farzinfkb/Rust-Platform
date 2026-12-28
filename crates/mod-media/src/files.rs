@@ -176,8 +176,7 @@ impl std::error::Error for FileError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Source(e) => Some(e),
-            Self::Store(e) => Some(e),
-            // Its text can hold values; `Display` has what may be logged.
+            // The text of the others can hold values; `Display` has what may be logged.
             _ => None,
         }
     }

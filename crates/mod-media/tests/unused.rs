@@ -14,9 +14,9 @@ use axum::response::IntoResponse;
 use kit_db::{Uuid, sqlx, testing::TestDb};
 use kit_files::{MemoryStore, body_of};
 use kit_http::ApiError;
-use mod_media::{Candidate, FileError, MAX_DELETION, NewFile};
+use mod_media::{Candidate, FileError, MAX_DELETION, MediaLookup, MediaPurpose, NewFile};
 use ports::account::AccountDataPort;
-use ports::media::{MediaHolder, MediaReferencePort};
+use ports::media::{MediaHolder, MediaLookupPort, MediaReferencePort};
 use ports::{PgConnection, PortError};
 
 #[path = "support/purpose.rs"]
@@ -254,20 +254,30 @@ async fn what_is_beyond_the_limit_stays() {
 
 #[tokio::test]
 async fn a_record_that_claims_a_file_first_keeps_it() {
-    let e = Env::new().await;
-    let id = e.file().await;
-    let mut writer = e.t.db().pool().begin().await.unwrap();
-    e.media.claim(&mut writer, &[id, id]).await.unwrap();
-    // The deletion begins before the message is there and must still see it.
-    let write = async {
-        e.until_one_waits().await;
-        write_message(&mut writer, id, Some(OTHER_TALK)).await;
-        writer.commit().await.unwrap();
-    };
-    let candidates = [in_talk(id)];
-    let (done, ()) = tokio::join!(e.delete(&candidates), write);
-    assert_eq!((done.ids.len(), done.kept), (0, 1));
-    assert!(e.is_there(id).await);
+    for with_the_port in [false, true] {
+        let e = Env::new().await;
+        let id = e.file().await;
+        let mut writer = e.t.db().pool().begin().await.unwrap();
+        if with_the_port {
+            let purpose = Purpose::TicketAttachment.as_str();
+            let found = MediaLookup::<Purpose>::new()
+                .attachable(&mut writer, PERSON, purpose, &[id])
+                .await;
+            assert_eq!(found.unwrap(), [id]);
+        } else {
+            e.media.claim(&mut writer, &[id, id]).await.unwrap();
+        }
+        // The deletion begins before the message is there and must still see it.
+        let write = async {
+            e.until_one_waits().await;
+            write_message(&mut writer, id, Some(OTHER_TALK)).await;
+            writer.commit().await.unwrap();
+        };
+        let candidates = [in_talk(id)];
+        let (done, ()) = tokio::join!(e.delete(&candidates), write);
+        assert_eq!((done.ids.len(), done.kept), (0, 1));
+        assert!(e.is_there(id).await);
+    }
 }
 
 #[tokio::test]

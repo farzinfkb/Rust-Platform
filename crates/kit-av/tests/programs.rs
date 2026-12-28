@@ -68,11 +68,13 @@ async fn a_program_that_talks_too_much_does_not_get_stuck() {
     let loud = script(
         &dir,
         "loud",
-        "head -c 3000000 /dev/zero | tr '\\0' x >&2; head -c 3000000 /dev/zero; exit 3",
+        "head -c 3000000 /dev/zero | tr '\\0' x >&2; echo end >&2; head -c 3000000 /dev/zero; exit 3",
     );
     let tools = Ffmpeg::new().programs(&loud, &loud);
     match tools.probe(&loud).await {
-        Err(ToolError::Unreadable(said)) => assert_eq!(said, "x".repeat(2000)),
+        Err(ToolError::Unreadable(said)) => {
+            assert_eq!(said, "x".repeat(3996) + "end");
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -112,6 +114,11 @@ async fn what_the_host_lacks_is_told_from_a_bad_file() {
     let dir = TempDir::new().unwrap();
     for (name, body) in [
         ("killed", "kill -9 $$"),
+        ("stopped", "exit 255"),
+        (
+            "talkative",
+            "head -c 9000 /dev/zero | tr '\\0' x >&2; echo 'No space left on device' >&2; exit 1",
+        ),
         ("full", "echo 'x: No space left on device' >&2; exit 1"),
         ("bare", "echo \"Unknown encoder 'libx264'\" >&2; exit 8"),
     ] {
@@ -168,5 +175,5 @@ async fn the_memory_of_a_program_is_limited() {
         .status();
     assert!(made.unwrap().success());
     let failed = Ffmpeg::new().max_memory(1_000_000).probe(&sound).await;
-    assert!(failed.is_err());
+    assert!(matches!(failed, Err(ToolError::Failed(_))), "{failed:?}");
 }

@@ -288,6 +288,11 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             name: "staff_password_changed",
             sql: include_str!("../migrations/0034_staff_password_changed.sql"),
         },
+        Migration {
+            version: 35,
+            name: "users_avatar",
+            sql: include_str!("../migrations/0035_users_avatar.sql"),
+        },
     ],
     // New databases get today's schema with only the module's own roles (owner, customer).
     baseline: Some(kit_db::Baseline {

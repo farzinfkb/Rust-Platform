@@ -12,6 +12,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::sync::Semaphore;
 
+use crate::facts::PHOTO_BRANDS;
 use crate::{MediaFacts, Profile, SPEECH_BITS_PER_SECOND, parse_probe};
 
 /// What `ffmpeg` may read when it converts: recordings, and no playlist, which could name other files.
@@ -27,16 +28,21 @@ const PROBED_PIXELS: &str = "250000000";
 const THREADS: &str = "4";
 /// What a program says when it is not the fault of the file. It does not translate them. An "Input/output error" is not
 /// among them: it says that of files that are cut off, too.
-const FAULTS_OF_THE_HOST: [&str; 4] = [
+const FAULTS_OF_THE_HOST: [&str; 7] = [
     "Unknown encoder",
     "No space left on device",
     "Cannot allocate memory",
+    // The same in musl, and in x264.
+    "Out of memory",
+    "malloc of size",
+    // No thread can be started.
+    "Resource temporarily unavailable",
     "Too many open files",
 ];
 /// Most that is kept of the answer of `ffprobe`.
 const MAX_STDOUT: u64 = 200_000;
-/// Most that is kept of the messages of a program.
-const MAX_STDERR: u64 = 2_000;
+/// How much is kept of the messages of a program, of the beginning and of the end. What ended it is said last.
+const MAX_STDERR: usize = 2_000;
 
 /// Why a file could not be examined or converted.
 #[derive(thiserror::Error)]
@@ -46,11 +52,11 @@ pub enum ToolError {
     #[error("the program for audio and video cannot be started")]
     Unavailable(#[source] io::Error),
     /// The file is of no format that is allowed, broken, too large a picture, or has nothing to convert. To try again does not
-    /// help. Holds the first messages of the program, which can quote the file: for a developer, not for the log.
+    /// help. Holds the first and last messages of the program, which can quote the file: for a developer, not for the log.
     #[error("the file cannot be read as audio or video")]
     Unreadable(String),
     /// The program was killed or lacks something on this host: memory, room on the disk, an encoder. The file may be good,
-    /// or one that needs more memory than [`Ffmpeg::max_memory`] allows. Holds the first messages, as above.
+    /// or one that needs more memory than [`Ffmpeg::max_memory`] allows. Holds messages, as above.
     #[error("the program for audio and video failed")]
     Failed(String),
     /// The program took too long and was stopped.
@@ -292,13 +298,20 @@ const fn limits(formats: &'static str, pixels: &'static str) -> [&'static str; 8
 
 /// The file at `path` under a name that tells nothing. `ffmpeg` goes by the extension too: it takes `photo.jpg` for the
 /// first of a series of pictures, which is not allowed, and `%d` in a name for a number.
-async fn input_in(dir: &TempDir, path: &Path) -> io::Result<PathBuf> {
+async fn input_in(dir: &TempDir, path: &Path) -> Result<PathBuf, ToolError> {
     let path = std::path::absolute(path)?;
     if !tokio::fs::metadata(&path).await?.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file").into());
     }
-    // Told here, where it is not taken for a broken file.
-    tokio::fs::File::open(&path).await?;
+    // An error is told here, where it is not taken for a broken file.
+    let file = tokio::fs::File::open(&path).await?;
+    let mut start = Vec::new();
+    file.take(12).read_to_end(&mut start).await?;
+    if let Some((b"ftyp", brand)) = start.get(4..).and_then(<[u8]>::split_first_chunk)
+        && PHOTO_BRANDS.iter().any(|b| b.as_bytes() == brand)
+    {
+        return Err(ToolError::Unreadable("a photo (HEIC or AVIF)".into()));
+    }
     #[cfg(unix)]
     let path = {
         let link = dir.path().join("in");
@@ -335,7 +348,7 @@ async fn finish(mut command: Command, max_memory: u64) -> Result<Vec<u8>, ToolEr
     let (out, err) = (child.stdout.take(), child.stderr.take());
     let (out, err, status) = tokio::join!(
         start_of(out, MAX_STDOUT),
-        start_of(err, MAX_STDERR),
+        ends_of(err, MAX_STDERR),
         child.wait()
     );
     let status = status?;
@@ -343,8 +356,10 @@ async fn finish(mut command: Command, max_memory: u64) -> Result<Vec<u8>, ToolEr
         return Ok(out?);
     }
     let said = String::from_utf8_lossy(&err?).trim().to_owned();
-    // Without a code it was killed, for instance because the memory of the host was used up.
-    let host = status.code().is_none() || FAULTS_OF_THE_HOST.iter().any(|f| said.contains(f));
+    // Without a code it was killed, for instance because the memory of the host was used up. 255 is what ffmpeg ends with
+    // when it is asked to stop, as when the server is shut down, and 126 and 127 mean that it did not even start.
+    let host = matches!(status.code(), None | Some(126 | 127 | 255))
+        || FAULTS_OF_THE_HOST.iter().any(|f| said.contains(f));
     Err(if host {
         ToolError::Failed(said)
     } else {
@@ -385,4 +400,19 @@ async fn start_of(pipe: Option<impl AsyncRead + Unpin>, max: u64) -> io::Result<
         tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
     }
     Ok(start)
+}
+
+/// The first and the last `max` bytes of a pipe.
+async fn ends_of(pipe: Option<impl AsyncRead + Unpin>, max: usize) -> io::Result<Vec<u8>> {
+    let mut kept = Vec::new();
+    let Some(mut pipe) = pipe else {
+        return Ok(kept);
+    };
+    (&mut pipe).take(max as u64).read_to_end(&mut kept).await?;
+    let mut end = Vec::new();
+    while pipe.read_buf(&mut end).await? > 0 {
+        end.drain(..end.len().saturating_sub(max));
+    }
+    kept.append(&mut end);
+    Ok(kept)
 }

@@ -52,12 +52,18 @@ failure.
   refused. A deleted file counts until it is removed from the store.
 - Turn it on once all processes of the app are of this version.
 - `delete_unused` deletes only files that no record needs. Modules tell which they hold through the new
-  `ports::media::MediaReferencePort`, which `UserDirectoryService` of `mod-auth` has for the pictures of accounts; `claim` keeps a file for a record that is being written.
+  `ports::media::MediaReferencePort`, which `UserDirectoryService` of `mod-auth` has for the pictures of accounts; `claim`
+  keeps a file for a record that is being written.
+- `MediaLookupPort::attachable` now locks the files it returns until the end of the transaction, so that none is deleted
+  before the record is written. It cannot run in a read-only transaction any more.
 - `preview_deletion` and `take_preview`: a person sees what would go and confirms it once, within ten minutes.
 
-**Migrations:** `mod-media` has two, `0014_server_files` and `0015_delete_previews`, which run by themselves; the
-first reads the whole table `media.media` once and locks it meanwhile. `kit-jobs` has two, `MIGRATION_4_SQL` and `MIGRATION_5_SQL`. **A host that registers the files of `kit-jobs` with its
-own runner adds them**; `kit_jobs::migrate` runs them. The fourth replaces the index `jobs_due_idx` with `jobs_next_idx`, the
+**Migrations:** `mod-media` has two, `0014_server_files` and `0015_delete_previews`, and `mod-auth` has one,
+`0035_users_avatar`. They run by themselves. The first reads the whole table `media.media` and locks it meanwhile; the one
+of `mod-auth` builds an index without a lock.
+
+`kit-jobs` has two, `MIGRATION_4_SQL` and `MIGRATION_5_SQL`. **A host that registers the files of `kit-jobs` with its own
+runner adds them**; `kit_jobs::migrate` runs them. The fourth replaces the index `jobs_due_idx` with `jobs_next_idx`, the
 fifth adds `jobs_active_key_uq`, and each locks the job table, also for reading, while it builds its index. Workers of
 earlier versions go on beside them, but their claims are slower with many jobs waiting.
 

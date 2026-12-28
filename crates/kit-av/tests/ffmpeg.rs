@@ -85,6 +85,8 @@ async fn facts_of_recordings_and_pictures() {
     std::fs::write(&path, heic).unwrap();
     let refused = tools.probe(&path).await.unwrap_err();
     assert!(matches!(refused, ToolError::Unreadable(_)), "{refused:?}");
+    let refused = tools.convert(&path, Profile::VideoNote).await.unwrap_err();
+    assert!(matches!(refused, ToolError::Unreadable(_)), "{refused:?}");
 }
 
 /// The first picture of a video as `size` times `size` pixels: which of red, green and blue each one is.
