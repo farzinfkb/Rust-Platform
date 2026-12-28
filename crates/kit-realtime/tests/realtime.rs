@@ -412,16 +412,27 @@ async fn a_lost_connection_has_everybody_read_again() {
     let world = World::new(HubConfig::default()).await;
     world.door.set(Some(anna()));
     let mut events = world.open().await;
-    let cut = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-               WHERE datname = current_database() AND query LIKE 'LISTEN%' AND pid <> pg_backend_pid()";
-    let cut = sqlx::query(cut).execute(world.test.db().pool()).await;
-    assert_eq!(cut.unwrap().rows_affected(), 1);
+    world.cut().await;
     events.expect("resync", "{}").await;
-    // An order to end it may have been among what was lost, so the member is looked at again too, long before a minute.
-    world.door.set(None);
     world.door.rechecked(1).await;
-    assert_eq!(events.next().await, None);
+
+    // An order to end it may be among what is lost, so the member is looked at again too, long before a minute.
+    world.door.set(None);
+    world.cut().await;
+    while let Some(frame) = events.next().await {
+        assert_eq!(frame, "event: resync\ndata: {}");
+    }
     world.test.cleanup().await;
+}
+
+impl World {
+    /// Ends the connection of the listener.
+    async fn cut(&self) {
+        let cut = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                   WHERE datname = current_database() AND query LIKE 'LISTEN%' AND pid <> pg_backend_pid()";
+        let cut = sqlx::query(cut).execute(self.test.db().pool()).await;
+        assert_eq!(cut.unwrap().rows_affected(), 1);
+    }
 }
 
 #[tokio::test]
