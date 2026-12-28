@@ -88,7 +88,7 @@ This one declaration mounts the handler, enforces its access rule, documents it 
 | [`mod-backup`](crates/mod-backup) | Encrypted database backups sent to a Telegram chat; restoring is a [manual procedure](crates/mod-backup/README.md) |
 | [`mod-cms`](crates/mod-cms) | Articles, pages and FAQs with revisions and scheduling, authors, banners, redirects, sitemap data |
 | [`mod-inbox`](crates/mod-inbox) | In-app notifications and broadcasts with a live unread count |
-| [`mod-media`](crates/mod-media) | Uploads to S3-compatible storage, image renditions |
+| [`mod-media`](crates/mod-media) | Uploads to S3-compatible storage or through the server, quotas, image renditions |
 | [`mod-notify`](crates/mod-notify) | E-mail, SMS and Telegram: templates, preferences, campaigns with one-click unsubscribe |
 | [`mod-settings`](crates/mod-settings) | Versioned settings over an app-supplied catalog, saved filters |
 | [`mod-wallet`](crates/mod-wallet) | Customer balances on a double-entry ledger: idempotent movements, credit lines, integrity check, exports |

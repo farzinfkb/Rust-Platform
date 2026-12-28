@@ -135,3 +135,28 @@ async fn lists_and_erasure_can_use_their_indexes() {
         assert!(plan.contains(index), "{index}:\n{plan}");
     }
 }
+
+#[tokio::test]
+async fn pictures_of_accounts_are_held() {
+    use ports::media::{MediaHolder, MediaReferencePort};
+    let db = source_roles::test_db().await;
+    let id = user(&db, None, &[]).await;
+    user(&db, None, &[]).await;
+    let (picture, other) = (kit_db::new_id(), kit_db::new_id());
+    sqlx::query("UPDATE auth.users SET avatar_media_id = $2 WHERE id = $1")
+        .bind(id)
+        .bind(picture)
+        .execute(db.db().pool())
+        .await
+        .unwrap();
+    let mut conn = db.db().pool().acquire().await.unwrap();
+    let held = UserDirectoryService
+        .holders(&mut conn, &[picture, other])
+        .await
+        .unwrap();
+    let expected = MediaHolder {
+        media_id: picture,
+        group: None,
+    };
+    assert_eq!(held, [expected]);
+}

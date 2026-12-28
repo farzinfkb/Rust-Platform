@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use kit_db::Uuid;
 use ports::PortError;
+use ports::media::{MediaHolder, MediaReferencePort};
 use ports::users::{StaffMember, UserDirectoryPort, UserSummary};
 
 use crate::search::{MATCHES, PhoneNeedle};
@@ -11,6 +12,30 @@ use crate::search::{MATCHES, PhoneNeedle};
 /// Stateless: works inside the caller's connection.
 #[derive(Clone, Default)]
 pub struct UserDirectoryService;
+
+/// Every account keeps its picture.
+#[async_trait]
+impl MediaReferencePort for UserDirectoryService {
+    async fn holders(
+        &self,
+        conn: &mut kit_db::sqlx::PgConnection,
+        media_ids: &[Uuid],
+    ) -> Result<Vec<MediaHolder>, PortError> {
+        let held: Vec<Uuid> = kit_db::sqlx::query_scalar(
+            "SELECT avatar_media_id FROM auth.users WHERE avatar_media_id = ANY($1)",
+        )
+        .bind(media_ids)
+        .fetch_all(conn)
+        .await?;
+        Ok(held
+            .into_iter()
+            .map(|media_id| MediaHolder {
+                media_id,
+                group: None,
+            })
+            .collect())
+    }
+}
 
 #[async_trait]
 impl UserDirectoryPort for UserDirectoryService {

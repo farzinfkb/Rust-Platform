@@ -48,13 +48,14 @@ failure.
   give it back, whole or in part. It is in the same library, with the same deletion and clean-up. Only for private purposes.
 - `set_quota` and `usage`: how many bytes an owner may store this way. Of two files at once that do not both fit, one is
   refused. A deleted file counts until it is removed from the store.
-- Turn it on once all processes that run the jobs of the module are of this version.
+- Turn it on once all processes of the app are of this version.
 - `delete_unused` deletes only files that no record needs. Modules tell which they hold through the new
-  `ports::media::MediaReferencePort`; `claim` keeps a file for a record that is being written.
+  `ports::media::MediaReferencePort`, which `UserDirectoryService` of `mod-auth` has for the pictures of accounts; `claim` keeps a file for a record that is being written.
 - `preview_deletion` and `take_preview`: a person sees what would go and confirms it once, within ten minutes.
 
-**Migrations:** `mod-media` has two, `0014_server_files` and `0015_delete_previews`. `kit-jobs` has two, `MIGRATION_4_SQL` and `MIGRATION_5_SQL`. **A host that registers these files with its own
-runner adds them**; `kit_jobs::migrate` runs them. The fourth replaces the index `jobs_due_idx` with `jobs_next_idx`, the
+**Migrations:** `mod-media` has two, `0014_server_files` and `0015_delete_previews`, which run by themselves; the
+first reads the whole table `media.media` once and locks it meanwhile. `kit-jobs` has two, `MIGRATION_4_SQL` and `MIGRATION_5_SQL`. **A host that registers the files of `kit-jobs` with its
+own runner adds them**; `kit_jobs::migrate` runs them. The fourth replaces the index `jobs_due_idx` with `jobs_next_idx`, the
 fifth adds `jobs_active_key_uq`, and each locks the job table, also for reading, while it builds its index. Workers of
 earlier versions go on beside them, but their claims are slower with many jobs waiting.
 

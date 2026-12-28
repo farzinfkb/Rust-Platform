@@ -97,7 +97,7 @@ where
         .map_err(db_err)?;
     let (recent, oldest): (i64, Option<DateTime<Utc>>) = sqlx::query_as(
         "SELECT count(*), min(created_at) FROM media.media
-          WHERE owner_id = $1 AND created_at > now() - interval '1 hour'",
+          WHERE owner_id = $1 AND backend = 'object' AND created_at > now() - interval '1 hour'",
     )
     .bind(user)
     .fetch_one(&mut *tx)

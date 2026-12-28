@@ -33,8 +33,12 @@ pub struct MediaHolder {
     pub group: Option<Uuid>,
 }
 
-/// Tells which records need a file, so that `mod-media` deletes none that is in use. Implemented by every module that stores
-/// ids of media files; app-server registers them all.
+/// Tells which records need a file, so that `mod-media` deletes none that is in use. App-server registers one for every table
+/// with ids of media files, its own included; what is not registered is not seen. Here `mod-auth` has one, for the
+/// pictures of accounts.
+///
+/// A record that keeps the URL of a public file instead of its id, as the content of `mod-cms` does, needs one that looks
+/// for the URL, or its files must not be offered for deletion.
 #[async_trait]
 pub trait MediaReferencePort: Send + Sync {
     /// Every record of this module that holds one of `media_ids`. Read the records themselves, on `conn`, and no index of

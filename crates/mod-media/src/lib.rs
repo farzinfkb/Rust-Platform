@@ -1,6 +1,6 @@
 //! Media library: files live in S3-compatible storage (Garage), and browsers send and fetch them
-//! there with presigned URLs. The server itself moves whole files only for renditions,
-//! [`Media::import_image`] and its own file store, if it has one.
+//! there with presigned URLs. The server itself moves whole files only for renditions and
+//! [`Media::import_image`]. Private files can also pass through the server into a store of its own.
 //!
 //! * Upload: `POST /api/v1/media/uploads` validates the purpose's rules (MIME types, size,
 //!   permission), records a `pending` row and returns a presigned `PUT` (10 minutes, content type
@@ -17,7 +17,7 @@
 //!   after 24 hours and removes files the first one could not.
 //! * Object keys are `<purpose>/<yyyy>/<mm>/<uuidv7>.<ext>` (extension from the checked MIME
 //!   type); the user's file name is display metadata only. Logs carry ids and error text only.
-//! * Without storage configuration the module is disabled: uploads and reads answer 503
+//! * Without a store the module is disabled: uploads and reads answer 503
 //!   `media_unavailable` and `features.media` of the public config is `false`.
 //!
 //! * Files of the server ([`Media::with_files`]): what the host receives itself goes through
@@ -251,8 +251,8 @@ impl<P: MediaPurpose> Media<P> {
     }
 
     /// Lets the server keep files itself in `files` ([`Media::put_file`]), with or without an object
-    /// storage. Do this once every process that runs this module's jobs is of version 0.9 or later:
-    /// an earlier one would take a deleted file for removed and leave it in the store.
+    /// storage. Do this once every process of the app is of version 0.9 or later: an earlier one would
+    /// hand out URLs for these files, and its jobs would take a deleted one for removed.
     #[must_use]
     pub fn with_files(mut self, files: Arc<dyn FileStore>) -> Self {
         Arc::make_mut(&mut self.0).files = Some(files);

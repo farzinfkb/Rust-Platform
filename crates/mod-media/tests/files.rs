@@ -9,6 +9,7 @@
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::body::Body;
@@ -46,6 +47,7 @@ struct Store {
     /// `put` stores the file and then says that it failed.
     lost_answer: AtomicBool,
     stuck: AtomicBool,
+    tidied: AtomicBool,
 }
 
 fn down() -> StoreError {
@@ -76,6 +78,11 @@ impl FileStore for Store {
             return Err(down());
         }
         self.files.delete(key).await
+    }
+    async fn remove_leftovers(&self, older_than: Duration) -> Result<u64, StoreError> {
+        assert_eq!(older_than, Duration::from_secs(24 * 3600));
+        self.tidied.store(true, Ordering::SeqCst);
+        Err(down())
     }
 }
 
@@ -408,9 +415,15 @@ async fn an_upload_that_was_dropped_is_cleaned_up_after_a_day() {
     let put = e
         .media
         .put_file(ticket("a.png", "image/png"), Box::pin(endless));
-    tokio::time::timeout(std::time::Duration::from_millis(500), put)
-        .await
-        .unwrap_err();
+    let arrives = async {
+        while e.statuses().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        done = put => panic!("{done:?}"),
+        () = arrives => {}
+    }
     assert_eq!(e.statuses().await, ["pending"]);
     let id: Uuid = sqlx::query_scalar("SELECT id FROM media.media")
         .fetch_one(e.t.db().pool())
@@ -422,6 +435,7 @@ async fn an_upload_that_was_dropped_is_cleaned_up_after_a_day() {
         .await;
     assert_eq!(e.media.cleanup_pending().await.unwrap(), 1);
     assert_eq!(e.statuses().await, ["deleted"]);
+    assert!(e.store.tidied.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
@@ -491,6 +505,15 @@ async fn a_host_leaves_the_files_of_a_store_it_does_not_have_alone() {
         .await
         .unwrap_err();
     assert!(matches!(refused, FileError::NotConfigured), "{refused:?}");
+}
+
+#[test]
+fn errors_tell_the_cause_but_no_values() {
+    let full = StoreError::Backend(io::Error::from_raw_os_error(28));
+    assert!(FileError::Store(full).to_string().contains("space"));
+    let named = StoreError::Backend(io::Error::other("cannot write a/secret.png"));
+    let named = FileError::Store(named);
+    assert!(!format!("{named} {named:?}").contains("secret"));
 }
 
 #[test]

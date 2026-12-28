@@ -15,6 +15,7 @@ use kit_db::{Uuid, sqlx, testing::TestDb};
 use kit_files::{MemoryStore, body_of};
 use kit_http::ApiError;
 use mod_media::{Candidate, FileError, MAX_DELETION, NewFile};
+use ports::account::AccountDataPort;
 use ports::media::{MediaHolder, MediaReferencePort};
 use ports::{PgConnection, PortError};
 
@@ -290,6 +291,45 @@ async fn a_record_that_comes_after_the_deletion_is_refused() {
     };
     let (refused, ()) = tokio::join!(claim, finish);
     assert!(matches!(refused, FileError::Removed), "{refused:?}");
+}
+
+#[tokio::test]
+async fn files_of_an_account_that_is_erased_are_locked_in_the_same_order() {
+    let e = Env::new().await;
+    let mut ids = [e.file().await, e.file().await];
+    ids.sort_unstable();
+    // So that the rows lie in the other order in the table.
+    sqlx::query("UPDATE media.media SET width = 1 WHERE id = $1")
+        .bind(ids[0])
+        .execute(e.t.db().pool())
+        .await
+        .unwrap();
+    let mut claim = e.t.db().pool().begin().await.unwrap();
+    e.media.claim(&mut claim, &ids[..1]).await.unwrap();
+    let erase = async {
+        let mut tx = e.t.db().pool().begin().await.unwrap();
+        mod_media::AccountDataService::<Purpose>::new()
+            .anonymise(&mut tx, PERSON)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    };
+    let second = async {
+        e.until_one_waits().await;
+        // Would wait for ever if the erasure had it already.
+        e.media.claim(&mut claim, &ids[1..]).await.unwrap();
+        claim.commit().await.unwrap();
+    };
+    tokio::join!(erase, second);
+}
+
+#[tokio::test]
+async fn a_file_in_a_store_that_the_host_does_not_have_stays() {
+    let e = Env::new().await;
+    let id = e.file().await;
+    e.run("UPDATE media.media SET backend = 'object'").await;
+    let done = e.delete(&[in_talk(id)]).await;
+    assert_eq!((done.ids.len(), done.kept), (0, 1));
 }
 
 #[tokio::test]

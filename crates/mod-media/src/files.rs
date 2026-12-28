@@ -115,7 +115,6 @@ impl<P> FileInfo<P> {
 }
 
 /// Why a file was not stored, read, kept or deleted. [`ApiError`] has an answer for each.
-#[derive(Debug)]
 #[non_exhaustive]
 pub enum FileError {
     /// The host has no file store ([`Media::with_files`]).
@@ -158,11 +157,18 @@ impl fmt::Display for FileError {
             Self::QuotaExceeded => "the file does not fit into the quota",
             Self::Removed => "the file was deleted",
             Self::Source(_) => "the source of the file failed",
-            Self::Store(_) => "the file store failed",
+            Self::Store(e) => return f.write_str(&store_text(e)),
             Self::NoReferences => "nothing is registered that tells which files are in use",
             Self::Port(e) => return write!(f, "port: {e}"),
             Self::Database(e) => return write!(f, "database: {}", kit_db::Redacted(e)),
         })
+    }
+}
+
+impl fmt::Debug for FileError {
+    /// As `Display`: an error of the database can quote the values of a row.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "FileError({self})")
     }
 }
 
@@ -203,7 +209,7 @@ impl From<FileError> for ApiError {
             FileError::QuotaExceeded => answer(StatusCode::CONFLICT, "upload_quota_exceeded"),
             FileError::Removed => answer(StatusCode::GONE, "file_removed"),
             FileError::Source(_) => answer(StatusCode::BAD_REQUEST, "upload_interrupted"),
-            FileError::Store(e) => storage_err(e),
+            FileError::Store(e) => storage_err(store_text(&e)),
             FileError::Database(e) => db_err(e),
         }
     }
@@ -237,11 +243,15 @@ impl<P: MediaPurpose> Media<P> {
     /// of two that arrive at once and do not both fit, the later one is refused and removed.
     ///
     /// The row is written before the file. If the process dies or the future is dropped, [`crate::CLEANUP_JOB`] removes both after
-    /// a day. No database connection is held while the body arrives. It waits for the body as long as that takes: a source
+    /// a day. A future dropped at the very end may have stored the file; it is then in the library and counted, and
+    /// [`Media::delete_unused`] finds that nothing holds it.
+    ///
+    /// Files under way are not counted yet: many at once can fill the disk beyond the quota for as long as they arrive, so
+    /// limit how many a person sends at a time. No database connection is held while the body arrives. It waits for the body as long as that takes: a source
     /// that others control needs a time limit of its own.
     ///
     /// # Errors
-    /// See [`FileError`]. The file is then not in the library.
+    /// See [`FileError`]. The file is then not in the library, unless the database failed in its last answer.
     pub async fn put_file(
         &self,
         new: NewFile<P>,
@@ -463,7 +473,7 @@ impl<P: MediaPurpose> Media<P> {
     /// Removes a file that was refused, and its row. What fails is left to the clean-up.
     async fn discard(&self, store: &dyn FileStore, id: Uuid, key: &FileKey) {
         if let Err(e) = store.delete(key).await {
-            tracing::warn!(media_id = %id, error = %e, "refused file left to the clean-up");
+            tracing::warn!(media_id = %id, error = %store_text(&e), "refused file left to the clean-up");
             return self.abandon(id).await;
         }
         let gone = sqlx::query("DELETE FROM media.media WHERE id = $1 AND status = 'pending'")
@@ -485,6 +495,17 @@ impl<P: MediaPurpose> Media<P> {
         if let Err(e) = retired.await {
             tracing::warn!(media_id = %id, error = %kit_db::Redacted(&e), "failed upload left to the clean-up");
         }
+    }
+}
+
+/// What failed and why, as far as it can be logged: the text of a store of the host could name the file.
+pub(crate) fn store_text(e: &kit_files::StoreError) -> String {
+    let kit_files::StoreError::Backend(cause) = e else {
+        return e.to_string();
+    };
+    match cause.raw_os_error() {
+        Some(code) => format!("{e}: {}", std::io::Error::from_raw_os_error(code)),
+        None => format!("{e}: {}", cause.kind()),
     }
 }
 

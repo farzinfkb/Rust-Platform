@@ -260,11 +260,11 @@ impl<P: MediaPurpose> Media<P> {
         files
             .delete(&key)
             .await
-            .map_err(|e| MediaJobError(e.to_string()))
+            .map_err(|e| MediaJobError(crate::files::store_text(&e)))
     }
 
     /// The backends this host has a store for.
-    fn backends(&self) -> Vec<&'static str> {
+    pub(crate) fn backends(&self) -> Vec<&'static str> {
         let object = self.0.storage.is_some().then_some(Backend::Object);
         let file = self.0.files.is_some().then_some(Backend::File);
         object
@@ -288,10 +288,11 @@ impl<P: MediaPurpose> Media<P> {
     }
 
     /// [`CLEANUP_JOB`]: retires uploads still `pending` after 24 hours, up to 500 per run, and
-    /// returns how many. Drops deletion previews that are over. Then removes the files of up to 500 deleted rows that are due: the ones
-    /// just retired, those whose [`PURGE_JOB`] ran out of attempts, and those purged while an
-    /// upload could still arrive. A file that cannot be removed is logged and tried again an hour
-    /// later. A no-op without a store.
+    /// returns how many. Drops deletion previews that are over. Then removes, in each store, the files
+    /// of up to 500 deleted rows that are due: the ones just retired, those whose [`PURGE_JOB`] ran out
+    /// of attempts, and those purged while an upload could still arrive. A file that cannot be removed
+    /// is logged and tried again an hour later. Last, what processes that died left in the file store.
+    /// A no-op without a store.
     pub async fn cleanup_pending(&self) -> Result<u64, MediaJobError> {
         if self.backends().is_empty() {
             return Ok(0);
@@ -323,16 +324,25 @@ impl<P: MediaPurpose> Media<P> {
         .execute(self.db().pool())
         .await?;
         crate::unused::forget_old_previews(self.db().pool()).await?;
-        self.purge_due().await?;
+        // Each on its own, so that a store that is down does not keep the files of the other one.
+        for backend in self.backends() {
+            self.purge_due(backend).await?;
+        }
+        if let Some(files) = &self.0.files {
+            let age = std::time::Duration::from_secs(PENDING_MAX_AGE_HOURS.unsigned_abs() * 3600);
+            if let Err(e) = files.remove_leftovers(age).await {
+                tracing::warn!(error = %crate::files::store_text(&e), "leftovers of uploads not removed");
+            }
+        }
         Ok(retired)
     }
 
-    /// Purges due rows, oldest first. A failure moves its row an hour back, so rows that always
+    /// Purges due rows of one store, oldest first. A failure moves its row an hour back, so rows that always
     /// fail cannot keep the others waiting.
-    async fn purge_due(&self) -> Result<(), MediaJobError> {
+    async fn purge_due(&self, backend: &str) -> Result<(), MediaJobError> {
         let ids: Vec<Uuid> = sqlx::query_scalar(PURGE_DUE_SQL)
             .bind(PURGE_BATCH)
-            .bind(self.backends())
+            .bind([backend])
             .fetch_all(self.db().pool())
             .await?;
         let mut failures = 0;

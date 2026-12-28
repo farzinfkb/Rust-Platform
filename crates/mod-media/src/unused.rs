@@ -30,7 +30,8 @@ pub struct Unused {
     pub ids: Vec<Uuid>,
     /// Their size together.
     pub bytes: u64,
-    /// How many candidates stay: a record holds them, they are too new, gone already, or beyond [`MAX_DELETION`].
+    /// How many candidates stay: a record holds them, they are too new, gone already, in a store that this host does not
+    /// have, or beyond [`MAX_DELETION`].
     pub kept: usize,
 }
 
@@ -50,8 +51,11 @@ impl<P: MediaPurpose> Media<P> {
     /// Keeps files for a record that is about to refer to them. Call it in the transaction that writes the record, before
     /// it: [`Media::delete_unused`] then either waits for the record and finds it, or has deleted the file already.
     ///
+    /// It says nothing about who may use the files. If their ids come from a person, check owner and purpose too, for instance
+    /// with [`ports::media::MediaLookupPort::attachable`] after this.
+    ///
     /// # Errors
-    /// [`FileError::Removed`] if one of the files is not there or not complete; [`FileError::Database`].
+    /// [`FileError::Removed`] if one of the files is deleted, unknown or not complete; [`FileError::Database`].
     pub async fn claim(&self, conn: &mut PgConnection, ids: &[Uuid]) -> Result<(), FileError> {
         let wanted: HashSet<&Uuid> = ids.iter().collect();
         let found: Vec<Uuid> = sqlx::query_scalar(
@@ -188,9 +192,11 @@ impl<P: MediaPurpose> Media<P> {
         // All in the same order, so that two deletions cannot wait for each other.
         let live: Vec<(Uuid, i64, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT id, size, COALESCE(ready_at, created_at) > now() - interval '10 minutes'
-               FROM media.media WHERE id = ANY($1) AND status = 'ready' ORDER BY id {lock}"
+               FROM media.media WHERE id = ANY($1) AND status = 'ready' AND backend = ANY($2)
+              ORDER BY id {lock}"
         )))
         .bind(&ids)
+        .bind(self.backends())
         .fetch_all(&mut *conn)
         .await?;
         let ids: Vec<Uuid> = live.iter().map(|f| f.0).collect();

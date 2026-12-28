@@ -1,5 +1,6 @@
 use std::io;
 use std::pin::Pin;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
@@ -129,4 +130,14 @@ pub trait FileStore: Send + Sync {
     /// # Errors
     /// [`StoreError::Backend`]: the file may still be there.
     async fn delete(&self, key: &FileKey) -> Result<(), StoreError>;
+
+    /// Removes what is left of files whose process died while they arrived, if their last bytes came more than `older_than`
+    /// ago, and returns their number. For a clean-up now and then. The default is for stores where nothing can be left.
+    ///
+    /// # Errors
+    /// [`StoreError::Backend`].
+    async fn remove_leftovers(&self, older_than: Duration) -> Result<u64, StoreError> {
+        let _ = older_than;
+        Ok(0)
+    }
 }

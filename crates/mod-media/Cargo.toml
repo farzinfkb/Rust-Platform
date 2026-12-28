@@ -1,6 +1,6 @@
 [package]
 name = "mod-media"
-description = "Media library: presigned uploads and downloads on S3-compatible storage (Garage), purpose rules, staff library, cleanup jobs"
+description = "Media library: presigned uploads and downloads on S3-compatible storage (Garage), files that the server keeps itself, purpose rules, staff library, cleanup jobs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

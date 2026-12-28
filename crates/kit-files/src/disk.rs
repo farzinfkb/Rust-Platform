@@ -243,6 +243,12 @@ impl FileStore for DiskStore {
         .await
         .map_err(StoreError::Backend)
     }
+
+    async fn remove_leftovers(&self, older_than: Duration) -> Result<u64, StoreError> {
+        Self::remove_leftovers(self, older_than)
+            .await
+            .map_err(StoreError::Backend)
+    }
 }
 
 /// A file that is not complete yet; removed when this is dropped.

@@ -14,3 +14,5 @@ CREATE TABLE quotas (
     -- NULL: no limit.
     quota_bytes bigint CHECK (quota_bytes >= 0)
 );
+-- To check that sum, and for an owner's files.
+CREATE INDEX media_quota_owner_idx ON media (quota_owner) WHERE quota_owner IS NOT NULL;

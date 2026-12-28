@@ -154,9 +154,10 @@ async fn leftovers_of_a_crash_are_removed_when_they_are_old() {
         .unwrap()
         .set_modified(hours_ago)
         .unwrap();
+    // As the clean-up of an app calls it, which knows only the trait.
+    let any: &dyn FileStore = &store;
     assert_eq!(
-        store
-            .remove_leftovers(Duration::from_secs(3600))
+        any.remove_leftovers(Duration::from_secs(3600))
             .await
             .unwrap(),
         1

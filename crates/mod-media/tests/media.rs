@@ -952,6 +952,13 @@ async fn uploads_are_rate_limited_per_user_per_hour() {
         .unwrap();
     let (st, _) = post(&e.alice(), "/api/v1/media/uploads", png(100)).await;
     assert_eq!(st, StatusCode::CREATED);
+    // Files that the server receives itself do not count.
+    kit_db::sqlx::query("UPDATE media.media SET backend = 'file' WHERE object_key = 'avatar/x/7'")
+        .execute(e.t.db().pool())
+        .await
+        .unwrap();
+    let (st, _) = post(&e.alice(), "/api/v1/media/uploads", png(100)).await;
+    assert_eq!(st, StatusCode::CREATED);
 }
 
 // ------------------------------------------------------------------ complete
@@ -2226,4 +2233,31 @@ async fn a_file_the_server_is_receiving_cannot_be_completed_by_its_owner() {
     let uri = format!("/api/v1/media/{id}/complete");
     let (status, _) = post(&e.alice(), &uri, json!({})).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_store_that_is_down_does_not_keep_the_files_of_the_other_one() {
+    let e = Env::new().await;
+    let files = Arc::new(kit_files::MemoryStore::default());
+    let media = e.state.clone().with_files(files.clone());
+    let new = mod_media::NewFile::new(uid(ALICE), Purpose::TicketAttachment, "", "image/png");
+    let body = kit_files::body_of(b"\x89PNG\r\n\x1a\n1".to_vec());
+    let file = media.put_file(new, body).await.unwrap();
+    // More than end a run when they fail, all due before the file.
+    kit_db::sqlx::raw_sql(
+        "INSERT INTO media.media (id, owner_id, purpose, visibility, object_key, content_type,
+                                  filename, size, status, upload_expires_at, deleted_at, purge_due_at)
+         SELECT gen_random_uuid(), gen_random_uuid(), 'avatar', 'public', 'k' || g, 'image/png', '',
+                1, 'deleted', now() - interval '9 days', now(), now() - interval '9 days'
+           FROM generate_series(1, 9) g;
+         UPDATE media.media SET status = 'deleted', deleted_at = now(), purge_due_at = now()
+          WHERE backend = 'file'",
+    )
+    .execute(e.t.db().pool())
+    .await
+    .unwrap();
+    *e.store.fail.lock().unwrap() = true;
+    media.cleanup_pending().await.unwrap();
+    assert_eq!(files.count(), 0);
+    assert!(media.file(file.id).await.unwrap().is_none());
 }

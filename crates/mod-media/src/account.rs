@@ -47,6 +47,19 @@ impl<P: MediaPurpose> AccountDataPort for AccountDataService<P> {
             .filter(|p| p.personal())
             .map(|p| p.as_str())
             .collect();
+        sqlx::query("DELETE FROM media.delete_previews WHERE person = $1")
+            .bind(user)
+            .execute(&mut *conn)
+            .await?;
+        // In the order in which other transactions lock several files.
+        sqlx::query(
+            "SELECT id FROM media.media
+              WHERE owner_id = $1 AND (status <> 'deleted' OR filename <> '')
+              ORDER BY id FOR UPDATE",
+        )
+        .bind(user)
+        .execute(&mut *conn)
+        .await?;
         // First, so that a deletion at the same moment either waits for this and sees the mark, or is
         // done and its row is in the next statement.
         sqlx::query(

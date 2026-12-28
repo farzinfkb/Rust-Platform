@@ -11,8 +11,8 @@ use crate::MediaPurpose;
 use crate::config::MediaConfig;
 
 /// Reads `media.media` and, for the renditions, `media.variants`; only `retire_owned` writes (it
-/// deletes the row and queues the purge). Works whether or not storage is configured (without storage
-/// no upload ever becomes `ready`, so nothing is attachable). [`MediaLookup::with_config`] adds the
+/// deletes the row and queues the purge). Works whether or not a store is configured (without one
+/// no file ever becomes `ready`, so nothing is attachable). [`MediaLookup::with_config`] adds the
 /// public base URL; without it the methods that answer public URLs return empty maps.
 pub struct MediaLookup<P> {
     config: Option<MediaConfig>,
