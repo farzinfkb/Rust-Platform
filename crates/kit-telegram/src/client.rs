@@ -8,7 +8,7 @@ mod media;
 mod profile;
 mod webhook_info;
 
-use std::{sync::Arc, time::Duration};
+use std::{pin::Pin, sync::Arc, time::Duration};
 
 use kit_egress::{BodyError, Egress, EgressError, ErrorKind, ResponseExt, Secret, header};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -570,27 +570,32 @@ impl BotClient {
     }
 
     /// One automatic retry after `retry_after` on 429.
-    async fn execute<T: DeserializeOwned>(
-        &self,
-        method: &str,
+    ///
+    /// On the heap: what waits for the network is large, and a handler with many calls would hold room for each of
+    /// them on its stack. Not an `async fn`, so that not even the way to the heap is below the running call.
+    fn execute<'a, T: DeserializeOwned + Send>(
+        &'a self,
+        method: &'a str,
         timeout: Option<Duration>,
-        body: impl Fn() -> Result<(String, Vec<u8>), TelegramError>,
-    ) -> Result<T, TelegramError> {
-        match self.attempt(method, timeout, &body).await {
-            Err(TelegramError::RateLimited { retry_after })
-                if Duration::from_secs(retry_after) <= self.max_retry_wait =>
-            {
-                tokio::time::sleep(Duration::from_secs(retry_after)).await;
-                self.attempt(method, timeout, &body).await
+        body: impl Fn() -> Result<(String, Vec<u8>), TelegramError> + Send + Sync + 'a,
+    ) -> Pin<Box<dyn Future<Output = Result<T, TelegramError>> + Send + 'a>> {
+        Box::pin(async move {
+            match self.attempt(method, timeout, &body).await {
+                Err(TelegramError::RateLimited { retry_after })
+                    if Duration::from_secs(retry_after) <= self.max_retry_wait =>
+                {
+                    tokio::time::sleep(Duration::from_secs(retry_after)).await;
+                    self.attempt(method, timeout, &body).await
+                }
+                other => other,
             }
-            other => other,
-        }
+        })
     }
 
-    async fn call<T: DeserializeOwned>(
+    async fn call<T: DeserializeOwned + Send>(
         &self,
         method: &str,
-        params: &impl Serialize,
+        params: &(impl Serialize + Sync),
     ) -> Result<T, TelegramError> {
         self.execute(method, self.timeout, || {
             let body = serde_json::to_vec(params).map_err(|_| TelegramError::BadRequest)?;
@@ -600,7 +605,7 @@ impl BotClient {
     }
 
     /// A call whose parameters refer to uploaded files by the name of their part.
-    async fn call_with_files<T: DeserializeOwned>(
+    async fn call_with_files<T: DeserializeOwned + Send>(
         &self,
         method: &str,
         params: &serde_json::Value,
@@ -680,7 +685,7 @@ impl BotClient {
         {
             return Err(TelegramError::BadRequest);
         }
-        self.gated(self.fetch_file(file_path, max_bytes)).await
+        Box::pin(self.gated(self.fetch_file(file_path, max_bytes))).await
     }
 
     async fn fetch_file(&self, file_path: &str, max_bytes: u64) -> Result<Vec<u8>, TelegramError> {

@@ -35,6 +35,26 @@ fn part(r: &Req, name: &str) -> String {
     value.split("\r\n--").next().unwrap().to_owned()
 }
 
+/// A handler with many calls holds room for each, so what waits for the network must not be in them.
+#[tokio::test]
+async fn a_call_holds_little_of_the_stack_of_its_caller() {
+    let mock = spawn(|_| ok(message(7, 1))).await;
+    let c = mock.client();
+    let (text, edit) = (SendMessage::new(7, "x"), EditMessageText::new(7, 1, "x"));
+    let photo = SendMedia::new(7, upload(b"z"));
+    for (call, held) in [
+        ("send_message", size_of_val(&c.send_message(&text))),
+        (
+            "edit_message_text",
+            size_of_val(&c.edit_message_text(&edit)),
+        ),
+        ("send_photo", size_of_val(&c.send_photo(&photo))),
+        ("download", size_of_val(&c.download("f", 1))),
+    ] {
+        assert!(held <= 1024, "{call}: {held}");
+    }
+}
+
 #[tokio::test]
 async fn an_answer_names_its_message_topic_and_account() {
     let mock = spawn(|_| ok(message(7, 1))).await;

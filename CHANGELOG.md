@@ -72,6 +72,10 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 **New in `kit-egress`:** `GuardRequest::start_of_body`, for whoever needs the status and at most a sample of the body. One
 that is too long, slow or broken is cut there instead of an error, two seconds after the headers at the latest.
 
+**Changed in `kit-telegram`:** what a call needs while it waits for the network is on the heap. A handler with many calls needs
+less of the stack: in one test it was under 1.4 MB instead of over 2 MB. The types that `call` takes and returns must be
+`Sync` and `Send` now, as every one of the crate is.
+
 **Changed in `kit-jobs`:** a job that `Job::coalesce` joins takes the better priority of the two. While it runs, its next run
 gets the best priority of those that joined.
 
