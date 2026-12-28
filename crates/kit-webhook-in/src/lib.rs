@@ -7,7 +7,7 @@
 //!   again if it had failed.
 //! - **Handled in a transaction** that also marks it as done: what a [`Handler`] writes with the connection it gets happens
 //!   exactly once.
-//! - **Tried again** eight times over about six minutes, then kept for somebody to look at.
+//! - **Tried again** when it fails, eight attempts in about six minutes, then kept for somebody to look at.
 //! - **Cheap to refuse**: a forged request costs an HMAC for each secret, and never shuts out the real sender. Whether the
 //!   secret has changed is asked once in a second at most, for all of them together.
 //!

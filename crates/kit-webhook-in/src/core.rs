@@ -37,6 +37,23 @@ impl fmt::Debug for Secrets {
     }
 }
 
+/// The SHA-256 of the secret texts that count now. Never printed: a text that a person made up can be guessed from it.
+#[derive(Clone, Default)]
+pub struct TokenHashes(Vec<[u8; 32]>);
+
+impl TokenHashes {
+    /// From each hash, as the application keeps it.
+    pub fn new(hashes: impl IntoIterator<Item = [u8; 32]>) -> Self {
+        Self(hashes.into_iter().collect())
+    }
+}
+
+impl fmt::Debug for TokenHashes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "TokenHashes({})", self.0.len())
+    }
+}
+
 /// The way a service signs its requests.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -73,7 +90,7 @@ pub enum Verify {
         /// The header, in lower case.
         header: &'static str,
         /// The hashes of the texts that count.
-        sha256: Vec<[u8; 32]>,
+        sha256: TokenHashes,
     },
 }
 
@@ -117,6 +134,7 @@ impl Verify {
                 };
                 let given = token_hash(given);
                 sha256
+                    .0
                     .iter()
                     .fold(false, |found, one| found | kit_crypto::ct_eq(one, &given))
             }
@@ -198,10 +216,7 @@ mod tests {
     fn a_token_is_compared_by_its_hash() {
         let verify = |tokens: &[&str]| Verify::Token {
             header: "x-secret-token",
-            sha256: tokens
-                .iter()
-                .map(|one| token_hash(one.as_bytes()))
-                .collect(),
+            sha256: TokenHashes::new(tokens.iter().map(|one| token_hash(one.as_bytes()))),
         };
         let sent = headers([("x-secret-token", "s3cret".to_owned())]);
         assert!(verify(&["other", "s3cret"]).matches(&sent, BODY, NOW));
@@ -217,6 +232,15 @@ mod tests {
         assert!(shown.contains("Secrets(2)"), "{shown}");
         // As text or as bytes.
         assert!(!shown.contains("hush") && !shown.contains("104"), "{shown}");
+        let token = Verify::Token {
+            header: "x",
+            sha256: TokenHashes::new([[77; 32]]),
+        };
+        let shown = format!("{token:?}");
+        assert!(
+            shown.contains("TokenHashes(1)") && !shown.contains("77"),
+            "{shown}"
+        );
         let nobody = headers([("x-hub-signature-256", webhook::sign_body(b"", BODY))]);
         assert!(!body_hmac("", &[""]).matches(&nobody, BODY, NOW));
     }

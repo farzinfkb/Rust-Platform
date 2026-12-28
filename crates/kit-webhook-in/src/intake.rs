@@ -13,9 +13,10 @@ use ports::PortError;
 use serde_json::Value;
 use sqlx::PgPool;
 use tokio::sync::Semaphore;
+use tokio::time::timeout;
 
 use crate::core::Verify;
-use crate::front::{Counts, Known, Turns, Wait};
+use crate::front::{Counts, Known, Turn, Turns, Wait};
 use crate::store::{Accepted, store};
 
 /// How long what the application said about a subject is used without asking again.
@@ -75,6 +76,7 @@ pub enum Then {
 
 /// One thing that happened, as its service tells it.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct NewEvent {
     /// The id that the service gave it, by which a repetition is known. It has to be the same each time and different from
     /// that of any other event for this subject.
@@ -83,6 +85,18 @@ pub struct NewEvent {
     pub kind: String,
     /// The event.
     pub payload: Value,
+}
+
+impl NewEvent {
+    /// With all that an event has to have.
+    #[must_use]
+    pub fn new(external_id: impl Into<String>, kind: impl Into<String>, payload: Value) -> Self {
+        Self {
+            external_id: external_id.into(),
+            kind: kind.into(),
+            payload,
+        }
+    }
 }
 
 /// Without the content, which is that of a customer.
@@ -119,7 +133,7 @@ pub trait Source: Send + Sync {
     fn read(&self, headers: &HeaderMap, body: &[u8]) -> Result<Vec<NewEvent>, Malformed>;
 }
 
-/// How often somebody may come in a minute, for each process.
+/// How often somebody may come in a minute, for each process. Zero lets nobody in.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct Limits {
@@ -235,8 +249,8 @@ struct Shared {
     source: Arc<dyn Source>,
     limits: Limits,
     subjects: Known<Subject>,
-    asking: Turns,
-    strangers: Semaphore,
+    asking: Arc<Turns>,
+    strangers: Arc<Semaphore>,
     forged: Counts,
     unknown: Counts,
     genuine: Counts,
@@ -267,8 +281,8 @@ impl Intake {
                 source,
                 limits,
                 subjects: Known::default(),
-                asking: Turns::default(),
-                strangers: Semaphore::new(STRANGERS),
+                asking: Arc::default(),
+                strangers: Arc::new(Semaphore::new(STRANGERS)),
                 forged: Counts::default(),
                 unknown: Counts::default(),
                 genuine: Counts::default(),
@@ -324,7 +338,7 @@ fn is_name(text: &str, most: usize) -> bool {
 impl Shared {
     /// The subject, once the request is known to be from its service.
     async fn genuine(
-        &self,
+        self: &Arc<Self>,
         name: &str,
         client: &str,
         headers: &HeaderMap,
@@ -348,7 +362,7 @@ impl Shared {
 
     /// Whom `name` belongs to, as the application said at most `fresh` ago.
     async fn subject(
-        &self,
+        self: &Arc<Self>,
         name: &str,
         client: &str,
         fresh: Duration,
@@ -356,17 +370,17 @@ impl Shared {
         if let Some(answer) = self.remembered(name, fresh) {
             return answer;
         }
-        let turn = self.asking.of(name);
+        let mut turn = self.asking.of(name);
         let answer = async {
-            let _turn = turn.come().await;
+            turn.come().await;
             // Whoever had the turn before may have the answer.
             match self.remembered(name, fresh) {
                 Some(answer) => answer,
-                None => self.ask(name, client).await,
+                None => self.ask(name, client, turn).await,
             }
         };
-        let answer = tokio::time::timeout(ASKING, answer).await;
-        answer.unwrap_or_else(|_| Err(IntakeError::Source(PortError("no answer in time".into()))))
+        let answer = timeout(ASKING, answer).await;
+        answer.unwrap_or_else(|_| Err(IntakeError::Source(no_answer())))
     }
 
     fn remembered(&self, name: &str, fresh: Duration) -> Option<Result<Arc<Subject>, IntakeError>> {
@@ -379,34 +393,52 @@ impl Shared {
     }
 
     /// Asks the application. Only one at a time does so for a name.
-    async fn ask(&self, name: &str, client: &str) -> Result<Arc<Subject>, IntakeError> {
+    async fn ask(
+        self: &Arc<Self>,
+        name: &str,
+        client: &str,
+        turn: Turn,
+    ) -> Result<Arc<Subject>, IntakeError> {
         let seen = self.subjects.get(name);
+        let new = seen.is_none();
         let limit = self.limits.unknown;
-        let (mut place, mut hit) = (None, None);
-        if seen.as_ref().is_none_or(|seen| seen.found.is_none()) {
-            if seen.is_none() {
+        let mut place = None;
+        if seen.is_none_or(|seen| seen.found.is_none()) {
+            if new {
                 self.unknown.full(client, limit, Instant::now())?;
             }
             // Never closed, so this always waits for its place.
-            place = self.strangers.acquire().await.ok();
+            place = Arc::clone(&self.strangers).acquire_owned().await.ok();
             // Counted before the answer: those who ask at the same time must not all find room. A name that is asked for
             // again, such as that of a removed account, counts once.
-            if seen.is_none() {
-                hit = Some(self.unknown.reserve(client, limit, Instant::now())?);
+            if new {
+                self.unknown.hit(client, limit, Instant::now())?;
             }
         }
-        let now = Instant::now();
-        let found = self.source.subject(name).await;
-        let found = found.map_err(IntakeError::Source)?.map(Arc::new);
-        drop(place);
-        self.subjects.put(name, found.clone(), now);
-        found.ok_or_else(|| {
-            if let Some(hit) = hit {
-                hit.keep();
+        let (this, name, client) = (Arc::clone(self), name.to_owned(), client.to_owned());
+        // On a task of its own. A request ends when its client hangs up, but the question goes on in the database: its turn,
+        // its place and its count stay until there is an answer, and the next one uses it.
+        let asked = tokio::spawn(async move {
+            let _held = (turn, place);
+            let now = Instant::now();
+            let found = timeout(ASKING, this.source.subject(&name)).await;
+            let found = found.unwrap_or_else(|_| Err(no_answer()));
+            if new && !matches!(found, Ok(None)) {
+                this.unknown.give_back(&client);
             }
-            IntakeError::NotFound
+            let found = found.map_err(IntakeError::Source)?.map(Arc::new);
+            this.subjects.put(&name, found.clone(), now);
+            found.ok_or(IntakeError::NotFound)
+        });
+        asked.await.unwrap_or_else(|_| {
+            let text = "the application panicked".to_owned();
+            Err(IntakeError::Source(PortError(text)))
         })
     }
+}
+
+fn no_answer() -> PortError {
+    PortError("no answer in time".to_owned())
 }
 
 fn unix_now() -> i64 {

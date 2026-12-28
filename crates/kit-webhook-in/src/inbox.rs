@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use kit_db::{Redacted, Uuid};
+use kit_db::{Redacted, Uuid, new_id};
 use kit_jobs::{Job, JobCtx, JobError, Worker, enqueue, enqueue_many};
 use kit_tenant::ScopeId;
 use ports::PortError;
@@ -15,6 +15,7 @@ use serde_json::Value;
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool};
 
+use crate::intake::NewEvent;
 use crate::store::{lost_job, new_job};
 
 /// The kind of the job that handles one event.
@@ -59,6 +60,27 @@ pub struct RawEvent {
     pub payload: Value,
     /// When it came first.
     pub received_at: DateTime<Utc>,
+}
+
+impl RawEvent {
+    /// One that nothing stored, to test a [`Handler`] with.
+    #[must_use]
+    pub fn new(
+        scope: ScopeId,
+        subject: impl Into<String>,
+        event: NewEvent,
+        received_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            id: new_id(),
+            scope,
+            subject: subject.into(),
+            external_id: event.external_id,
+            kind: event.kind,
+            payload: event.payload,
+            received_at,
+        }
+    }
 }
 
 /// Without the content, which is that of a customer.

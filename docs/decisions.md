@@ -674,6 +674,8 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   flood of forged requests costs the database nothing.
 - Names that nobody has are counted for each network before the application is asked, and four at a time are looked for. A
   name that somebody has, or that was asked for before, does not count: a service sends for all accounts from few addresses.
+- The question who somebody is runs on a task of its own. It goes on when the client hangs up, so hanging up is no way
+  around these limits.
 - The limit for signatures that do not match never refuses one that does. Otherwise whoever knows an address could shut out
   its service.
 - The limit for genuine requests is counted after the check, for the same reason. Where a service signs no time, a request

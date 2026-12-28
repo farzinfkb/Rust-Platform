@@ -519,6 +519,56 @@ async fn a_hub_that_is_told_to_listen_twice_hears_once() {
     world.test.cleanup().await;
 }
 
+/// The hub hears all the same when whoever started it did not wait, and closes when its task is ended.
+#[tokio::test]
+async fn a_hub_listens_though_nobody_waits_for_it() {
+    let world = World::new(HubConfig::default()).await;
+    let member = anna();
+    let room = Room::user(member.user);
+    world.door.set(Some(member));
+    let hub = Hub::new(world.door.clone(), HubConfig::default());
+    let listen = hub.listen(world.test.db(), std::future::pending());
+    let gone = tokio::time::timeout(Duration::ZERO, listen).await;
+    assert!(gone.is_err());
+    let mut events = Events::open(&hub).await;
+    let heard = async {
+        // It may not listen yet.
+        loop {
+            world.send(&[message(room.clone(), "news")]).await;
+            let next = tokio::time::timeout(Duration::from_millis(50), events.body.frame());
+            if next.await.is_ok() {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(LONG, heard).await.unwrap();
+
+    let third = Hub::new(world.door.clone(), HubConfig::default());
+    let task = third.listen(world.test.db(), std::future::pending()).await;
+    let mut events = Events::open(&third).await;
+    task.abort();
+    assert_eq!(events.next().await, None);
+    world.test.cleanup().await;
+}
+
+/// The next look is long away by the clock of the stream, but not after a doubt that the gate could not remove.
+#[tokio::test]
+async fn a_doubt_stays_until_the_gate_can_tell() {
+    let world = World::new(config(|c| c.recheck = Duration::from_secs(3_600))).await;
+    world.door.set(Some(anna()));
+    let mut events = world.open().await;
+    *world.door.broken.lock().unwrap() = true;
+    world.cut().await;
+    events.expect("resync", "{}").await;
+    world.door.rechecked(1).await;
+    world.door.set(None);
+    *world.door.broken.lock().unwrap() = false;
+    while let Some(frame) = events.next().await {
+        assert_eq!(frame, ": ping");
+    }
+    world.test.cleanup().await;
+}
+
 #[tokio::test]
 async fn a_lost_connection_has_everybody_read_again() {
     let world = World::new(HubConfig::default()).await;

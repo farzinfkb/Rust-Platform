@@ -84,7 +84,7 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
   or with a secret token.
 - An event is stored once, by the id its service gave it, before the service hears 200. A job hands it to the application's
   `Handler` in the transaction that marks it as done.
-- Failures are tried again, up to eight times. An event can wait for something that is not there yet, or for a workspace that
+- An event that fails is tried again, eight attempts in all. An event can wait for something that is not there yet, or for a workspace that
   is suspended. Those that failed are listed, and can be tried again or dismissed.
 - Its `core` module builds for wasm32.
 

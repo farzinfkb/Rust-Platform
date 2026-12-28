@@ -16,7 +16,7 @@ use kit_db::listen::{Heard, Listener};
 use kit_http::ApiError;
 use ports::PortError;
 use serde_json::json;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
@@ -27,6 +27,8 @@ use crate::send::CHANNEL;
 
 /// How long the [`Gate`] may take to look at a member.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+/// How soon a stream is looked at again when it may have missed that it has to end.
+const SOON: Duration = Duration::from_secs(2);
 /// The shortest and the longest time a setting can ask for.
 const PERIOD: [Duration; 2] = [Duration::from_millis(10), Duration::from_secs(24 * 60 * 60)];
 /// When the browser connects again after a stream ended (sent as `retry:`), in seconds.
@@ -69,7 +71,7 @@ pub struct HubConfig {
     pub recheck: Duration,
     /// How many members are looked at again at the same time. 4 by default; it should leave the pool some connections.
     pub rechecks_at_once: usize,
-    /// How long a stream stays open while the gate cannot tell. 10 minutes by default.
+    /// How long a stream stays open while the gate cannot tell. 10 minutes by default, and at least twice `recheck`.
     pub unchecked: Duration,
     /// The pause after which a comment is sent, so that proxies keep the connection. 25 seconds by default.
     pub heartbeat: Duration,
@@ -97,6 +99,7 @@ impl HubConfig {
         for time in [&mut self.recheck, &mut self.unchecked, &mut self.heartbeat] {
             *time = (*time).clamp(least, most);
         }
+        self.unchecked = self.unchecked.max(self.recheck * 2);
         self
     }
 }
@@ -120,6 +123,15 @@ struct Shared {
     registry: Arc<Registry>,
     rechecks: Semaphore,
     listening: AtomicBool,
+}
+
+/// Ends all streams when it is dropped.
+struct ShutOnDrop(Arc<Registry>);
+
+impl Drop for ShutOnDrop {
+    fn drop(&mut self) {
+        self.0.shut();
+    }
 }
 
 impl Hub {
@@ -147,6 +159,8 @@ impl Hub {
     /// When `shutdown` completes, all streams end and no new one opens, so that the server can stop. A client that does not
     /// read keeps its connection all the same: let the server give up on those after some seconds.
     ///
+    /// While the database does not answer, this waits for it. The hub goes on with it when the caller does not wait any longer.
+    ///
     /// It opens one connection of its own beside the pool, for as long as it runs: count it in the connections the server
     /// allows.
     pub async fn listen<F>(&self, db: &Db, shutdown: F) -> tokio::task::JoinHandle<()>
@@ -157,24 +171,36 @@ impl Hub {
             tracing::error!("the hub of live streams listens already");
             return tokio::spawn(async {});
         }
-        let listener = Listener::connect(db, CHANNEL).await;
         let registry = Arc::clone(&self.shared.registry);
-        tokio::spawn(async move {
+        let db = db.clone();
+        let (ready, listens) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            // However this task ends: a stream must not stay open and hear nothing.
+            let shut = ShutOnDrop(registry);
+            let registry = &shut.0;
             let mut assembler = Assembler::default();
-            let hear = listener.run(|heard| match heard {
-                Heard::Message(part) => {
-                    if let Some(message) = assembler.push(part) {
-                        registry.arrived(message);
+            let hear = async {
+                let listener = Listener::connect(&db, CHANNEL).await;
+                // Whoever called may have gone.
+                let _ = ready.send(());
+                let heard = listener.run(|heard| match heard {
+                    Heard::Message(part) => {
+                        if let Some(message) = assembler.push(part) {
+                            registry.arrived(message);
+                        }
                     }
-                }
-                Heard::Reconnected => registry.missed(),
-            });
+                    Heard::Reconnected => registry.missed(),
+                });
+                heard.await;
+            };
             tokio::select! {
                 () = hear => {}
                 () = shutdown => {}
             }
-            registry.shut();
-        })
+        });
+        // An error when the shutdown came first.
+        let _ = listens.await;
+        task
     }
 
     /// How many streams are open in this process, for a gauge.
@@ -333,19 +359,30 @@ impl Watch {
     async fn run(mut self) -> Option<Bytes> {
         let config = &self.shared.config;
         let (recheck, unchecked) = (config.recheck, config.unchecked);
+        let soon = SOON.min(recheck / 10);
         let mut checked = Instant::now();
+        let mut pause = Duration::ZERO;
         loop {
-            if !std::mem::take(&mut self.doubtful) {
-                tokio::select! {
-                    // The registry lives as long as this stream, so the channel stays open.
-                    _ = self.doubts.changed() => tokio::time::sleep(spread(recheck / 10)).await,
-                    () = tokio::time::sleep(recheck + spread(recheck / 10)) => {}
-                }
+            if !self.doubtful {
+                pause = recheck + spread(recheck / 10);
             }
+            tokio::select! {
+                // The registry lives as long as this stream, so the channel stays open.
+                _ = self.doubts.changed() => {
+                    self.doubtful = true;
+                    tokio::time::sleep(spread(soon)).await;
+                }
+                () = tokio::time::sleep(pause) => {}
+            }
+            // The next look, unless this one removes the doubt.
+            pause = soon + spread(soon);
             // Beyond this time not even waiting for its turn keeps the stream.
-            let limit = checked + unchecked.max(recheck * 2);
+            let limit = checked + unchecked;
             match tokio::time::timeout_at(limit, self.look()).await.ok()? {
-                Some(Some(now)) if now == self.member => checked = Instant::now(),
+                Some(Some(now)) if now == self.member => {
+                    checked = Instant::now();
+                    self.doubtful = false;
+                }
                 Some(Some(now)) => return self.switched(&now),
                 Some(None) => return None,
                 // A gate that fails at once never meets the timeout.

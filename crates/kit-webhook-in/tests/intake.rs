@@ -75,11 +75,7 @@ impl Source for App {
             serde_json::from_slice(body).map_err(|_| Malformed)?;
         let events = events.into_iter();
         Ok(events
-            .map(|(external_id, kind, payload)| NewEvent {
-                external_id,
-                kind,
-                payload,
-            })
+            .map(|(external_id, kind, payload)| NewEvent::new(external_id, kind, payload))
             .collect())
     }
 }
@@ -406,6 +402,33 @@ async fn names_that_are_asked_for_at_once() {
     w.test.cleanup().await;
 }
 
+/// Who hangs up before the answer has not asked for free.
+#[tokio::test]
+async fn names_that_nobody_waits_for() {
+    let w = World::new(Limits::default()).await;
+    *w.app.slow.lock().unwrap() = Duration::from_millis(300);
+    let hang_up = async |name: &str| {
+        let sent = tokio::time::timeout(Duration::from_millis(5), w.send(name, "key", "[]"));
+        assert!(sent.await.is_err());
+    };
+    for _ in 0..10 {
+        hang_up(BOT).await;
+    }
+    assert_eq!(w.send(BOT, "key", "[]").await, Ok((0, 0)));
+    assert_eq!(w.app.asked(), 1);
+
+    let names: Vec<String> = (0..20).map(|n| format!("x{n}")).collect();
+    futures_util::future::join_all(names.iter().map(|name| hang_up(name))).await;
+    assert_eq!(w.app.asked(), 4, "as many as have a place");
+    *w.app.slow.lock().unwrap() = Duration::ZERO;
+    for n in 0..60 {
+        assert_eq!(w.send(&format!("x{n}"), "key", "[]").await, Err(404));
+    }
+    assert_eq!(w.app.asked(), 56, "the four are known");
+    assert_eq!(w.send("x60", "key", "[]").await, Err(429));
+    w.test.cleanup().await;
+}
+
 /// All accounts of a service come from the same few addresses.
 #[tokio::test]
 async fn names_that_somebody_has_cost_nothing() {
@@ -451,9 +474,15 @@ async fn a_failure_is_tried_again_and_then_kept() {
     let w = World::new(Limits::default()).await;
     w.answer(&Err("no luck"), 8);
     w.event("1", "paid").await;
+    let start: f64 = sqlx::query_scalar("SELECT extract(epoch FROM now())::float8")
+        .fetch_one(w.pool())
+        .await
+        .unwrap();
     w.work().await;
-    let first = w.wait().await;
-    assert!(first > 0.0 && first <= 3.0, "{first}");
+    let sql = "SELECT extract(epoch FROM next_at)::float8 FROM webhook_in.events";
+    let next: f64 = sqlx::query_scalar(sql).fetch_one(w.pool()).await.unwrap();
+    assert!(next - start > 1.4, "{}", next - start);
+    assert!(w.wait().await <= 3.0);
     assert_eq!(w.count("public.wrote").await, 0, "undone");
     for _ in 2..MAX_ATTEMPTS {
         w.later().await;
@@ -504,7 +533,9 @@ async fn an_event_is_tried_again_at_once() {
     let w = World::new(Limits::default()).await;
     w.exec(
         "CREATE FUNCTION public.wait() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
-             IF EXISTS (SELECT FROM webhook_in.events WHERE state = 'failed') THEN PERFORM pg_sleep(0.5); END IF;
+             IF EXISTS (SELECT FROM webhook_in.events WHERE state = 'failed') THEN
+                 PERFORM pg_advisory_xact_lock(7);
+             END IF;
              RETURN NULL;
          END $$;
          CREATE TRIGGER wait BEFORE UPDATE ON kit_jobs.jobs FOR EACH STATEMENT EXECUTE FUNCTION public.wait()",
@@ -512,19 +543,26 @@ async fn an_event_is_tried_again_at_once() {
     .await;
     w.answer(&Err("no luck"), 1);
     w.event("1", "paid").await;
+    // Held before the attempt starts, or the job can be over first.
+    let mut conn = w.pool().acquire().await.unwrap();
+    let mut held = w.pool().begin().await.unwrap();
+    let hold = sqlx::query("SELECT pg_advisory_xact_lock(7)");
+    hold.execute(&mut *held).await.unwrap();
+    let sql = "SELECT id FROM webhook_in.events";
+    let id: Uuid = sqlx::query_scalar(sql).fetch_one(&mut *conn).await.unwrap();
     let retry = async {
-        let mut conn = w.pool().acquire().await.unwrap();
-        let sql = "SELECT id FROM webhook_in.events";
-        let id: Uuid = sqlx::query_scalar(sql).fetch_one(&mut *conn).await.unwrap();
         while !w.inbox.retry(&mut conn, w.scope, id).await.unwrap() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        w.count("kit_jobs.jobs WHERE status = 'running'").await
+        let running = w.count("kit_jobs.jobs WHERE status = 'running'").await;
+        held.commit().await.unwrap();
+        running
     };
     let retry = tokio::time::timeout(LONG, retry);
     let ((), running) = tokio::join!(w.last_attempt(), retry);
     assert_eq!(running.unwrap(), 1);
     assert_eq!(w.count("public.wrote").await, 1);
+    drop(conn);
     w.test.cleanup().await;
 }
 

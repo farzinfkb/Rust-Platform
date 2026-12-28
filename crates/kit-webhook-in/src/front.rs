@@ -7,6 +7,8 @@ use std::collections::hash_map::Entry;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use tokio::sync::OwnedMutexGuard;
+
 /// How long a count lasts.
 const WINDOW: Duration = Duration::from_secs(60);
 /// Names that are remembered. Whoever invents names must not fill the memory.
@@ -37,6 +39,7 @@ impl Counts {
     /// Whether `name` has all its hits already.
     pub(crate) fn full(&self, name: &str, limit: u32, now: Instant) -> Result<(), Wait> {
         match lock(&self.0).get(name) {
+            _ if limit == 0 => Err(WINDOW.as_secs()),
             Some(&(start, count)) if count >= limit => still(start, now).map_or(Ok(()), Err),
             _ => Ok(()),
         }
@@ -44,6 +47,9 @@ impl Counts {
 
     /// Counts one, unless `name` has all its hits.
     pub(crate) fn hit(&self, name: &str, limit: u32, now: Instant) -> Result<(), Wait> {
+        if limit == 0 {
+            return Err(WINDOW.as_secs());
+        }
         let mut counts = lock(&self.0);
         if let Some((start, count)) = counts.get_mut(name) {
             match still(*start, now) {
@@ -58,35 +64,9 @@ impl Counts {
         Ok(())
     }
 
-    /// Counts one, which is given back when the answer is dropped, unless it is [kept](Hit::keep).
-    pub(crate) fn reserve<'a>(
-        &'a self,
-        name: &'a str,
-        limit: u32,
-        now: Instant,
-    ) -> Result<Hit<'a>, Wait> {
-        self.hit(name, limit, now)?;
-        Ok(Hit { counts: self, name })
-    }
-}
-
-/// A hit that may be given back.
-pub(crate) struct Hit<'a> {
-    counts: &'a Counts,
-    name: &'a str,
-}
-
-impl Hit<'_> {
-    /// It counts.
-    pub(crate) fn keep(self) {
-        std::mem::forget(self);
-    }
-}
-
-impl Drop for Hit<'_> {
-    fn drop(&mut self) {
-        // In a window that began since, one hit too few is counted.
-        if let Some((_, count)) = lock(&self.counts.0).get_mut(self.name) {
+    /// Takes a hit back. In a window that began since, one too few is counted then.
+    pub(crate) fn give_back(&self, name: &str) {
+        if let Some((_, count)) = lock(&self.0).get_mut(name) {
             *count = count.saturating_sub(1);
         }
     }
@@ -143,35 +123,40 @@ impl<T> Known<T> {
 pub(crate) struct Turns(Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>);
 
 impl Turns {
-    pub(crate) fn of<'a>(&'a self, name: &'a str) -> Turn<'a> {
+    pub(crate) fn of(self: &Arc<Self>, name: &str) -> Turn {
         let mut turns = lock(&self.0);
         let turn = turns.entry(name.to_owned()).or_default();
         let turn = Arc::clone(turn);
         Turn {
-            turns: self,
-            name,
+            held: None,
+            turns: Arc::clone(self),
+            name: name.to_owned(),
             turn,
         }
     }
 }
 
 /// One of those who ask for a name. The last one to go clears up.
-pub(crate) struct Turn<'a> {
-    turns: &'a Turns,
-    name: &'a str,
+pub(crate) struct Turn {
+    held: Option<OwnedMutexGuard<()>>,
+    turns: Arc<Turns>,
+    name: String,
     turn: Arc<tokio::sync::Mutex<()>>,
 }
 
-impl Turn<'_> {
-    pub(crate) async fn come(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.turn.lock().await
+impl Turn {
+    /// Waits for the ones before. It is this one's turn from then on until it is dropped.
+    pub(crate) async fn come(&mut self) {
+        self.held = Some(Arc::clone(&self.turn).lock_owned().await);
     }
 }
 
-impl Drop for Turn<'_> {
+impl Drop for Turn {
     fn drop(&mut self) {
+        // It counts as one of those who hold the lock.
+        self.held = None;
         let mut turns = lock(&self.turns.0);
-        if let Entry::Occupied(turn) = turns.entry(self.name.to_owned()) {
+        if let Entry::Occupied(turn) = turns.entry(self.name.clone()) {
             // This one and the one in the map. Others are made under the same lock.
             if Arc::strong_count(turn.get()) == 2 {
                 turn.remove();
@@ -200,10 +185,13 @@ mod tests {
         assert_eq!(counts.hit("a", 2, at(61_000)), Ok(()));
         assert_eq!(counts.hit("a", 2, at(62_000)), Err(58));
 
-        counts.reserve("c", 1, at(0)).unwrap().keep();
+        counts.hit("c", 1, at(0)).unwrap();
         assert_eq!(counts.full("c", 1, at(0)), Err(60));
-        drop(counts.reserve("d", 1, at(0)).unwrap());
-        assert_eq!(counts.full("d", 1, at(0)), Ok(()));
+        counts.give_back("c");
+        assert_eq!(counts.full("c", 1, at(0)), Ok(()));
+
+        assert_eq!(counts.hit("d", 0, at(0)), Err(60));
+        assert_eq!(counts.full("d", 0, at(0)), Err(60));
     }
 
     #[test]
@@ -238,15 +226,13 @@ mod tests {
 
     #[tokio::test]
     async fn turns_leave_nothing_behind() {
-        let turns = Turns::default();
-        let (one, two) = (turns.of("a"), turns.of("a"));
-        let first = one.come().await;
-        let waiting = two.come();
-        assert!(at_once(waiting).await.is_none());
-        drop(first);
-        assert!(at_once(two.come()).await.is_some());
+        let turns = Arc::new(Turns::default());
+        let (mut one, mut two) = (turns.of("a"), turns.of("a"));
+        one.come().await;
+        assert!(at_once(two.come()).await.is_none());
         drop(one);
         assert_eq!(lock(&turns.0).len(), 1);
+        assert!(at_once(two.come()).await.is_some());
         drop(two);
         assert!(lock(&turns.0).is_empty());
     }
