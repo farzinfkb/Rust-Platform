@@ -522,3 +522,27 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - Unknown tokens count against the network they come from, and only they: a key that works is never refused for what others
   at its address do.
 - The surface comes from the router and never from the URL, which can be spelled in many ways.
+
+## 44. Conversations with language models (2026-12-28)
+
+- A second port next to `LlmPort` and not a larger one. Modules that need a text keep five fields to fill in, and `TextOnly`
+  serves them from the same router.
+- `kit-llm` has all providers and no trait for more of them. Eight speak one format with differences that fit in a table, three
+  have their own. An application that needs another one implements `LlmChatPort`.
+- A route says both where a call goes and which model it asks for, so one text field in a settings page is enough.
+- The key is found by the application for every call. A key that is missing is an error and never replaced by the key of
+  the application or of another provider: who pays must not depend on a gap in the settings.
+- The address of a provider comes from the deployment. If a tenant could set it, the keys of others could be sent there.
+- Nothing is repeated on the same route, and going on to another provider is an option. Both cost money that the caller may
+  not have counted. A refusal of the request itself (4xx except 429) ends the call, as the next model would get the same request.
+- What a provider wants back unchanged is a part of the message with its name on it. Other adapters drop it. A field per provider
+  would have to grow with each of them.
+- Structured answers use the way of the provider where it has one. Where it takes no schema next to tools, that is an error
+  and not a silent choice of one of the two.
+- Contact details are withheld by default, with the setting of the router as the ceiling and that of the call below it.
+  Files, schemas and the opaque state of a provider are sent as they are. Reasoning that is signed over a text which
+  changed is left out, because the provider would refuse it.
+- Costs are integers and rounded up, read from the digits of the provider and not through floating point numbers.
+- No streaming. No module shows an answer while it is written, and half an answer cannot be checked.
+- A model is looked up in the catalog under the name at the gateway, without the date of a release. When several fit, none is
+  taken.

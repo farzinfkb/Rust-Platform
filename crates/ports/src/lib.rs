@@ -11,6 +11,8 @@ pub mod dashboard;
 pub mod fx;
 pub mod kyc;
 pub mod llm;
+pub mod llm_catalog;
+pub mod llm_chat;
 pub mod media;
 pub mod orders;
 pub mod payments;

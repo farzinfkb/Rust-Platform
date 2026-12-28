@@ -1,4 +1,4 @@
-//! What the client logs. A test binary of its own: tracing caches callsite interest for the whole
+//! What the clients log. A test binary of its own: tracing caches callsite interest for the whole
 //! process, which tests without a subscriber would spoil.
 #![allow(clippy::unwrap_used, reason = "a failed test should panic")]
 

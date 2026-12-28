@@ -71,7 +71,7 @@ This one declaration mounts the handler, enforces its access rule, documents it 
 | [`kit-http`](crates/kit-http) | Error envelope, localized messages, JSON body, query and path extractors, CSV export |
 | [`kit-jobs`](crates/kit-jobs) | Durable Postgres jobs: worker, scheduler, retention |
 | [`kit-kv`](crates/kit-kv) | Disposable values with a time to live, and a distributed lock, on Postgres or in memory |
-| [`kit-llm`](crates/kit-llm) | LLM provider clients behind `ports::llm` |
+| [`kit-llm`](crates/kit-llm) | Eleven LLM providers behind one port: tools, files, structured answers, fallbacks and keys per tenant |
 | [`kit-metrics`](crates/kit-metrics) | Prometheus text metrics, request layer, scrape endpoint |
 | [`kit-money`](crates/kit-money) | Money in integer minor units, with its currency |
 | [`kit-telegram`](crates/kit-telegram) | Telegram bots: client, webhook, router with stored flows, editable texts, broadcasts |

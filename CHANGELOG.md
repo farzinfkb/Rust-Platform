@@ -36,6 +36,24 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 - Wrong passwords and codes are limited per client, per address and per account.
 - `Pruned` has three more fields. Code that builds the struct itself has to name them.
 
+**New in `ports` and `kit-llm`:** conversations with tools, files and structured answers.
+
+- `ports::llm_chat::LlmChatPort` stands beside `LlmPort`, which stays as it is. A request names its model by a route:
+  `<maker>/<model>` at OpenRouter, or `direct/<provider>/<model>` for Anthropic, OpenAI, Google, Mistral, xAI, DeepSeek,
+  Groq, Together, Fireworks and Cohere.
+- `kit_llm::LlmRouter` implements it. The application finds the key of each call by tenant, provider and task
+  (`KeyResolver`). Fallbacks at the gateway travel in one request; asking another provider is off until
+  `client_fallbacks(true)`.
+- A structured answer comes from the provider's own way, and from a forced tool call where there is none.
+- What a provider wants back, like signed reasoning, is `ContentPart::ProviderState`. Keep it in the history in its place.
+- E-mail addresses, phone numbers and links are taken out of a request, unless the router and the call both allow them.
+- Costs are whole millionths of a US dollar. Answers come as a whole and not as a stream.
+- `LlmRouter::check_key` and `list_models` for settings pages.
+- `ports::llm_catalog::ModelCatalogPort` with `OpenRouterCatalog`: what models can do and what they cost.
+- `TextOnly` puts a router behind `LlmPort`.
+- `kit_llm::core` has the rules about routes and text and builds for wasm32. `kit-llm` has a feature `client`, on by
+  default.
+
 **New in `kit-http`:**
 
 - `TrustedProxies` finds the address of the client behind reverse proxies, and `set_client_address` puts it into the

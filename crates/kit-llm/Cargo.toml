@@ -1,6 +1,6 @@
 [package]
 name = "kit-llm"
-description = "LLM provider client behind ports::llm: Anthropic and OpenAI-compatible chat APIs through kit-egress"
+description = "Clients of LLM providers behind ports::llm and ports::llm_chat: one provider, or many by route with keys per tenant"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,15 +9,28 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+default = ["client"]
+# Everything that talks to a provider. Without it (wasm32 builds) only `core` exists.
+client = [
+    "dep:async-trait", "dep:base64", "dep:kit-egress", "dep:kit-tenant", "dep:ports", "dep:serde_json", "dep:tokio",
+    "dep:tracing",
+]
+
 [dependencies]
-async-trait = "0.1"
-kit-egress = { path = "../kit-egress" }
-ports = { path = "../ports" }
-serde_json.workspace = true
-tokio = { workspace = true, features = ["sync", "time"] }
-tracing.workspace = true
+async-trait = { version = "0.1", optional = true }
+base64 = { version = "0.22", optional = true }
+kit-egress = { path = "../kit-egress", optional = true }
+kit-tenant = { path = "../kit-tenant", optional = true }
+ports = { path = "../ports", optional = true }
+serde_json = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["sync", "time"], optional = true }
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
+async-trait = "0.1"
+kit-tenant = { path = "../kit-tenant" }
+serde_json.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "sync"] }
 tracing-subscriber.workspace = true
 
