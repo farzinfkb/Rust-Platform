@@ -174,9 +174,9 @@ echo "== test";   cargo test --locked --workspace --all-features
 echo "== docs";   RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
 echo "== dependencies"
 if command -v cargo-deny >/dev/null; then
-  # The template is a workspace of its own, with its own lock file.
+  # The template is a workspace of its own, with its own lock file. Without --locked this would repair a stale one.
   for m in Cargo.toml template/Cargo.toml; do
-    cargo deny --manifest-path "$m" --log-level error check
+    cargo deny --locked --manifest-path "$m" --log-level error check
   done
 else
   echo "skipped (cargo-deny is not installed; CI runs it)"
