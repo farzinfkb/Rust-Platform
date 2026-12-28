@@ -70,7 +70,8 @@ pub async fn confirm_staff_password(
 /// API token. The limits of the sign-in are apart, for a taken-over session could otherwise lock the person out.
 ///
 /// It works on a transaction of its own, which has ended when it returns: in one of the caller, a rollback would make
-/// a used code good again. Do not hold a transaction open during this call.
+/// a used code good again. Do not hold a transaction open during this call. A code proves nothing about later: in the
+/// transaction of the dangerous action, call [`lock_open_staff_session`], which a session that has ended since fails.
 ///
 /// # Errors
 /// 422 `totp_invalid` for a wrong or used code; 401 `not_authenticated` for a session that has ended or is not a staff
