@@ -118,6 +118,41 @@ async fn what_was_said_since_stays() {
     assert_eq!(said(&world, eve, joe).await.unwrap().0, "dismissed");
 }
 
+/// What was known of Ann is outdated when somebody finds out more, so it does not count when Bob goes.
+#[tokio::test]
+async fn an_old_word_does_not_come_back() {
+    let world = World::new().await;
+    for (ann_first, known) in [(true, true), (true, false), (false, true), (false, false)] {
+        let [ann, bob, eve, joe] = [
+            world.named("Ann").await,
+            world.named("Bob").await,
+            world.named("Eve").await,
+            world.named("Joe").await,
+        ];
+        if known {
+            hint(&world, eve, joe, "of eve", false).await;
+        }
+        hint(&world, ann, joe, "of ann", true).await;
+        hint(&world, bob, joe, "of bob", true).await;
+        let first = world.merge(ann, eve).await.event;
+        phone_too(&world, eve, joe).await;
+        let second = world.merge(bob, eve).await.event;
+        let mut events = [first, second];
+        assert_eq!(said(&world, eve, joe).await.unwrap().0, "dismissed");
+        let expected = if ann_first {
+            ["dismissed", "open"]
+        } else {
+            events.reverse();
+            ["open", "open"]
+        };
+        for (event, status) in events.into_iter().zip(expected) {
+            world.try_undo(event).await.unwrap();
+            let now = said(&world, eve, joe).await.unwrap().0;
+            assert_eq!(now, status, "{ann_first} {known}");
+        }
+    }
+}
+
 /// A reason that is stronger than a hint.
 async fn phone_too(world: &World, one: Uuid, other: Uuid) -> Uuid {
     let suggested = world.tx(async |conn| {

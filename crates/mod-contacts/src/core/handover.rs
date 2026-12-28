@@ -103,17 +103,18 @@ pub fn handed_over(row: &Brought, gone: &Word, standing: &mut [Word]) -> Fate {
         let mut merges = standing.iter().enumerate();
         merges.find_map(|(at, merge)| {
             let said = merge.about(row.other)?;
-            (said.status == status).then(|| (at, said.clone()))
+            // One that dismissed it before this merge found it open: somebody knew better since.
+            let did = &merge.dismissed;
+            let outdated =
+                was_there && (did.carried.contains(&row.id) || did.closed.contains(&row.id));
+            (said.status == status && !outdated).then(|| (at, said.clone()))
         })
     };
     let decided = about(No);
     if was_there {
         // Its own reasons stay. It opens when nobody says any more that these are two people.
         let no = decided.map(|(at, no)| {
-            let closed = &mut standing[at].dismissed.closed;
-            if !closed.contains(&row.id) {
-                closed.push(row.id);
-            }
+            standing[at].dismissed.closed.push(row.id);
             no
         });
         return Fate::Restated(Restated {
