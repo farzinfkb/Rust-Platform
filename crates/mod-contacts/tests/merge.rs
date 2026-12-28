@@ -291,7 +291,7 @@ async fn an_undo_has_its_limits() {
         refusal(world.try_undo(first.event).await),
         "snapshot_expired"
     );
-    let left = "contacts.events WHERE kind = 'merged' AND snapshot IS NULL";
+    let left = "contacts.events WHERE kind = 'merged' AND snapshot IS NULL AND undone_at IS NULL";
     assert_eq!(world.count(left).await, 1);
 }
 

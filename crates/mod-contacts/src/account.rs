@@ -18,19 +18,7 @@ impl AccountDataPort for Contacts {
             .bind(user)
             .execute(&mut *conn)
             .await?;
-        sqlx::query(
-            r#"UPDATE contacts.events
-                  SET snapshot = replace(snapshot::text, '"' || $1::text || '"', 'null')::jsonb,
-                      snapshot_names = array_remove(snapshot_names, $1)
-                WHERE snapshot_names @> ARRAY[$1] AND snapshot_names <> '{}'"#,
-        )
-        .bind(user)
-        .execute(&mut *conn)
-        .await?;
-        sqlx::query("UPDATE contacts.suggestions SET decided_by = NULL WHERE decided_by = $1")
-            .bind(user)
-            .execute(&mut *conn)
-            .await?;
+        self.forget_decisions(conn, user).await?;
         sqlx::query(
             "UPDATE contacts.suggestions
                 SET reasons = (SELECT jsonb_agg(CASE WHEN reason ->> 'userId' = $1
@@ -41,6 +29,8 @@ impl AccountDataPort for Contacts {
         .bind(user.to_string())
         .execute(&mut *conn)
         .await?;
+        // Once more: a merge that held a suggestion until now has written it into the history, and a new one.
+        self.forget_decisions(conn, user).await?;
         sqlx::query("UPDATE contacts.notes SET user_id = NULL WHERE user_id = $1")
             .bind(user)
             .execute(conn)
@@ -85,5 +75,29 @@ impl AccountDataPort for Contacts {
                 data: rows_section(decisions, all),
             },
         ])
+    }
+}
+
+impl Contacts {
+    /// Takes a person out of the suggestions, and out of those that the history keeps.
+    async fn forget_decisions(
+        &self,
+        conn: &mut PgConnection,
+        user: Uuid,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            r#"UPDATE contacts.events
+                  SET snapshot = replace(snapshot::text, '"' || $1::text || '"', 'null')::jsonb,
+                      snapshot_names = array_remove(snapshot_names, $1)
+                WHERE snapshot_names @> ARRAY[$1] AND snapshot_names <> '{}'"#,
+        )
+        .bind(user)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query("UPDATE contacts.suggestions SET decided_by = NULL WHERE decided_by = $1")
+            .bind(user)
+            .execute(conn)
+            .await?;
+        Ok(())
     }
 }

@@ -2,6 +2,7 @@
 //! reason does to a suggestion.
 
 mod fields;
+mod handover;
 mod mentions;
 mod name;
 mod phone;
@@ -12,6 +13,7 @@ mod suggestion;
 pub use fields::{
     EmailSource, ExtraField, FieldProblem, Fields, MergeRule, Pick, Picks, merged_fields,
 };
+pub use handover::{Brought, Fate, Restated, Standing, handed_over};
 pub use mentions::{MAX_MENTIONS, Mentions, email_key, mentions_in};
 pub use name::{name_key, name_key_is_specific};
 pub use phone::{phone_digits, same_phone};

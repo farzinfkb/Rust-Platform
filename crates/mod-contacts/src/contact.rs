@@ -464,6 +464,8 @@ impl Contacts {
             .bind(contact)
             .execute(&mut *conn)
             .await?;
+        // Once more: a merge of others that held one of the suggestions until now has written it into the history.
+        forget_in_snapshots(conn, scope, &[contact]).await?;
         sqlx::query("DELETE FROM contacts.contacts WHERE id = $1")
             .bind(contact)
             .execute(conn)
@@ -499,6 +501,15 @@ async fn forget_history(
     .bind(&gone)
     .execute(&mut *conn)
     .await?;
+    forget_in_snapshots(conn, scope, &gone).await
+}
+
+/// Takes contacts out of the suggestions that the history of others keeps.
+async fn forget_in_snapshots(
+    conn: &mut PgConnection,
+    scope: ScopeId,
+    gone: &[Uuid],
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE contacts.events
             SET snapshot = jsonb_set(snapshot, '{dismissed,rows}', COALESCE(
@@ -509,7 +520,7 @@ async fn forget_history(
           WHERE scope_id = $1 AND snapshot_names && $2 AND snapshot_names <> '{}'",
     )
     .bind(scope.as_uuid())
-    .bind(&gone)
+    .bind(gone)
     .execute(conn)
     .await?;
     Ok(())

@@ -11,8 +11,8 @@ use sqlx::types::Json;
 
 use crate::contact::{Contact, hold, insert, write};
 use crate::core::{
-    Dismissed, Fields, LaterMerge, MergeSnapshot, Picks, SourceFields, StoredSuggestion,
-    SuggestionStatus, UndoSnapshot, undo_window_open, without_merge,
+    Brought, Dismissed, Fate, Fields, LaterMerge, MergeSnapshot, Picks, SourceFields, Standing,
+    StoredSuggestion, SuggestionStatus, UndoSnapshot, handed_over, undo_window_open, without_merge,
 };
 use crate::history::{EventKind, NewEvent};
 use crate::merge::{put_tags, to_json};
@@ -158,7 +158,10 @@ impl Contacts {
         };
         let undo = undo.record(conn, scope).await?;
         sqlx::query(
-            "UPDATE contacts.events SET undone_at = now(), undone_by_event_id = $2 WHERE id = $1",
+            // The snapshot would only keep values of contacts that may be deleted.
+            "UPDATE contacts.events
+                SET undone_at = now(), undone_by_event_id = $2, snapshot = NULL, snapshot_names = '{}'
+              WHERE id = $1",
         )
         .bind(event)
         .bind(undo)
@@ -295,7 +298,7 @@ impl Contacts {
     }
 
     /// The accepted suggestion comes back as dismissed: the undo says that these are two people. The others become what
-    /// they were.
+    /// they were, unless another merge says the same about them.
     async fn restore_suggestions(
         &self,
         conn: &mut PgConnection,
@@ -320,46 +323,116 @@ impl Contacts {
                 created_at: accepted.created_at,
             });
         }
-        if let Some(Dismissed {
-            rows: others,
-            carried,
-            carried_open,
-            closed,
-        }) = &snapshot.dismissed
-        {
-            rows.extend_from_slice(others);
-            sqlx::query(
-                "DELETE FROM contacts.suggestions
-                  WHERE scope_id = $1 AND id = ANY ($2) AND status = 'dismissed'",
-            )
-            .bind(scope.as_uuid())
-            .bind(carried)
-            .execute(&mut *conn)
-            .await?;
-            // Those of which nobody said anything since.
-            sqlx::query(
-                "DELETE FROM contacts.suggestions s USING contacts.events e
-                  WHERE s.scope_id = $1 AND s.id = ANY ($2) AND s.status = 'open' AND e.id = $3
-                    AND s.updated_at = e.created_at",
-            )
-            .bind(scope.as_uuid())
-            .bind(carried_open)
-            .bind(event)
-            .execute(&mut *conn)
-            .await?;
-            sqlx::query(
-                "UPDATE contacts.suggestions
-                    SET status = 'open', decided_by = NULL, decided_at = NULL, updated_at = now()
-                  WHERE scope_id = $1 AND id = ANY ($2) AND status = 'dismissed'",
-            )
-            .bind(scope.as_uuid())
-            .bind(closed)
-            .execute(&mut *conn)
-            .await?;
+        if let Some(gone) = &snapshot.dismissed {
+            rows.extend_from_slice(&gone.rows);
+            withdraw(conn, scope, event, survivor, gone).await?;
         }
         insert_stored(conn, scope, &rows).await?;
         Ok(())
     }
+}
+
+#[derive(sqlx::FromRow)]
+struct StandingRow {
+    id: Uuid,
+    source: Uuid,
+    created_at: DateTime<Utc>,
+    dismissed: Json<Dismissed>,
+}
+
+/// Takes back what a merge did with the suggestions of the contact that stayed, unless another merge says the same.
+async fn withdraw(
+    conn: &mut PgConnection,
+    scope: ScopeId,
+    event: Uuid,
+    survivor: Uuid,
+    gone: &Dismissed,
+) -> Result<(), sqlx::Error> {
+    // The history before the suggestions, as everybody locks them.
+    let rows: Vec<StandingRow> = sqlx::query_as(
+        "SELECT id, other_contact_id AS source, created_at, snapshot -> 'dismissed' AS dismissed
+           FROM contacts.events
+          WHERE scope_id = $1 AND contact_id = $2 AND kind = 'merged' AND undone_at IS NULL AND id <> $3
+            AND other_contact_id IS NOT NULL AND jsonb_typeof(snapshot -> 'dismissed') = 'object'
+          ORDER BY id FOR UPDATE",
+    )
+    .bind(scope.as_uuid())
+    .bind(survivor)
+    .bind(event)
+    .fetch_all(&mut *conn)
+    .await?;
+    let (ids, mut standing): (Vec<Uuid>, Vec<Standing>) = rows
+        .into_iter()
+        .map(|row| {
+            let merge = Standing {
+                source: row.source,
+                at: row.created_at,
+                dismissed: row.dismissed.0,
+            };
+            (row.id, merge)
+        })
+        .unzip();
+    let before = standing.clone();
+
+    let touched = [&gone.carried[..], &gone.carried_open, &gone.closed].concat();
+    let brought: Vec<(Uuid, Uuid, SuggestionStatus, bool)> = sqlx::query_as(
+        "SELECT s.id, CASE WHEN s.contact_a_id = $3 THEN s.contact_b_id ELSE s.contact_a_id END, s.status,
+                s.updated_at = e.created_at
+           FROM contacts.suggestions s JOIN contacts.events e ON e.id = $4
+          WHERE s.scope_id = $1 AND s.id = ANY ($2) ORDER BY s.id FOR UPDATE OF s",
+    )
+    .bind(scope.as_uuid())
+    .bind(touched)
+    .bind(survivor)
+    .bind(event)
+    .fetch_all(&mut *conn)
+    .await?;
+    let (mut goes, mut restated) = (Vec::new(), Vec::new());
+    for (id, other, status, untouched) in brought {
+        let row = Brought {
+            id,
+            other,
+            status,
+            untouched,
+        };
+        match handed_over(&row, gone, &mut standing) {
+            Fate::Stays => {}
+            Fate::Goes => goes.push(id),
+            Fate::Restated(what) => restated.push(what),
+        }
+    }
+    sqlx::query("DELETE FROM contacts.suggestions WHERE id = ANY ($1)")
+        .bind(goes)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "UPDATE contacts.suggestions s
+            SET status = v.status, strength = COALESCE(v.strength, s.strength), reasons = COALESCE(v.reasons, s.reasons),
+                decided_by = v.decided_by,
+                decided_at = CASE WHEN v.status = 'dismissed' THEN COALESCE(v.decided_at, now()) END,
+                updated_at = COALESCE(v.updated_at, now())
+           FROM jsonb_to_recordset($1)
+                AS v (id uuid, status text, strength text, reasons jsonb, decided_by uuid, decided_at timestamptz,
+                      updated_at timestamptz)
+          WHERE s.id = v.id",
+    )
+    .bind(Json(restated))
+    .execute(&mut *conn)
+    .await?;
+    let changed = ids.into_iter().zip(standing).zip(before);
+    let changed = changed.filter(|((_, now), before)| now != before);
+    let (ids, changed): (Vec<Uuid>, Vec<_>) = changed
+        .map(|((id, now), _)| (id, Json(now.dismissed)))
+        .unzip();
+    sqlx::query(
+        "UPDATE contacts.events e SET snapshot = jsonb_set(e.snapshot, '{dismissed}', v.dismissed)
+           FROM unnest($1::uuid[], $2::jsonb[]) AS v (id, dismissed) WHERE e.id = v.id",
+    )
+    .bind(ids)
+    .bind(changed)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// What a later merge into the same contact made of its fields.

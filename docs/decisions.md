@@ -599,6 +599,9 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   joined between reading and locking, the merge answers `contact_changed` and does not take more locks out of order.
 - "These are two people" outlives a merge: what was said about the one that goes holds for the one that stays. So do open
   suggestions. The open one about the two is accepted by the merge even when nobody names it.
+  An undo leaves what another merge into the same contact says as well. If the other contact was merged itself in the
+  meantime, the word about it is not followed there: at worst a suggestion is made once more.
+- The snapshot of a merge goes with its undo, for it can hold values of others that were merged before.
 - The history names the people and contacts of the suggestions it keeps in a column of its own, so that the deletion of an
   account or a contact takes them out of there as well.
 - Names compare weakly and only with two words or more, and a name that more than five have says nothing. A number that
