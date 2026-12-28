@@ -22,7 +22,7 @@ use super::{
     wire::{Ask, Shape},
 };
 use crate::{
-    core::{ModelRoute, ProviderId, served_model_of},
+    core::{Asked, ModelRoute, ProviderId, requests_for, served_model_of},
     text::{DEFAULT_MAX_CONCURRENT, DEFAULT_TIMEOUT_SECS, MAX_ANSWER_BYTES},
 };
 
@@ -87,8 +87,9 @@ impl LlmRouterBuilder {
         self
     }
 
-    /// Whether the router itself asks the next model when a provider does not answer, answers 429 or fails with 5xx.
-    /// Off by default: it can double the time and the cost of a call. Without it only fallbacks at the gateway of a
+    /// Whether the router itself asks the next model when a provider does not answer, gives no readable answer, answers
+    /// 429 or fails with 5xx. Off by default: it can double the time and the cost of a call, and nobody hears of the
+    /// first one. Something in front that counts calls does this better itself. Without it only fallbacks at the gateway of a
     /// model at the gateway are used.
     pub fn client_fallbacks(mut self, on: bool) -> Self {
         self.router.client_fallbacks = on;
@@ -116,32 +117,6 @@ impl LlmRouterBuilder {
     }
 }
 
-/// One request to one provider, with the routes that it stands for.
-struct Attempt {
-    provider: ProviderId,
-    /// The models by the names of the provider.
-    models: Vec<String>,
-    /// The same as routes.
-    routes: Vec<String>,
-}
-
-/// How an attempt ended without an answer.
-struct Failed {
-    error: ChatError,
-    /// The next one may do better.
-    passing: bool,
-}
-
-impl From<ChatError> for Failed {
-    fn from(error: ChatError) -> Self {
-        let passing = match &error {
-            ChatError::Provider(status) => *status == 429 || *status >= 500,
-            _ => false,
-        };
-        Failed { error, passing }
-    }
-}
-
 impl LlmRouter {
     /// Starts with the defaults.
     pub fn builder(egress: Arc<Egress>, keys: Arc<dyn KeyResolver>) -> LlmRouterBuilder {
@@ -164,43 +139,17 @@ impl LlmRouter {
             .map_or(provider::base_url(provider), String::as_str)
     }
 
-    /// The requests to make, in order. Models at the gateway that follow each other share one.
-    fn attempts(&self, model: &ModelSelector) -> Result<Vec<Attempt>, ChatError> {
-        let ids = std::iter::once(&model.route).chain(&model.fallbacks);
-        let mut attempts: Vec<Attempt> = Vec::new();
-        for id in ids {
-            let route = ModelRoute::parse(id).ok_or(ChatError::InvalidRequest("model route"))?;
-            if attempts.iter().any(|a| a.routes.contains(id)) {
-                continue;
-            }
-            let provider = route.provider();
-            let at_gateway = provider == ProviderId::OpenRouter;
-            match attempts.last_mut() {
-                Some(last) if at_gateway && last.provider == provider => {
-                    last.models.push(route.model().to_owned());
-                    last.routes.push(id.clone());
-                }
-                // Left to the gateway alone, only its own models can stand in.
-                Some(_) if !self.client_fallbacks => {}
-                _ => attempts.push(Attempt {
-                    provider,
-                    models: vec![route.model().to_owned()],
-                    routes: vec![id.clone()],
-                }),
-            }
-        }
-        Ok(attempts)
-    }
-
     async fn attempt(
         &self,
-        attempt: &Attempt,
+        attempt: &Asked,
         request: &ChatRequest,
         size: Size,
-    ) -> Result<ChatResponse, Failed> {
+    ) -> Result<ChatResponse, ChatError> {
         let provider = attempt.provider;
-        let (model, instead) = attempt
-            .models
+        let routes = attempt.routes.iter().filter_map(|id| ModelRoute::parse(id));
+        // By the names of the provider.
+        let models: Vec<String> = routes.map(|route| route.model().to_owned()).collect();
+        let (model, instead) = models
             .split_first()
             .ok_or(ChatError::InvalidRequest("model route"))?;
         let ask = Ask {
@@ -238,17 +187,14 @@ impl LlmRouter {
         } = &request.meta;
         let scope = scope.map(tracing::field::display);
         let answer = match json(&self.egress, call).await {
-            Ok(answer) => provider::parse(provider, &ask, answer).map_err(Failed::from),
-            Err(failure) => Err(Failed {
-                error: failure.into(),
-                passing: failure.is_passing(),
-            }),
+            Ok(answer) => provider::parse(provider, &ask, answer),
+            Err(failure) => Err(failure.into()),
         };
         let latency_ms = started.elapsed().as_millis() as u64;
-        let mut answer = answer.inspect_err(|failed| {
+        let mut answer = answer.inspect_err(|error| {
             tracing::warn!(
                 provider = provider.as_str(), route, task, scope, trace_id, latency_ms,
-                error = %failed.error, "llm call failed"
+                %error, "llm call failed"
             );
         })?;
         let structured = answer.structured(ask.shape);
@@ -299,7 +245,10 @@ impl LlmChatPort for LlmRouter {
         if !self.is_configured() {
             return Err(ChatError::NotConfigured);
         }
-        let attempts = self.attempts(&request.model)?;
+        let ModelSelector { route, fallbacks } = &request.model;
+        let models: Vec<String> = std::iter::once(route).chain(fallbacks).cloned().collect();
+        let attempts = requests_for(&models, self.client_fallbacks);
+        let attempts = attempts.ok_or(ChatError::InvalidRequest("model route"))?;
         let withheld = request.options.contact_data == ContactData::Withheld;
         if !withheld && !self.contact_data {
             return Err(ChatError::InvalidRequest("contact data not permitted"));
@@ -317,19 +266,13 @@ impl LlmChatPort for LlmRouter {
             match self.attempt(attempt, &request, size).await {
                 Ok(response) => return Ok(response),
                 // A fallback that cannot be asked at all says less than the failure before it.
-                Err(Failed {
-                    error:
-                        ChatError::KeyMissing(_)
-                        | ChatError::KeysUnavailable
-                        | ChatError::Unsupported(_),
-                    ..
-                }) if failed.is_some() => {}
-                Err(Failed { error, passing }) => {
-                    if !passing {
-                        return Err(error);
-                    }
-                    failed = Some(error);
-                }
+                Err(
+                    ChatError::KeyMissing(_)
+                    | ChatError::KeysUnavailable
+                    | ChatError::Unsupported(_),
+                ) if failed.is_some() => {}
+                Err(error) if error.another_may_answer() => failed = Some(error),
+                Err(error) => return Err(error),
             }
         }
         Err(failed.unwrap_or(ChatError::BadResponse))

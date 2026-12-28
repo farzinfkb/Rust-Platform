@@ -137,6 +137,28 @@ async fn the_next_provider_is_asked_only_when_allowed_and_when_it_may_help() {
 }
 
 #[tokio::test]
+async fn a_lost_answer_is_not_a_provider_that_was_never_reached() {
+    for lost in [|| Reply::Half, || Reply::Close] {
+        let fake = fake(move |seen| match seen.line.starts_with("POST /openai/") {
+            true => lost(),
+            false => Reply::Json(200, completion("served")),
+        })
+        .await;
+        let answer = router(&fake).build().chat(ask(OPENAI, &[])).await;
+        assert_eq!(answer.unwrap_err(), ChatError::BadResponse);
+        let patient = router(&fake).client_fallbacks(true).build();
+        let answer = patient.chat(ask(OPENAI, &[GROQ])).await;
+        assert_eq!(answer.unwrap().route, GROQ);
+    }
+    let nobody = LlmRouter::builder(egress(), Arc::new(keys()));
+    let nobody = nobody
+        .base_url(ProviderId::OpenAi, "http://127.0.0.1:1")
+        .build();
+    let answer = nobody.chat(ask(OPENAI, &[])).await;
+    assert_eq!(answer.unwrap_err(), ChatError::Transport);
+}
+
+#[tokio::test]
 async fn a_fallback_without_a_key_does_not_hide_the_failure() {
     let fake = fake(failing(503, &["openai"])).await;
     let keys = StaticKeys::new().with(ProviderId::OpenAi, Secret::new("k"));

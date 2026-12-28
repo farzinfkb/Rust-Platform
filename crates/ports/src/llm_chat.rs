@@ -595,6 +595,18 @@ impl fmt::Display for ChatError {
 
 impl std::error::Error for ChatError {}
 
+impl ChatError {
+    /// Whether another provider may still answer: this one failed, and nothing says that the request is at fault.
+    #[must_use]
+    pub fn another_may_answer(&self) -> bool {
+        match self {
+            ChatError::Timeout | ChatError::Transport | ChatError::BadResponse => true,
+            ChatError::Provider(status) => *status == 429 || *status >= 500,
+            _ => false,
+        }
+    }
+}
+
 impl From<LlmError> for ChatError {
     fn from(e: LlmError) -> Self {
         match e {

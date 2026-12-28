@@ -24,10 +24,12 @@ pub(crate) struct Seen {
     pub(crate) body: Value,
 }
 
-/// A status with a body, or no answer at all.
+/// A status with a body, no answer at all, half of a good one, or a connection that is closed instead.
 pub(crate) enum Reply {
     Json(u16, Value),
     Hang,
+    Half,
+    Close,
 }
 
 pub(crate) struct Fake {
@@ -59,11 +61,16 @@ pub(crate) async fn fake(answer: impl Fn(&Seen) -> Reply + Send + Sync + 'static
                     return;
                 };
                 log.lock().unwrap().push(request.clone());
-                let Reply::Json(status, body) = answer(&request) else {
-                    tokio::time::sleep(Duration::from_secs(30)).await;
-                    return;
+                let (status, body) = match answer(&request) {
+                    Reply::Json(status, body) => (status, body.to_string()),
+                    Reply::Hang => return tokio::time::sleep(Duration::from_secs(30)).await,
+                    Reply::Close => return,
+                    Reply::Half => {
+                        let half = b"HTTP/1.1 200 X\r\ncontent-length: 100\r\n\r\n{\"choices\":";
+                        let _ = sock.write_all(half).await;
+                        return;
+                    }
                 };
-                let body = body.to_string();
                 let head = format!(
                     "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()

@@ -151,6 +151,41 @@ impl ModelRoute {
     }
 }
 
+/// One request to one provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Asked {
+    /// Who is asked.
+    pub provider: ProviderId,
+    /// The routes that the request stands for. Only one to the gateway has more than one.
+    pub routes: Vec<String>,
+}
+
+/// The requests that a model and its fallbacks need, in their order. Models at the gateway that follow each other share
+/// one, and the gateway goes through them. `None` when one of them is no route.
+///
+/// Without `across_providers` there is only the first request, and later models at the gateway join it when it goes there.
+#[must_use]
+pub fn requests_for(models: &[String], across_providers: bool) -> Option<Vec<Asked>> {
+    let mut requests: Vec<Asked> = Vec::new();
+    for id in models {
+        let provider = ModelRoute::parse(id)?.provider();
+        if requests.iter().any(|request| request.routes.contains(id)) {
+            continue;
+        }
+        let at_gateway = provider == ProviderId::OpenRouter;
+        match requests.last_mut() {
+            Some(last) if at_gateway && last.provider == provider => last.routes.push(id.clone()),
+            Some(_) if !across_providers => {}
+            _ => requests.push(Asked {
+                provider,
+                routes: vec![id.clone()],
+            }),
+        }
+    }
+    Some(requests)
+}
+
 fn is_model(model: &str) -> bool {
     let plain = |c: char| c.is_ascii_alphanumeric() || "-_.:/@+~".contains(c);
     model.chars().all(plain)
@@ -226,6 +261,38 @@ mod tests {
             assert_eq!(ModelRoute::parse(id), None, "{id}");
         }
         assert!(ModelRoute::parse(&long[..MAX_ROUTE_CHARS]).is_some());
+    }
+
+    #[test]
+    fn models_at_the_gateway_share_a_request() {
+        let split = |models: &[&str], across| {
+            let models: Vec<String> = models.iter().map(|&model| model.to_owned()).collect();
+            let requests = requests_for(&models, across)?;
+            Some(
+                requests
+                    .into_iter()
+                    .map(|request| request.routes.join(" "))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mixed = [
+            "a/1",
+            "b/2",
+            "a/1",
+            "direct/openai/x",
+            "direct/openai/y",
+            "c/3",
+        ];
+        assert_eq!(
+            split(&mixed, true).unwrap(),
+            ["a/1 b/2", "direct/openai/x", "direct/openai/y", "c/3"]
+        );
+        assert_eq!(split(&mixed, false).unwrap(), ["a/1 b/2 c/3"]);
+        assert_eq!(
+            split(&["direct/openai/x", "a/1"], false).unwrap(),
+            ["direct/openai/x"]
+        );
+        assert_eq!(split(&["a/1", "nothing"], false), None);
     }
 
     #[test]

@@ -24,20 +24,11 @@ pub(super) struct Call<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Failure {
     Timeout,
+    /// Nothing was sent.
     Transport,
     Status(u16),
+    /// The provider may have done its work, but there is no whole answer.
     Unreadable,
-}
-
-impl Failure {
-    /// Whether another model may do better: nothing says that the request is at fault.
-    pub(super) fn is_passing(self) -> bool {
-        match self {
-            Failure::Timeout | Failure::Transport => true,
-            Failure::Status(status) => status == 429 || status >= 500,
-            Failure::Unreadable => false,
-        }
-    }
 }
 
 impl From<Failure> for ChatError {
@@ -71,15 +62,15 @@ pub(super) async fn json(egress: &Egress, call: Call<'_>) -> Result<Value, Failu
     }
     let response = request.send().await.map_err(|e| match e.kind() {
         ErrorKind::Timeout => Failure::Timeout,
-        _ => Failure::Transport,
+        ErrorKind::Connect => Failure::Transport,
+        ErrorKind::Other => Failure::Unreadable,
     })?;
     if !response.status().is_success() {
         return Err(Failure::Status(response.status().as_u16()));
     }
     let bytes = response.bytes_capped(call.max).await.map_err(|e| match e {
         BodyError::Read(e) if e.is_timeout() => Failure::Timeout,
-        BodyError::Read(_) => Failure::Transport,
-        BodyError::TooLarge { .. } => Failure::Unreadable,
+        BodyError::Read(_) | BodyError::TooLarge { .. } => Failure::Unreadable,
     })?;
     serde_json::from_slice(&bytes).map_err(|_| Failure::Unreadable)
 }
