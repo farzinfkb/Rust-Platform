@@ -692,3 +692,56 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   repeated a little later, instead of a query for each request.
 - The content of an event is deleted when it is done; its id stays for 30 days, to know it again.
 - The content is `json` and not `jsonb`, which refuses a NUL in a text that people can send.
+
+## 50. AI in a workspace (2026-12-28)
+
+**All of them**
+
+- Each module has the parts of the application that it needs in one trait of its own and depends on no other module. An
+  application that uses only the log, or answers customers of a store that is not `mod-conversations`, takes no more.
+- Nothing holds a connection during a call of a model. What was read before is looked at again in the transaction that acts.
+- Words of customers go to a model as the user, never as instructions, and what is put in a frame loses the signs with which
+  it could end the frame.
+
+**`kit-ai-agent`**
+
+- An answer with a call that cannot be used, or one that was cut off, runs none of its calls. Half of what a model meant is
+  not what it meant.
+- A tool says of its failure whether something was changed. After a change that was cut short the run ends at once, and
+  no other model takes it. A tool that has not ended five seconds after the deadline counts as one that changed something.
+- A model that cannot do what the request needs is passed over like one that refuses the input.
+
+**`mod-ai-usage`**
+
+- A call is reserved before it is made, at twice the mean cost of the last ones, under one lock for each workspace. Many
+  calls at once cannot pass a limit together.
+- The first call of a period always goes. Otherwise an estimate above a small budget would lock the workspace out for good.
+- Each request to a provider is a call of its own, so the gate asks the next provider and not the router behind it. A model
+  that the gateway may fall back to is held against its own limits as well, for nobody knows yet who will answer.
+- A call that ran out of time or came back unreadable was perhaps paid for. It counts at its estimate.
+- A key that changed after the check stops the call. The limits it was checked against were those of the other payer.
+- What is settled is added up per quarter of an hour and model, and a check reads these sums and the open calls, not the ledger.
+- A key of a workspace that cannot be opened is an error. Falling back to the shared key would charge somebody else.
+
+**`mod-ai-runs`, `mod-knowledge`**
+
+- Reasons are stored as the texts that reports count. Changing one is a breaking change.
+- Suggestions change nothing until a person accepts them.
+
+**`mod-triage`**
+
+- One job reads a burst of messages, that of the last one. A job that finds the conversation being read is put off and does
+  not wait on a worker.
+- The priority of a person outranks that of a rule, and that the score. A topic stays once it is set.
+- The event and the priority are written by the application in the transaction of the reading.
+
+**`mod-ai-reply`**
+
+- The order of the checks is part of the contract: the first that applies is the reason that people read.
+- The answer, the draft, the log and the event are one transaction, so sending means to queue. A message has at most one
+  answer because the conversation is locked and remembers which message it has answered, not because of a key alone.
+- A hand-over of the model counts even when a person was faster. The customer is not told again then.
+- What fails after the call is not asked again, for the model was paid for. Only storing the answer is tried again, for a
+  few seconds. After that it is a failure in the log, and the team knows.
+- `Suggest` sends nothing at all, not even that a person will answer.
+- Comments under posts and groups are left out. They need checks of their own.

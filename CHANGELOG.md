@@ -88,6 +88,22 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
   is suspended. Those that failed are listed, and can be tried again or dismissed.
 - Its `core` module builds for wasm32.
 
+**New crates for AI in a workspace:**
+
+- `kit-rules`: rules that people write, as named conditions over facts; the first that matches counts. Words are compared as
+  Persian and Arabic writers vary them.
+- `kit-ai-agent`: runs a turn of a model with tools of the application, in steps and with a deadline. Another model takes the
+  turn only when nothing was changed. The log says what each tool did, also when the run failed.
+- `mod-ai-usage`: an `LlmChatPort` in front of another one. It checks the limits of a workspace before each call, writes the
+  cost down, uses the own keys of the workspace, and chooses the model by rules.
+- `mod-ai-runs`: what AI did, for the team: outcome, model, tokens, cost and actions of each run, and a report over days.
+- `mod-knowledge`: common questions, playbooks with keywords, and suggestions for both that a person accepts.
+- `mod-triage`: reads a conversation for the team: summary, mood, intent, category, topic and priority. A word of a person
+  is never overwritten.
+- `mod-ai-reply`: answers customers, or drafts an answer for a person. What can keep the model from answering is checked
+  before and after the call; keywords hand over or apply a playbook without a model.
+- They have methods and no routes. Their `core` modules, and all of `kit-rules`, build for wasm32.
+
 **New in `kit-crypto`:** `webhook::sign_body` and `webhook::verify_body`, a hex HMAC of the body alone.
 
 **New in `kit-db`:** `listen::Listener`, which hears `NOTIFY` and notices a lost connection.
@@ -127,7 +143,7 @@ gets the best priority of those that joined.
   Groq, Together, Fireworks and Cohere.
 - `kit_llm::LlmRouter` implements it. The application finds the key of each call by tenant, provider and task
   (`KeyResolver`). Fallbacks at the gateway travel in one request; asking another provider is off until
-  `client_fallbacks(true)`.
+  `client_fallbacks(true)`. Then it follows a failure that another provider may not have, an unreadable answer included.
 - A structured answer comes from the provider's own way, and from a forced tool call where there is none.
 - What a provider wants back, like signed reasoning, is `ContentPart::ProviderState`. Keep it in the history in its place.
 - E-mail addresses, phone numbers and links are taken out of a request, unless the router and the call both allow them.
