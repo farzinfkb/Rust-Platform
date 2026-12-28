@@ -150,7 +150,8 @@ async fn run_since<C: Sync + ?Sized>(
 }
 
 /// [`run`], and once more on the next model when [`AgentError::may_try_another`]. That is the one after the model that
-/// answered last, for the port may have moved on by itself. Usage and actions of both runs are added. They have
+/// answered last, for the port may have moved on by itself. When none has answered, a model that the port has tried in the
+/// first run can be asked again. Usage and actions of both runs are added. They have
 /// [`AgentSpec::timeout`] together.
 ///
 /// # Errors

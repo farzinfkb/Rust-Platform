@@ -93,11 +93,12 @@ tokio::task_local! {
 /// Knows whose key a call will be paid with, before it is made.
 #[async_trait]
 pub trait KeySources: Send + Sync {
-    /// Those of `providers` for which the workspace has a key, and whose it is.
+    /// Those of `providers` for which the workspace has a key, and whose it is. One after the first is left out when that
+    /// cannot be found out, for it may never be needed.
     ///
     /// # Errors
     ///
-    /// [`KeyError::Unavailable`] when that cannot be found out.
+    /// [`KeyError::Unavailable`] when it cannot be found out for the first.
     async fn sources(
         &self,
         scope: ScopeId,
@@ -509,7 +510,10 @@ impl KeySources for KeyVault {
             match self.shared.resolve(&call).await {
                 Ok(_) => found.push((provider, KeySource::Shared)),
                 Err(KeyError::Missing) => {}
-                Err(error) => return Err(error),
+                Err(error) if providers.first() == Some(&provider) => return Err(error),
+                Err(error) => {
+                    tracing::warn!(%scope, provider = provider.as_str(), %error, "a provider that could step in is left out");
+                }
             }
         }
         Ok(found)

@@ -31,11 +31,20 @@ pub const REPLY_JOB: &str = "ai_reply.run";
 /// The tool in the [note](ReplyRun::notes) of a model that did not take the files.
 pub const FILES_NOTE: &str = "files";
 
-/// For what fails before the model is asked, and for a process that dies. They end after about a minute with the backoff
-/// of `kit-jobs`, and a database that restarts is back by then.
+/// For a database or an application that fails before there is a [turn](ReplyApp::turn), and for a process that dies. They
+/// end after about a minute with the backoff of `kit-jobs`, and a database that restarts is back by then.
 const ATTEMPTS: i32 = 5;
-/// Waits before the answer of a model is tried to be stored again. It was paid for, so it is not asked for again.
-const STORE_AGAIN: [Duration; 2] = [Duration::from_millis(100), Duration::from_secs(1)];
+/// Waits before the answer of a model is tried to be stored again. It was paid for, so it is not asked for again. Those
+/// after the first [`STORE_SOON`] are for a database that restarts.
+const STORE_AGAIN: [Duration; 5] = [
+    Duration::from_millis(100),
+    Duration::from_secs(1),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(40),
+];
+/// How many of them are for a failure of the application, too.
+const STORE_SOON: usize = 2;
 /// The longest reason of a failure, in characters.
 const MAX_REASON: usize = 300;
 
@@ -182,7 +191,7 @@ impl<A: ReplyApp> Replies<A> {
     /// # Errors
     ///
     /// When the application or the database fails before anything was decided, or when not even the failure could be written
-    /// down. Nothing was done then, so it can be tried again.
+    /// down for about a minute. Nothing was done then, so it can be tried again, and the model is then asked again.
     pub async fn run(&self, pool: &PgPool, job: ReplyJob) -> Result<Outcome, ReplyError> {
         match self.first(pool, job).await? {
             First::Over(outcome) => Ok(outcome),
@@ -316,9 +325,12 @@ impl<A: ReplyApp> Replies<A> {
             Err(error) => AgentEnd::Failed(error),
         });
         let mut stored = self.second(pool, job, &turn, &asked).await;
-        for wait in STORE_AGAIN {
-            if stored.is_ok() {
-                break;
+        for (tries, wait) in STORE_AGAIN.into_iter().enumerate() {
+            match &stored {
+                Ok(_) => break,
+                Err(ReplyError::Db(_)) => {}
+                Err(_) if tries < STORE_SOON => {}
+                Err(_) => break,
             }
             tokio::time::sleep(wait).await;
             stored = self.second(pool, job, &turn, &asked).await;

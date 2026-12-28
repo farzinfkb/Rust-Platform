@@ -42,6 +42,13 @@ const DELAY: Duration = Duration::from_secs(20);
 const ATTEMPTS: i32 = 6;
 /// How many of them may ask a model that gives no answer.
 const MODEL_ATTEMPTS: i32 = 2;
+/// Waits before what a model said is tried to be stored again. It was paid for, so it is not asked for again.
+const STORE_AGAIN: [Duration; 4] = [
+    Duration::from_millis(100),
+    Duration::from_secs(1),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+];
 /// How long a conversation is locked. The lock renews itself.
 const LOCK: Duration = Duration::from_secs(60);
 /// When a job looks again at a conversation that is being read.
@@ -177,16 +184,19 @@ impl Triage {
             async move {
                 let job = serde_json::from_value(payload)
                     .map_err(|_| JobError::fatal("the payload names no message"))?;
+                let asks_again = ctx.max_attempts - ctx.attempt > ATTEMPTS - MODEL_ATTEMPTS;
                 match this.run(&ctx.pool, job).await {
                     Err(TriageError::Busy) => {
                         ctx.put_off(PAUSE).await?;
                         Ok(())
                     }
                     // After that it waits for the next message: a dead job would tell no more than the log of the calls.
-                    Ok(Triaged::Failed)
-                        if ctx.max_attempts - ctx.attempt > ATTEMPTS - MODEL_ATTEMPTS =>
-                    {
+                    Ok(Triaged::Failed) if asks_again => {
                         Err(JobError::retry("the model could not read the conversation"))
+                    }
+                    Err(error @ TriageError::NotStored(_)) if !asks_again => {
+                        tracing::error!(subject = %job.subject, %error, "a reading that was paid for is lost");
+                        Ok(())
                     }
                     Ok(_) => Ok(()),
                     Err(error) => Err(error.into()),
@@ -257,7 +267,18 @@ impl Triage {
                 (result, said) = self.ask(job, &before, asked, model).await;
             }
         }
-        let Some(at) = self.store(pool, job, &before, said.as_ref()).await? else {
+        let mut stored = self.store(pool, job, &before, said.as_ref()).await;
+        if said.is_some() {
+            for wait in STORE_AGAIN {
+                if stored.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(wait).await;
+                stored = self.store(pool, job, &before, said.as_ref()).await;
+            }
+            stored = stored.map_err(|error| TriageError::NotStored(Box::new(error)));
+        }
+        let Some(at) = stored? else {
             return Ok(Triaged::Ignored);
         };
         if let Some(said) = said {

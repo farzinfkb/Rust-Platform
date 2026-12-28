@@ -42,6 +42,8 @@ struct Fake {
     reads: Mutex<Vec<TriageRead>>,
     facts: Mutex<Vec<Facts>>,
     no_model: Mutex<bool>,
+    /// So many priorities are not taken.
+    refuses: Mutex<usize>,
     /// A call has begun, and may end.
     slow: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
     /// Somebody has looked at the conversation, and may go on.
@@ -91,6 +93,11 @@ impl TriageApp for Fake {
         _: Uuid,
         priority: Priority,
     ) -> Result<(), PortError> {
+        let left = std::mem::take(&mut *at(&self.refuses));
+        if left > 0 {
+            *at(&self.refuses) = left - 1;
+            return Err(PortError("the table is locked".to_owned()));
+        }
         at(&self.priorities).push(priority);
         Ok(())
     }
@@ -815,6 +822,19 @@ async fn a_job_waits_for_the_burst_and_for_its_turn() {
     let status = sqlx::query_scalar::<_, String>(sql).bind(id);
     assert_eq!(status.fetch_one(w.pool()).await.unwrap(), "done");
     drop(conn);
+    w.test.cleanup().await;
+}
+
+/// The model was paid for.
+#[tokio::test]
+async fn what_the_model_said_is_stored_again_without_asking_it() {
+    let w = World::new().await;
+    let job = w.writes("Hi");
+    w.answer(json!({"summary": "Says hello.", "score": 9}));
+    *at(&w.fake.refuses) = 1;
+    assert_eq!(w.run(job).await, Triaged::Read);
+    assert_eq!((w.asked(), at(&w.fake.refuses).to_owned()), (1, 0));
+    assert_eq!(w.reading().await.read_message, Some(job.message));
     w.test.cleanup().await;
 }
 

@@ -124,6 +124,30 @@ async fn a_call_gets_the_key_of_its_workspace_and_else_the_shared_one() {
     let shared = world.keys.sources(other, &providers, REPLY).await.unwrap();
     assert_eq!(shared, [(gateway, KeySource::Shared)]);
     assert!(world.keys.is_usable(other).await.unwrap());
+
+    // A key that cannot be read stops nobody who has another one before it.
+    struct Broken;
+    #[async_trait::async_trait]
+    impl KeyResolver for Broken {
+        async fn resolve(&self, call: &KeyContext<'_>) -> Result<Secret, KeyError> {
+            match call.provider {
+                ProviderId::OpenRouter => Ok(Secret::new("sk-shared")),
+                _ => Err(KeyError::Unavailable),
+            }
+        }
+
+        fn is_configured(&self) -> bool {
+            true
+        }
+    }
+    let vault = std::sync::Arc::new(key(1));
+    let office = world.office.clone();
+    let broken = std::sync::Arc::new(Broken);
+    let keys = mod_ai_usage::KeyVault::new(world.pool().clone(), vault, broken, office);
+    let found = keys.sources(other, &[gateway, ANTHROPIC], REPLY).await;
+    assert_eq!(found.unwrap(), [(gateway, KeySource::Shared)]);
+    let found = keys.sources(other, &[ANTHROPIC, gateway], REPLY).await;
+    assert_eq!(found, Err(KeyError::Unavailable));
     world.test.cleanup().await;
 }
 

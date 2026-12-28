@@ -106,11 +106,12 @@ async fn calls_at_the_same_time_cannot_pass_a_limit_of_calls() {
 #[tokio::test]
 async fn failures_count_for_nothing_unless_the_provider_may_have_charged() {
     let world = World::new().await;
-    world.limit(&[calls(2)]).await;
+    world.limit(&[calls(3)]).await;
     for (error, end) in [
         (ChatError::Transport, "failed"),
         (ChatError::Provider(500), "failed"),
         (ChatError::Busy, "failed"),
+        (ChatError::Provider(504), "settled"),
         (ChatError::Timeout, "settled"),
         (ChatError::BadResponse, "settled"),
     ] {
@@ -132,7 +133,7 @@ async fn failures_count_for_nothing_unless_the_provider_may_have_charged() {
 }
 
 #[tokio::test]
-async fn a_call_that_is_cut_off_stays_held() {
+async fn a_call_is_counted_though_nobody_waits_for_it() {
     let world = World::new().await;
     world.limit(&[calls(1)]).await;
     let closed = world.provider.gate.lock().await;
@@ -151,10 +152,18 @@ async fn a_call_that_is_cut_off_stays_held() {
     }
     call.abort();
     assert!(call.await.unwrap_err().is_cancelled());
-    drop(closed);
     let held = i64::try_from(DEFAULT_ESTIMATE).unwrap();
     assert_eq!(world.last().await, ("held".to_owned(), held));
     refused_by(world.ask(REPLY, &[MAIN]).await);
+    drop(closed);
+    let settled = async {
+        while world.last().await.0 == "held" {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    let settled = tokio::time::timeout(std::time::Duration::from_secs(30), settled);
+    settled.await.unwrap();
+    assert_eq!(world.last().await, ("settled".to_owned(), 2_000));
     world.test.cleanup().await;
 }
 
@@ -364,6 +373,57 @@ async fn a_warning_is_given_once_in_a_period() {
     world.limit(&[warning, quiet]).await;
     world.ask(REPLY, &[MAIN]).await.unwrap();
     assert_eq!(heard(), 3);
+    world.test.cleanup().await;
+}
+
+/// The next call could pass the limit, so none goes, long before the limit warns.
+#[tokio::test]
+async fn who_is_refused_was_warned() {
+    let world = World::new().await;
+    let mut limit = money(DEFAULT_ESTIMATE);
+    limit.warn_percent = Some(90);
+    world.limit(&[limit]).await;
+    let half = i64::try_from(DEFAULT_ESTIMATE / 2).unwrap();
+    world.past(world.scope, "0 seconds", MAIN, half).await;
+    for _ in 0..2 {
+        refused_by(world.ask(REPLY, &[SPARE]).await);
+    }
+    let heard: Vec<_> = world
+        .shops
+        .heard
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|one| one.percent)
+        .collect();
+    assert_eq!(heard, [50]);
+    world.test.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_warning_is_about_the_period_of_the_call() {
+    let world = World::new().await;
+    let mut limit = calls(1);
+    limit.warn_percent = Some(90);
+    world.limit(&[limit]).await;
+    let closed = world.provider.gate.lock().await;
+    let call = world.ask(REPLY, &[MAIN]);
+    let midnight = async {
+        world.until_asked(1).await;
+        world
+            .exec("UPDATE ai_usage.ledger SET created_at = created_at - interval '1 day'")
+            .await;
+        drop(closed);
+    };
+    let (answer, ()) = tokio::join!(call, midnight);
+    answer.unwrap();
+    assert_eq!(world.shops.heard.lock().unwrap().len(), 1);
+    assert_eq!(
+        world
+            .count("warnings WHERE period_start < now() - interval '1 day'")
+            .await,
+        1
+    );
     world.test.cleanup().await;
 }
 

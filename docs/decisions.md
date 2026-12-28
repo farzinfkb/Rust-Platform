@@ -719,8 +719,11 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - Each request to a provider is a call of its own, so the gate asks the next provider and not the router behind it. A model
   that the gateway may fall back to is held against its own limits as well, for nobody knows yet who will answer.
 - A call that ran out of time or came back unreadable was perhaps paid for. It counts at its estimate.
+- A call that has left is waited for in a task of its own. Who asked may stop waiting, and the provider is paid all the same.
+- A refusal warns, too, when no warning was given in that period. An expensive call can be refused long before the limit warns.
 - A key that changed after the check stops the call. The limits it was checked against were those of the other payer.
 - What is settled is added up per quarter of an hour and model, and a check reads these sums and the open calls, not the ledger.
+  With 300,000 calls in the month and three limits, a check took about 60 ms instead of 250.
 - A key of a workspace that cannot be opened is an error. Falling back to the shared key would charge somebody else.
 
 **`mod-ai-runs`, `mod-knowledge`**
@@ -741,7 +744,7 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - The answer, the draft, the log and the event are one transaction, so sending means to queue. A message has at most one
   answer because the conversation is locked and remembers which message it has answered, not because of a key alone.
 - A hand-over of the model counts even when a person was faster. The customer is not told again then.
-- What fails after the call is not asked again, for the model was paid for. Only storing the answer is tried again, for a
-  few seconds. After that it is a failure in the log, and the team knows.
+- What fails after the call is not asked again, for the model was paid for. Only storing the answer is tried again, for
+  about a minute. After that it is a failure in the log, and the team knows.
 - `Suggest` sends nothing at all, not even that a person will answer.
 - Comments under posts and groups are left out. They need checks of their own.

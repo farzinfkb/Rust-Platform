@@ -391,8 +391,12 @@ async fn range(conn: &mut PgConnection, query: &ReportQuery) -> Result<Range, Ru
         return Err(RunError::InvalidField("time_zone"));
     }
     let days: Result<(DateTime<Utc>, DateTime<Utc>, NaiveDate, NaiveDate), _> = sqlx::query_as(
-        "SELECT first_day::timestamp AT TIME ZONE $1, now_at, first_day, last_day
-           FROM (SELECT now_at, last_day, last_day - ($2 - 1) AS first_day
+        // Where the clocks go back at midnight there are two of them on that day, and it begins with the first.
+        "SELECT CASE WHEN (since - interval '1 hour') AT TIME ZONE $1 = first_day::timestamp
+                     THEN since - interval '1 hour' ELSE since END,
+                now_at, first_day, last_day
+           FROM (SELECT now_at, last_day, last_day - ($2 - 1) AS first_day,
+                        (last_day - ($2 - 1))::timestamp AT TIME ZONE $1 AS since
                    FROM (SELECT statement_timestamp() AS now_at,
                                 (statement_timestamp() AT TIME ZONE $1)::date AS last_day) x) y",
     )

@@ -15,8 +15,9 @@ use ports::llm_chat::{ChatError, ChatRequest, ChatResponse, LlmChatPort, ModelSe
 use serde::Serialize;
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
+use tracing::Instrument as _;
 
-use crate::core::{KeySource, LimitRule, Period, estimate, is_too_much};
+use crate::core::{KeySource, LimitRule, Period, Usage, estimate, is_too_much};
 use crate::keys::{KeySources, PAYER};
 use crate::ledger::{self, End, Held, Windows};
 use crate::limits::{Limit, lock};
@@ -62,8 +63,9 @@ pub trait Workspaces: Send + Sync {
         Ok(None)
     }
 
-    /// Much of a limit is used. Told once in each period, while the call that did it still waits: put it in a queue. By
-    /// default nobody hears it, and when the process ends at that moment, nobody does either.
+    /// Much of a limit is used, or so much that a call was refused. Told once in each period, while the call that did it
+    /// still waits: put it in a queue. By default nobody hears it, and when the process ends at that moment, nobody does
+    /// either.
     ///
     /// # Errors
     ///
@@ -80,12 +82,17 @@ pub struct UsageWarning {
     /// The limit.
     #[serde(flatten)]
     pub rule: LimitRule,
-    /// How much of it, in percent. Can be more than 100.
+    /// How much of it, in percent. Can be more than 100, and less than the limit warns at when a call was refused that
+    /// could have passed it.
     pub percent: u64,
 }
 
 /// Checks every call of a workspace against its limits and writes it down. For everything that asks a model, in place of
 /// the router that it wraps.
+///
+/// A call that has left is waited for and written down even when nobody waits for its answer any more: the provider is paid
+/// for it all the same. So the router behind this needs a timeout.
+#[derive(Clone)]
 pub struct UsageGate {
     pool: PgPool,
     usage: AiUsage,
@@ -94,7 +101,7 @@ pub struct UsageGate {
     catalog: Arc<dyn ModelCatalogPort>,
     workspaces: Arc<dyn Workspaces>,
     client_fallbacks: bool,
-    unpriced: Mutex<HashSet<String>>,
+    unpriced: Arc<Mutex<HashSet<String>>>,
 }
 
 impl fmt::Debug for UsageGate {
@@ -163,7 +170,7 @@ impl UsageGate {
             catalog,
             workspaces,
             client_fallbacks: false,
-            unpriced: Mutex::default(),
+            unpriced: Arc::default(),
         }
     }
 
@@ -236,8 +243,17 @@ impl UsageGate {
         }
         let mut limits = self.usage.limits(&mut tx, scope).await?;
         limits.retain(|limit| limit.rule.covers(task.name, &attempt.routes));
-        if let Some(hit) = first_hit(&mut tx, scope, &zone, &limits, estimate).await? {
-            return Err(Stop::Refused(Box::new(over_limit(hit))));
+        if let Some((hit, start, used)) =
+            first_hit(&mut tx, scope, &zone, &limits, estimate).await?
+        {
+            let refused = Stop::Refused(Box::new(over_limit(hit)));
+            if hit.rule.warn_percent.is_some() {
+                let due = vec![(start, warning(&hit.rule, used))];
+                let due = not_yet_given(&mut tx, scope, due).await?;
+                tx.commit().await?;
+                self.warn_all(scope, due).await;
+            }
+            return Err(refused);
         }
         let call = Held {
             task: task.name,
@@ -282,7 +298,9 @@ impl UsageGate {
                 served: Some(counted_as(answer, &attempt.routes)),
             },
             // The provider may have charged for it. Which model the gateway took nobody says.
-            Err(ChatError::Timeout | ChatError::BadResponse) => End::Settled {
+            Err(
+                ChatError::Timeout | ChatError::BadResponse | ChatError::Provider(408 | 504 | 524),
+            ) => End::Settled {
                 cost: None,
                 served: match attempt.routes.as_slice() {
                     [only] => Some(only.clone()),
@@ -297,21 +315,25 @@ impl UsageGate {
     async fn settle(&self, scope: ScopeId, passed: &Passed, end: &End) {
         let settled = async {
             let mut conn = self.pool.acquire().await?;
-            ledger::settle(&mut conn, passed.id, end).await?;
-            if matches!(end, End::Failed) || passed.warns.is_empty() {
-                return Ok(Vec::new());
+            let made = ledger::settle(&mut conn, passed.id, end).await?;
+            match made {
+                Some(made) if !matches!(end, End::Failed) && !passed.warns.is_empty() => {
+                    due_warnings(&mut conn, scope, passed, made).await
+                }
+                _ => Ok(Vec::new()),
             }
-            due_warnings(&mut conn, scope, passed).await
         };
         match settled.await {
-            Ok(due) => {
-                for (start, warning) in due {
-                    self.warn(scope, start, &warning).await;
-                }
-            }
+            Ok(due) => self.warn_all(scope, due).await,
             Err(error) => {
                 tracing::error!(%scope, error = %Redacted(&error), "a call to a model was not settled");
             }
+        }
+    }
+
+    async fn warn_all(&self, scope: ScopeId, due: Vec<(Start, UsageWarning)>) {
+        for (start, warning) in due {
+            self.warn(scope, start, &warning).await;
         }
     }
 
@@ -332,15 +354,16 @@ impl UsageGate {
             tracing::error!(%scope, error = %Redacted(&error), "the warning is lost");
         }
     }
+
     /// One request: checked, sent, written down.
     async fn attempt(
         &self,
         scope: ScopeId,
         task: TaskSpec,
-        attempt: &Attempt,
+        attempt: Attempt,
         request: ChatRequest,
     ) -> Result<ChatResponse, ChatError> {
-        let passed = match self.hold(scope, task, attempt).await {
+        let passed = match self.hold(scope, task, &attempt).await {
             Ok(passed) => passed,
             Err(Stop::Refused(refusal)) => {
                 tracing::info!(%scope, task = task.name, limit = %refusal.meta["limit_id"], "llm call refused");
@@ -355,10 +378,21 @@ impl UsageGate {
                 }));
             }
         };
-        let answer = PAYER.scope(attempt.source, self.inner.chat(request)).await;
-        let end = self.end_of(attempt, &answer).await;
-        self.settle(scope, &passed, &end).await;
-        answer
+        let gate = self.clone();
+        let call = async move {
+            let answer = PAYER.scope(attempt.source, gate.inner.chat(request)).await;
+            let end = gate.end_of(&attempt, &answer).await;
+            gate.settle(scope, &passed, &end).await;
+            answer
+        };
+        match tokio::spawn(call.in_current_span()).await {
+            Ok(answer) => answer,
+            Err(error) => match error.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                // The process ends.
+                Err(_) => Err(ChatError::Transport),
+            },
+        }
     }
 }
 
@@ -386,7 +420,7 @@ impl LlmChatPort for UsageGate {
             let mut routes = attempt.routes.iter().cloned();
             request.model.route = routes.next().unwrap_or_default();
             request.model.fallbacks = routes.collect();
-            match self.attempt(scope, task, &attempt, request).await {
+            match self.attempt(scope, task, attempt, request).await {
                 // The next one could not be made. What went wrong before says more.
                 Err(
                     ChatError::Refused(_)
@@ -404,14 +438,14 @@ impl LlmChatPort for UsageGate {
 
 type Start = chrono::DateTime<chrono::Utc>;
 
-/// The first limit that one more call would pass.
+/// The first limit that one more call would pass, with the start of its period and what is used of it.
 async fn first_hit<'a>(
     conn: &mut PgConnection,
     scope: ScopeId,
     zone: &str,
     limits: &'a [Limit],
     estimate: u64,
-) -> Result<Option<&'a Limit>, sqlx::Error> {
+) -> Result<Option<(&'a Limit, Start, Usage)>, sqlx::Error> {
     if limits.is_empty() {
         return Ok(None);
     }
@@ -419,39 +453,54 @@ async fn first_hit<'a>(
     let asked = limits
         .iter()
         .map(|limit| (&limit.rule, windows.current(limit.rule.period)));
-    let used = ledger::used(conn, scope, &asked.collect::<Vec<_>>()).await?;
-    let mut both = limits.iter().zip(used);
-    Ok(both
-        .find(|(limit, used)| limit.rule.refuses(*used, estimate))
-        .map(|(limit, _)| limit))
+    let asked: Vec<_> = asked.collect();
+    let used = ledger::used(conn, scope, &asked).await?;
+    let mut all = limits.iter().zip(asked).zip(used);
+    Ok(all
+        .find(|((limit, _), used)| limit.rule.refuses(*used, estimate))
+        .map(|((limit, (_, (start, _))), used)| (limit, start, used)))
 }
 
-/// The warnings that this call has to give. They count as given from here on.
+fn warning(rule: &LimitRule, used: Usage) -> UsageWarning {
+    UsageWarning {
+        rule: rule.clone(),
+        percent: rule.percent(used),
+    }
+}
+
+/// The warnings that a call made at this moment has to give. They count as given from here on. The call counts for the
+/// period in which it was made, which can be over by now.
 async fn due_warnings(
     conn: &mut PgConnection,
     scope: ScopeId,
     passed: &Passed,
+    made: Start,
 ) -> Result<Vec<(Start, UsageWarning)>, sqlx::Error> {
-    let windows = Windows::now(conn, &passed.zone).await?;
+    let windows = Windows::at(conn, &passed.zone, Some(made)).await?;
     let asked = passed
         .warns
         .iter()
         .map(|rule| (rule, windows.current(rule.period)));
     let asked: Vec<_> = asked.collect();
     let used = ledger::used(conn, scope, &asked).await?;
-    let (mut keys, mut starts, mut due) = (Vec::new(), Vec::new(), Vec::new());
-    for ((rule, (start, _)), used) in asked.into_iter().zip(used) {
-        if rule.warns(used) {
-            keys.push(rule.warning_key());
-            starts.push(start);
-            let percent = rule.percent(used);
-            let rule = rule.clone();
-            due.push((start, UsageWarning { rule, percent }));
-        }
-    }
+    let due = asked.into_iter().zip(used);
+    let due = due.filter(|((rule, _), used)| rule.warns(*used));
+    let due = due.map(|((rule, (start, _)), used)| (start, warning(rule, used)));
+    let due = due.collect();
+    not_yet_given(conn, scope, due).await
+}
+
+/// Those that were not given before.
+async fn not_yet_given(
+    conn: &mut PgConnection,
+    scope: ScopeId,
+    mut due: Vec<(Start, UsageWarning)>,
+) -> Result<Vec<(Start, UsageWarning)>, sqlx::Error> {
     if due.is_empty() {
         return Ok(due);
     }
+    let keys: Vec<_> = due.iter().map(|(_, one)| one.rule.warning_key()).collect();
+    let starts: Vec<_> = due.iter().map(|(start, _)| *start).collect();
     let fresh: Vec<String> = sqlx::query_scalar(
         "INSERT INTO ai_usage.warnings (scope_id, limit_key, period_start)
          SELECT $1, r.key, r.start_at FROM unnest($2::text[], $3::timestamptz[]) AS r (key, start_at)

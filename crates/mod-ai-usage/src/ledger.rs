@@ -39,7 +39,7 @@ impl Windows {
 
     /// Those of a moment, and of now without one. Where the clocks go back at midnight, there are two of them on that
     /// day, and it begins with the first.
-    async fn at(
+    pub(crate) async fn at(
         conn: &mut PgConnection,
         zone: &str,
         moment: Option<DateTime<Utc>>,
@@ -215,36 +215,37 @@ pub(crate) enum End {
 }
 
 /// Writes down how a call ended. One of which the model is known goes into the sums with the same statement, so that no
-/// reader finds it twice or not at all.
+/// reader finds it twice or not at all. Returns when the call was made, unless it had ended before.
 pub(crate) async fn settle(
     conn: &mut PgConnection,
     id: kit_db::Uuid,
     end: &End,
-) -> Result<(), sqlx::Error> {
+) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
     let (status, cost, served) = match end {
         End::Failed => ("failed", None, None),
         End::Settled { cost, served } => ("settled", *cost, served.as_deref()),
     };
-    sqlx::query(
+    sqlx::query_scalar(
         "WITH ended AS (
              UPDATE ai_usage.ledger
                 SET status = $2, cost_micro_usd = $3, served_model = $4, settled_at = clock_timestamp()
               WHERE id = $1 AND status = 'held'
-             RETURNING *)
+             RETURNING *),
+         added AS (
          INSERT INTO ai_usage.sums (scope_id, start_at, task, model, key_source, spent_micro_usd, requests)
          SELECT scope_id, date_bin('15 minutes', created_at, 'epoch'), task, served_model, key_source, spent_micro_usd, 1
            FROM ended WHERE served_model IS NOT NULL
          ON CONFLICT (scope_id, start_at, task, model, key_source) DO UPDATE
             SET spent_micro_usd = sums.spent_micro_usd + EXCLUDED.spent_micro_usd,
-                requests = sums.requests + EXCLUDED.requests",
+                requests = sums.requests + EXCLUDED.requests)
+         SELECT created_at FROM ended",
     )
     .bind(id)
     .bind(status)
     .bind(cost.map(|cost| signed(cost.min(MAX_COST))))
     .bind(served)
-    .execute(conn)
-    .await?;
-    Ok(())
+    .fetch_optional(conn)
+    .await
 }
 
 pub(crate) fn usage((spent, requests): (i64, i64)) -> Usage {

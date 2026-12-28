@@ -26,6 +26,9 @@ pub enum TriageError {
     /// The lock of the conversation could not be asked for.
     #[error("lock: {0}")]
     Lock(KvError),
+    /// The model has read the conversation, and that could not be stored. Another try asks it again.
+    #[error("what the model said was not stored: {0}")]
+    NotStored(Box<TriageError>),
     /// The application could not answer.
     #[error("application: {0}")]
     App(PortError),
@@ -58,7 +61,7 @@ impl TriageError {
             Self::TooManyRules => (409, "priority_rules_limit"),
             Self::OrderMismatch => (409, "priority_rule_order_mismatch"),
             Self::Busy => (409, "triage_busy"),
-            Self::Lock(_) | Self::App(_) | Self::Db(_) => (500, "internal"),
+            Self::Lock(_) | Self::NotStored(_) | Self::App(_) | Self::Db(_) => (500, "internal"),
         }
     }
 }
