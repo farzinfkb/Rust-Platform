@@ -1,0 +1,40 @@
+[package]
+name = "kit-telegram-reader"
+description = "Reads Telegram channels with a user account: new and edited posts, resumed where the reader stopped. It cannot send."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = ["client"]
+# The connection to Telegram. Without it only `core` is built, also for wasm32.
+client = [
+    "dep:grammers-client", "dep:kit-crypto", "dep:kit-egress", "dep:serde_json", "dep:tokio", "dep:tracing",
+    "dep:zeroize",
+]
+# `fake::FakeFeed` for the tests of an application.
+testing = ["dep:tokio"]
+
+[dependencies]
+async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["serde"] }
+serde.workspace = true
+thiserror = "2"
+grammers-client = { version = "0.12", default-features = false, optional = true }
+kit-crypto = { path = "../kit-crypto", optional = true }
+kit-egress = { path = "../kit-egress", optional = true }
+serde_json = { workspace = true, optional = true }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"], optional = true }
+tracing = { workspace = true, optional = true }
+zeroize = { version = "1", features = ["serde"], optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

@@ -812,3 +812,19 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   network they signed in from before.
 - Sign-ins by code and those the host opens share the limit of 30 an hour: each writes to the audit log.
 - Whatever ends the sessions of the account ends its open codes too.
+
+## 54. Reading Telegram channels with a user account (2026-12-29)
+
+- `kit-telegram-reader` is not a part of `kit-telegram`. That one speaks the HTTP interface for bots, and a bot reads only
+  channels whose owner adds it. This one speaks Telegram's own protocol through the library `grammers`.
+- The history of a channel is the truth, and what Telegram pushes only makes it faster. A push that leaves a hole in the
+  numbers starts a look at the history, and each channel gets one every minute. The library can keep track of missed updates
+  as well, but when too many were missed it goes on without a word about it.
+- Message numbers have holes of their own, from deleted posts. So a hole is a `Gap` only when the history does not reach
+  back to the last known post, never because a number is missing.
+- The position holds a message number and the time of the last edit. A crash can make an edit come twice, never not at all.
+- Edits made during a pause are found for the newest 100 messages. Finding all would mean reading the whole channel.
+- The stored session has the address of the server and the key, and none of the names and hashes that the library collects.
+  It is only ever given out sealed.
+- Nothing sends, so an application that reads cannot write by accident.
+- The connection is plain TCP and does not go through `kit-egress`, whose relays carry HTTP.

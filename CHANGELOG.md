@@ -13,6 +13,13 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 - One form of each value: `1.50` and `1.5` are equal and print as `1.5`. JSON has it as a string.
 - With the feature `sqlx` it is a `NUMERIC` column. Without it the crate builds for wasm32.
 
+**New crate `kit-telegram-reader`:**
+
+- Reads Telegram channels with a user account: `ChannelFeed` tells posts in their order, edits, and a `Gap` with its range
+  where something is missing. It goes on from a stored `Position`.
+- `Reader`: sign-in with code and password, a sealed session, search by public name, the joined channels. Nothing sends.
+- `fake::FakeFeed` with the feature `testing`. The contract builds for wasm32.
+
 **`mod-auth`: a staff sign-in with a code by e-mail:**
 
 - `POST /auth/staff/code/request` and `POST /auth/staff/code/verify` take the place of the password. TOTP or a passkey

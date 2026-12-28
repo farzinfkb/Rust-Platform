@@ -30,8 +30,6 @@
 //!   [`Media::preview_deletion`] shows a person what would go before they confirm it.
 //! * Image variants: a job makes AVIF and WebP renditions of public site
 //!   images; see `variants`.
-//!
-//! TODO: owner-initiated delete, moving files to cold storage after 30 days.
 
 #![cfg_attr(
     test,
