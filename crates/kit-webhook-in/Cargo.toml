@@ -1,0 +1,45 @@
+[package]
+name = "kit-webhook-in"
+description = "Webhooks of other services: checked, stored once before the answer, and handled by a job that is tried again"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = ["server"]
+# Everything that needs Postgres and HTTP. Without it (wasm32 builds) only `core` exists.
+server = [
+    "dep:async-trait", "dep:axum", "dep:chrono", "dep:kit-db", "dep:kit-http", "dep:kit-jobs", "dep:kit-tenant",
+    "dep:ports", "dep:serde_json", "dep:sqlx", "dep:thiserror", "dep:tokio", "dep:tracing",
+]
+
+[dependencies]
+http = "1"
+kit-crypto = { path = "../kit-crypto", default-features = false }
+sha2 = { version = "0.11", default-features = false }
+zeroize = "1"
+async-trait = { version = "0.1", optional = true }
+axum = { workspace = true, optional = true }
+chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
+kit-db = { path = "../kit-db", optional = true }
+kit-http = { path = "../kit-http", optional = true }
+kit-jobs = { path = "../kit-jobs", optional = true }
+kit-tenant = { path = "../kit-tenant", optional = true }
+ports = { path = "../ports", optional = true }
+serde_json = { workspace = true, optional = true }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "derive"], optional = true }
+thiserror = { version = "2", optional = true }
+tokio = { version = "1", features = ["time"], optional = true }
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+kit-db = { path = "../kit-db", features = ["testing"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio-util = "0.7"
+
+[lints]
+workspace = true

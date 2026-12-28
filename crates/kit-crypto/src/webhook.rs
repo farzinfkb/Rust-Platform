@@ -150,6 +150,36 @@ pub fn verify(
         .map_err(|_| VerifyError::BadSignature)
 }
 
+fn body_mac(secret: &[u8], body: &[u8]) -> Hmac<Sha256> {
+    // HMAC (RFC 2104) takes a key of any length; `new_from_slice` cannot fail for it.
+    #[allow(clippy::expect_used, reason = "HMAC takes a key of any length")]
+    let mut m = Hmac::<Sha256>::new_from_slice(secret).expect("any key length");
+    m.update(body);
+    m
+}
+
+/// The lower-case hex HMAC-SHA256 of `body` alone, as many services sign: for a receiver that expects just this. For
+/// receivers of your own use [`sign`], whose signatures grow old. Empty when `secret` is empty.
+#[must_use]
+pub fn sign_body(secret: &[u8], body: &[u8]) -> String {
+    if secret.is_empty() {
+        return String::new();
+    }
+    to_hex(&body_mac(secret, body).finalize().into_bytes())
+}
+
+/// Checks a signature as [`sign_body`] makes it, in constant time; its digits may be upper or lower case. An empty
+/// `secret` matches nothing.
+///
+/// There is no time in it, so a request that somebody saw is accepted again for ever: remember the id of the event.
+#[must_use]
+pub fn verify_body(secret: &[u8], signature: Option<&str>, body: &[u8]) -> bool {
+    let given = signature
+        .filter(|s| s.len() == 2 * MAC_LEN && !secret.is_empty())
+        .and_then(from_hex);
+    given.is_some_and(|given| body_mac(secret, body).verify_slice(&given).is_ok())
+}
+
 /// Standard Webhooks (standardwebhooks.com): `webhook-id`, `webhook-timestamp` and
 /// `webhook-signature: v1,<base64 HMAC-SHA256(key, "<id>.<timestamp>.<body>")>`, several
 /// space-separated signatures while secrets rotate. Same window and constant-time compare as
@@ -471,6 +501,24 @@ mod tests {
             sign(b"k", 0, b""),
             "v1=6b4a4b8b3c40f1e8f53a3d36682e5f99f7ad2ac1df1c93dfe336f329167641e7"
         );
+    }
+
+    #[test]
+    fn a_signature_of_the_body_alone() {
+        // Computed with Python's `hmac` module, not with this crate.
+        let known = "f1de0b1f536cd482111880e061b09812d21bc2ba2051cee7add407db82395ae9";
+        let body = b"{\"a\":1}";
+        assert_eq!(sign_body(SECRET, body), known);
+        assert!(verify_body(SECRET, Some(known), body));
+        assert!(verify_body(SECRET, Some(&known.to_uppercase()), body));
+        assert!(!verify_body(SECRET, Some(known), b"{}"));
+        assert!(!verify_body(b"other", Some(known), body));
+        for wrong in [None, Some(""), Some(&known[..62]), Some(&*"g".repeat(64))] {
+            assert!(!verify_body(SECRET, wrong, body), "{wrong:?}");
+        }
+        assert_eq!(sign_body(b"", body), "");
+        let of_nobody = to_hex(&body_mac(b"", body).finalize().into_bytes());
+        assert!(!verify_body(b"", Some(&of_nobody), body));
     }
 
     #[test]
