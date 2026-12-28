@@ -21,6 +21,8 @@ pub enum DeletionBlocker {
     WalletBalance,
     /// The wallet is below zero: a reseller owes the shop credit.
     ResellerDebt,
+    /// The user owns a workspace, which would be left without an owner.
+    OwnsWorkspace,
 }
 
 impl DeletionBlocker {
@@ -31,6 +33,7 @@ impl DeletionBlocker {
             DeletionBlocker::UnpaidInvoices => "deletion_unpaid_invoices",
             DeletionBlocker::WalletBalance => "deletion_wallet_balance",
             DeletionBlocker::ResellerDebt => "deletion_reseller_debt",
+            DeletionBlocker::OwnsWorkspace => "deletion_owns_workspace",
         }
     }
 }

@@ -1,0 +1,38 @@
+[package]
+name = "mod-tenancy"
+description = "Workspaces with members, roles, invitations by one-time link and a guard for tenant transactions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = ["db"]
+# Everything that needs Postgres. Without it (wasm32 builds) only `core` exists.
+db = [
+    "dep:async-trait", "dep:chrono", "dep:getrandom", "dep:kit-db", "dep:kit-jobs", "dep:kit-tenant", "dep:ports",
+    "dep:serde_json", "dep:zeroize",
+]
+
+[dependencies]
+sha2 = { version = "0.11", default-features = false }
+thiserror = "2"
+async-trait = { version = "0.1", optional = true }
+chrono = { version = "0.4", optional = true }
+getrandom = { version = "0.4", optional = true }
+kit-db = { path = "../kit-db", optional = true }
+kit-jobs = { path = "../kit-jobs", optional = true }
+kit-tenant = { path = "../kit-tenant", optional = true }
+ports = { path = "../ports", optional = true }
+serde_json = { workspace = true, optional = true }
+zeroize = { version = "1", optional = true }
+
+[dev-dependencies]
+kit-db = { path = "../kit-db", features = ["testing"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

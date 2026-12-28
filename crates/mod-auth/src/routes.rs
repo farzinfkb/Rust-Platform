@@ -374,6 +374,10 @@ const DELETION_OTP_ERRORS: &[ErrorSpec] = &[
         code: "deletion_reseller_debt",
     },
     ErrorSpec {
+        status: 409,
+        code: "deletion_owns_workspace",
+    },
+    ErrorSpec {
         status: 422,
         code: "channel_unavailable",
     },
@@ -418,6 +422,10 @@ const DELETION_CREATE_ERRORS: &[ErrorSpec] = &[
     ErrorSpec {
         status: 409,
         code: "deletion_reseller_debt",
+    },
+    ErrorSpec {
+        status: 409,
+        code: "deletion_owns_workspace",
     },
     ErrorSpec {
         status: 422,

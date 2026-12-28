@@ -19,6 +19,7 @@ pub mod rates;
 pub mod settings;
 pub mod stock;
 pub mod support;
+pub mod tenancy;
 pub mod tickets;
 pub mod users;
 pub mod vouchers;

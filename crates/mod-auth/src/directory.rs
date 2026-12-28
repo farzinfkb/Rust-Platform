@@ -169,6 +169,25 @@ impl UserDirectoryPort for UserDirectoryService {
         }))
     }
 
+    async fn find_by_email(
+        &self,
+        conn: &mut kit_db::sqlx::PgConnection,
+        email: &str,
+    ) -> Result<Option<Uuid>, PortError> {
+        // No stored address has one, and Postgres refuses it as a parameter.
+        if email.contains('\0') {
+            return Ok(None);
+        }
+        let user: Option<Uuid> = kit_db::sqlx::query_scalar(
+            "SELECT user_id FROM auth.identities
+              WHERE kind = 'email' AND value = $1 AND verified_at IS NOT NULL",
+        )
+        .bind(email)
+        .fetch_optional(&mut *conn)
+        .await?;
+        Ok(user)
+    }
+
     async fn locale(
         &self,
         conn: &mut kit_db::sqlx::PgConnection,

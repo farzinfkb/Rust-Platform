@@ -160,3 +160,32 @@ async fn pictures_of_accounts_are_held() {
     };
     assert_eq!(held, [expected]);
 }
+
+#[tokio::test]
+async fn an_account_is_found_by_its_confirmed_address_only() {
+    let db = source_roles::test_db().await;
+    let ali = user(&db, None, &[("email", "ali@example.com")]).await;
+    let open = user(
+        &db,
+        None,
+        &[("email", "open@example.com"), ("google", "g-1")],
+    )
+    .await;
+    sqlx::query(
+        "UPDATE auth.identities SET verified_at = NULL WHERE user_id = $1 AND kind = 'email'",
+    )
+    .bind(open)
+    .execute(db.db().pool())
+    .await
+    .unwrap();
+    let mut conn = db.db().pool().acquire().await.unwrap();
+    for (email, expected) in [
+        ("ali@example.com", Some(ali)),
+        ("open@example.com", None),
+        ("g-1", None),
+        ("ali@example.com\0", None),
+    ] {
+        let found = UserDirectoryService.find_by_email(&mut conn, email).await;
+        assert_eq!(found.unwrap(), expected, "{email:?}");
+    }
+}

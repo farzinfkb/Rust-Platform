@@ -273,6 +273,12 @@ pub const MESSAGES: &[Message] = &[
         en: "Your account owes reseller credit; settle it first.",
     },
     Message {
+        code: "deletion_owns_workspace",
+        fa: "شما مالک یک فضای کاری هستید؛ ابتدا آن را واگذار یا حذف کنید.",
+        ar: "أنت مالك مساحة عمل؛ انقل ملكيتها أو احذفها أولاً.",
+        en: "You own a workspace; hand it over or delete it first.",
+    },
+    Message {
         code: "deletion_already_requested",
         fa: "درخواست حذف حساب شما در انتظار بررسی است.",
         ar: "طلب حذف حسابك قيد المراجعة بالفعل.",

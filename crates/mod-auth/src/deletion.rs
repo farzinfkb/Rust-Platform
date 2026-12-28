@@ -3,7 +3,7 @@
 //! * The customer files a request with a fresh one-time code (purpose `account_deletion`, sent to
 //!   one of their own verified contacts; a login or contact-change code cannot complete it). The
 //!   request is refused while another module reports a blocker (open orders, unpaid invoices, a
-//!   wallet balance, a reseller credit debt), each with its own error code. Nothing happens to
+//!   wallet balance, a reseller credit debt, a workspace they own), each with its own error code. Nothing happens to
 //!   the account until staff approve.
 //! * Staff with `users.delete.manage` approve or reject (`admin::deletion`). Approval runs every
 //!   module's [`AccountDataPort::anonymise`] and this module's own erasure in **one transaction**,

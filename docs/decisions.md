@@ -466,3 +466,21 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   no size is better than a wrong one.
 - The memory of the programs is limited from outside with `prlimit`, as `ffmpeg` does not count what the libraries it uses
   take. The limit of pixels comes first and gives the clearer error.
+
+## 41. Workspaces (2026-12-28)
+
+- `mod-tenancy` has services and no routes. What a client sees of a team differs per app, while who may do what does not.
+  Every method takes the caller's connection, so that the app's own rows and its audit entry share the transaction.
+- The app names the permissions and the roles in code (`PermissionCatalog`). Only `owner` and `custom` are reserved. A changed
+  preset applies to everybody who has it at once, because the database stores the role and not what it holds.
+- Changes to one team take the lock of the workspace's row and not those of the members. They are rare, and with one lock no
+  order of members has to be kept. An account is locked before the workspace, as its deletion does it.
+- An invitation is accepted in one transaction, together with the account an app may create for it. Nothing has to be
+  undone by hand: a rollback leaves the invitation open.
+- Whoever sent an invitation answers for it. It ends when they may no longer give what it offers, and that is checked again when
+  it is accepted. It rests while their account is not active.
+- Facts about accounts come from the existing `UserDirectoryPort`, which gained `find_by_email`. A port of its own would have said
+  the same twice.
+- A suspended workspace takes nobody in and changes nobody's access. Leaving, removing and revoking still work.
+- Owning a workspace blocks the deletion of an account. The owner hands it over or the app deletes it.
+- Events for other modules are off until the app asks for them, as a job of a kind without a handler waits for ever.

@@ -154,6 +154,17 @@ pub trait UserDirectoryPort: Send + Sync {
         Ok(None)
     }
 
+    /// The account whose verified e-mail is `email` (lower case), whatever its status. The address is
+    /// personal data: never log it. Callers rely on it to keep one address from two people, so the default is an
+    /// error, never "none".
+    async fn find_by_email(
+        &self,
+        _conn: &mut PgConnection,
+        _email: &str,
+    ) -> Result<Option<Uuid>, PortError> {
+        Err(PortError("lookup by e-mail is not supported".into()))
+    }
+
     /// Users found by `needle`, at most `limit` ids (staff order search): a word of the display name
     /// or of the e-mail starts with it (case-insensitive), or the phone number starts or ends with
     /// its digits (three at least, with or without the country code). Not the middle of a word:

@@ -145,6 +145,10 @@ const DELETION_APPROVE_ERRORS: &[ErrorSpec] = &[
         code: "deletion_reseller_debt",
     },
     ErrorSpec {
+        status: 409,
+        code: "deletion_owns_workspace",
+    },
+    ErrorSpec {
         status: 422,
         code: "validation_failed",
     },

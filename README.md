@@ -30,7 +30,7 @@ flowchart TB
         direction LR
         auth[mod-auth] ~~~ notify[mod-notify] ~~~ media[mod-media] ~~~ inbox[mod-inbox]
         audit[mod-audit] ~~~ settings[mod-settings] ~~~ backup[mod-backup]
-        wallet[mod-wallet] ~~~ cms[mod-cms]
+        wallet[mod-wallet] ~~~ cms[mod-cms] ~~~ tenancy[mod-tenancy]
     end
     ports["ports<br/>traits and DTOs between modules"]
     subgraph kits["Infrastructure kits"]
@@ -91,6 +91,7 @@ This one declaration mounts the handler, enforces its access rule, documents it 
 | [`mod-media`](crates/mod-media) | Uploads to S3-compatible storage or through the server, quotas, image renditions |
 | [`mod-notify`](crates/mod-notify) | E-mail, SMS and Telegram: templates, preferences, campaigns with one-click unsubscribe |
 | [`mod-settings`](crates/mod-settings) | Versioned settings over an app-supplied catalog, saved filters |
+| [`mod-tenancy`](crates/mod-tenancy) | Workspaces with one owner, roles and permissions the app names, invitations by one-time link, and the guard for tenant transactions |
 | [`mod-wallet`](crates/mod-wallet) | Customer balances on a double-entry ledger: idempotent movements, credit lines, integrity check, exports |
 
 ## Quick start

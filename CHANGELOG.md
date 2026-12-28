@@ -3,6 +3,28 @@
 All crates share one version and one tag. Before 1.0 a minor bump may break; see
 `docs/decisions.md` §4.
 
+## Unreleased
+
+**New crate `mod-tenancy`:**
+
+- Workspaces that people belong to, for the tenants of `kit-tenant`. The application names its permissions and roles in a
+  `PermissionCatalog`; `owner` and `custom` are built in. A workspace has exactly one owner.
+- Nobody gives a permission they do not hold, or changes a member who holds more than they do.
+- Invitations by one-time link, sent again or revoked, to join or to take the workspace over. A person with an account and
+  one without accept in one transaction with whatever else the application does.
+- Hand-over of a workspace, limits on how many somebody makes, suspension, and deletion.
+- `ScopeGuard` turns a signed-in person into the `ScopeGrant` of a tenant transaction.
+- It has services and no routes, and works for the deletion and export of accounts through `AccountDataPort`. Events for other
+  modules are off until `with_events`.
+- Its `core` module builds for wasm32.
+
+**New in `ports` and `mod-auth`:**
+
+- `ports::tenancy`: `WorkspaceReadPort` and `MembershipHooks`.
+- `UserDirectoryPort::find_by_email` finds an account by its confirmed address. The default answers with an error.
+- `DeletionBlocker::OwnsWorkspace` with the code `deletion_owns_workspace` (409). Code that matches every blocker needs
+  another arm.
+
 ## v0.9.0 — 2026-12-28
 
 **New in `kit-jobs`:**

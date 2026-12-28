@@ -477,6 +477,7 @@ async fn every_blocker_refuses_with_its_own_code_and_leaves_the_code_usable() {
         (DeletionBlocker::UnpaidInvoices, "deletion_unpaid_invoices"),
         (DeletionBlocker::WalletBalance, "deletion_wallet_balance"),
         (DeletionBlocker::ResellerDebt, "deletion_reseller_debt"),
+        (DeletionBlocker::OwnsWorkspace, "deletion_owns_workspace"),
     ];
     for (blocker, expected) in cases {
         // Refused before a code is even sent.

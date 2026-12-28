@@ -17,6 +17,7 @@ async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 kit-db = { path = "../kit-db" }
 kit-money = { path = "../kit-money" }
+kit-tenant = { path = "../kit-tenant" }
 
 [dev-dependencies]
 kit-db = { path = "../kit-db", features = ["testing"] }
