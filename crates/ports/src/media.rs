@@ -92,7 +92,8 @@ pub trait MediaLookupPort: Send + Sync {
     /// The subset of `ids` that `owner` uploaded for `purpose` and that finished uploading
     /// (status `ready`). Anything else (someone else's, pending, deleted, another purpose,
     /// unknown) is left out, so callers compare lengths. Call it in the transaction that writes the
-    /// record: the files are kept from deletion until its end.
+    /// record: the files are kept from deletion until its end. If the same transaction also gives up other files, it
+    /// locks the row of their record first, so that two of them do not wait for each other.
     async fn attachable(
         &self,
         conn: &mut PgConnection,

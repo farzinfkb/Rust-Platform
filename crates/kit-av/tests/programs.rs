@@ -120,6 +120,16 @@ async fn what_the_host_lacks_is_told_from_a_bad_file() {
             "head -c 9000 /dev/zero | tr '\\0' x >&2; echo 'No space left on device' >&2; exit 1",
         ),
         ("full", "echo 'x: No space left on device' >&2; exit 1"),
+        ("started", "exit 126"),
+        ("found", "exit 127"),
+        ("musl", "echo 'x: Out of memory' >&2; exit 1"),
+        ("x264", "echo 'malloc of size 99 failed' >&2; exit 1"),
+        (
+            "threads",
+            "echo 'x: Resource temporarily unavailable' >&2; exit 1",
+        ),
+        ("files", "echo 'x: Too many open files' >&2; exit 1"),
+        ("memory", "echo 'x: Cannot allocate memory' >&2; exit 1"),
         ("bare", "echo \"Unknown encoder 'libx264'\" >&2; exit 8"),
     ] {
         let program = script(&dir, name, body);
@@ -127,8 +137,51 @@ async fn what_the_host_lacks_is_told_from_a_bad_file() {
         let failed = tools.convert(&program, Profile::VoiceOgg).await;
         assert!(matches!(failed, Err(ToolError::Failed(_))), "{name}");
     }
+    // The error -1 of a reader is 255 too.
+    let broken = script(
+        &dir,
+        "broken",
+        "echo 'in: Operation not permitted' >&2; exit 255",
+    );
+    let tools = Ffmpeg::new().programs(&broken, &broken);
+    let failed = tools.convert(&broken, Profile::VoiceOgg).await;
+    assert!(
+        matches!(failed, Err(ToolError::Unreadable(_))),
+        "{failed:?}"
+    );
     let secret = ToolError::Unreadable("/srv/files/secret".into());
     assert!(!format!("{secret:?} {secret}").contains("secret"));
+}
+
+/// The start of a WebP with these flags and these sides less one.
+fn webp(flags: u8, sides: [u8; 6]) -> Vec<u8> {
+    let mut file = b"RIFF\x40\0\0\0WEBPVP8X\x0a\0\0\0".to_vec();
+    file.extend([flags, 0, 0, 0]);
+    file.extend(sides);
+    file
+}
+
+#[tokio::test]
+async fn a_moving_webp_is_read_without_the_program() {
+    let _alone = ALONE.lock().await;
+    let dir = TempDir::new().unwrap();
+    let asked = script(&dir, "asked", "exit 1");
+    let tools = Ffmpeg::new().programs(&asked, &asked);
+    let path = dir.path().join("sticker");
+    let sticker = [0xff, 1, 0, 0xff, 0, 0];
+    std::fs::write(&path, webp(0x12, sticker)).unwrap();
+    let facts = tools.probe(&path).await.unwrap();
+    assert_eq!((facts.width, facts.height), (Some(512), Some(256)));
+    assert!(facts.has_video && !facts.has_audio);
+    // A still one is for the program, and one that is too large is for nobody.
+    let huge = [0xff; 6];
+    for (flags, sides, said) in [(0x10, sticker, ""), (2, huge, "too large a picture")] {
+        std::fs::write(&path, webp(flags, sides)).unwrap();
+        match tools.probe(&path).await {
+            Err(ToolError::Unreadable(why)) => assert_eq!(why, said),
+            other => panic!("{other:?}"),
+        }
+    }
 }
 
 #[tokio::test]

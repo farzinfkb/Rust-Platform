@@ -23,7 +23,7 @@ const PROBED_FORMATS: &str =
 /// Pixels of a picture that is decoded for a conversion: a video in 8K has 33 million.
 const CONVERTED_PIXELS: &str = "40000000";
 /// Pixels of a picture that is looked at: the largest photos of phones have 200 million.
-const PROBED_PIXELS: &str = "250000000";
+const PROBED_PIXELS: u32 = 250_000_000;
 /// Threads of a decoder, a filter or an encoder. Each one of a decoder can hold a picture of its own.
 const THREADS: &str = "4";
 /// What a program says when it is not the fault of the file. It does not translate them. An "Input/output error" is not
@@ -241,11 +241,14 @@ impl Ffmpeg {
 impl MediaTools for Ffmpeg {
     async fn probe(&self, path: &Path) -> Result<MediaFacts, ToolError> {
         let dir = TempDir::new()?;
-        let input = input_in(&dir, path).await?;
+        let (input, start) = input_in(&dir, path).await?;
+        if let Some(facts) = animated_webp(&start) {
+            return facts.ok_or_else(|| ToolError::Unreadable("too large a picture".into()));
+        }
         let mut command = Command::new(&self.ffprobe);
         command
             .args(["-v", "error"])
-            .args(limits(PROBED_FORMATS, PROBED_PIXELS))
+            .args(limits(PROBED_FORMATS, &PROBED_PIXELS.to_string()))
             .args(["-of", "json", "-show_entries"])
             .arg(
                 "stream=codec_type,width,height,sample_aspect_ratio,duration:\
@@ -260,7 +263,7 @@ impl MediaTools for Ffmpeg {
 
     async fn convert(&self, path: &Path, profile: Profile) -> Result<Converted, ToolError> {
         let dir = TempDir::new()?;
-        let input = input_in(&dir, path).await?;
+        let (input, _) = input_in(&dir, path).await?;
         let out = output_in(&dir, profile);
         let mut command = Command::new(&self.ffmpeg);
         command
@@ -283,7 +286,7 @@ impl MediaTools for Ffmpeg {
 }
 
 /// Input options that keep a hostile file from naming others and from filling the memory.
-const fn limits(formats: &'static str, pixels: &'static str) -> [&'static str; 8] {
+const fn limits<'a>(formats: &'a str, pixels: &'a str) -> [&'a str; 8] {
     [
         "-protocol_whitelist",
         "file",
@@ -297,8 +300,8 @@ const fn limits(formats: &'static str, pixels: &'static str) -> [&'static str; 8
 }
 
 /// The file at `path` under a name that tells nothing. `ffmpeg` goes by the extension too: it takes `photo.jpg` for the
-/// first of a series of pictures, which is not allowed, and `%d` in a name for a number.
-async fn input_in(dir: &TempDir, path: &Path) -> Result<PathBuf, ToolError> {
+/// first of a series of pictures, which is not allowed, and `%d` in a name for a number. Beside it the first bytes.
+async fn input_in(dir: &TempDir, path: &Path) -> Result<(PathBuf, Vec<u8>), ToolError> {
     let path = std::path::absolute(path)?;
     if !tokio::fs::metadata(&path).await?.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file").into());
@@ -306,8 +309,8 @@ async fn input_in(dir: &TempDir, path: &Path) -> Result<PathBuf, ToolError> {
     // An error is told here, where it is not taken for a broken file.
     let file = tokio::fs::File::open(&path).await?;
     let mut start = Vec::new();
-    file.take(12).read_to_end(&mut start).await?;
-    if let Some((b"ftyp", brand)) = start.get(4..).and_then(<[u8]>::split_first_chunk)
+    file.take(30).read_to_end(&mut start).await?;
+    if let Some((b"ftyp", brand)) = start.get(4..12).and_then(<[u8]>::split_first_chunk)
         && PHOTO_BRANDS.iter().any(|b| b.as_bytes() == brand)
     {
         return Err(ToolError::Unreadable("a photo (HEIC or AVIF)".into()));
@@ -320,7 +323,28 @@ async fn input_in(dir: &TempDir, path: &Path) -> Result<PathBuf, ToolError> {
     };
     #[cfg(not(unix))]
     let _ = dir;
-    Ok(path)
+    Ok((path, start))
+}
+
+/// The facts of a moving WebP, which many versions of `ffprobe` cannot read, from the start of the file. The inner `None`
+/// is for one that is too large.
+fn animated_webp(start: &[u8]) -> Option<Option<MediaFacts>> {
+    const ANIMATED: u8 = 2;
+    let start: &[u8; 30] = start.first_chunk()?;
+    if !start.starts_with(b"RIFF") || start[8..16] != *b"WEBPVP8X" || start[20] & ANIMATED == 0 {
+        return None;
+    }
+    let width = u32::from_le_bytes([start[24], start[25], start[26], 0]) + 1;
+    let height = u32::from_le_bytes([start[27], start[28], start[29], 0]) + 1;
+    let fits = width
+        .checked_mul(height)
+        .is_some_and(|pixels| pixels <= PROBED_PIXELS);
+    Some(fits.then_some(MediaFacts {
+        has_video: true,
+        width: Some(width),
+        height: Some(height),
+        ..MediaFacts::default()
+    }))
 }
 
 /// `path` so that neither a dash nor a colon in it means anything.
@@ -358,7 +382,9 @@ async fn finish(mut command: Command, max_memory: u64) -> Result<Vec<u8>, ToolEr
     let said = String::from_utf8_lossy(&err?).trim().to_owned();
     // Without a code it was killed, for instance because the memory of the host was used up. 255 is what ffmpeg ends with
     // when it is asked to stop, as when the server is shut down, and 126 and 127 mean that it did not even start.
-    let host = matches!(status.code(), None | Some(126 | 127 | 255))
+    // ffmpeg also makes 255 of the error -1, which some of its readers give for a broken file; then it says so.
+    let host = matches!(status.code(), None | Some(126 | 127))
+        || (status.code() == Some(255) && !said.contains("Operation not permitted"))
         || FAULTS_OF_THE_HOST.iter().any(|f| said.contains(f));
     Err(if host {
         ToolError::Failed(said)
@@ -409,7 +435,7 @@ async fn ends_of(pipe: Option<impl AsyncRead + Unpin>, max: usize) -> io::Result
         return Ok(kept);
     };
     (&mut pipe).take(max as u64).read_to_end(&mut kept).await?;
-    let mut end = Vec::new();
+    let mut end = Vec::with_capacity(max + 8_192);
     while pipe.read_buf(&mut end).await? > 0 {
         end.drain(..end.len().saturating_sub(max));
     }

@@ -71,8 +71,8 @@ pub(crate) const PHOTO_BRANDS: [&str; 8] = [
 ];
 
 /// Reads the JSON of `ffprobe`. `None` if it is not that, if the file has neither a picture nor sound, or if it is a photo in
-/// the container of a video (HEIC, AVIF), whose size it does not tell reliably. Nor is there anything to tell of a photo without a size: `ffprobe`
-/// says no more of one that is too large.
+/// the container of a video (HEIC, AVIF), whose size it does not tell reliably. `None` also for a photo without a size, which
+/// is all that `ffprobe` says of one that is broken or too large.
 #[must_use]
 pub fn parse_probe(json: &[u8]) -> Option<MediaFacts> {
     let probe: Probe = serde_json::from_slice(json).ok()?;
