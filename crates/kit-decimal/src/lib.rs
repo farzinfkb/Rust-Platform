@@ -3,9 +3,10 @@
 //!
 //! - **No floats.** There is no conversion from or to `f64`, and JSON has the number as a string.
 //! - **No silent rounding.** Sums and products are exact or an error. What has to round says how ([`Rounding`]).
+//!   Postgres does round, without an error, what goes into a column with fewer decimals: use [`Decimal::round`] before.
 //! - **One form of each value.** `1.50` and `1.5` are equal, hash alike and print as `1.5`.
 //!
-//! A [`Decimal`] has up to [`MAX_DIGITS`] significant digits, before and after the point together.
+//! A [`Decimal`] has up to [`MAX_DIGITS`] digits, before and after the point together.
 //!
 //! ```
 //! use kit_decimal::{Decimal, Rounding};
@@ -38,8 +39,9 @@ use std::cmp::Ordering;
 
 pub use arithmetic::Rounding;
 
-/// The most significant digits a [`Decimal`] has, before and after the point together. A column `NUMERIC(36, n)` holds
-/// what has at most `n` decimals and `36 - n` digits before the point.
+/// The most digits a [`Decimal`] has, before and after the point together. Zeros at the end of a whole number count. A
+/// column `NUMERIC(36, n)` holds what has at most `n` decimals and `36 - n` digits before the point. Postgres rounds what
+/// has more decimals, and refuses what has more digits before the point.
 pub const MAX_DIGITS: u32 = 36;
 
 /// All mantissas are smaller. Ten times this still fits in an `i128`, which the arithmetic relies on.
@@ -61,7 +63,7 @@ pub enum DecimalError {
     /// The text is not a plain decimal number: an optional `-`, digits, and optionally a point with digits behind it.
     #[error("not a decimal number")]
     Format,
-    /// The value has more than [`MAX_DIGITS`] significant digits, or as many decimals.
+    /// The value has more than [`MAX_DIGITS`] digits, or more decimals than that.
     #[error("the number has too many digits")]
     TooManyDigits,
     /// A division by zero.
@@ -108,9 +110,32 @@ impl Decimal {
         Self { mantissa, scale }
     }
 
-    /// Together with [`Self::decimals`] the value without a point: `125` for `1.25`.
+    /// Together with [`Self::decimals`] the value without a point: `125` for `1.25`, and `15` for `1.50`. For the number of
+    /// cents, or of another unit with a fixed number of decimals, use [`Self::units`].
     pub const fn mantissa(self) -> i128 {
         self.mantissa
+    }
+
+    /// The value as a whole number of units of `10^-decimals`: `units(2)` is `150` for `1.5`.
+    ///
+    /// # Errors
+    /// [`DecimalError::TooManyDigits`] when the value has more decimals ([`Self::round`] takes them away), or when the number
+    /// of units does not fit in an `i128`.
+    pub const fn units(self, decimals: u32) -> Result<i128, DecimalError> {
+        let Some(more) = decimals.checked_sub(self.scale) else {
+            return Err(DecimalError::TooManyDigits);
+        };
+        if self.mantissa == 0 {
+            return Ok(0);
+        }
+        let units = match 10i128.checked_pow(more) {
+            Some(factor) => self.mantissa.checked_mul(factor),
+            None => None,
+        };
+        match units {
+            Some(units) => Ok(units),
+            None => Err(DecimalError::TooManyDigits),
+        }
     }
 
     /// How many digits it has after the point: 2 for `1.25`, 0 for `100`.
@@ -189,6 +214,17 @@ mod tests {
 
     fn d(text: &str) -> Decimal {
         text.parse().unwrap()
+    }
+
+    #[test]
+    fn units_have_as_many_decimals_as_asked_for() {
+        let value = Decimal::new(-150, 2).unwrap();
+        assert_eq!(value.units(2), Ok(-150));
+        assert_eq!(value.units(1), Ok(-15));
+        assert_eq!(value.units(0), Err(DecimalError::TooManyDigits));
+        assert_eq!(value.units(40), Err(DecimalError::TooManyDigits));
+        assert_eq!(value.units(u32::MAX), Err(DecimalError::TooManyDigits));
+        assert_eq!(Decimal::ZERO.units(u32::MAX), Ok(0));
     }
 
     #[test]

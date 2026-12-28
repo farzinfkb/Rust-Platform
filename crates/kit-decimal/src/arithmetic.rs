@@ -1,9 +1,10 @@
 //! Sums and products, which are exact, and what has to round.
 
-use crate::{Decimal, DecimalError, LIMIT};
+use crate::{Decimal, DecimalError, LIMIT, MAX_DIGITS};
 
 /// What happens to digits that are not kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Rounding {
     /// Towards zero: `1.9` to `1`, `-1.9` to `-1`.
     Down,
@@ -15,6 +16,9 @@ pub enum Rounding {
     Ceil,
     /// To the nearest, and from the middle to the even digit: `1.5` and `2.5` to `2`.
     HalfEven,
+    /// To the nearest, and from the middle away from zero: `1.5` to `2`, `-2.5` to `-3`. Postgres rounds a `NUMERIC` like
+    /// this.
+    HalfUp,
 }
 
 /// What was left of a division, compared to the divisor.
@@ -54,6 +58,7 @@ impl Rounding {
                     Rest::Half => quotient % 2 == 1,
                     rest => rest == Rest::AboveHalf,
                 },
+                Self::HalfUp => rest != Rest::BelowHalf,
             };
         let size = quotient + i128::from(further);
         if negative { -size } else { size }
@@ -133,7 +138,9 @@ impl Decimal {
         let negative = self.is_negative() != by.is_negative();
         let (size, divisor) = (self.mantissa.abs(), by.mantissa.abs());
         // The quotient, without its point, is size * 10^more / divisor / 10^fewer. One of the two is zero.
-        let have = by.scale.saturating_add(decimals);
+        // No quotient has as many decimals as this leaves, and the sum with those of `by` cannot overflow.
+        let decimals = decimals.min(u32::MAX - MAX_DIGITS);
+        let have = by.scale + decimals;
         let (more, fewer) = (
             have.saturating_sub(self.scale),
             self.scale.saturating_sub(have),
@@ -181,9 +188,24 @@ impl Decimal {
     /// Whether it is a whole number of steps. Zero is one.
     ///
     /// # Errors
-    /// Those of [`Self::round_to_step`].
+    /// [`DecimalError::InvalidStep`] when the step is not greater than zero.
     pub fn is_multiple_of(self, step: Self) -> Result<bool, DecimalError> {
-        Ok(self.round_to_step(step, Rounding::Down)? == self)
+        if !step.is_positive() {
+            return Err(DecimalError::InvalidStep);
+        }
+        if self.scale > step.scale {
+            // A step too wide for this is greater than the value.
+            let step = step
+                .mantissa
+                .checked_mul(10i128.pow(self.scale - step.scale));
+            return Ok(self.is_zero() || step.is_some_and(|step| self.mantissa % step == 0));
+        }
+        // The rest of the value with as many decimals as the step, without making that value.
+        let mut rest = self.mantissa % step.mantissa;
+        for _ in self.scale..step.scale {
+            rest = rest * 10 % step.mantissa;
+        }
+        Ok(rest == 0)
     }
 }
 
@@ -213,14 +235,14 @@ fn long_division(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MAX_DIGITS;
 
-    const ALL: [Rounding; 5] = [
+    const ALL: [Rounding; 6] = [
         Rounding::Down,
         Rounding::Up,
         Rounding::Floor,
         Rounding::Ceil,
         Rounding::HalfEven,
+        Rounding::HalfUp,
     ];
 
     fn d(text: &str) -> Decimal {
@@ -291,7 +313,9 @@ mod tests {
         };
         assert_eq!(
             ALL.map(third),
-            ["-0.3333", "-0.3334", "-0.3334", "-0.3333", "-0.3333"]
+            [
+                "-0.3333", "-0.3334", "-0.3334", "-0.3333", "-0.3333", "-0.3333"
+            ]
         );
         assert_eq!(
             d("1").checked_div(d("0.001"), 0, Rounding::Down),
@@ -335,6 +359,53 @@ mod tests {
     }
 
     #[test]
+    fn as_many_decimals_as_there_are_can_be_asked_for() {
+        for (a, b, quotient) in [
+            ("1", "0.001", "1000"),
+            ("0.01", "0.001", "10"),
+            ("1", "0.008", "125"),
+            ("-0.5", "0.4", "-1.25"),
+        ] {
+            for decimals in [2, 40, u32::MAX - 36, u32::MAX - 2, u32::MAX] {
+                assert_eq!(
+                    d(a).checked_div(d(b), decimals, Rounding::Down),
+                    Ok(d(quotient)),
+                    "{a} / {b} with {decimals}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quotients_agree_with_whole_numbers() {
+        // The nearest whole numbers around 100 * a / b, against the definition of each way.
+        for (a, b) in (-40i128..=40).flat_map(|a| (1i128..=16).map(move |b| (a, b))) {
+            let (floor, over) = ((100 * a).div_euclid(b), (100 * a).rem_euclid(b));
+            let ceil = floor + i128::from(over > 0);
+            let (down, up) = if a < 0 { (ceil, floor) } else { (floor, ceil) };
+            let nearest = |middle| match (2 * over).cmp(&b) {
+                std::cmp::Ordering::Less => floor,
+                std::cmp::Ordering::Equal => middle,
+                std::cmp::Ordering::Greater => ceil,
+            };
+            let even = nearest(if floor % 2 == 0 { floor } else { ceil });
+            let expected = [down, up, floor, ceil, even, nearest(up)];
+            for (rounding, expected) in ALL.into_iter().zip(expected) {
+                let quotient = |a, b| {
+                    Decimal::new(a, 0).unwrap().checked_div(
+                        Decimal::new(b, 0).unwrap(),
+                        2,
+                        rounding,
+                    )
+                };
+                let expected = Decimal::new(expected, 2);
+                assert_eq!(quotient(a, b), expected, "{a} / {b} {rounding:?}");
+                assert_eq!(quotient(-a, -b), expected, "{a} / {b} {rounding:?}");
+            }
+        }
+    }
+
+    #[test]
     fn rounding_agrees_with_whole_numbers() {
         // Every value from -3.00 to 3.00, to whole numbers, against the definition of each way.
         for hundredths in -300i128..=300 {
@@ -346,12 +417,18 @@ mod tests {
             } else {
                 (floor, ceil)
             };
+            let half_up = match over {
+                50 => up,
+                0..50 => floor,
+                _ => ceil,
+            };
             let even = match over {
                 50 if floor % 2 == 0 => floor,
                 0..50 => floor,
                 _ => ceil,
             };
-            for (rounding, expected) in ALL.into_iter().zip([down, up, floor, ceil, even]) {
+            for (rounding, expected) in ALL.into_iter().zip([down, up, floor, ceil, even, half_up])
+            {
                 let expected = Decimal::new(expected, 0).unwrap();
                 assert_eq!(value.round(0, rounding), expected, "{value} {rounding:?}");
                 assert_eq!(value.checked_div(Decimal::ONE, 0, rounding), Ok(expected));
@@ -396,6 +473,14 @@ mod tests {
         assert_eq!(d("0.75").is_multiple_of(d("0.25")), Ok(true));
         assert_eq!(d("0.8").is_multiple_of(d("0.25")), Ok(false));
         assert_eq!(d("0").is_multiple_of(d("0.25")), Ok(true));
+        assert_eq!(d("-12345").is_multiple_of(d("5")), Ok(true));
+        assert_eq!(d("0.5").is_multiple_of(d("100")), Ok(false));
+        // The number of steps is too long for a number, and the answer is not.
+        let third = d(&format!("0.{}", "3".repeat(36)));
+        assert_eq!(d("10.4").is_multiple_of(third), Ok(false));
+        assert_eq!(largest().is_multiple_of(smallest()), Ok(true));
+        assert_eq!(smallest().is_multiple_of(largest()), Ok(false));
+        assert_eq!(Decimal::ZERO.is_multiple_of(largest()), Ok(true));
         assert_eq!(
             d("1").is_multiple_of(d("0")),
             Err(DecimalError::InvalidStep)
