@@ -20,6 +20,7 @@ tracing.workspace = true
 schemars = { version = "1.2", features = ["uuid1", "chrono04"] }
 kit-api = { path = "../kit-api" }
 kit-db = { path = "../kit-db" }
+kit-files = { path = "../kit-files" }
 kit-egress = { path = "../kit-egress" }
 kit-http = { path = "../kit-http" }
 kit-jobs = { path = "../kit-jobs" }
@@ -30,6 +31,7 @@ sha2 = "0.11"
 hmac = "0.13"
 tokio.workspace = true
 async-trait = "0.1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "avif"] }
 fast_image_resize = { version = "6", features = ["image"] }
 moxcms = "0.8"

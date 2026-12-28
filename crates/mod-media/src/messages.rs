@@ -35,6 +35,30 @@ pub static MESSAGES: &[Message] = &[
         ar: "لم يستجب مخزن الملفات كما هو متوقع؛ حاول مرة أخرى بعد قليل.",
         en: "The file storage did not answer as expected; try again shortly.",
     },
+    Message {
+        code: "media_empty",
+        fa: "این فایل خالی است.",
+        ar: "هذا الملف فارغ.",
+        en: "The file is empty.",
+    },
+    Message {
+        code: "upload_quota_exceeded",
+        fa: "فضای ذخیره‌سازی کافی نیست؛ ابتدا فایل‌های دیگری را حذف کنید.",
+        ar: "مساحة التخزين غير كافية؛ احذف ملفات أخرى أولًا.",
+        en: "There is not enough storage space left; delete other files first.",
+    },
+    Message {
+        code: "upload_interrupted",
+        fa: "بارگذاری فایل نیمه‌کاره ماند؛ دوباره تلاش کنید.",
+        ar: "انقطع رفع الملف؛ حاول مرة أخرى.",
+        en: "The upload was interrupted; try again.",
+    },
+    Message {
+        code: "file_removed",
+        fa: "این فایل حذف شده است.",
+        ar: "تم حذف هذا الملف.",
+        en: "This file was deleted.",
+    },
     // Field-level codes used inside `fields`.
     Message {
         code: "media_type_not_allowed",

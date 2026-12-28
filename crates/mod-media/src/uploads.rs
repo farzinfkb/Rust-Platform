@@ -179,6 +179,8 @@ where
     let row = fetch_pooled(&media, id)
         .await?
         .filter(|r| r.owner_id == user)
+        // A file that the server is still receiving is not for the client to complete.
+        .filter(|r| !r.in_file_store() || r.status == MediaStatus::Ready.as_str())
         .ok_or_else(ApiError::not_found)?;
     if row.status()? == MediaStatus::Ready {
         let mut view = public_or_none_view(&media, &row)?;
@@ -286,12 +288,12 @@ fn mismatch(row: &Row, head: &ObjectHead) -> Option<&'static str> {
 }
 
 /// How much of an upload [`content_fits`] looks at (a PDF header may follow some leading bytes).
-const SNIFF_BYTES: usize = 1024;
+pub(crate) const SNIFF_BYTES: usize = 1024;
 
 /// Whether an object's first bytes can be of the announced type. An image may be any raster format
 /// (browsers name the type after the file extension, and a renamed JPEG is harmless), a PDF must
 /// be a PDF; other types have no signature to check.
-fn content_fits(content_type: &str, bytes: &[u8]) -> bool {
+pub(crate) fn content_fits(content_type: &str, bytes: &[u8]) -> bool {
     if content_type.starts_with("image/") {
         return bytes.starts_with(b"\x89PNG\r\n\x1a\n")
             || bytes.starts_with(b"\xff\xd8\xff")
@@ -363,7 +365,7 @@ where
 {
     let media = Media::<P>::from_ref(&state);
     let user = caller.user()?;
-    let storage = media.storage()?;
+    media.any_store()?;
     let mut conn = media.db().pool().acquire().await.map_err(db_err)?;
     let row = fetch(&mut conn, id)
         .await
@@ -374,6 +376,7 @@ where
     let ready = row.status()? == MediaStatus::Ready;
     match row.visibility()? {
         Visibility::Public => {
+            let storage = media.storage()?;
             // An unfinished upload is the uploader's business (and the library's).
             if !ready && !owner && !caller.has("media.manage") {
                 return Err(ApiError::not_found());
@@ -417,9 +420,11 @@ where
             if !allowed || (!ready && !owner) {
                 return Err(ApiError::not_found());
             }
-            if !ready {
+            // The host sends the server's own files, under an address that this module does not know.
+            if !ready || row.in_file_store() {
                 return Ok(Json(row.view(None, None)?));
             }
+            let storage = media.storage()?;
             // Documents are saved, not opened on the storage origin; images show inline.
             let query: &[(&str, &str)] = if row.content_type.starts_with("image/") {
                 &[]

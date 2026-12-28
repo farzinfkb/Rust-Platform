@@ -35,7 +35,15 @@ failure.
   stored whole or not at all, and never overwritten. `DiskStore` keeps them in a directory, `MemoryStore` is for tests.
 - `download` decides how a file is sent to a browser: status, headers and the part that a `Range` header asks for.
 
-**Migrations:** `kit-jobs` has two, `MIGRATION_4_SQL` and `MIGRATION_5_SQL`. **A host that registers these files with its own
+**New in `mod-media`:** files that the server receives itself, beside the presigned uploads, which are unchanged.
+
+- `Media::with_files` gives the module a store of `kit-files`. `put_file` stores a file from a stream, `file` and `read_file`
+  give it back, whole or in part. It is in the same library, with the same deletion and clean-up. Only for private purposes.
+- `set_quota` and `usage`: how many bytes an owner may store this way. Of two files at once that do not both fit, one is
+  refused. A deleted file counts until it is removed from the store.
+- Turn it on once all processes that run the jobs of the module are of this version.
+
+**Migrations:** `mod-media` has one, `0014_server_files`. `kit-jobs` has two, `MIGRATION_4_SQL` and `MIGRATION_5_SQL`. **A host that registers these files with its own
 runner adds them**; `kit_jobs::migrate` runs them. The fourth replaces the index `jobs_due_idx` with `jobs_next_idx`, the
 fifth adds `jobs_active_key_uq`, and each locks the job table, also for reading, while it builds its index. Workers of
 earlier versions go on beside them, but their claims are slower with many jobs waiting.

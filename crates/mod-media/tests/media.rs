@@ -2207,3 +2207,23 @@ fn every_documented_example_fits_its_schema() {
         })
         .expect("examples");
 }
+
+#[tokio::test]
+async fn a_file_the_server_is_receiving_cannot_be_completed_by_its_owner() {
+    let e = Env::new().await;
+    let id: Uuid = kit_db::sqlx::query_scalar(
+        "INSERT INTO media.media (id, owner_id, purpose, visibility, object_key, content_type,
+                                  filename, size, upload_expires_at, backend)
+         VALUES (gen_random_uuid(), $1, 'avatar', 'private', 'k', 'image/png', '', 10, now(), 'file')
+         RETURNING id",
+    )
+    .bind(uid(ALICE))
+    .fetch_one(e.t.db().pool())
+    .await
+    .unwrap();
+    // Even if the object storage has something under the same key.
+    e.store.put(Visibility::Private, "k", 10, "image/png");
+    let uri = format!("/api/v1/media/{id}/complete");
+    let (status, _) = post(&e.alice(), &uri, json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

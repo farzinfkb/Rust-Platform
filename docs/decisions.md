@@ -431,3 +431,15 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
   was set back it does so for every tick up to the time the clock had come to.
 - `run_next` looks at the first job alone and at up to 32 only if that one is locked. With 20 jobs of the kind before 200,000
   others that took 0.9 ms instead of 10. It compares with the clock and not with the start of the transaction.
+
+## 38. Server files in the media library (2026-12-28)
+
+- They are rows of `media.media` with another `backend`, not a table of their own: the library, erasure, export, deletion
+  and clean-up hold for them without a second version of each.
+- Only private purposes. A public file needs a permanent URL, and the module does not know the routes of the host.
+- A file is counted against the quota when its size is known, in the transaction that makes it ready, and given back in the
+  one that records its removal. `quota_owner` says that it is counted, so the sum can be checked at any time.
+- The caller names the quota owner with the file. Who uploads and whose space it takes are often not the same, and only the
+  host knows.
+- Presigned uploads are not counted. Their `complete` would need a new error, which changes the API of every host.
+- The module makes the keys. An import stores its files anew instead of bringing keys along.

@@ -5,7 +5,6 @@ use chrono::{Duration, Utc};
 use kit_db::{Uuid, new_id};
 
 use crate::Media;
-use crate::core::retire;
 use crate::purpose::{MediaPurpose, normalize_mime};
 use crate::uploads::UPLOAD_TTL_SECS;
 use crate::util::{MAX_FILENAME_CHARS, clean_filename};
@@ -131,7 +130,7 @@ impl<P: MediaPurpose> Media<P> {
             .put(rules.visibility, &key, &mime, bytes)
             .await
         {
-            self.abandon_import(id).await;
+            self.abandon(id).await;
             return Err(format!("storage write failed: {e}"));
         }
         let ready = sqlx::query(
@@ -151,21 +150,9 @@ impl<P: MediaPurpose> Media<P> {
             Ok(_) => Err("the file was deleted during the import".to_owned()),
             Err(e) => {
                 // The update may have been committed all the same.
-                self.abandon_import(id).await;
+                self.abandon(id).await;
                 Err(format!("database: {}", kit_db::Redacted(&e)))
             }
-        }
-    }
-
-    /// Retires the row of a failed import now; when that fails too, the clean-up does it later.
-    async fn abandon_import(&self, id: Uuid) {
-        let retired = async {
-            let mut tx = self.db().pool().begin().await?;
-            retire(&mut tx, id, None).await?;
-            tx.commit().await
-        };
-        if let Err(e) = retired.await {
-            tracing::warn!(media_id = %id, error = %kit_db::Redacted(&e), "failed import left to the clean-up");
         }
     }
 }

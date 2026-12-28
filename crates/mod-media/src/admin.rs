@@ -10,10 +10,10 @@ use kit_db::Uuid;
 use kit_http::{ApiError, Path, Query};
 
 use crate::Media;
-use crate::core::{COLS, Row, retire};
+use crate::core::{COLS, Row, fetch, retire};
 use crate::model::{MediaQuery, MediaStatus, MediaView};
 use crate::purpose::{MediaPurpose, Visibility};
-use crate::util::db_err;
+use crate::util::{db_err, unavailable};
 use kit_api::Caller;
 
 pub(crate) async fn list<S, P>(
@@ -111,9 +111,16 @@ where
 {
     let media = Media::<P>::from_ref(&state);
     let actor = caller.user()?;
-    // Without storage the object could not be removed; refuse instead of orphaning it.
-    media.storage()?;
+    media.any_store()?;
     let mut tx = media.db().pool().begin().await.map_err(db_err)?;
+    let row = fetch(&mut tx, id)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(ApiError::not_found)?;
+    // Without its store the file could not be removed; refuse instead of orphaning it.
+    if !media.has_store_of(&row) {
+        return Err(unavailable());
+    }
     if !retire(&mut tx, id, Some(actor)).await.map_err(db_err)? {
         return Err(ApiError::not_found());
     }

@@ -1,6 +1,6 @@
 //! Media library: files live in S3-compatible storage (Garage), and browsers send and fetch them
-//! there with presigned URLs. The server itself moves whole files only for renditions and
-//! [`Media::import_image`].
+//! there with presigned URLs. The server itself moves whole files only for renditions,
+//! [`Media::import_image`] and its own file store, if it has one.
 //!
 //! * Upload: `POST /api/v1/media/uploads` validates the purpose's rules (MIME types, size,
 //!   permission), records a `pending` row and returns a presigned `PUT` (10 minutes, content type
@@ -20,6 +20,11 @@
 //! * Without storage configuration the module is disabled: uploads and reads answer 503
 //!   `media_unavailable` and `features.media` of the public config is `false`.
 //!
+//! * Files of the server ([`Media::with_files`]): what the host receives itself goes through
+//!   [`Media::put_file`] into a [`kit_files::FileStore`], and [`Media::file`] and [`Media::read_file`]
+//!   give it back. Only for private purposes. The rows are in the same library, with the same
+//!   deletion and clean-up, but without a URL: the host has a route of its own that sends them.
+//!   They can count against a quota ([`Media::set_quota`]); presigned uploads do not.
 //! * Image variants: a job makes AVIF and WebP renditions of public site
 //!   images; see `variants`.
 //!
@@ -38,11 +43,13 @@ mod account;
 mod admin;
 mod config;
 mod core;
+mod files;
 mod import;
 mod lookup;
 mod messages;
 mod model;
 mod purpose;
+mod quota;
 mod sigv4;
 mod store;
 #[cfg(test)]
@@ -57,11 +64,13 @@ use std::sync::Arc;
 use axum::extract::FromRef;
 use kit_api::{Access, ErrorSpec, Method, Route};
 use kit_db::{Db, Migration, ModuleMigrations};
+use kit_files::FileStore;
 use ports::media::MediaAccessPort;
 
 pub use account::AccountDataService;
 pub use config::MediaConfig;
 pub use core::{CLEANUP_JOB, MediaJobError, PURGE_JOB};
+pub use files::{FileError, FileInfo, NewFile};
 pub use import::{ImportedImage, check_image_file, sniff_png_or_webp};
 pub use lookup::MediaLookup;
 pub use messages::MESSAGES;
@@ -73,6 +82,7 @@ pub use purpose::{
     ATTACHMENTS, AVATARS, BRAND_IMAGES, DEFAULT_WIDTHS, DOCUMENTS, IMAGES, MIB, MediaPurpose,
     Rules, VIDEOS, Visibility, check_purposes, normalize_mime,
 };
+pub use quota::Usage;
 pub use store::{ObjectHead, ObjectStore, S3Store, StoreError};
 pub use transcode::{
     EncodedVariant, ImageCrateTranscoder, ImageTranscoder, MAX_RENDITION_WIDTH, MAX_SOURCE_PIXELS,
@@ -150,6 +160,11 @@ pub static MIGRATIONS: ModuleMigrations = ModuleMigrations {
             name: "removing_index",
             sql: include_str!("../migrations/0013_removing_index.sql"),
         },
+        Migration {
+            version: 14,
+            name: "server_files",
+            sql: include_str!("../migrations/0014_server_files.sql"),
+        },
     ],
 };
 
@@ -167,6 +182,7 @@ struct Storage {
 struct Inner<P> {
     db: Db,
     storage: Option<Storage>,
+    files: Option<Arc<dyn FileStore>>,
     access: Vec<(P, Arc<dyn MediaAccessPort>)>,
     transcoder: Option<Arc<dyn ImageTranscoder>>,
     /// One image load and encode at a time (`make_variants`).
@@ -207,6 +223,7 @@ impl<P: MediaPurpose> Media<P> {
         Media(Arc::new(Inner {
             db,
             storage: None,
+            files: None,
             access: Vec::new(),
             transcoder: None,
             encode_slot: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -221,6 +238,15 @@ impl<P: MediaPurpose> Media<P> {
         self
     }
 
+    /// Lets the server keep files itself in `files` ([`Media::put_file`]), with or without an object
+    /// storage. Do this once every process that runs this module's jobs is of version 0.9 or later:
+    /// an earlier one would take a deleted file for removed and leave it in the store.
+    #[must_use]
+    pub fn with_files(mut self, files: Arc<dyn FileStore>) -> Self {
+        Arc::make_mut(&mut self.0).files = Some(files);
+        self
+    }
+
     /// Lets `port` allow more people than the uploader and staff to read private objects of
     /// `purpose` (e.g. the participants of a ticket).
     #[must_use]
@@ -229,7 +255,7 @@ impl<P: MediaPurpose> Media<P> {
         self
     }
 
-    /// True when storage is configured (`features.media` in the public config).
+    /// True when the object storage is configured, so that browsers can upload (`features.media` in the public config).
     pub fn enabled(&self) -> bool {
         self.0.storage.is_some()
     }

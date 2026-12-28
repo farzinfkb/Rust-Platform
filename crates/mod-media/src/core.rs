@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, Duration, Utc};
 use kit_db::Uuid;
+use kit_files::FileKey;
 use kit_http::ApiError;
 use sqlx::PgConnection;
 
@@ -16,13 +17,13 @@ pub const PURGE_JOB: &str = "media.purge";
 pub const CLEANUP_JOB: &str = "media.cleanup_pending";
 
 /// How long an upload may stay pending before the clean-up retires it.
-const PENDING_MAX_AGE_HOURS: i64 = 24;
+pub(crate) const PENDING_MAX_AGE_HOURS: i64 = 24;
 const CLEANUP_BATCH: i64 = 500;
 /// Deleted rows one clean-up run purges.
 const PURGE_BATCH: i64 = 500;
 /// Failures in a row that end the run: storage is down, and every call may wait for its timeout.
 const PURGE_MAX_FAILURES: u32 = 5;
-/// Deleted rows whose files are due, oldest first (`$1` rows); served by `media_purge_idx`. A purge
+/// Deleted rows whose files are due, oldest first (`$1` rows of the backends `$2`); served by `media_purge_idx`. A purge
 /// counts as final only when it ran an hour after the upload URL expired: storage checks the expiry
 /// when a request starts, so a slow upload can end later than that.
 const PURGE_DUE_SQL: &str = "SELECT id FROM media.media
@@ -30,11 +31,30 @@ const PURGE_DUE_SQL: &str = "SELECT id FROM media.media
         AND (purged_at IS NULL OR purged_at - upload_expires_at < interval '1 hour')
         AND (purged_at IS NULL OR upload_expires_at < now() - interval '1 hour')
         AND COALESCE(purge_due_at, deleted_at, created_at) <= now()
+        AND backend = ANY ($2)
       ORDER BY COALESCE(purge_due_at, deleted_at, created_at) LIMIT $1";
 /// Lifetime of a presigned download URL.
 pub(crate) const DOWNLOAD_TTL_SECS: u32 = 300;
 
-pub(crate) const COLS: &str = "id, owner_id, purpose, visibility, object_key, content_type, filename, size, status, created_at, ready_at, width, height";
+pub(crate) const COLS: &str = "id, owner_id, purpose, visibility, object_key, content_type, filename, size, status, created_at, ready_at, width, height, backend";
+
+/// Where the bytes of a row are.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Backend {
+    /// The object storage, reached with presigned URLs.
+    Object,
+    /// The server's own file store.
+    File,
+}
+
+impl Backend {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Backend::Object => "object",
+            Backend::File => "file",
+        }
+    }
+}
 
 #[derive(sqlx::FromRow)]
 pub(crate) struct Row {
@@ -51,9 +71,15 @@ pub(crate) struct Row {
     pub ready_at: Option<DateTime<Utc>>,
     pub width: Option<i32>,
     pub height: Option<i32>,
+    pub backend: String,
 }
 
 impl Row {
+    /// Whether the server keeps the file itself, so that it has no URL here.
+    pub(crate) fn in_file_store(&self) -> bool {
+        self.backend == Backend::File.as_str()
+    }
+
     pub(crate) fn purpose<P: MediaPurpose>(&self) -> Result<P, ApiError> {
         P::parse(&self.purpose).ok_or_else(corrupt)
     }
@@ -165,15 +191,14 @@ impl<P: MediaPurpose> Media<P> {
     /// [`PURGE_JOB`]: deletes the objects of a deleted row from storage (a missing object is
     /// fine) and stamps `purged_at`. Rows that are live, unknown or already purged are skipped,
     /// so replays are harmless. A row purged earlier than an hour after its upload URL expired is
-    /// purged once more after that hour, because an upload could have written the object again.
+    /// purged once more after that hour, because an upload could have written the object again. What
+    /// the file counted against a quota is given back once it is gone.
     pub async fn purge(&self, id: Uuid) -> Result<bool, MediaJobError> {
-        let storage = self
-            .0
-            .storage
-            .as_ref()
-            .ok_or_else(|| MediaJobError("media storage is not configured".into()))?;
-        let row: Option<(String, String, Vec<String>)> = sqlx::query_as(
-            "SELECT visibility, object_key,
+        if self.backends().is_empty() {
+            return Err(not_configured());
+        }
+        let row: Option<(String, String, String, Vec<String>)> = sqlx::query_as(
+            "SELECT backend, visibility, object_key,
                     COALESCE(rendition_keys, '{}') || COALESCE(removing_keys, '{}')
                     || ARRAY(SELECT object_key FROM media.variants WHERE media_id = $1)
                FROM media.media
@@ -185,10 +210,18 @@ impl<P: MediaPurpose> Media<P> {
         .bind(id)
         .fetch_optional(self.db().pool())
         .await?;
-        let Some((visibility, key, renditions)) = row else {
+        let Some((backend, visibility, key, renditions)) = row else {
             return Ok(false);
         };
-        if let Err(e) = delete_objects(storage, &visibility, &key, renditions).await {
+        let deleted = if backend == Backend::File.as_str() {
+            self.delete_file(key).await
+        } else {
+            match &self.0.storage {
+                Some(storage) => delete_objects(storage, &visibility, &key, renditions).await,
+                None => Err(not_configured()),
+            }
+        };
+        if let Err(e) = deleted {
             // Behind the other due rows, and out of the way of the job's own retries.
             sqlx::query(
                 "UPDATE media.media SET purge_due_at = now() + interval '1 hour' WHERE id = $1",
@@ -198,24 +231,69 @@ impl<P: MediaPurpose> Media<P> {
             .await?;
             return Err(e);
         }
+        let mut tx = self.db().pool().begin().await?;
+        // Locked, so that of two purges at once only one gives the bytes back.
+        let (quota_owner, size): (Option<Uuid>, i64) =
+            sqlx::query_as("SELECT quota_owner, size FROM media.media WHERE id = $1 FOR UPDATE")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
         sqlx::query(
             "WITH gone AS (DELETE FROM media.variants WHERE media_id = $1)
-             UPDATE media.media SET purged_at = now(), removing_keys = NULL, removing_since = NULL
+             UPDATE media.media SET purged_at = now(), removing_keys = NULL, removing_since = NULL,
+                    quota_owner = NULL
               WHERE id = $1",
         )
         .bind(id)
-        .execute(self.db().pool())
+        .execute(&mut *tx)
         .await?;
+        if let Some(owner) = quota_owner {
+            crate::quota::give_back(&mut tx, owner, size).await?;
+        }
+        tx.commit().await?;
         Ok(true)
+    }
+
+    async fn delete_file(&self, key: String) -> Result<(), MediaJobError> {
+        let files = self.0.files.as_ref().ok_or_else(not_configured)?;
+        let key = FileKey::new(key).map_err(|e| MediaJobError(e.to_string()))?;
+        files
+            .delete(&key)
+            .await
+            .map_err(|e| MediaJobError(e.to_string()))
+    }
+
+    /// The backends this host has a store for.
+    fn backends(&self) -> Vec<&'static str> {
+        let object = self.0.storage.is_some().then_some(Backend::Object);
+        let file = self.0.files.is_some().then_some(Backend::File);
+        object
+            .into_iter()
+            .chain(file)
+            .map(Backend::as_str)
+            .collect()
+    }
+
+    /// Whether this host has the store that the row's file is in.
+    pub(crate) fn has_store_of(&self, row: &Row) -> bool {
+        self.backends().contains(&row.backend.as_str())
+    }
+
+    /// 503 when the host has neither an object storage nor a file store.
+    pub(crate) fn any_store(&self) -> Result<(), ApiError> {
+        if self.backends().is_empty() {
+            return Err(crate::util::unavailable());
+        }
+        Ok(())
     }
 
     /// [`CLEANUP_JOB`]: retires uploads still `pending` after 24 hours, up to 500 per run, and
     /// returns how many. Then removes the files of up to 500 deleted rows that are due: the ones
     /// just retired, those whose [`PURGE_JOB`] ran out of attempts, and those purged while an
     /// upload could still arrive. A file that cannot be removed is logged and tried again an hour
-    /// later. A no-op without storage.
+    /// later. A no-op without a store.
     pub async fn cleanup_pending(&self) -> Result<u64, MediaJobError> {
-        if !self.enabled() {
+        if self.backends().is_empty() {
             return Ok(0);
         }
         let cutoff = Utc::now() - Duration::hours(PENDING_MAX_AGE_HOURS);
@@ -253,6 +331,7 @@ impl<P: MediaPurpose> Media<P> {
     async fn purge_due(&self) -> Result<(), MediaJobError> {
         let ids: Vec<Uuid> = sqlx::query_scalar(PURGE_DUE_SQL)
             .bind(PURGE_BATCH)
+            .bind(self.backends())
             .fetch_all(self.db().pool())
             .await?;
         let mut failures = 0;
@@ -270,6 +349,10 @@ impl<P: MediaPurpose> Media<P> {
         }
         Ok(())
     }
+}
+
+fn not_configured() -> MediaJobError {
+    MediaJobError("media storage is not configured".into())
 }
 
 /// Removes an original and its renditions.
@@ -310,6 +393,7 @@ mod tests {
         let sql = format!("EXPLAIN (COSTS OFF) {PURGE_DUE_SQL}");
         let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .bind(PURGE_BATCH)
+            .bind(["object", "file"])
             .fetch_all(&mut *tx)
             .await
             .unwrap();
