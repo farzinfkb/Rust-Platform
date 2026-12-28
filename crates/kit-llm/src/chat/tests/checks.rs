@@ -158,10 +158,16 @@ fn files_and_text_have_limits() {
 
     // What is no text of a message counts as well.
     let big = || json!({"x": "a".repeat(MAX_TEXT_BYTES)});
-    let with_state = vec![ChatMessage::assistant(vec![state("anthropic", big())])];
-    let with_call = vec![ChatMessage::assistant(vec![call_with("1", big())])];
-    for part in [with_state, with_call] {
-        let messages = [vec![ChatMessage::user("a")], part].concat();
+    let with_state = vec![
+        ChatMessage::assistant(vec![state("anthropic", big())]),
+        ChatMessage::user("b"),
+    ];
+    let with_call = vec![
+        ChatMessage::assistant(vec![call_with("1", big())]),
+        ChatMessage::tool_results(vec![result("1", false)]),
+    ];
+    for rest in [with_state, with_call] {
+        let messages = [vec![ChatMessage::user("a")], rest].concat();
         assert_eq!(refusal(&ask(messages)), Some("text too large"));
     }
     let mut request = ask(vec![ChatMessage::user("a")]);
