@@ -33,8 +33,9 @@ use axum::{
 use chrono::{DateTime, Utc};
 use futures_util::stream::{self, Stream};
 use kit_db::Uuid;
+use kit_db::listen::{Heard, Listener};
 use kit_http::ApiError;
-use sqlx::{PgConnection, postgres::PgListener};
+use sqlx::PgConnection;
 use tokio::sync::{Semaphore, watch};
 
 use crate::Inbox;
@@ -62,12 +63,6 @@ const SPREAD: Duration = Duration::from_secs(2);
 /// The next broadcast start or end is looked up again at least this often, so a clock step or a
 /// failed lookup delays a wake-up by no more than this.
 const MAX_BOUNDARY_SLEEP: Duration = Duration::from_secs(5 * 60);
-/// After this long without a notification the listener asks the server for a sign of life. A
-/// connection that vanished without a word (failover, power loss, a firewall that forgets idle flows)
-/// never reports an error to somebody who only reads.
-const CHECK_AFTER: Duration = Duration::from_secs(60);
-/// How long the server may take to answer that.
-const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pause after a failed lookup.
 const BOUNDARY_RETRY: Duration = Duration::from_secs(30);
 /// Pause after a failed recount (plus up to [`SPREAD`]); doubled after each further failure, up to
@@ -252,90 +247,21 @@ impl<C> Inbox<C> {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let first = connect(self.db().pool()).await;
-        if let Err(e) = &first {
-            tracing::warn!(error = %kit_db::Redacted(e), "inbox listener could not connect; retrying");
-        }
+        let listener = Listener::connect(self.db(), CHANNEL).await;
         let hub = Arc::clone(&self.hub);
         let pool = self.db().pool().clone();
         tokio::spawn(async move {
             tokio::select! {
-                () = listen_loop(&pool, &hub, first.ok(), CHECK_AFTER, CHECK_TIMEOUT) => {}
+                () = listener.run(|heard| hub.send(match heard {
+                    Heard::Message(payload) => Signal::parse(payload),
+                    Heard::Reconnected => Signal::All,
+                })) => {}
                 () = boundary_loop(&pool, &hub) => {}
                 () = shutdown => {}
             }
             hub.closed.send_replace(true);
             tracing::info!("inbox listener stopped");
         })
-    }
-}
-
-/// Not from the app's pool: sqlx cleans the connection of a dropped listener up before it gives the
-/// place back, and on one that died silently that takes until the operating system gives up.
-async fn connect(pool: &sqlx::PgPool) -> Result<PgListener, sqlx::Error> {
-    let own = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect_lazy_with((*pool.connect_options()).clone());
-    let mut l = PgListener::connect_with(&own).await?;
-    // [`listen_loop`] replaces a lost connection itself. sqlx would do it inside the wait, where the
-    // time limit can cut it off and nobody learns that notifications were lost.
-    l.eager_reconnect(false);
-    l.listen(CHANNEL).await?;
-    Ok(l)
-}
-
-async fn listen_loop(
-    pool: &sqlx::PgPool,
-    hub: &Hub,
-    mut current: Option<PgListener>,
-    check_after: Duration,
-    check_timeout: Duration,
-) {
-    let mut delay = Duration::from_secs(1);
-    loop {
-        let mut listener = match current.take() {
-            Some(l) => l,
-            None => match connect(pool).await {
-                Ok(l) => {
-                    tracing::info!("inbox listener reconnected");
-                    // Notifications sent while we were away are lost.
-                    hub.send(Signal::All);
-                    l
-                }
-                Err(e) => {
-                    tracing::warn!(error = %kit_db::Redacted(&e), "inbox listener reconnect failed");
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(Duration::from_secs(30));
-                    continue;
-                }
-            },
-        };
-        delay = Duration::from_secs(1);
-        loop {
-            // Giving up the wait loses nothing: sqlx keeps what it has read of a message.
-            let Ok(received) = tokio::time::timeout(check_after, listener.try_recv()).await else {
-                let ping = sqlx::query("SELECT 1").execute(&mut listener);
-                match tokio::time::timeout(check_timeout, ping).await {
-                    Ok(Ok(_)) => continue,
-                    _ => {
-                        tracing::warn!("inbox listener got no answer; reconnecting");
-                        break;
-                    }
-                }
-            };
-            match received {
-                Ok(Some(n)) => hub.send(Signal::parse(n.payload())),
-                Ok(None) => {
-                    tracing::warn!("inbox listener lost its connection");
-                    break;
-                }
-                Err(e) => {
-                    tracing::warn!(error = %kit_db::Redacted(&e), "inbox listener lost its connection");
-                    break;
-                }
-            }
-        }
-        tokio::time::sleep(delay).await;
     }
 }
 
@@ -680,122 +606,6 @@ mod tests {
             assert!(text.contains(&format!("\"count\":{count},")), "{text}");
             assert_eq!(inbox.hub.open_for(Uuid::from_u128(1)), 0, "slot released");
         }
-        t.cleanup().await;
-    }
-
-    #[derive(Clone, Copy, PartialEq)]
-    enum Net {
-        Up,
-        /// The connections of this moment stay open and dead, for good.
-        Silent,
-        /// Open connections are cut, new ones wait.
-        Held,
-    }
-
-    /// Forwards to Postgres.
-    async fn proxy(host: String, port: u16) -> (u16, watch::Sender<Net>) {
-        let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let own = front.local_addr().unwrap().port();
-        let (net, seen) = watch::channel(Net::Up);
-        tokio::spawn(async move {
-            loop {
-                let (mut client, _) = front.accept().await.unwrap();
-                let (host, mut seen) = (host.clone(), seen.clone());
-                tokio::spawn(async move {
-                    seen.wait_for(|n| *n != Net::Held).await.unwrap();
-                    let mut server = tokio::net::TcpStream::connect((host.as_str(), port))
-                        .await
-                        .unwrap();
-                    let changed = async { *seen.wait_for(|n| *n != Net::Up).await.unwrap() };
-                    tokio::select! {
-                        _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
-                        now = changed => if now == Net::Silent {
-                            std::future::pending::<()>().await;
-                        }
-                    }
-                });
-            }
-        });
-        (own, net)
-    }
-
-    #[tokio::test]
-    async fn a_connection_that_died_silently_is_replaced() {
-        let t = kit_db::testing::TestDb::new(&[]).await;
-        let direct = (*t.db().pool().connect_options()).clone();
-        let (port, net) = proxy(direct.get_host().to_owned(), direct.get_port()).await;
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(direct.host("127.0.0.1").port(port))
-            .await
-            .unwrap();
-        let hub = Arc::new(Hub::new(4));
-        let mut all = hub.all.subscribe();
-        let task = {
-            let (pool, hub) = (pool.clone(), Arc::clone(&hub));
-            let first = connect(&pool).await.unwrap();
-            let (after, answer) = (Duration::from_millis(200), Duration::from_millis(300));
-            tokio::spawn(async move { listen_loop(&pool, &hub, Some(first), after, answer).await })
-        };
-        let wait = Duration::from_secs(10);
-        // Quiet but alive: several checks pass and nobody is woken.
-        tokio::time::sleep(Duration::from_millis(900)).await;
-        assert!(!all.has_changed().unwrap());
-        let mut conn = t.db().pool().acquire().await.unwrap();
-        notify(&mut conn, Signal::All).await.unwrap();
-        tokio::time::timeout(wait, all.changed())
-            .await
-            .unwrap()
-            .unwrap();
-
-        net.send(Net::Silent).unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        net.send(Net::Up).unwrap();
-        // The reconnect counts as "everything may have changed", and the new connection listens.
-        tokio::time::timeout(wait, all.changed())
-            .await
-            .unwrap()
-            .unwrap();
-        notify(&mut conn, Signal::All).await.unwrap();
-        tokio::time::timeout(wait, all.changed())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(pool.size(), 1, "the listener takes nothing from the pool");
-        assert_eq!(pool.num_idle(), 1);
-        task.abort();
-        drop(conn);
-        t.cleanup().await;
-    }
-
-    /// The reconnect may take longer than the wait for a notification; it must still be announced.
-    #[tokio::test]
-    async fn a_slow_reconnect_is_announced() {
-        let t = kit_db::testing::TestDb::new(&[]).await;
-        let direct = (*t.db().pool().connect_options()).clone();
-        let (port, net) = proxy(direct.get_host().to_owned(), direct.get_port()).await;
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy_with(direct.host("127.0.0.1").port(port));
-        let hub = Arc::new(Hub::new(4));
-        let mut all = hub.all.subscribe();
-        let first = connect(&pool).await.unwrap();
-        let task = {
-            let (pool, hub) = (pool.clone(), Arc::clone(&hub));
-            let (after, answer) = (Duration::from_millis(300), Duration::from_secs(5));
-            tokio::spawn(async move { listen_loop(&pool, &hub, Some(first), after, answer).await })
-        };
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        net.send(Net::Held).unwrap();
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        assert!(!all.has_changed().unwrap(), "there is no connection yet");
-        net.send(Net::Up).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), all.changed())
-            .await
-            .unwrap()
-            .unwrap();
-        task.abort();
-        let _ = task.await;
-        pool.close().await;
         t.cleanup().await;
     }
 }
