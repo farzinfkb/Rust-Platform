@@ -44,15 +44,14 @@ impl Events {
         if wanting.is_empty() {
             return Ok(None);
         }
-        let id = self
-            .write(conn, scope, (kind, subject, data), &wanting)
-            .await?;
-        Ok(Some(id))
+        let event = (kind, subject, checked(data)?);
+        Ok(Some(self.write(conn, scope, event, &wanting).await?))
     }
 
     /// As [`record`](Self::record), and also `None` when the last event about this side of the subject said the same.
     ///
-    /// Calls for one side of a subject wait for each other's transactions. An event that nobody wants is not remembered,
+    /// Calls for one side of a subject wait for each other's transactions, so a transaction with several takes them in an
+    /// order that is always the same. An event that nobody wants is not remembered,
     /// but what it changed is: the first one that somebody wants after it is recorded.
     ///
     /// # Errors
@@ -67,6 +66,13 @@ impl Events {
         change: Change<'_>,
         data: Value,
     ) -> Result<Option<Uuid>, EventsError> {
+        // Also when nobody wants it: an event that is not committed yet could say what is no longer so.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(concat_ws(':', 'events.side', $1, $2, $3), 0))")
+            .bind(scope.as_uuid())
+            .bind(subject)
+            .bind(change.aspect)
+            .execute(&mut *conn)
+            .await?;
         let wanting = self.wanting(conn, scope, kind).await?;
         if wanting.is_empty() {
             // The last event no longer says how it is.
@@ -82,6 +88,7 @@ impl Events {
             .await?;
             return Ok(None);
         }
+        let data = checked(data)?;
         let new = sqlx::query(
             "INSERT INTO events.fingerprints AS f (scope_id, subject_id, aspect, fingerprint)
              VALUES ($1, $2, $3, sha256($4))
@@ -217,10 +224,7 @@ impl Events {
         (kind, subject, data): (&str, Option<Uuid>, Value),
         wanting: &[&Arc<dyn EventConsumer>],
     ) -> Result<Uuid, EventsError> {
-        let (id, public, data) = (new_id(), self.is_public(kind)?, without_nul(data));
-        if data.to_string().len() > MAX_DATA_BYTES {
-            return Err(EventsError::TooLarge);
-        }
+        let (id, public) = (new_id(), self.is_public(kind)?);
         let at = sqlx::query_scalar(
             "INSERT INTO events.events (id, scope_id, kind, public, subject_id, data)
              VALUES ($1, $2, $3, $4, $5, $6) RETURNING created_at",
@@ -249,4 +253,13 @@ impl Events {
             .map(|one| one.public)
             .ok_or_else(|| EventsError::UnknownKind(kind.to_owned()))
     }
+}
+
+/// The data as the database can keep it, if it is not too large.
+fn checked(data: Value) -> Result<Value, EventsError> {
+    let data = without_nul(data);
+    if data.to_string().len() > MAX_DATA_BYTES {
+        return Err(EventsError::TooLarge);
+    }
+    Ok(data)
 }

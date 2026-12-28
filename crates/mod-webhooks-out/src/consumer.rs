@@ -1,6 +1,7 @@
 //! From an event to a delivery for each endpoint that hears of it.
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use kit_db::{Uuid, new_id};
 use kit_jobs::{Job, enqueue, enqueue_many};
 use kit_tenant::ScopeId;
@@ -89,24 +90,25 @@ async fn store(
 /// Makes a delivery for each endpoint and enqueues their jobs, once for an event.
 pub(crate) async fn fan_out(pool: &PgPool, message: Uuid) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let found: Option<(Uuid, String)> = sqlx::query_as(
+    let found: Option<(Uuid, String, DateTime<Utc>)> = sqlx::query_as(
         "UPDATE webhooks_out.messages SET fanned_out_at = now() WHERE id = $1 AND fanned_out_at IS NULL
-         RETURNING scope_id, kind",
+         RETURNING scope_id, kind, created_at",
     )
     .bind(message)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((scope, kind)) = found else {
+    let Some((scope, kind, at)) = found else {
         return Ok(());
     };
     let endpoints: Vec<(Uuid, i32, bool, bool)> = sqlx::query_as(
-        "SELECT id, generation, failures > 0, COALESCE(paused_until > now(), false) FROM webhooks_out.endpoints
-          WHERE scope_id = $1 AND off_reason IS NULL AND $2 = ANY (kinds)
+        "SELECT id, generation, failures > 0 OR slow, COALESCE(paused_until > now(), false) FROM webhooks_out.endpoints
+          WHERE scope_id = $1 AND off_reason IS NULL AND $2 = ANY (kinds) AND on_since <= $4
           ORDER BY id LIMIT $3 FOR KEY SHARE",
     )
     .bind(scope)
     .bind(kind)
     .bind(MAX_ENDPOINTS)
+    .bind(at)
     .fetch_all(&mut *tx)
     .await?;
     let ids: Vec<Uuid> = endpoints.iter().map(|_| new_id()).collect();
@@ -127,7 +129,7 @@ pub(crate) async fn fan_out(pool: &PgPool, message: Uuid) -> Result<(), sqlx::Er
     let jobs: Vec<Job> = endpoints
         .into_iter()
         .filter(|&(.., paused)| !paused)
-        .map(|(endpoint, _, failing, _)| deliver_job(endpoint, failing))
+        .map(|(endpoint, _, behind, _)| deliver_job(endpoint, behind))
         .collect();
     enqueue_many(&mut *tx, &jobs).await?;
     tx.commit().await

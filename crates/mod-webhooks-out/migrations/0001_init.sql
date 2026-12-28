@@ -16,11 +16,15 @@ CREATE TABLE endpoints (
     off_reason      text        CHECK (off_reason IN ('person', 'failing', 'gone')),
     -- Since when no delivery worked.
     failing_since   timestamptz,
-    -- Failed attempts since then, and until when nothing is sent because of them.
+    -- Failed attempts since then that tell about the whole receiver, and until when nothing is sent because of them.
     failures        integer     NOT NULL DEFAULT 0,
     paused_until    timestamptz,
+    -- Whether the last answer took long.
+    slow            boolean     NOT NULL DEFAULT false,
     -- Moves on when the endpoint is switched off: what waits from before is not sent any more.
     generation      integer     NOT NULL DEFAULT 0,
+    -- Since when it is on: it hears nothing of what was before.
+    on_since        timestamptz NOT NULL DEFAULT clock_timestamp(),
     created_by      uuid,
     created_at      timestamptz NOT NULL DEFAULT now(),
     updated_at      timestamptz NOT NULL DEFAULT now(),
@@ -38,7 +42,8 @@ CREATE TABLE messages (
     subject_id uuid,
     -- The very bytes that are signed and sent, so that every attempt sends the same.
     body       text        NOT NULL,
-    created_at timestamptz NOT NULL DEFAULT now(),
+    -- Not that of the transaction, which can be older than an endpoint that it found.
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     -- When its deliveries were made.
     fanned_out_at timestamptz
 );

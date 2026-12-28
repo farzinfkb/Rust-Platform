@@ -47,6 +47,8 @@ pub use config::{
     RuleConfig,
 };
 pub use egress::{Egress, EgressError, EgressRequest, ErrorKind, RouteHealth};
-pub use guard::{Guard, GuardError, GuardErrorKind, GuardPolicy, GuardRequest, GuardResponse};
+pub use guard::{
+    Guard, GuardError, GuardErrorKind, GuardPolicy, GuardRequest, GuardResponse, SAMPLE_LIMIT,
+};
 pub use reqwest::{self, Method, Response, StatusCode, Url, header};
 pub use secret::Secret;

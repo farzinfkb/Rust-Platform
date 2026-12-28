@@ -52,6 +52,7 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 - Consumers get an event in the same transaction. `ports::events` has the contract, `EventConsumer`.
 - A feed of public events after a cursor, for programs. It skips none, however long a transaction took.
 - `record_change` leaves out what says the same as the last event about its subject.
+- The data of an event has at most 256 KiB.
 - It has methods and no routes. Its `core` module builds for wasm32.
 
 **New crate `mod-webhooks-out`:**
@@ -59,16 +60,20 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 - Endpoints that a workspace sets up, with the kinds of events they want. It is an `EventConsumer`.
 - Requests signed as Standard Webhooks, or with a hex signature over the time and the body under header names of the
   application. After a change of the secret both sign for 24 hours.
-- Nine attempts over almost two days. An endpoint that fails several times in a row gets a pause of up to ten minutes, and
-  one that says it is gone, or failed for three days, is switched off.
-- A log of deliveries for 30 days, sending again on request, and a test request.
+- Nine attempts over almost two days. An endpoint that fails several times in a row gets a pause of up to ten minutes. One
+  that says it is gone is switched off, and so is one where nothing arrived for three days, once a message has used all its
+  attempts or a hundred failed.
+- A log of deliveries for 30 days, sending again on request, and a test request: 60 and 10 a minute for a workspace.
 - Addresses are checked and called through `kit-egress`, or another `Transport`.
 - Secrets are sealed by a `SecretVault`, such as a `kit_crypto::Key`, and `reseal` moves them to another key.
 - It has methods and no routes, and works for the deletion and export of accounts through `AccountDataPort`.
 - Its `core` module builds for wasm32.
 
 **New in `kit-egress`:** `GuardRequest::start_of_body`, for whoever needs the status and at most a sample of the body. One
-that is too long, slow or broken is cut there instead of an error.
+that is too long, slow or broken is cut there instead of an error, two seconds after the headers at the latest.
+
+**Changed in `kit-jobs`:** a job that `Job::coalesce` joins takes the better priority of the two. While it runs, its next run
+gets the best priority of those that joined.
 
 **New in `ports` and `mod-auth`:**
 

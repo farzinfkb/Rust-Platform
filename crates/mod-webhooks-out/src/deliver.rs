@@ -9,7 +9,9 @@ use sqlx::{PgConnection, PgPool};
 use tokio::time::timeout;
 
 use crate::consumer::{FAN_OUT_JOB, fan_out, fan_out_job};
-use crate::core::{MAX_ATTEMPTS, RETRIES, Scheme, Secrets, excerpt, pause, signed_headers};
+use crate::core::{
+    MAX_ATTEMPTS, RETRIES, Scheme, Secrets, excerpt, pause, signed_headers, turns_down,
+};
 use crate::{QUEUE, WebhooksOut};
 
 /// The kind of the job that sends what is due for one endpoint.
@@ -43,17 +45,20 @@ const SWEEP: i64 = 1_000;
 /// Deliveries that are given up or deleted with one statement.
 const BATCH: i64 = 1_000;
 
-/// Behind the jobs of endpoints that answer.
+/// An answer that takes this long keeps others waiting.
+const SLOW: Duration = Duration::from_secs(5);
+
+/// Behind the jobs of endpoints that answer soon.
 const LAST: i16 = 200;
 
 /// The job that sends what is due for an endpoint. At most one runs, and one that comes meanwhile runs after it.
 ///
-/// Those of endpoints that failed last time wait behind the others.
-pub(crate) fn deliver_job(endpoint: Uuid, failing: bool) -> Job {
+/// Those of endpoints that failed or were slow last time go `behind` the others.
+pub(crate) fn deliver_job(endpoint: Uuid, behind: bool) -> Job {
     let job = Job::new(DELIVER_JOB, endpoint.to_string().into())
         .queue(QUEUE)
         .coalesce(format!("{DELIVER_JOB}:{endpoint}"));
-    if failing { job.priority(LAST) } else { job }
+    if behind { job.priority(LAST) } else { job }
 }
 
 /// How an attempt went.
@@ -93,6 +98,15 @@ impl Attempt {
     fn gone(&self) -> bool {
         self.http_status == Some(410)
     }
+
+    fn slow(&self) -> bool {
+        self.duration >= SLOW
+    }
+
+    /// Whether it says something about this message only, and soon.
+    fn turned_down(&self) -> bool {
+        self.http_status.is_some_and(turns_down) && !self.slow()
+    }
 }
 
 /// Where to send, as it is now.
@@ -107,6 +121,7 @@ pub(crate) struct Target {
     generation: i32,
     off: bool,
     paused: bool,
+    behind: bool,
     now: i64,
 }
 
@@ -114,7 +129,8 @@ macro_rules! target {
     ($where:literal) => {
         concat!(
             "SELECT id, url, scheme, secret, CASE WHEN previous_until > now() THEN previous_secret END AS previous_secret,
-                    generation, off_reason IS NOT NULL AS off, COALESCE(paused_until > now(), false) AS paused, extract(epoch FROM clock_timestamp())::bigint AS now
+                    generation, off_reason IS NOT NULL AS off, COALESCE(paused_until > now(), false) AS paused,
+                    failures > 0 OR slow AS behind, extract(epoch FROM clock_timestamp())::bigint AS now
                FROM webhooks_out.endpoints WHERE ",
             $where
         )
@@ -174,7 +190,7 @@ impl WebhooksOut {
                                        WHERE d.status = 'pending'
                                          AND (d.endpoint_id, d.generation) > (w.endpoint_id, w.generation)
                                        ORDER BY d.endpoint_id, d.generation, d.next_at LIMIT 1) next)
-             SELECT w.endpoint_id, COALESCE(bool_or(e.failures > 0), false) FROM waiting w
+             SELECT w.endpoint_id, COALESCE(bool_or(e.failures > 0 OR e.slow), false) FROM waiting w
                LEFT JOIN webhooks_out.endpoints e ON e.id = w.endpoint_id
               WHERE w.next_at <= now() AND (e.paused_until IS NULL OR e.paused_until <= now())
               GROUP BY w.endpoint_id ORDER BY min(w.next_at) LIMIT $1",
@@ -191,7 +207,7 @@ impl WebhooksOut {
         .await?;
         let mut jobs: Vec<Job> = left.into_iter().map(fan_out_job).collect();
         let sending = due.into_iter();
-        jobs.extend(sending.map(|(endpoint, failing)| deliver_job(endpoint, failing)));
+        jobs.extend(sending.map(|(endpoint, behind)| deliver_job(endpoint, behind)));
         enqueue_many(pool, &jobs).await
     }
 
@@ -200,11 +216,6 @@ impl WebhooksOut {
         let (pool, start) = (&ctx.pool, Instant::now());
         let mut generation = None;
         loop {
-            if start.elapsed() > RUN_LIMIT || ctx.shutdown.is_cancelled() {
-                // Runs again after this one, behind others that wait.
-                enqueue(pool, deliver_job(endpoint, false)).await?;
-                return Ok(());
-            }
             let target: Option<Target> = sqlx::query_as(target!("id = $1"))
                 .bind(endpoint)
                 .fetch_optional(pool)
@@ -216,6 +227,11 @@ impl WebhooksOut {
                 give_up(pool, &target).await?;
             }
             if target.off || target.paused {
+                return Ok(());
+            }
+            if start.elapsed() > RUN_LIMIT || ctx.shutdown.is_cancelled() {
+                // Runs again after this one, behind others that wait.
+                enqueue(pool, deliver_job(endpoint, target.behind)).await?;
                 return Ok(());
             }
             let Some(claimed) = claim(pool, &target).await? else {
@@ -321,10 +337,10 @@ async fn finish(
     let mut tx = pool.begin().await?;
     // The endpoint first, as everybody who changes both.
     let status = if attempt.arrived() {
-        works(&mut tx, target).await?;
+        works(&mut tx, target, attempt.slow()).await?;
         "delivered"
     } else {
-        let gone = fails(&mut tx, target, last, attempt.gone()).await?;
+        let gone = fails(&mut tx, target, last, attempt).await?;
         if last || gone { "dead" } else { "pending" }
     };
     // Unless somebody asked for all attempts again meanwhile.
@@ -347,14 +363,15 @@ async fn finish(
 }
 
 /// Something arrived: the failures before it are forgotten. Mostly there are none and nothing is written.
-async fn works(conn: &mut PgConnection, target: &Target) -> Result<(), sqlx::Error> {
+async fn works(conn: &mut PgConnection, target: &Target, slow: bool) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE webhooks_out.endpoints SET failing_since = NULL, failures = 0, paused_until = NULL
-          WHERE id = $1 AND failing_since IS NOT NULL AND url = $2 AND generation = $3",
+        "UPDATE webhooks_out.endpoints SET failing_since = NULL, failures = 0, paused_until = NULL, slow = $4
+          WHERE id = $1 AND (failing_since IS NOT NULL OR slow <> $4) AND url = $2 AND generation = $3",
     )
     .bind(target.id)
     .bind(&target.url)
     .bind(target.generation)
+    .bind(slow)
     .execute(conn)
     .await?;
     Ok(())
@@ -362,13 +379,16 @@ async fn works(conn: &mut PgConnection, target: &Target) -> Result<(), sqlx::Err
 
 /// Counts a failure, and gives the endpoint a pause or switches it off. Returns whether the receiver is gone.
 ///
+/// One that turns down a single message works, so that brings no pause. But when nothing else arrives for days either, it
+/// is switched off as well.
+///
 /// What was sent to an address that has changed meanwhile, or before the endpoint was switched off, says nothing about how
 /// it is now.
 async fn fails(
     conn: &mut PgConnection,
     target: &Target,
     last: bool,
-    gone: bool,
+    attempt: &Attempt,
 ) -> Result<bool, sqlx::Error> {
     let state: Option<(i32, bool)> = sqlx::query_as(
         "SELECT failures, COALESCE(failing_since <= now() - make_interval(days => $4), false)
@@ -383,7 +403,8 @@ async fn fails(
     let Some((before, long)) = state else {
         return Ok(false);
     };
-    let failures = before.saturating_add(1);
+    let (gone, counts) = (attempt.gone(), !attempt.turned_down());
+    let failures = before.saturating_add(counts.into());
     let off = if gone {
         Some("gone")
     } else if long && (last || failures >= MANY) {
@@ -391,7 +412,7 @@ async fn fails(
     } else {
         None
     };
-    let pause = pause(failures.unsigned_abs()).map(|pause| pause.as_secs_f64());
+    let pause = pause(failures.unsigned_abs()).filter(|_| counts);
     sqlx::query(
         "UPDATE webhooks_out.endpoints
             SET failures = $2, failing_since = COALESCE(failing_since, now()),
@@ -401,21 +422,22 @@ async fn fails(
     )
     .bind(target.id)
     .bind(failures)
-    .bind(pause)
+    .bind(pause.map(|pause| pause.as_secs_f64()))
     .bind(off)
     .execute(conn)
     .await?;
     Ok(gone)
 }
 
-/// Ends all that waits from before the endpoint was last switched off.
+/// Ends all that waits from before the endpoint was last switched off. What somebody else has locked is left for the next
+/// sweep: whoever deletes events holds theirs and waits for ours.
 async fn give_up(pool: &PgPool, target: &Target) -> Result<(), sqlx::Error> {
     loop {
         let done = sqlx::query(
             "UPDATE webhooks_out.deliveries SET status = 'dead', error = 'endpoint_off', finished_at = now()
               WHERE id = ANY (ARRAY(SELECT id FROM webhooks_out.deliveries
                                      WHERE endpoint_id = $1 AND generation < $2 AND status = 'pending'
-                                     ORDER BY generation, next_at, id LIMIT $3))
+                                     ORDER BY generation, next_at, id LIMIT $3 FOR UPDATE SKIP LOCKED))
                 AND generation < $2 AND status = 'pending'",
         )
         .bind(target.id)
@@ -429,12 +451,13 @@ async fn give_up(pool: &PgPool, target: &Target) -> Result<(), sqlx::Error> {
     }
 }
 
-/// Deletes the deliveries of an endpoint that is deleted.
+/// Deletes the deliveries of an endpoint that is deleted. What somebody else has locked goes with its event at the latest.
 async fn delete_log(pool: &PgPool, endpoint: Uuid) -> Result<(), sqlx::Error> {
     loop {
         let done = sqlx::query(
             "DELETE FROM webhooks_out.deliveries WHERE id = ANY (ARRAY(
-                 SELECT id FROM webhooks_out.deliveries WHERE endpoint_id = $1 ORDER BY id LIMIT $2))",
+                 SELECT id FROM webhooks_out.deliveries WHERE endpoint_id = $1
+                  ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED))",
         )
         .bind(endpoint)
         .bind(BATCH)

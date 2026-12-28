@@ -29,6 +29,9 @@ use crate::{
 /// Longest URL that is asked for, in bytes. Signed media addresses are long, so it is above the usual 2048.
 const MAX_URL: usize = 8192;
 
+/// How long [`GuardRequest::start_of_body`] waits for the body once the headers are there.
+pub const SAMPLE_LIMIT: Duration = Duration::from_secs(2);
+
 /// Longest name that DNS knows.
 const MAX_HOST: usize = 253;
 
@@ -511,7 +514,8 @@ impl GuardRequest {
     }
 
     /// For whoever needs the status, and of the body at most a sample: one that is longer than allowed is cut there, and
-    /// one that breaks off or takes too long is what had come by then. Neither is an error any more.
+    /// one that breaks off is what had come by then. Neither is an error any more. The body has [`SAMPLE_LIMIT`] after the
+    /// headers, or what is left of the time for all if that is less, so that one that never ends costs little.
     #[must_use]
     pub fn start_of_body(mut self) -> Self {
         self.start_only = true;
@@ -547,7 +551,7 @@ impl GuardRequest {
             .unwrap_or_else(|_| Err(GuardError::new(GuardErrorKind::Timeout, at)))?;
         let left = limit.saturating_sub(started.elapsed());
         if self.start_only {
-            return Ok(self.read_start(url, answer, left).await);
+            return Ok(self.read_start(url, answer, left.min(SAMPLE_LIMIT)).await);
         }
         let late = GuardError::new(GuardErrorKind::Timeout, host(&url));
         timeout(left, self.read(url, answer))
@@ -989,6 +993,13 @@ mod tests {
             let sent = g.request(Method::GET, &at(path)).start_of_body().send();
             assert_eq!(sent.await.unwrap_err().kind, want, "{path}");
         }
+        // With much time left, a body that never ends does not take it.
+        let patient = local(GuardPolicy::any_public().timeout(Duration::from_mins(1)));
+        let started = Instant::now();
+        let sent = patient.request(Method::GET, &at("/stalled"));
+        let answer = sent.start_of_body().send().await.unwrap();
+        assert_eq!(answer.body, "123");
+        assert!(started.elapsed() < Duration::from_secs(20));
         // Nobody asked to switch protocols: an answer like any other, without a body.
         let early = get(&g, &at("/early")).await.unwrap();
         assert_eq!((early.status.as_u16(), early.body.len()), (101, 0));

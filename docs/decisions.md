@@ -625,17 +625,24 @@ a temp dir with `[patch]` to this checkout) before a tag. No CI for now.
 - `mod-webhooks-out` finds the endpoints in a job, not in the transaction of the change: the jobs of the endpoints have
   keys, for which the changes of a workspace would wait for each other.
 - One job at a time sends to an endpoint, so a receiver that hangs takes one place of the worker. After three failures in a
-  row the endpoint gets a pause that grows to ten minutes, and then one request decides. Jobs of endpoints that failed
-  wait behind the others, and the job that finds the endpoints of an event goes before all.
-- The attempt counts before the request leaves: a process that dies makes it again later, so an event can come twice but
-  is never lost.
+  row the endpoint gets a pause that grows to ten minutes, and then one request decides. Jobs of endpoints that failed or
+  took five seconds to answer wait behind the others, and the job that finds the endpoints of an event goes before all.
+- An answer from 400 to 499 is about one message, except 408, 410 and 429: it is tried again as any other failure but
+  brings no pause, for a receiver that does not want some messages has to get the rest.
+- A job that others join takes the best priority of them (`Job::coalesce`). Otherwise an endpoint that works again would
+  stay behind.
+- The attempt counts before the request leaves: a process that dies makes it again later, so an event can come twice. It is
+  lost only when all attempts fail, when the endpoint is switched off, or after the 30 days of the log.
 - An endpoint is switched off after three days without a success, once one delivery has used all its attempts or after
   a hundred failures: where much waits, no delivery comes to its last attempt.
-- The status decides whether an event arrived. A receiver that answers 200 has it, whatever its body does afterwards.
+- The status decides whether an event arrived. A receiver that answers 200 has it, whatever its body does afterwards. Two
+  seconds are enough for the start of the body.
 - Order is not promised. A failed delivery does not hold up the ones after it.
 - What waits for an endpoint that is switched off is given up, also when it is on again before a job ran: each delivery
-  has the number of the period it belongs to. Switching it on starts with new events; old ones can be sent again from
-  the log.
+  has the number of the period it belongs to. Switching it on starts with new events, also when the job of an older one
+  runs only then; what is in the log can be sent again.
+- Deliveries are deleted with their event by whoever forgets a person. The jobs that give up or delete many skip what such
+  a deletion holds, instead of waiting in the other direction.
 - The deliveries have no foreign key to the endpoint. A job deletes them after it, in parts.
 - Tests and repeats are limited by workspace, for an endpoint is quickly deleted and made anew.
 - The body is stored as it is signed. Every attempt sends the same bytes with the same id.

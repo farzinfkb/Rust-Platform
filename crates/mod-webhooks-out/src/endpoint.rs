@@ -273,7 +273,8 @@ impl WebhooksOut {
         .ok_or(WebhookError::EndpointNotFound)
     }
 
-    /// Changes an endpoint. What waits for one that is switched off is not sent any more, also not later. With another
+    /// Changes an endpoint. What waits for one that is switched off is not sent any more, also not later, and what happens
+    /// before it is on again is not told. With another
     /// address its failures are forgotten.
     ///
     /// # Errors
@@ -302,6 +303,7 @@ impl WebhooksOut {
                     off_reason = CASE WHEN $7 THEN NULL WHEN NOT $7 THEN COALESCE(off_reason, 'person')
                                       ELSE off_reason END,
                     generation = generation + CASE WHEN NOT $7 AND off_reason IS NULL THEN 1 ELSE 0 END,
+                    on_since = CASE WHEN $7 AND off_reason IS NOT NULL THEN clock_timestamp() ELSE on_since END,
                     failing_since = CASE WHEN $7 AND off_reason IS NOT NULL OR $3 <> url THEN NULL ELSE failing_since END,
                     failures = CASE WHEN $7 AND off_reason IS NOT NULL OR $3 <> url THEN 0 ELSE failures END,
                     paused_until = CASE WHEN $7 AND off_reason IS NOT NULL OR $3 <> url THEN NULL ELSE paused_until END,

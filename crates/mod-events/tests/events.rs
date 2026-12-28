@@ -213,6 +213,60 @@ async fn an_event_that_says_the_same_is_left_out() {
     w.test.cleanup().await;
 }
 
+/// A change that nobody wants to hear of waits for an event that is not committed yet and says something else.
+#[tokio::test]
+async fn a_change_meets_an_event_that_is_not_committed() {
+    let w = World::new(&[PAID]).await;
+    let subject = new_id();
+    let say = async |conn: &mut PgConnection, now: &str| {
+        let change = Change {
+            aspect: "status",
+            now: now.as_bytes(),
+        };
+        w.events
+            .record_change(conn, w.scope, PAID, subject, change, json!({"n": 1}))
+            .await
+            .unwrap()
+            .is_some()
+    };
+    let mut first = w.pool().begin().await.unwrap();
+    assert!(say(&mut first, "sent").await);
+    w.listener.wants.lock().unwrap().clear();
+    let mut second = w.pool().acquire().await.unwrap();
+    let commit = async {
+        w.test.wait_for_locks(1).await;
+        first.commit().await.unwrap();
+    };
+    let (told, ()) = tokio::join!(say(&mut second, "failed"), commit);
+    assert!(!told);
+    w.listener.wants.lock().unwrap().push(PAID);
+    assert!(say(&mut second, "sent").await, "it had failed meanwhile");
+    drop(second);
+    w.test.cleanup().await;
+}
+
+/// What cannot be recorded is not taken for the last event either, whatever the caller does with its transaction.
+#[tokio::test]
+async fn an_event_that_is_too_large_leaves_nothing() {
+    let w = World::new(&[PAID]).await;
+    let mut conn = w.pool().acquire().await.unwrap();
+    let subject = new_id();
+    let change = Change {
+        aspect: "status",
+        now: b"sent",
+    };
+    let mut say = async |data| {
+        w.events
+            .record_change(&mut conn, w.scope, PAID, subject, change, data)
+            .await
+    };
+    let refused = say(json!("a".repeat(300_000))).await;
+    assert!(matches!(refused, Err(EventsError::TooLarge)));
+    assert!(say(json!({"n": 1})).await.unwrap().is_some());
+    drop(conn);
+    w.test.cleanup().await;
+}
+
 #[tokio::test]
 async fn the_feed_skips_no_late_commit() {
     let w = World::new(&[PAID, FLAGGED]).await;

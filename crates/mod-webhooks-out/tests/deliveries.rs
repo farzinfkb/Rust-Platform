@@ -7,9 +7,13 @@ use std::time::Duration;
 
 use common::{FLAGGED, LONG, PAID, SENT, World, refusal};
 use kit_db::{new_id, sqlx};
+use kit_jobs::Worker;
 use mod_webhooks_out::core::{MAX_ATTEMPTS, RETRIES, Scheme};
-use mod_webhooks_out::{DELIVER_JOB, DeliveryStatus, EndpointPatch, OffReason, TEST_KIND};
+use mod_webhooks_out::{
+    DELIVER_JOB, Delivery, DeliveryStatus, EndpointPatch, OffReason, QUEUE, TEST_KIND,
+};
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 const URL: &str = "https://shop.example/hook";
 
@@ -266,6 +270,89 @@ async fn patience_ends() {
     );
 }
 
+/// A receiver that works but does not want some of the messages gets the others at once.
+#[tokio::test]
+async fn one_that_is_turned_down_holds_up_no_other() {
+    let w = World::new().await;
+    let endpoint = w.make(URL).await;
+    w.answer(422, 4);
+    for _ in 0..6 {
+        w.paid().await;
+    }
+    w.work().await;
+    assert_eq!(w.sent().len(), 6);
+    assert!(w.endpoint(endpoint).await.paused_until.is_none());
+    let log = w.log(endpoint).await;
+    let arrived = |one: &&Delivery| one.status == DeliveryStatus::Delivered;
+    assert_eq!(log.iter().filter(arrived).count(), 2);
+    // Nothing else arrives for days: then it is no longer about the message.
+    w.exec(
+        "UPDATE webhooks_out.endpoints SET failing_since = now() - interval '3 days';
+         UPDATE webhooks_out.deliveries SET attempts = 8 WHERE status = 'pending'",
+    )
+    .await;
+    w.answer(422, 1);
+    w.later().await;
+    let off = w.endpoint(endpoint).await.off_reason;
+    assert_eq!(off, Some(OffReason::Failing));
+}
+
+/// One that takes long to answer waits behind others until it is quick again.
+#[tokio::test]
+async fn a_slow_one_goes_behind() {
+    let w = World::new().await;
+    w.make(URL).await;
+    w.exec("UPDATE webhooks_out.endpoints SET slow = true")
+        .await;
+    w.answer(500, 1);
+    w.paid().await;
+    w.work().await;
+    let due = "UPDATE webhooks_out.deliveries SET next_at = now()";
+    w.exec(due).await;
+    w.exec("UPDATE webhooks_out.endpoints SET failures = 0")
+        .await;
+    assert_eq!(w.app.sweep_due(w.pool()).await.unwrap(), 1);
+    let behind = "kit_jobs.jobs WHERE status = 'queued' AND priority = 200";
+    assert_eq!(w.count(behind).await, 1);
+    w.work().await;
+    assert_eq!(w.count("webhooks_out.endpoints WHERE slow").await, 0);
+}
+
+/// The process ends in the middle: another one goes on with what waits.
+#[tokio::test]
+async fn a_run_that_is_stopped_goes_on() {
+    let w = World::new().await;
+    let endpoint = w.make(URL).await;
+    for _ in 0..3 {
+        w.paid().await;
+    }
+    let held = w.net.gate.lock().await;
+    let stop = CancellationToken::new();
+    let worker = Worker::new(w.pool().clone())
+        .queues([QUEUE])
+        .poll_interval(Duration::from_millis(5));
+    let running = tokio::spawn(w.app.register(worker).run(stop.clone()));
+    let fanned_out = "webhooks_out.messages WHERE fanned_out_at IS NOT NULL";
+    tokio::time::timeout(LONG, async {
+        while w.count(fanned_out).await < 3 || w.net.sent.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.cancel();
+    drop(held);
+    running.await.unwrap();
+    assert_eq!(w.sent().len(), 1);
+    w.work().await;
+    assert_eq!(w.sent().len(), 2);
+    let log = w.log(endpoint).await;
+    assert!(
+        log.iter()
+            .all(|one| one.status == DeliveryStatus::Delivered)
+    );
+}
+
 /// So much waits that no delivery comes to its last attempt: the failures alone say enough.
 #[tokio::test]
 async fn a_busy_one_that_fails_is_switched_off() {
@@ -356,6 +443,70 @@ async fn a_quick_switch_gives_up_too() {
     assert_eq!(w.sent().len(), 1);
 }
 
+/// Switched off and on before the job of an event looked for its endpoints: it is from before, too.
+#[tokio::test]
+async fn an_event_from_before_is_not_told() {
+    let w = World::new().await;
+    let endpoint = w.make(URL).await;
+    w.paid().await;
+    w.switch(endpoint, false).await;
+    w.switch(endpoint, true).await;
+    w.make("https://two.example").await;
+    w.work().await;
+    assert_eq!(w.sent().len(), 0);
+    w.paid().await;
+    w.work().await;
+    assert_eq!(w.sent().len(), 2);
+}
+
+/// Somebody deletes events while the endpoint gives up what waits: neither waits for the other.
+#[tokio::test]
+async fn a_deletion_meets_a_switch() {
+    let w = World::new().await;
+    let endpoint = w.make(URL).await;
+    let subject = new_id();
+    w.answer(422, 2);
+    w.happens(PAID, Some(subject)).await;
+    w.paid().await;
+    w.work().await;
+    let mut deletion = w.pool().begin().await.unwrap();
+    let gone = w.app.forget(&mut deletion, w.scope, subject).await;
+    assert_eq!(gone.unwrap(), 1);
+    w.switch(endpoint, false).await;
+    w.work().await;
+    let waiting = "webhooks_out.deliveries WHERE status = 'pending'";
+    assert_eq!(w.count(waiting).await, 1);
+    // It fails after all, and the next sweep finds what was left.
+    deletion.rollback().await.unwrap();
+    w.later().await;
+    assert_eq!(w.count(waiting).await, 0);
+    assert_eq!(w.sent().len(), 2);
+}
+
+/// More than one statement takes.
+#[tokio::test]
+async fn much_is_given_up_and_deleted() {
+    let w = World::new().await;
+    let endpoint = w.make(URL).await;
+    w.exec(&format!(
+        "INSERT INTO webhooks_out.messages (id, scope_id, kind, body, fanned_out_at)
+         SELECT gen_random_uuid(), '{scope}', 'order.paid', '{{}}', now() FROM generate_series(1, 2500);
+         INSERT INTO webhooks_out.deliveries (id, endpoint_id, message_id)
+         SELECT gen_random_uuid(), '{endpoint}', id FROM webhooks_out.messages",
+        scope = w.scope.as_uuid()
+    ))
+    .await;
+    w.switch(endpoint, false).await;
+    w.work().await;
+    let given_up = "webhooks_out.deliveries WHERE error = 'endpoint_off'";
+    assert_eq!(w.count(given_up).await, 2500);
+    let mut conn = w.conn().await;
+    w.app.delete(&mut conn, w.scope, endpoint).await.unwrap();
+    w.work().await;
+    assert_eq!(w.count("webhooks_out.deliveries").await, 0);
+    assert_eq!(w.sent().len(), 0);
+}
+
 /// What the old address answers says nothing about the new one.
 #[tokio::test]
 async fn an_answer_counts_for_its_address() {
@@ -404,8 +555,11 @@ async fn an_event_without_its_job_is_found() {
     w.paid().await;
     w.exec("DELETE FROM kit_jobs.jobs").await;
     assert_eq!(w.app.sweep_due(w.pool()).await.unwrap(), 0, "it may come");
-    w.exec("UPDATE webhooks_out.messages SET created_at = now() - interval '5 minutes'")
-        .await;
+    w.exec(
+        "UPDATE webhooks_out.messages SET created_at = now() - interval '5 minutes';
+         UPDATE webhooks_out.endpoints SET on_since = now() - interval '1 hour'",
+    )
+    .await;
     assert_eq!(w.app.sweep_due(w.pool()).await.unwrap(), 1);
     w.work().await;
     assert_eq!(w.sent().len(), 1);
@@ -490,12 +644,16 @@ async fn a_delivery_is_made_again() {
         refusal(w.retry(new_id()).await),
         "webhook_delivery_not_found"
     );
-    w.exec("UPDATE webhooks_out.deliveries SET status = 'pending', attempts = 0")
-        .await;
-    assert_eq!(
-        refusal(w.retry(failed).await),
-        "webhook_delivery_not_retryable"
-    );
+    w.exec(
+        "UPDATE webhooks_out.deliveries SET status = 'pending', attempts = 0;
+         UPDATE webhooks_out.endpoints SET paused_until = now() + interval '1 minute'",
+    )
+    .await;
+    let mut conn = w.conn().await;
+    let refused = w.app.retry(&mut conn, w.scope, failed).await;
+    assert_eq!(refusal(refused), "webhook_delivery_not_retryable");
+    let paused = w.endpoint(endpoint).await.paused_until;
+    assert!(paused.is_some(), "a refusal changes nothing");
     w.exec(
         "UPDATE webhooks_out.deliveries SET status = 'dead';
          UPDATE webhooks_out.rate_limits SET count = 60",
@@ -556,6 +714,10 @@ async fn old_ones_and_those_of_a_person_go() {
     assert_eq!(w.app.prune(w.pool(), 1).await.unwrap(), 1);
     assert_eq!(w.app.prune(w.pool(), 10).await.unwrap(), 1);
     assert!(w.log(endpoint).await.is_empty());
+    // One of them still waited.
+    w.sent();
+    w.later().await;
+    assert_eq!(w.sent().len(), 0);
 }
 
 /// Events of one workspace at the same time do not wait for each other.

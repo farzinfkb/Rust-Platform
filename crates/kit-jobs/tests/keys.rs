@@ -446,6 +446,37 @@ async fn many_jobs_at_once_follow_their_keys() {
     db.drop_db().await;
 }
 
+/// Something urgent does not wait behind what was not, and what is no longer urgent lets others go first.
+#[tokio::test]
+async fn a_job_takes_the_priority_of_those_that_join() {
+    let db = TestDb::new().await;
+    let with = |priority| job().coalesce("a").priority(priority);
+    let now = async || -> i16 {
+        sqlx::query_scalar("SELECT priority FROM kit_jobs.jobs")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+    };
+    add(&db, with(200)).await.unwrap();
+    for (joins, expected) in [(300, 200), (100, 100), (200, 100)] {
+        assert!(add(&db, with(joins)).await.is_none());
+        assert_eq!(now().await, expected);
+    }
+    set(&db, "status = 'running', attempts = 1").await;
+    for (joins, expected) in [(200, 200), (300, 200), (150, 150)] {
+        assert!(add(&db, with(joins)).await.is_none());
+        assert_eq!(now().await, expected);
+    }
+    assert_eq!(
+        enqueue_many(&db.pool, &[with(180), with(120)])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(now().await, 120);
+    db.drop_db().await;
+}
+
 #[tokio::test]
 async fn only_a_job_that_waits_is_cancelled() {
     let db = TestDb::new().await;

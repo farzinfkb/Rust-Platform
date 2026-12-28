@@ -5,8 +5,10 @@
 //! - **Signed** requests, as Standard Webhooks or with a hex signature over the time and the body.
 //! - **Retries** over almost two days: nine attempts, further and further apart.
 //! - **Pauses** for an endpoint that fails several times in a row, up to ten minutes. Then one request is made, and when it
-//!   arrives the rest follows. So one that does not answer hardly takes time from others.
-//! - **Off by itself**: an endpoint that says it is gone, or that failed for three days, is not asked any more.
+//!   arrives the rest follows. So one that does not answer hardly takes time from others. A receiver that turns down single
+//!   messages, with 400 or 422 for example, gets no pause.
+//! - **Off by itself**: an endpoint that says it is gone is not asked any more, nor is one where nothing arrived for three
+//!   days and a message came to its last attempt or a hundred failed.
 //! - **A log** of deliveries for 30 days, with the start of each answer; failed ones can be sent again.
 //!
 //! [`core`] has the rules as plain functions.

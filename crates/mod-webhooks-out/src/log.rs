@@ -8,7 +8,7 @@ use kit_db::{Uuid, new_id, ratelimit};
 use kit_jobs::enqueue;
 use kit_tenant::ScopeId;
 use serde_json::json;
-use sqlx::{PgConnection, PgPool};
+use sqlx::{Acquire, PgConnection, PgPool};
 
 use crate::deliver::{Attempt, LAST_ATTEMPT, Target, deliver_job, target};
 use crate::{WebhookError, WebhooksOut, core};
@@ -184,6 +184,8 @@ impl WebhooksOut {
         delivery: Uuid,
     ) -> Result<(), WebhookError> {
         limit(conn, scope, "retry", REPEATS).await?;
+        // All or nothing: a refusal leaves the pause as it is.
+        let mut tx = conn.begin().await?;
         // The endpoint first, as everybody who changes both.
         let (endpoint, generation, off): (Uuid, i32, bool) = sqlx::query_as(
             "UPDATE webhooks_out.endpoints SET paused_until = NULL
@@ -192,7 +194,7 @@ impl WebhooksOut {
         )
         .bind(delivery)
         .bind(scope.as_uuid())
-        .fetch_optional(&mut *conn)
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or(WebhookError::DeliveryNotFound)?;
         if off {
@@ -207,12 +209,13 @@ impl WebhooksOut {
         .bind(delivery)
         .bind(generation)
         .bind(LAST_ATTEMPT)
-        .execute(&mut *conn)
+        .execute(&mut *tx)
         .await?;
         if again.rows_affected() == 0 {
             return Err(WebhookError::NotRetryable);
         }
-        enqueue(conn, deliver_job(endpoint, false)).await?;
+        enqueue(&mut *tx, deliver_job(endpoint, false)).await?;
+        tx.commit().await?;
         Ok(())
     }
 

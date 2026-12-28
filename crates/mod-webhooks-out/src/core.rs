@@ -31,8 +31,15 @@ pub const RETRIES: [Duration; 8] = [
 /// Attempts of one delivery.
 pub const MAX_ATTEMPTS: usize = RETRIES.len() + 1;
 
-/// Failures in a row, of any deliveries, after which an endpoint gets a pause.
+/// Failures in a row, of any deliveries, after which an endpoint gets a pause. Not those that [`turns_down`] is about.
 pub const PATIENCE: u32 = 3;
+
+/// Whether an answer turns down this one message rather than says that nothing arrives there: the receiver works, and
+/// others may well be welcome. It is tried again but brings no pause.
+#[must_use]
+pub fn turns_down(status: u16) -> bool {
+    (400..500).contains(&status) && !matches!(status, 408 | 410 | 429)
+}
 
 /// The pause after so many failures in a row: none before [`PATIENCE`], then from half a minute up to ten. Then one attempt
 /// is made and decides about the next pause.
@@ -214,6 +221,16 @@ mod tests {
         let expected = [None, None, Some(30), Some(60), Some(120), Some(480)];
         assert_eq!(seconds[..6], expected);
         assert_eq!(seconds[6..], [Some(600); 3]);
+    }
+
+    #[test]
+    fn answers_about_one_message() {
+        for status in [400, 401, 404, 413, 422] {
+            assert!(turns_down(status), "{status}");
+        }
+        for status in [200, 302, 408, 410, 429, 500, 503] {
+            assert!(!turns_down(status), "{status}");
+        }
     }
 
     #[test]

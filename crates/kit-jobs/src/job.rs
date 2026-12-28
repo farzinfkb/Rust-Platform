@@ -143,6 +143,8 @@ impl Job {
     /// * While one runs, it runs once more after that: at the earliest time and with the most attempts that the jobs
     ///   that joined ask for. If the running attempt fails and is retried, or is put off, that next attempt is the run.
     /// * Either way the change has at least as many attempts as this job asks for before the job dies.
+    /// * A job that waits gets the better [priority](Self::priority) of the two. One that runs again does so with the best
+    ///   of those that joined, whatever it had before.
     ///
     /// It is for changes that the handler sees once they are committed. The time of an enqueue that joins is no promise: a
     /// run before it counts too. For something that is to happen later, such as a publication, use a job of its own.
@@ -167,7 +169,8 @@ impl Job {
 }
 
 /// What an enqueue with a coalesced key does to the job that is there: a running one runs again, a waiting one
-/// forgets its state and gets the attempts it lacks. A waiting one with nothing to change is locked all the same.
+/// forgets its state and gets the attempts it lacks. Both take the priority. A waiting one with nothing to change is
+/// locked all the same.
 macro_rules! on_active_key_join {
     () => {
         "ON CONFLICT (active_key) WHERE active_key IS NOT NULL AND status IN ('queued', 'running', 'failed')
@@ -177,8 +180,10 @@ macro_rules! on_active_key_join {
              max_attempts = CASE WHEN jobs.status = 'running' THEN jobs.max_attempts
                                  ELSE GREATEST(jobs.max_attempts,
                                                LEAST(jobs.attempts::bigint + EXCLUDED.max_attempts, 2147483647)::int) END,
-             state = CASE WHEN jobs.status = 'running' THEN jobs.state END
-         WHERE jobs.status = 'running' OR jobs.state IS NOT NULL
+             state = CASE WHEN jobs.status = 'running' THEN jobs.state END,
+             priority = CASE WHEN jobs.status = 'running' AND jobs.rerun_at IS NULL THEN EXCLUDED.priority
+                             ELSE LEAST(jobs.priority, EXCLUDED.priority) END
+         WHERE jobs.status = 'running' OR jobs.state IS NOT NULL OR jobs.priority > EXCLUDED.priority
             OR jobs.max_attempts < jobs.attempts::bigint + EXCLUDED.max_attempts"
     };
 }
@@ -231,7 +236,8 @@ pub async fn enqueue<'e, E: PgExecutor<'e>>(
 
 /// Inserts many jobs with one statement; otherwise like [`enqueue`]. Returns how many were new: a
 /// job whose key is taken, also by an earlier one of `jobs`, is left out. Of those with one
-/// [coalesced](Job::coalesce) key the first is inserted, due at the earliest time and with the most attempts of them all.
+/// [coalesced](Job::coalesce) key the first is inserted, due at the earliest time, with the most attempts and the best
+/// priority of them all.
 ///
 /// The keys are inserted in sorted order, so two calls with the same keys wait for each other instead
 /// of deadlocking. Several calls in one transaction need an order of their own.
@@ -251,6 +257,7 @@ pub async fn enqueue_many<'e, E: PgExecutor<'e>>(
         "WITH job AS (
              SELECT j.*, min(j.run_at) FILTER (WHERE j.joining) OVER same AS earliest,
                     max(j.max_attempts) FILTER (WHERE j.joining) OVER same AS most,
+                    min(j.priority) FILTER (WHERE j.joining) OVER same AS best,
                     bool_or(j.joining) OVER same AS joins,
                     row_number() OVER (same ORDER BY NOT j.joining, j.nth) AS turn
              FROM (SELECT given.*, COALESCE(at, now() + delay * interval '1 second', now()) AS run_at
@@ -271,7 +278,7 @@ pub async fn enqueue_many<'e, E: PgExecutor<'e>>(
          ), joined AS (
              INSERT INTO kit_jobs.jobs
                  (id, queue, kind, payload, run_at, max_attempts, dedupe_key, priority, active_key)
-             SELECT id, queue, kind, payload, earliest, most, dedupe_key, priority, active_key
+             SELECT id, queue, kind, payload, earliest, most, dedupe_key, best, active_key
              FROM job WHERE active_key IS NOT NULL AND joins AND turn = 1
              ORDER BY active_key
          ",
