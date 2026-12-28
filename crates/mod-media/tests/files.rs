@@ -200,7 +200,7 @@ async fn a_stored_file_is_read_back_whole_or_in_part() {
     assert_eq!(part.unwrap().read(9).await.unwrap(), "PNG");
     // Neither shows the name.
     assert!(!format!("{file:?}{:?}", ticket("secret", "image/png")).contains("secret"));
-    assert!(!format!("{file:?}").contains("png\""));
+    assert!(!format!("{file:?}").contains("کارت"));
     assert!(e.media.file(uid(9)).await.unwrap().is_none());
 }
 
