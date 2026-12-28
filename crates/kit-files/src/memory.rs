@@ -41,6 +41,9 @@ impl FileStore for MemoryStore {
         mut body: ByteStream,
         max_bytes: u64,
     ) -> Result<Stored, StoreError> {
+        if self.with(|files| files.contains_key(key)) {
+            return Err(StoreError::Exists);
+        }
         let mut all = BytesMut::new();
         while let Some(chunk) = body.next().await {
             all.extend_from_slice(&chunk.map_err(StoreError::Source)?);

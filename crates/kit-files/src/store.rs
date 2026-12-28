@@ -28,7 +28,8 @@ pub struct Stored {
 }
 
 impl Stored {
-    pub(crate) fn new(size: u64, sha256: [u8; 32]) -> Self {
+    /// For stores of your own.
+    pub fn new(size: u64, sha256: [u8; 32]) -> Self {
         Self { size, sha256 }
     }
 }
@@ -87,15 +88,19 @@ pub enum StoreError {
 }
 
 /// Keeps files under keys. All stores behave the same; the tests of this crate say how.
+///
+/// Do not give a key to another file after its deletion: a download that is continued would mix the two.
 #[async_trait]
 pub trait FileStore: Send + Sync {
     /// Stores `body` as a new file and returns its size and hash. It is there whole or not at all: if the source fails, has
     /// more than `max_bytes`, or the future is dropped, nothing is left. A future dropped at the very end may still store it.
+    /// A key that is taken is refused before anything is read, if it was taken by then.
     ///
     /// It waits for the source as long as that takes. A source that others control needs a time limit of its own.
     ///
     /// # Errors
-    /// [`StoreError::TooLarge`], [`StoreError::Exists`], [`StoreError::Source`] or [`StoreError::Backend`].
+    /// [`StoreError::TooLarge`], [`StoreError::Exists`], [`StoreError::Source`] or [`StoreError::Backend`]. After the last
+    /// one ask for the size, or use a new key: a store that is far away may have the file and not have been able to say so.
     async fn put(
         &self,
         key: &FileKey,

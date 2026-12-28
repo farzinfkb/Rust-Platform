@@ -61,17 +61,15 @@ pub struct Download {
 /// Decides how to send a file: status, headers and the part that `range`, the `Range` header of the request, asks for.
 ///
 /// Whoever uploaded the file cannot have it run as a page of this site: active types lose their type, the browser must not
-/// guess another, and a sandbox holds what it opens anyway. Nobody else's cache may keep it. For a `HEAD` request send
-/// the same without a body; the store is not needed for that.
+/// guess another, and a sandbox holds what it opens anyway, except for audio and video that it may play. Nobody else's cache may keep it.
+///
+/// For a `HEAD` request pass `None`, since a range is for `GET` only, and send the answer without a body. An `If-Range` header
+/// needs a comparison that this function cannot make: pass `None` for such a request too, unless the host makes it.
 #[must_use]
 pub fn download(file: &DownloadFile<'_>, range: Option<&str>) -> Download {
     let mut headers = vec![
         ("accept-ranges", "bytes".to_owned()),
         ("cache-control", "private, no-store".to_owned()),
-        (
-            "content-security-policy",
-            "default-src 'none'; sandbox".to_owned(),
-        ),
         ("x-content-type-options", "nosniff".to_owned()),
     ];
     let size = file.size;
@@ -87,6 +85,10 @@ pub fn download(file: &DownloadFile<'_>, range: Option<&str>) -> Download {
         RangeRequest::Unsatisfiable => {
             headers.push(("content-range", format!("bytes */{size}")));
             headers.push(("content-length", "0".to_owned()));
+            headers.push((
+                "content-security-policy",
+                "default-src 'none'; sandbox".to_owned(),
+            ));
             return Download {
                 status: 416,
                 headers,
@@ -98,6 +100,13 @@ pub fn download(file: &DownloadFile<'_>, range: Option<&str>) -> Download {
     let shown = file.inline && may_show_inline(&kind);
     let how = if shown { "inline" } else { "attachment" };
     let name = attachment_name(file.name);
+    // Browsers do not play what they open in a sandbox. Audio and video have nothing to run in one.
+    let policy = if shown && !kind.starts_with("image/") {
+        "default-src 'none'; media-src 'self'"
+    } else {
+        "default-src 'none'; sandbox"
+    };
+    headers.push(("content-security-policy", policy.to_owned()));
     headers.push(("content-disposition", format!("{how}; {name}")));
     headers.push(("content-length", length.to_string()));
     headers.push(("content-type", kind));
@@ -108,22 +117,50 @@ pub fn download(file: &DownloadFile<'_>, range: Option<&str>) -> Download {
     }
 }
 
-/// The type to send for a file that was stored with `content_type`, in lower case. What a browser could run (HTML, SVG, XML,
-/// scripts) and what is no plain `type/subtype`, such as one with parameters, becomes `application/octet-stream`.
+/// The type to send for a file that was stored with `content_type`: in lower case and without parameters. Only types that no
+/// browser runs pass: images, audio, video and fonts, plain text and CSV, PDF, JSON, archives and office documents. All
+/// others, among them HTML, SVG, XML, scripts and style sheets, become `application/octet-stream`.
 #[must_use]
 pub fn served_type(content_type: Option<&str>) -> String {
-    const ACTIVE: [&str; 5] = ["html", "svg", "xml", "javascript", "ecmascript"];
     let token = |t: &str| {
         !t.is_empty()
             && t.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
     };
     content_type
+        .and_then(|t| t.split(';').next())
         .map(|t| t.trim().to_ascii_lowercase())
         .filter(|t| t.len() <= 127)
-        .filter(|t| t.split_once('/').is_some_and(|(a, b)| token(a) && token(b)))
-        .filter(|t| !ACTIVE.iter().any(|a| t.contains(a)))
+        .filter(|t| {
+            t.split_once('/')
+                .is_some_and(|(kind, sub)| token(kind) && token(sub) && is_passive(kind, sub))
+        })
         .unwrap_or_else(|| "application/octet-stream".to_owned())
+}
+
+fn is_passive(kind: &str, sub: &str) -> bool {
+    if sub == "xml" || sub.ends_with("+xml") {
+        return false;
+    }
+    match kind {
+        "image" | "audio" | "video" | "font" => true,
+        "text" => matches!(sub, "plain" | "csv"),
+        "application" => {
+            sub.starts_with("vnd.")
+                || matches!(
+                    sub,
+                    "pdf"
+                        | "json"
+                        | "rtf"
+                        | "msword"
+                        | "zip"
+                        | "gzip"
+                        | "x-tar"
+                        | "x-7z-compressed"
+                )
+        }
+        _ => false,
+    }
 }
 
 /// Whether a browser may show this type itself: PNG, JPEG, GIF and WebP images, audio and video.
@@ -208,7 +245,13 @@ mod tests {
         for (given, sent) in [
             ("image/PNG", "image/png"),
             ("application/pdf", "application/pdf"),
-            ("text/plain", "text/plain"),
+            ("text/plain; charset=utf-7", "text/plain"),
+            ("audio/webm;codecs=opus", "audio/webm"),
+            (
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ),
+            ("application/vnd.ms-excel", "application/vnd.ms-excel"),
         ] {
             assert_eq!(served_type(Some(given)), sent);
         }
@@ -220,7 +263,16 @@ mod tests {
             "text/xml",
             "text/javascript",
             "application/ecmascript",
-            "text/plain; charset=utf-7",
+            "text/jscript",
+            "text/livescript",
+            "text/css",
+            "text/xsl",
+            "application/xml",
+            "application/vnd.mozilla.xul+xml",
+            "application/x-shockwave-flash",
+            "multipart/x-mixed-replace",
+            "message/rfc822",
+            "; text/plain",
             "text",
             "text/",
             "/plain",
@@ -339,6 +391,26 @@ mod tests {
                     .iter()
                     .all(|(_, v)| v.bytes().all(|b| (32..127).contains(&b)))
             );
+        }
+    }
+
+    #[test]
+    fn what_a_browser_plays_is_not_sandboxed() {
+        let policy = |file: DownloadFile<'_>| {
+            header(&download(&file, None), "content-security-policy")
+                .unwrap()
+                .to_owned()
+        };
+        let file = |t| DownloadFile::new(3).content_type(t);
+        for played in ["video/mp4", "audio/webm"] {
+            assert_eq!(
+                policy(file(played).inline()),
+                "default-src 'none'; media-src 'self'"
+            );
+            assert!(policy(file(played)).contains("sandbox"));
+        }
+        for other in ["image/png", "text/html"] {
+            assert!(policy(file(other).inline()).contains("sandbox"));
         }
     }
 }

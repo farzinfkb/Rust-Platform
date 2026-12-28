@@ -48,7 +48,7 @@ async fn nothing_is_left_of_a_file_that_did_not_arrive() {
     let again = store.put(&key("c"), body_of("x"), 1).await;
     assert!(matches!(again, Err(StoreError::Exists)));
     assert_eq!(arriving(&folder), 0);
-    assert!(!folder.path().join("a").exists());
+    assert!(!folder.path().join("a~").exists());
 }
 
 #[tokio::test]
@@ -92,8 +92,8 @@ async fn only_this_user_can_read_the_files() {
     };
     assert_eq!(mode("store"), 0o700);
     assert_eq!(mode("store/.arriving"), 0o700);
-    assert_eq!(mode("store/a"), 0o700);
-    assert_eq!(mode("store/a/b"), 0o600);
+    assert_eq!(mode("store/a~"), 0o700);
+    assert_eq!(mode("store/a~/b"), 0o600);
 }
 
 #[cfg(unix)]
@@ -118,13 +118,13 @@ async fn a_link_is_not_followed() {
     fs::write(&secret, "s").unwrap();
     let link = |to: &Path, name: &str| symlink(to, folder.path().join(name)).unwrap();
     link(&secret, "file");
-    link(outside.path(), "dir");
+    link(outside.path(), "dir~");
     refused(&store, "file").await;
     refused(&store, "dir/secret").await;
     let put = store.put(&key("dir/new"), body_of("x"), 1).await;
     assert!(matches!(put, Err(StoreError::Backend(_))));
     let put = store.put(&key("file"), body_of("x"), 1).await;
-    assert!(matches!(put, Err(StoreError::Exists)));
+    assert!(matches!(put, Err(StoreError::Backend(_))));
     assert_eq!(fs::read_to_string(&secret).unwrap(), "s");
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1);
     // The directory itself may be behind a link: the owner of the server has put it there.
@@ -163,4 +163,59 @@ async fn leftovers_of_a_crash_are_removed_when_they_are_old() {
     );
     assert_eq!(arriving(&folder), 0);
     assert_eq!(store.size(&key("whole")).await.unwrap(), Some(1));
+}
+
+/// Whatever moment the request is dropped at, also while the file is being made.
+#[tokio::test]
+async fn a_put_that_is_dropped_early_leaves_nothing() {
+    let folder = Folder::new();
+    let store = DiskStore::open(folder.path()).await.unwrap();
+    for polls in 1..40_u32 {
+        let k = key("a");
+        let mut put = store.put(&k, Box::pin(stream::pending()), 10);
+        for _ in 0..polls {
+            assert!(
+                futures_util::future::poll_immediate(&mut put)
+                    .await
+                    .is_none()
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+    // What was on its way on another thread needs a moment.
+    for _ in 0..100 {
+        if arriving(&folder) == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{} files left", arriving(&folder));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_in_place_of_the_arriving_files_is_refused() {
+    let (folder, outside) = (Folder::new(), Folder::new());
+    let store = DiskStore::open(folder.path()).await.unwrap();
+    fs::remove_dir(folder.path().join(".arriving")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), folder.path().join(".arriving")).unwrap();
+    fs::write(outside.path().join("mine"), "x").unwrap();
+    assert!(store.remove_leftovers(Duration::ZERO).await.is_err());
+    assert!(DiskStore::open(folder.path()).await.is_err());
+    assert!(outside.path().join("mine").exists());
+}
+
+#[tokio::test]
+async fn put_and_delete_at_the_same_time_leave_a_whole_file_or_none() {
+    let folder = Folder::new();
+    let store = DiskStore::open(folder.path()).await.unwrap();
+    for round in 0..50 {
+        let k = key(&format!("d/{round}"));
+        let (put, delete) = tokio::join!(store.put(&k, body_of("whole"), 5), store.delete(&k));
+        put.unwrap();
+        delete.unwrap();
+        if let Some(body) = store.get(&k, None).await.unwrap() {
+            assert_eq!(body.read(5).await.unwrap(), "whole");
+        }
+    }
 }

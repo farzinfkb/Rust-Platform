@@ -32,9 +32,9 @@ pub enum RangeRequest {
 }
 
 /// Reads a `Range` header for a file of `size` bytes. A header that is malformed, has another unit than bytes or asks for
-/// several parts is ignored, which the standard allows.
+/// several parts is ignored, which the standard allows, and so is any for an empty file.
 pub fn parse_range(header: Option<&str>, size: u64) -> RangeRequest {
-    let Some((first, last)) = header.and_then(parts) else {
+    let Some((first, last)) = header.filter(|_| size > 0).and_then(parts) else {
         return RangeRequest::Full;
     };
     let range = match (first, last) {
@@ -106,7 +106,7 @@ mod tests {
         }
         assert_eq!(parse_range(None, 10), RangeRequest::Full);
         for header in ["bytes=0-", "bytes=-5"] {
-            assert_eq!(parse_range(Some(header), 0), RangeRequest::Unsatisfiable);
+            assert_eq!(parse_range(Some(header), 0), RangeRequest::Full);
         }
     }
 }

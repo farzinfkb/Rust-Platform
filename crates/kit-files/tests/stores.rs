@@ -14,7 +14,8 @@ use bytes::Bytes;
 use common::Folder;
 use futures_util::stream;
 use kit_files::{
-    ByteRange, ByteStream, DiskStore, FileKey, FileStore, MemoryStore, StoreError, body_of,
+    ByteRange, ByteStream, DiskStore, FileBody, FileKey, FileStore, MemoryStore, StoreError,
+    Stored, body_of,
 };
 
 fn key(k: &str) -> FileKey {
@@ -97,7 +98,6 @@ async fn a_part_is_read() {
 async fn what_is_not_there_is_none_and_counts_as_deleted() {
     on_all(async |store| {
         store.put(&key("dir/file"), body_of("x"), 9).await.unwrap();
-        // Neither a directory nor something below a file is a file.
         for k in ["none", "dir", "dir/none", "dir/file/below"] {
             assert_eq!(store.size(&key(k)).await.unwrap(), None, "{k}");
             assert!(store.get(&key(k), None).await.unwrap().is_none(), "{k}");
@@ -111,6 +111,83 @@ async fn what_is_not_there_is_none_and_counts_as_deleted() {
         assert_eq!(content(store, "dir/file", None).await.unwrap(), "y");
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_key_can_go_on_where_another_ends() {
+    on_all(async |store| {
+        for k in ["a", "a/b", "a/b/c", "x/y", "x"] {
+            store.put(&key(k), body_of(k), 9).await.unwrap();
+        }
+        store.delete(&key("a/b")).await.unwrap();
+        assert_eq!(store.size(&key("a/b")).await.unwrap(), None);
+        for k in ["a", "a/b/c", "x/y", "x"] {
+            assert_eq!(content(store, k, None).await.unwrap(), k);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn what_is_being_read_survives_its_deletion() {
+    on_all(async |store| {
+        let bytes = vec![5_u8; 700_000];
+        store
+            .put(&key("a"), body_of(bytes.clone()), 1 << 20)
+            .await
+            .unwrap();
+        let open = store.get(&key("a"), None).await.unwrap().unwrap();
+        store.delete(&key("a")).await.unwrap();
+        assert_eq!(open.read(1 << 20).await.unwrap(), bytes);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_key_that_is_taken_is_refused_before_the_body_is_read() {
+    on_all(async |store| {
+        store.put(&key("a"), body_of("x"), 9).await.unwrap();
+        let again = store.put(&key("a"), Box::pin(stream::pending()), 9).await;
+        assert!(matches!(again, Err(StoreError::Exists)));
+    })
+    .await;
+}
+
+/// A store of a host: everything it needs is public.
+struct Full;
+
+#[async_trait::async_trait]
+impl FileStore for Full {
+    async fn put(
+        &self,
+        _: &FileKey,
+        body: ByteStream,
+        max_bytes: u64,
+    ) -> Result<Stored, StoreError> {
+        let max = usize::try_from(max_bytes).unwrap();
+        let bytes = FileBody::new(0, body).read(max).await?;
+        Ok(Stored::new(bytes.len() as u64, [0; 32]))
+    }
+    async fn get(&self, _: &FileKey, _: Option<ByteRange>) -> Result<Option<FileBody>, StoreError> {
+        Ok(Some(FileBody::new(1, body_of("x"))))
+    }
+    async fn size(&self, _: &FileKey) -> Result<Option<u64>, StoreError> {
+        Err(StoreError::Backend(io::Error::other("far away")))
+    }
+    async fn delete(&self, _: &FileKey) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_host_can_write_a_store() {
+    let store: Box<dyn FileStore> = Box::new(Full);
+    assert_eq!(
+        store.put(&key("a"), body_of("xy"), 2).await.unwrap().size,
+        2
+    );
+    assert_eq!(content(&*store, "a", None).await.unwrap(), "x");
+    assert!(store.size(&key("a")).await.is_err());
 }
 
 #[tokio::test]
