@@ -1,0 +1,44 @@
+[package]
+name = "kit-idempotency"
+description = "Requests that a client may repeat: each Idempotency-Key makes its change once, and gets the same answer again"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = ["server"]
+# Everything that needs Postgres and HTTP. Without it (wasm32 builds) only `core` exists.
+server = [
+    "dep:axum", "dep:futures-util", "dep:kit-db", "dep:kit-http", "dep:kit-tenant", "dep:serde", "dep:sqlx",
+    "dep:tokio", "dep:tracing",
+]
+
+[dependencies]
+serde_json.workspace = true
+sha1 = { version = "0.11", default-features = false }
+sha2 = { version = "0.11", default-features = false }
+thiserror = "2"
+uuid = "1"
+axum = { workspace = true, optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
+kit-db = { path = "../kit-db", optional = true }
+kit-http = { path = "../kit-http", optional = true }
+kit-tenant = { path = "../kit-tenant", optional = true }
+serde = { workspace = true, optional = true }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "uuid"], optional = true }
+tokio = { version = "1", features = ["rt"], optional = true }
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+http-body-util = "0.1"
+kit-db = { path = "../kit-db", features = ["testing"] }
+serde = { workspace = true, features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

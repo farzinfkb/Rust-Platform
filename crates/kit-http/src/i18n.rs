@@ -158,6 +158,12 @@ pub fn current() -> Locale {
     LOCALE.try_with(|l| *l).unwrap_or_default()
 }
 
+/// Runs `f` as part of a request in this locale: for work that a request hands to a task of its own, which does not know
+/// what [`current`] was.
+pub async fn with_locale<F: Future>(locale: Locale, f: F) -> F::Output {
+    LOCALE.scope(locale, f).await
+}
+
 /// Middleware: sets the request locale from `Accept-Language`, and says so in `Vary`: a cache must not
 /// give one visitor's language to the next.
 pub async fn localize(req: Request, next: Next) -> Response {
@@ -318,7 +324,10 @@ pub const KIT_FIELD_MESSAGES: &[Message] = &[
 
 #[cfg(test)]
 mod tests {
-    use super::{KIT_FIELD_MESSAGES, KIT_MESSAGES, Locale, OwnedMessage, lookup, register_owned};
+    use super::{
+        KIT_FIELD_MESSAGES, KIT_MESSAGES, Locale, OwnedMessage, current, lookup, register_owned,
+        with_locale,
+    };
 
     #[test]
     fn every_kit_code_has_one_text_per_language() {
@@ -344,6 +353,18 @@ mod tests {
         assert_eq!(lookup("from_a_file", Locale::En), Some("Second"));
         assert_eq!(lookup("from_a_file", Locale::Fa), Some("فارسی"));
         assert!(super::registered_codes().contains(&"from_a_file"));
+    }
+
+    #[tokio::test]
+    async fn a_task_of_its_own_can_have_the_locale_of_its_request() {
+        let locale = with_locale(Locale::Ar, async {
+            let known = current();
+            let lost = tokio::spawn(async { current() }).await.unwrap();
+            let kept = tokio::spawn(with_locale(known, async { current() }));
+            (known, lost, kept.await.unwrap())
+        });
+        assert_eq!(locale.await, (Locale::Ar, Locale::Fa, Locale::Ar));
+        assert_eq!(current(), Locale::Fa);
     }
 
     #[test]
