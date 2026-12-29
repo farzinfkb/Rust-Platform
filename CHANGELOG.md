@@ -5,11 +5,11 @@ All crates share one version and one tag. Before 1.0 a minor bump may break; see
 
 ## Unreleased
 
-**`mod-knowledge`: the times of an entry:**
+**`mod-knowledge` and `mod-triage`: the times of an entry and of a rule:**
 
-- `FaqItem` and `Playbook` have `created_at` and `updated_at`, also in their JSON. Another place in the order does not count as
-  a change.
-- Breaking for code that builds a `FaqItem` or a `Playbook` itself, or takes one apart without `..`. No migration.
+- `FaqItem`, `Playbook` and `PriorityRule` have `created_at` and `updated_at`, also in their JSON. Another place in
+  the order does not count as a change.
+- Breaking for code that builds one of the three itself, or takes one apart without `..`. No migration.
 
 ## v0.11.0 — 2026-12-29
 

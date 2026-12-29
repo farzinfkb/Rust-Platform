@@ -924,6 +924,35 @@ async fn rules_are_kept_in_order() {
     w.test.cleanup().await;
 }
 
+/// A rule tells when it was added and when its content last changed.
+#[tokio::test]
+async fn a_rule_tells_its_times() {
+    let w = World::new().await;
+    let rule = w
+        .rule("A", Priority::High, json!({"keywords": ["x"]}))
+        .await;
+    assert_eq!(rule.created_at, rule.updated_at);
+    let mut conn = w.conn().await;
+    let (rules, scope) = (&w.rules, w.scope);
+    let added = "2026-01-02T03:04:05.678Z";
+    let sql = "UPDATE triage.priority_rules SET created_at = $1::timestamptz, updated_at = $1::timestamptz";
+    let back = sqlx::query(sql).bind(added);
+    back.execute(&mut *conn).await.unwrap();
+    rules.reorder(&mut conn, scope, &[rule.id]).await.unwrap();
+    let all = rules.list(&mut conn, scope).await.unwrap();
+    let told = serde_json::to_value(&all[0]).unwrap();
+    assert_eq!(
+        (&told["created_at"], &told["updated_at"]),
+        (&json!(added), &json!(added))
+    );
+    let changed = rules.update(&mut conn, scope, rule.id, rule.draft).await;
+    let changed = changed.unwrap();
+    assert_eq!(changed.created_at, all[0].created_at);
+    assert!(changed.updated_at >= rule.updated_at);
+    drop(conn);
+    w.test.cleanup().await;
+}
+
 #[tokio::test]
 async fn readings_are_found_by_workspace() {
     let w = World::new().await;

@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use kit_db::{Uuid, new_id};
 use kit_rules::{Conditions, Facts, RuleSchema, first_match, match_key};
 use kit_tenant::ScopeId;
@@ -40,6 +41,10 @@ pub struct PriorityRule {
     /// What it says.
     #[serde(flatten)]
     pub draft: PriorityRuleDraft,
+    /// When it was added.
+    pub created_at: DateTime<Utc>,
+    /// When its content last changed. Another place in the order is no change.
+    pub updated_at: DateTime<Utc>,
 }
 
 impl sqlx::FromRow<'_, sqlx::postgres::PgRow> for PriorityRule {
@@ -56,13 +61,15 @@ impl sqlx::FromRow<'_, sqlx::postgres::PgRow> for PriorityRule {
                 conditions: row.try_get("conditions")?,
                 enabled: row.try_get("enabled")?,
             },
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
         })
     }
 }
 
 macro_rules! rule_columns {
     () => {
-        "id, name, priority, conditions, enabled"
+        "id, name, priority, conditions, enabled, created_at, updated_at"
     };
 }
 
