@@ -19,13 +19,13 @@ pub const MAX_PLAYBOOKS: usize = 200;
 
 macro_rules! faq_columns {
     () => {
-        "id, question, answer, keywords, enabled"
+        "id, question, answer, keywords, enabled, created_at, updated_at"
     };
 }
 
 macro_rules! playbook_columns {
     () => {
-        "id, name, applies, action, text, asset_ids, keywords, enabled"
+        "id, name, applies, action, text, asset_ids, keywords, enabled, created_at, updated_at"
     };
 }
 
@@ -39,6 +39,8 @@ impl FromRow<'_, PgRow> for FaqItem {
                 keywords: row.try_get("keywords")?,
                 enabled: row.try_get("enabled")?,
             },
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
         })
     }
 }
@@ -58,6 +60,8 @@ impl FromRow<'_, PgRow> for Playbook {
                 keywords: row.try_get("keywords")?,
                 enabled: row.try_get("enabled")?,
             },
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
         })
     }
 }

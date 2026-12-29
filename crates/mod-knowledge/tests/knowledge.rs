@@ -159,6 +159,54 @@ async fn questions_are_kept_in_order() {
     world.test.cleanup().await;
 }
 
+/// Each entry tells when it was added and when its content last changed.
+#[tokio::test]
+async fn entries_tell_their_times() {
+    let world = World::new().await;
+    let (knowledge, scope) = (&world.knowledge, world.scope);
+    let mut conn = world.conn().await;
+    let item = knowledge.add_faq(&mut conn, scope, faq("One?")).await;
+    let item = item.unwrap();
+    assert_eq!(item.created_at, item.updated_at);
+    let playbook = knowledge.add_playbook(&mut conn, scope, hold("One")).await;
+    let playbook = playbook.unwrap();
+    assert_eq!(playbook.created_at, playbook.updated_at);
+
+    let added = "2026-01-02T03:04:05.678Z";
+    for table in ["faq_items", "playbooks"] {
+        world
+            .exec(format!(
+                "UPDATE knowledge.{table} SET created_at = '{added}', updated_at = '{added}'"
+            ))
+            .await;
+    }
+    let order = knowledge.reorder_faq(&mut conn, scope, &[item.id]).await;
+    order.unwrap();
+    let order = [playbook.id];
+    let order = knowledge.reorder_playbooks(&mut conn, scope, &order).await;
+    order.unwrap();
+    let items = knowledge.faq(&mut conn, scope).await.unwrap();
+    let playbooks = knowledge.playbooks(&mut conn, scope).await.unwrap();
+    for entry in [
+        serde_json::to_value(&items[0]).unwrap(),
+        serde_json::to_value(&playbooks[0]).unwrap(),
+    ] {
+        assert_eq!(entry["created_at"], added);
+        assert_eq!(entry["updated_at"], added);
+    }
+
+    let changed = knowledge.change_faq(&mut conn, scope, item.id, faq("Two?"));
+    let changed = changed.await.unwrap();
+    assert_eq!(changed.created_at, items[0].created_at);
+    assert!(changed.updated_at >= item.updated_at);
+    let changed = knowledge.change_playbook(&mut conn, scope, playbook.id, hold("Two"));
+    let changed = changed.await.unwrap();
+    assert_eq!(changed.created_at, playbooks[0].created_at);
+    assert!(changed.updated_at >= playbook.updated_at);
+    drop(conn);
+    world.test.cleanup().await;
+}
+
 #[tokio::test]
 async fn nobody_reaches_another_workspace() {
     let world = World::new().await;

@@ -18,6 +18,7 @@ db = [
 
 [dependencies]
 kit-rules = { path = "../kit-rules" }
+chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
 serde.workspace = true
 uuid = { version = "1", features = ["serde"] }
 async-trait = { version = "0.1", optional = true }
@@ -25,7 +26,7 @@ kit-db = { path = "../kit-db", optional = true }
 kit-tenant = { path = "../kit-tenant", optional = true }
 ports = { path = "../ports", optional = true }
 serde_json = { workspace = true, optional = true }
-sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "json", "derive"], optional = true }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "derive"], optional = true }
 thiserror = { version = "2", optional = true }
 
 [dev-dependencies]

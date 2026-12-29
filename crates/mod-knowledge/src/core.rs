@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use chrono::{DateTime, Utc};
 use kit_rules::match_key;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -103,6 +104,10 @@ pub struct FaqItem {
     /// What it says.
     #[serde(flatten)]
     pub draft: FaqDraft,
+    /// When it was added.
+    pub created_at: DateTime<Utc>,
+    /// When its content last changed. Another place in the order is no change.
+    pub updated_at: DateTime<Utc>,
 }
 
 /// A playbook as it is stored.
@@ -113,6 +118,10 @@ pub struct Playbook {
     /// What it says.
     #[serde(flatten)]
     pub draft: PlaybookDraft,
+    /// When it was added.
+    pub created_at: DateTime<Utc>,
+    /// When its content last changed. Another place in the order is no change.
+    pub updated_at: DateTime<Utc>,
 }
 
 impl FaqDraft {
@@ -271,7 +280,14 @@ mod tests {
 
     fn stored<const N: usize>(drafts: [PlaybookDraft; N]) -> Vec<Playbook> {
         let id = Uuid::nil();
-        drafts.map(|draft| Playbook { id, draft }).into()
+        let at = DateTime::UNIX_EPOCH;
+        let stored = |draft| Playbook {
+            id,
+            draft,
+            created_at: at,
+            updated_at: at,
+        };
+        drafts.map(stored).into()
     }
 
     #[test]
@@ -390,7 +406,13 @@ mod tests {
             faq("Prompt only", &[]),
             faq("Price", &["cost", "price"]),
         ];
-        let items = items.map(|draft| FaqItem { id, draft });
+        let at = DateTime::UNIX_EPOCH;
+        let items = items.map(|draft| FaqItem {
+            id,
+            draft,
+            created_at: at,
+            updated_at: at,
+        });
         let found = match_faq("What PRICE?", &items).unwrap();
         assert_eq!((&*found.0.draft.question, found.1), ("Price", "price"));
         assert_eq!(match_faq("Hello", &items), None);
