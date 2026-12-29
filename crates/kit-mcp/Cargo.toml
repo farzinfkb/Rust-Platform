@@ -18,7 +18,7 @@ server = [
 ]
 
 [dependencies]
-base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 kit-crypto = { path = "../kit-crypto", default-features = false }
 kit-idempotency = { path = "../kit-idempotency", default-features = false }
 serde.workspace = true
