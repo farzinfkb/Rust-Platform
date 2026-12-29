@@ -11,7 +11,7 @@ repository.workspace = true
 
 [dependencies]
 axum.workspace = true
-base64 = "0.22"
+base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
 schemars = { version = "1.2", features = ["uuid1", "chrono04"] }
 serde.workspace = true

@@ -2380,7 +2380,7 @@ dependencies = [
  "allocation-counter",
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "http-body-util",
  "kit-crypto",
@@ -2417,7 +2417,7 @@ dependencies = [
 name = "kit-crypto"
 version = "0.11.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "chacha20poly1305 0.11.0",
  "getrandom 0.4.4",
  "hkdf 0.13.0",
@@ -2561,7 +2561,7 @@ name = "kit-llm"
 version = "0.11.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "kit-egress",
  "kit-tenant",
  "ports",
@@ -2577,7 +2577,7 @@ version = "0.11.0"
 dependencies = [
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "futures-util",
  "http-body-util",
@@ -2976,7 +2976,7 @@ version = "0.11.0"
 dependencies = [
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "futures-util",
  "getrandom 0.4.4",
@@ -3069,7 +3069,7 @@ version = "0.11.0"
 dependencies = [
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "http-body-util",
  "kit-api",
@@ -3091,7 +3091,7 @@ dependencies = [
  "argon2",
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chacha20poly1305 0.11.0",
  "chrono",
  "getrandom 0.4.4",
@@ -3199,7 +3199,7 @@ name = "mod-conversations"
 version = "0.11.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "kit-db",
  "kit-http",
@@ -3308,7 +3308,7 @@ version = "0.11.0"
 dependencies = [
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "futures-util",
  "hmac 0.13.0",

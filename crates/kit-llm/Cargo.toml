@@ -19,7 +19,7 @@ client = [
 
 [dependencies]
 async-trait = { version = "0.1", optional = true }
-base64 = { version = "0.22", optional = true }
+base64 = { version = "0.23", optional = true }
 kit-egress = { path = "../kit-egress", optional = true }
 kit-tenant = { path = "../kit-tenant", optional = true }
 ports = { path = "../ports", optional = true }
