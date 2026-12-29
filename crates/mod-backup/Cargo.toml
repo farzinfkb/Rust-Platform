@@ -13,7 +13,7 @@ repository.workspace = true
 testing = ["kit-db/testing"]
 
 [dependencies]
-age = "0.11"
+age = "0.13"
 async-trait = "0.1"
 axum.workspace = true
 chrono = { version = "0.4", features = ["serde"] }
