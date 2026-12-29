@@ -34,7 +34,7 @@ async-trait = "0.1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "avif"] }
 fast_image_resize = { version = "6", features = ["image"] }
-moxcms = "0.8"
+moxcms = "0.9"
 
 [dev-dependencies]
 kit-db = { path = "../kit-db", features = ["testing"] }
